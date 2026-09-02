@@ -1,4 +1,4 @@
-import { API_BASE, authFetch, authHeaders, iterSSEFrames } from "./client";
+import { API_BASE, authFetch, authHeaders, iterSSEFrames, readApiError } from "./client";
 import { SSETerminalError, withSSETimeout, withSSETimeoutGen } from "./sse";
 
 export interface QASession {
@@ -179,8 +179,7 @@ export async function generateQASummary(
       signal: innerSignal,
     });
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || "生成总结失败");
+      throw await readApiError(res, "生成总结失败");
     }
 
     const contentType = res.headers.get("content-type") || "";
@@ -227,8 +226,7 @@ export async function ingestQACardToKnowledge(
     signal: options.signal,
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "收录失败");
+    throw await readApiError(res, "收录失败");
   }
   return res.json();
 }

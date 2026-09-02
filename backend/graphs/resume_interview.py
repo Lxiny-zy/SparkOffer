@@ -15,6 +15,7 @@ from backend.memory import get_profile_summary
 from backend.context_assembler import resolve_input_budget, count_tokens, ContextBudget, Section
 from backend.prompts.interviewer import RESUME_INTERVIEWER_SYSTEM, RESUME_TURN_CONTEXT
 from backend.utils.sse_helpers import chunk_text
+from backend.utils.safe_logging import log_content_failure
 
 logger = logging.getLogger("uvicorn")
 
@@ -44,7 +45,10 @@ def _retrieve_all_topic_knowledge(user_id: str, query: str = "") -> str:
             [Section("kb", "\n\n---\n\n".join(chunks), priority=1, min_tokens=200)]
         ).get("kb")
     except Exception as e:
-        logger.warning("Knowledge retrieval for resume interview failed: %s", e)
+        log_content_failure(
+            logger, "Knowledge retrieval for resume interview failed",
+            exc=e, level=logging.WARNING,
+        )
         return ""
 
 
@@ -80,8 +84,11 @@ def _parse_inline_eval(content: str) -> tuple[str, dict | None]:
     clean = _EVAL_PATTERN.sub("", content).rstrip()
     try:
         eval_data = json.loads(m.group(1))
-    except json.JSONDecodeError:
-        logger.warning(f"Failed to parse inline eval: {m.group(1)[:100]}")
+    except json.JSONDecodeError as exc:
+        log_content_failure(
+            logger, "Failed to parse inline eval", exc=exc,
+            content=m.group(1), level=logging.WARNING,
+        )
         return clean, None
 
     if not isinstance(eval_data, dict):

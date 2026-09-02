@@ -28,6 +28,7 @@ const AlgorithmCollection = lazy(() => import("./pages/AlgorithmCollection"));
 const Settings = lazy(() => import("./pages/Settings"));
 const QAArena = lazy(() => import("./pages/QAArena"));
 const RAGDashboard = lazy(() => import("./pages/RAGDashboard"));
+const Diagnostics = lazy(() => import("./pages/Diagnostics"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 
 function AppBootScreen() {
@@ -165,6 +166,7 @@ function AppRoutes() {
                 <Route path="/settings" element={<Settings />} />
                 <Route path="/qa-arena" element={<QAArena />} />
                 <Route path="/rag-dashboard" element={<RAGDashboard />} />
+                <Route path="/diagnostics" element={<Diagnostics />} />
                 <Route path="*" element={<NotFound />} />
               </Routes>
             </AppShell>

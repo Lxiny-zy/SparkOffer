@@ -1,6 +1,7 @@
 import ipaddress
 from pathlib import Path
 from urllib.parse import urlsplit
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 
@@ -97,6 +98,46 @@ class Settings(BaseSettings):
     qdrant_url: str = ""                                # e.g. http://localhost:6333；空则禁用
     qdrant_api_key: str = ""
     qdrant_memory_collection: str = "sparkoffer_memory"
+    # Qdrant 默认把原始向量 + HNSW 图全放 RAM。单机小内存部署下这是最大的一笔可避免
+    # 开销，故新建 collection 一律用低内存画像（向量/图 on_disk + int8 量化常驻 RAM）。
+    # 详见 vector_store/qdrant_tuning.py。设为 false 恢复 Qdrant 原生默认。
+    qdrant_low_memory: bool = True
+
+    # Observability
+    # "" → json in production, text in development. json makes `docker logs`
+    # greppable by field (request_id / route / stage) instead of by substring.
+    log_format: str = ""
+    log_level: str = "INFO"
+    # Recent-errors ring buffer size, surfaced by /api/diagnostics/errors. Bounded
+    # in memory (~3 KB per entry worst case) — see utils/error_store.py.
+    error_ring_size: int = Field(default=300, gt=0)
+
+    # Scheduled maintenance (storage/maintenance.py)
+    maintenance_interval_hours: int = Field(default=6, gt=0)
+    # Retention in days; 0 = keep forever. Only telemetry / transient ledgers are
+    # expired automatically — interview sessions, QA messages, assistant chats and
+    # knowledge cards are the user's training history and are never auto-deleted.
+    retention_days_rag_metrics: int = Field(default=90, ge=0)
+    retention_days_audit_logs: int = Field(default=180, ge=0)
+    retention_days_idempotency: int = Field(default=7, ge=0)
+
+    # ── Resource envelope ──
+    # These were hard-coded constants sized for "a box we own". They are settings
+    # because the binding constraint is the deployment, not the code: a shared
+    # 2C2G host where this project may use ~1 core / ~1 GB needs materially
+    # smaller numbers than a dedicated machine, and the right values are found by
+    # reading real RSS off /api/diagnostics/summary rather than by guessing.
+    #
+    # In-process LlamaIndex index cache. Each cached index holds its docstore in
+    # the backend's own heap, so this multiplies straight into backend RSS. 50 was
+    # sized for many users; a ≤10-user deployment never needs that many resident.
+    index_cache_max_size: int = Field(default=50, gt=0)
+    index_cache_ttl_seconds: float = Field(default=3600.0, gt=0)
+    # Background embedding workers. Each one can drive a concurrent embedding
+    # batch, so on a ~1-core budget more than one just adds contention with the
+    # event loop serving SSE heartbeats.
+    embedding_queue_workers: int = Field(default=2, gt=0)
+    embedding_queue_max_size: int = Field(default=100, gt=0)
 
     def user_data_dir(self, user_id: str) -> Path:
         return self.base_dir / "data" / "users" / user_id
@@ -251,7 +292,18 @@ class Settings(BaseSettings):
             return str(model_path)
         return self.local_embedding_model_name()
 
-    model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
+    # extra="ignore": .env is deliberately shared between Docker Compose and the
+    # app, so it also carries compose-only variables (FRONTEND_BIND_ADDRESS,
+    # QDRANT_IMAGE, the per-service CPU/memory caps). Pydantic ignores unknown
+    # variables coming from the real environment but treats unknown keys read from
+    # an env_file as forbidden extra inputs — which made a verbatim copy of
+    # .env.example crash bare `uvicorn` startup while Docker (where the same values
+    # arrive via os.environ) worked fine.
+    model_config = {
+        "env_file": ".env",
+        "env_file_encoding": "utf-8",
+        "extra": "ignore",
+    }
 
 
 settings = Settings()

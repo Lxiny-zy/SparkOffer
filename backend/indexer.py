@@ -49,9 +49,13 @@ class IndexSnapshotChanged(RuntimeError):
     """The source files or embedding configuration changed during a build."""
 
 # In-memory index cache keyed by (user_id, topic_or_resume)
-# Entries expire after 1 hour to prevent unbounded memory growth.
-_INDEX_CACHE_TTL = 3600.0  # 1 hour
-_INDEX_CACHE_MAX_SIZE = 50
+# Entries expire after the configured TTL to prevent unbounded memory growth.
+# Both bounds are deployment-shaped rather than algorithmic: every resident index
+# keeps its docstore in this process's heap, so on a memory-constrained host they
+# are the difference between a predictable RSS and an OOM kill. Tune via
+# INDEX_CACHE_MAX_SIZE / INDEX_CACHE_TTL_SECONDS.
+_INDEX_CACHE_TTL = settings.index_cache_ttl_seconds
+_INDEX_CACHE_MAX_SIZE = settings.index_cache_max_size
 _RESUME_INDEX_ID = "__resume__"
 _TOPIC_INDEX_ESCAPE_PREFIX = "__topic_index__"
 
@@ -661,6 +665,45 @@ def _qdrant_collection_dim(client, collection: str) -> int | None:
         return None
 
 
+def _kb_dense_config():
+    """LlamaIndex Qdrant adapter 的 ``dense_config``（低内存画像）。
+
+    adapter 只在**创建** collection 时用这个 VectorParams（``_create_collection``
+    非 hybrid 分支直接把它作为 unnamed vectors_config），已存在的 collection 不受
+    影响 —— 所以这里既不会改动存量数据，也不需要额外的存在性判断。
+
+    需要显式维度，故要探一次当前 embedding 维度；探测失败时返回 None，让 adapter
+    退回自己的默认建表（RAM 驻留）而不是让整次重建失败：省内存不该以丢索引为代价。
+    """
+    from backend.vector_store.qdrant_tuning import vector_params
+
+    try:
+        dim = _current_embed_dim()
+    except Exception as exc:
+        logger.warning(
+            "Could not probe embedding dim for the Qdrant low-memory profile "
+            "(%s); falling back to adapter defaults", exc,
+        )
+        return None
+    return vector_params(dim)
+
+
+def _new_kb_vector_store(client, collection: str):
+    """新建一个绑定 ``collection`` 的 LlamaIndex Qdrant store（带低内存画像）。
+
+    每次 ``delete_collection`` 之后都必须重新构造：adapter 只在 ``__init__`` 探一次
+    collection 是否存在并缓存结果，复用旧实例会让 add() 跳过建表、把向量写进虚空。
+    """
+    from llama_index.vector_stores.qdrant import QdrantVectorStore as _LlamaQdrant
+
+    dense_config = _kb_dense_config()
+    if dense_config is None:
+        return _LlamaQdrant(client=client, collection_name=collection)
+    return _LlamaQdrant(
+        client=client, collection_name=collection, dense_config=dense_config,
+    )
+
+
 def _load_nodes_streaming(
     source_dir: Path, required_exts: list[str] | None = None,
     metadata_source_dir: Path | None = None,
@@ -915,10 +958,8 @@ def _build_or_load_qdrant_index(
     ``build_if_missing=False`` 时：collection 不存在（或维度不一致需重建）就抛
     :class:`IndexNotReady`，且**不删除**任何现有 collection——请求路径用它避免现场重建，
     真正的重建交后台队列（force_rebuild=True）处理。"""
-    from llama_index.vector_stores.qdrant import QdrantVectorStore as _LlamaQdrant
-
     client = _get_qdrant_client()
-    vector_store = _LlamaQdrant(client=client, collection_name=collection)
+    vector_store = _new_kb_vector_store(client, collection)
     exists = client.collection_exists(collection)
 
     if exists and not force_rebuild:
@@ -946,7 +987,7 @@ def _build_or_load_qdrant_index(
             # Re-instantiate: the old instance cached _collection_initialized=True at
             # construction, so its add() would skip create_collection and upload into
             # the void (LlamaIndex QdrantVectorStore probes existence only in __init__).
-            vector_store = _LlamaQdrant(client=client, collection_name=collection)
+            vector_store = _new_kb_vector_store(client, collection)
             exists = False
         else:
             return VectorStoreIndex.from_vector_store(vector_store)
@@ -965,7 +1006,7 @@ def _build_or_load_qdrant_index(
         if manifest_dir:
             _discard_embedding_fingerprint(manifest_dir)
         client.delete_collection(collection)  # 全量重建前清空，避免重复 node
-        vector_store = _LlamaQdrant(client=client, collection_name=collection)  # 同上：刷新实例状态
+        vector_store = _new_kb_vector_store(client, collection)  # 同上：刷新实例状态
 
     if not build_if_missing:
         raise IndexNotReady(f"qdrant collection missing: {collection}")

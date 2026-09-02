@@ -181,6 +181,31 @@ def test_manual_sync_fresh_invalid_score_skips_all_side_effects(monkeypatch, mod
     assert aborted == ["sync-token"]
 
 
+def test_manual_sync_hides_internal_exception_text(monkeypatch):
+    session = _session_payload("topic_drill", fresh=True)
+    monkeypatch.setattr(interview, "get_session", lambda *args, **kwargs: session)
+    monkeypatch.setattr(
+        interview, "try_claim_session_sync", lambda *args, **kwargs: "sync-token",
+    )
+    monkeypatch.setattr(
+        interview, "release_session_sync_claim", lambda *args, **kwargs: True,
+    )
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("secret provider token and SQL details")
+
+    monkeypatch.setattr(interview, "_apply_drill_side_effects", fail)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(
+            interview.sync_session_side_effects("session-1", user_id="user-1")
+        )
+
+    assert exc_info.value.status_code == 503
+    assert "secret provider token" not in str(exc_info.value.detail)
+    assert str(exc_info.value.detail) == "同步未完成，可安全重试，请稍后再试。"
+
+
 def _parse_sse_chunks(chunks: list[str]) -> list[dict]:
     return [
         json.loads(line[6:])

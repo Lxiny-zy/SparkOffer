@@ -1,4 +1,4 @@
-import { authHeaders, handleStreamUnauthorized, iterSSEFrames } from "./client";
+import { authHeaders, handleStreamUnauthorized, iterSSEFrames, readApiError } from "./client";
 
 export interface SSECallbacks {
   onProgress?: (message: string) => void;
@@ -145,8 +145,7 @@ export async function fetchSSE<T>(
     }
 
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || err.message || `请求失败 (${res.status})`);
+      throw await readApiError(res);
     }
 
     const contentType = res.headers.get("content-type") || "";

@@ -1,5 +1,71 @@
 export const API_BASE: string = "/api";
 
+/** Response header the backend stamps on every response (see utils/request_middleware.py). */
+export const REQUEST_ID_HEADER = "X-Request-Id";
+
+/**
+ * An API failure that carries the backend's correlation id.
+ *
+ * `message` deliberately embeds the id, because the app surfaces errors through
+ * dozens of existing `toast.error(err.message)` call sites — putting the id in the
+ * message means every one of them gains a lookup handle with no change at the
+ * call site. `requestId` stays separately available for UI that wants to render
+ * it as its own copyable element.
+ */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly requestId: string;
+  /** The raw `detail` from the backend, without the appended id. */
+  readonly detail: string;
+
+  constructor(detail: string, status: number, requestId: string) {
+    super(requestId ? `${detail}（诊断号 ${requestId}）` : detail);
+    this.name = "ApiError";
+    this.status = status;
+    this.requestId = requestId;
+    this.detail = detail;
+  }
+}
+
+export function requestIdOf(res: Response): string {
+  return res.headers.get(REQUEST_ID_HEADER) || "";
+}
+
+/** Pull a request id off anything thrown, for UI that renders it explicitly. */
+export function errorRequestId(err: unknown): string {
+  if (err instanceof ApiError) return err.requestId;
+  const candidate = (err as { requestId?: unknown } | null)?.requestId;
+  return typeof candidate === "string" ? candidate : "";
+}
+
+/**
+ * Build an ApiError from a failed response, consuming its body once.
+ *
+ * Prefers the body's `request_id` over the header: they are the same value, but a
+ * body survives proxies that strip unknown headers.
+ */
+export async function readApiError(res: Response, fallback?: string): Promise<ApiError> {
+  let detail = fallback || `请求失败 (${res.status})`;
+  let requestId = requestIdOf(res);
+  try {
+    const body = await res.json();
+    if (typeof body?.request_id === "string" && body.request_id) requestId = body.request_id;
+    if (typeof body?.detail === "string" && body.detail) {
+      detail = body.detail;
+    } else if (Array.isArray(body?.detail)) {
+      // FastAPI validation errors arrive as a list of field problems.
+      const first = body.detail[0];
+      const loc = Array.isArray(first?.loc) ? first.loc.join(".") : "";
+      detail = `参数校验失败${loc ? `：${loc}` : ""}${first?.msg ? ` — ${first.msg}` : ""}`;
+    } else if (typeof body?.message === "string" && body.message) {
+      detail = body.message;
+    }
+  } catch {
+    // Non-JSON body (proxy error page, empty 502) — keep the fallback message.
+  }
+  return new ApiError(detail, res.status, requestId);
+}
+
 // Session expired event — components can listen to this to show re-login UI
 type SessionExpiredListener = () => void;
 const _sessionExpiredListeners: SessionExpiredListener[] = [];
@@ -40,7 +106,9 @@ export async function authFetch(url: string, options: RequestInit = {}): Promise
     throw new Error("Session expired");
   }
   if (res.status >= 500) {
-    throw new Error(`Backend temporarily unavailable (${res.status})`);
+    // ApiError rather than a bare Error: a 5xx is precisely the case worth looking
+    // up in /api/diagnostics/errors, and the id has to reach the user to do that.
+    throw await readApiError(res, `后端暂时不可用 (${res.status})`);
   }
   return res;
 }

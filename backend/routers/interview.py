@@ -38,6 +38,7 @@ from backend.live_store import (
 )
 from backend.storage.live_sessions import save_live_session, load_live_session
 from backend.utils.sse_helpers import chunk_text, sse_event, streaming_response
+from backend.utils.safe_logging import log_content_failure
 from backend.auth import get_current_user
 
 router = APIRouter(prefix="/api")
@@ -2320,7 +2321,13 @@ async def sync_session_side_effects(session_id: str, user_id: str = Depends(get_
             release_session_sync_claim, session_id,
             user_id=user_id, claim_token=claimed,
         )
-        raise HTTPException(503, f"同步未完成，可安全重试：{exc}") from exc
+        log_content_failure(
+            logger, "Interview sync side effects failed", exc=exc,
+            session_id=session_id,
+        )
+        raise HTTPException(
+            503, "同步未完成，可安全重试，请稍后再试。"
+        ) from exc
 
     latest = await asyncio.to_thread(get_session, session_id, user_id=user_id)
     synced_at = ((latest or {}).get("meta") or {}).get("synced_at")

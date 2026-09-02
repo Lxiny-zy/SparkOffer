@@ -16,6 +16,9 @@ export default defineConfig({
   server: {
     proxy: {
       '/api': 'http://localhost:8000',
+      // /version sits outside /api on the backend; without this the dev server
+      // answers it from the SPA fallback (index.html) instead of proxying.
+      '/version': 'http://localhost:8000',
     },
   },
   build: {

@@ -21,6 +21,10 @@ def _make_connection() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    # Enable this for upgraded schemas and future migrations.  Legacy tables
+    # do not yet declare foreign keys, but keeping the connection policy
+    # enabled prevents a later migration from silently running without them.
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=5000")  # 等待锁最多 5s，而非直接报错
@@ -294,6 +298,31 @@ def init_all_tables():
     )
 
     # ── rag_metrics ──
+    # Legacy SQLite tables cannot be altered in place to add foreign keys.
+    # Restrict parent deletes at the database boundary instead: storage APIs
+    # remove true dependents first, while direct SQL cannot leave orphans.
+    # This is deliberately RESTRICT, not a broad CASCADE.
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_sessions_restrict_delete
+        BEFORE DELETE ON sessions
+        WHEN EXISTS (SELECT 1 FROM live_sessions WHERE session_id = OLD.session_id)
+          OR EXISTS (SELECT 1 FROM rag_metrics WHERE session_id = OLD.session_id)
+        BEGIN
+            SELECT RAISE(ABORT,
+                'cannot delete sessions with dependent rows; delete children first');
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_qa_sessions_restrict_delete
+        BEFORE DELETE ON qa_sessions
+        WHEN EXISTS (SELECT 1 FROM qa_messages WHERE session_id = OLD.id)
+          OR EXISTS (SELECT 1 FROM qa_ingest_requests WHERE session_id = OLD.id)
+        BEGIN
+            SELECT RAISE(ABORT,
+                'cannot delete qa_sessions with dependent rows; delete children first');
+        END
+    """)
+
     conn.execute("""
         CREATE TABLE IF NOT EXISTS rag_metrics (
             id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -554,5 +583,40 @@ def init_all_tables():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_logs(event, created_at DESC)")
 
+    # Recoverable quarantine for explicit integrity repairs.  Startup only
+    # creates the table; it never mutates orphaned business rows.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS integrity_quarantine (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_table TEXT NOT NULL,
+            source_key TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            quarantined_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (source_table, source_key, reason)
+        )
+    """)
+
     conn.commit()
+    # Do not auto-delete anything at startup.  Surface existing corruption so
+    # operators can repair it explicitly before enabling strict FK migrations.
+    try:
+        from backend.storage.integrity import find_orphans, format_findings
+
+        findings = find_orphans(conn)
+        if findings:
+            logger.warning(format_findings(findings))
+    except Exception:
+        logger.exception("Database referential-integrity check failed")
+
+    # ── 运维支撑表 ──
+    # DDL 放在各自模块里，避免这个已 500+ 行的函数继续膨胀：
+    #   pending_index_rebuilds    —— 崩溃安全的索引重建意图（重启后可恢复）
+    #   checkpoint_orphan_watch   —— 孤儿 LangGraph checkpoint 的宽限期观察表
+    from backend.storage.maintenance import ensure_maintenance_tables
+    from backend.storage.rebuild_queue import ensure_tables as ensure_rebuild_tables
+
+    ensure_rebuild_tables()
+    ensure_maintenance_tables()
+
     logger.info("All database tables and indexes initialized.")

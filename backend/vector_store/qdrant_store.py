@@ -15,6 +15,10 @@
   二者都不会把脏维度数据写坏或抛出难懂的 Qdrant 400。
 - 时间衰减不在此做：search() 返回原始 cosine（query_points 的 score），由
   vector_memory.search_memory 统一做衰减，保证与 numpy 后端逐条等价。
+- 内存画像：collection 由 vector_store.qdrant_tuning 统一建表（向量 on_disk +
+  int8 量化常驻 RAM + HNSW on_disk）。Qdrant 默认把原始向量和图全放 RAM，在
+  2C2G 单机上是最大的一笔可避免开销；两个后端（记忆库 / 知识库）共用同一画像，
+  避免两边配置漂移。
 - 同步 client：所有方法同步，由 vector_memory 的 async 层 asyncio.to_thread 包裹。
 """
 from __future__ import annotations
@@ -26,7 +30,6 @@ import uuid
 import numpy as np
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
-    Distance,
     FieldCondition,
     Filter,
     FilterSelector,
@@ -35,7 +38,6 @@ from qdrant_client.models import (
     PayloadSchemaType,
     PointIdsList,
     PointStruct,
-    VectorParams,
 )
 
 from backend.vector_store.base import (
@@ -44,6 +46,7 @@ from backend.vector_store.base import (
     MemoryRecord,
     SearchHit,
 )
+from backend.vector_store.qdrant_tuning import vector_params as low_memory_vector_params
 
 logger = logging.getLogger("uvicorn")
 
@@ -106,7 +109,7 @@ class QdrantVectorStore(AbstractVectorStore):
                 return
             self.client.create_collection(
                 self.collection_name,
-                vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
+                vectors_config=low_memory_vector_params(dim),
             )
             # 在过滤字段上建 payload index，加速 multitenant 检索。
             for field in ("user_id", "chunk_type", "topic"):

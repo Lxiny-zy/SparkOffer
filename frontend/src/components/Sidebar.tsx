@@ -3,7 +3,7 @@ import { useNavigate, useLocation } from "react-router-dom";
 import {
   Home, User, BookOpen, GitFork, Clock, Star, BriefcaseBusiness, Code2,
   Sun, Moon, LogOut, Menu, X, ChevronLeft, ChevronRight, Settings, MessageSquare, BarChart3,
-  Brain, LucideIcon,
+  Brain, Stethoscope, LucideIcon,
 } from "lucide-react";
 import { useAuth } from "../contexts/AuthContext";
 import { cn } from "@/lib/utils";
@@ -20,6 +20,9 @@ interface NavItem {
   path: string;
   label: string;
   icon: LucideIcon;
+  /** Hidden from non-owner accounts. The backing endpoints are require_owner, so
+   *  showing the entry to anyone else would only produce a 403 page. */
+  ownerOnly?: boolean;
 }
 
 interface NavGroup {
@@ -52,6 +55,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: "工具",
     items: [
       { path: "/knowledge", label: "知识库", icon: BookOpen },
+      { path: "/diagnostics", label: "运维诊断", icon: Stethoscope, ownerOnly: true },
       { path: "/settings", label: "设置", icon: Settings },
     ],
   },
@@ -61,6 +65,7 @@ export default function Sidebar() {
   const navigate = useNavigate();
   const location = useLocation();
   const { user, logout } = useAuth();
+  const isOwner = !!user?.is_owner;
   const [theme, setTheme] = useState(() => localStorage.getItem("theme") || "dark");
   const [openForLocation, setOpenForLocation] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("sidebar-collapsed") === "true");
@@ -144,7 +149,7 @@ export default function Sidebar() {
       )}
       {collapsed && <div className="h-2" />}
       <div className="flex flex-col gap-0.5">
-        {group.items.map(renderNavItem)}
+        {group.items.filter((item) => !item.ownerOnly || isOwner).map(renderNavItem)}
       </div>
     </div>
   );

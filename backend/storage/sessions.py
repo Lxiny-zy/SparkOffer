@@ -974,13 +974,38 @@ def list_sessions(
 
 def delete_session(session_id: str, *, user_id: str) -> bool:
     conn = get_db()
-    cursor = conn.execute(
-        "DELETE FROM sessions WHERE session_id = ? AND user_id = ?",
-        (session_id, user_id),
-    )
-    if cursor.rowcount > 0:
-        # No FK cascade — clean up companion rows so a deleted session can't be
-        # resumed from live_sessions and doesn't leave orphan metrics behind.
+    try:
+        # Lock the parent and its dependents together.  The old implementation
+        # deleted the parent first, so a failure while deleting a companion row
+        # could leave an orphan even though the API returned an error.
+        conn.execute("BEGIN IMMEDIATE")
+        parent = conn.execute(
+            "SELECT 1 FROM sessions WHERE session_id = ? AND user_id = ?",
+            (session_id, user_id),
+        ).fetchone()
+        if parent is None:
+            conn.rollback()
+            return False
+
+        from backend.storage.integrity import assert_owned_child_rows
+
+        assert_owned_child_rows(
+            conn,
+            table="live_sessions",
+            key_column="session_id",
+            key_value=session_id,
+            user_id=user_id,
+        )
+        assert_owned_child_rows(
+            conn,
+            table="rag_metrics",
+            key_column="session_id",
+            key_value=session_id,
+            user_id=user_id,
+        )
+
+        # These are true dependent rows.  Favorites and memory_vectors are
+        # intentionally retained as snapshots/long-term memory.
         conn.execute(
             "DELETE FROM live_sessions WHERE session_id = ? AND user_id = ?",
             (session_id, user_id),
@@ -989,8 +1014,17 @@ def delete_session(session_id: str, *, user_id: str) -> bool:
             "DELETE FROM rag_metrics WHERE session_id = ? AND user_id = ?",
             (session_id, user_id),
         )
-    conn.commit()
-    return cursor.rowcount > 0
+        cursor = conn.execute(
+            "DELETE FROM sessions WHERE session_id = ? AND user_id = ?",
+            (session_id, user_id),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("session disappeared during atomic delete")
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def list_distinct_topics(*, user_id: str) -> list[str]:

@@ -478,11 +478,21 @@ def test_jd_rag_metrics_are_persisted_even_on_a_cache_hit(monkeypatch, isolated_
 
     jd = "Agent 平台研发，Python 后端，负责 RAG 检索链路。"
 
+    # Mirror routers/job_prep.py: retrieval runs first and only collects, the
+    # session row is created afterwards, and the flush happens last. Writing
+    # inline would hit the sessions-row fence in save_rag_metrics and vanish.
+    collected: list[dict] = []
+
     async def _run():
-        await job_prep._get_knowledge_for_jd(jd, "u1")                       # preview
-        await job_prep._get_knowledge_for_jd(jd, "u1", session_id="sid-1")   # question-gen
+        await job_prep._get_knowledge_for_jd(jd, "u1")                          # preview
+        await job_prep._get_knowledge_for_jd(jd, "u1", metrics_out=collected)   # question-gen
 
     asyncio.run(_run())
+
+    assert len(collected) == 1, "cache hit must still collect the metrics"
+
+    create_session("sid-1", "jd_prep", topic="", user_id="u1")
+    job_prep.save_jd_rag_metrics("sid-1", "u1", collected)
 
     rows = database.get_db().execute(
         "SELECT session_id, topic, stage, context_relevance, chunk_count "
@@ -495,6 +505,123 @@ def test_jd_rag_metrics_are_persisted_even_on_a_cache_hit(monkeypatch, isolated_
     assert rows[0]["context_relevance"] == 0.55
     # A JD session spans several topics, so the column holds the joined set.
     assert set(rows[0]["topic"].split(",")) == {"python", "agent"}
+
+
+def test_jd_metrics_collection_does_not_depend_on_write_order(monkeypatch, isolated_db):
+    """Regression guard for the ordering the router actually uses.
+
+    routers/job_prep.py allocates the session id, streams question-gen, and only
+    calls create_session() once questions succeed. Collecting during the stream
+    and flushing afterwards is what keeps the row; an inline write at retrieval
+    time is silently discarded by the sessions-row fence.
+    """
+    async def fake_retrieve(_topics, _user_id, _queries, _fallback, **_kwargs):
+        return ["c1"], rag_retrieval.RetrievalStats(
+            queries=1, raw_chunks=1, fused_chunks=1, final_chunks=1,
+            embed_cache_hits=0, embed_cache_misses=0, reranker_status="skipped",
+            rag_metrics={"relevance": 0.42, "coverage": 0.5, "diversity": 0.6,
+                         "chunk_details": []},
+        )
+
+    monkeypatch.setattr(job_prep, "load_topics", lambda _uid: TOPICS)
+    monkeypatch.setattr(job_prep, "retrieve_for_job_prep", fake_retrieve)
+    monkeypatch.setattr(job_prep, "get_cache", lambda: _MemoryCache())
+
+    conn = database.get_db()
+    collected: list[dict] = []
+    asyncio.run(job_prep._get_knowledge_for_jd(
+        "Agent 平台研发，Python 后端。", "u1", metrics_out=collected,
+    ))
+
+    # Nothing is written during retrieval — the parent row does not exist yet.
+    assert conn.execute("SELECT COUNT(*) FROM rag_metrics").fetchone()[0] == 0
+    assert len(collected) == 1
+
+    create_session("sid-order", "jd_prep", topic="", user_id="u1")
+    job_prep.save_jd_rag_metrics("sid-order", "u1", collected)
+
+    row = conn.execute(
+        "SELECT session_id, context_relevance FROM rag_metrics"
+    ).fetchone()
+    assert row["session_id"] == "sid-order"
+    assert row["context_relevance"] == 0.42
+
+
+def test_router_persists_jd_metrics_after_creating_the_session(monkeypatch, isolated_db):
+    """End-to-end guard on the ordering that made the metrics vanish.
+
+    The router allocates the session id, streams question-gen, then creates the
+    row. It must hand a collector down and flush it afterwards — an inline write
+    during the stream is dropped by save_rag_metrics' sessions-row fence, and
+    silently so (the dashboard simply never shows the JD path).
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.auth import get_current_user
+    from backend.routers import job_prep as job_prep_router
+
+    seen: dict = {}
+
+    async def fake_questions(_jd, _preview, _user_id, *, use_resume=True, metrics_out=None):
+        seen["metrics_out_passed"] = metrics_out is not None
+        # Exactly what a real retrieval contributes during the stream.
+        if metrics_out is not None:
+            metrics_out.append({
+                "topics": ["python", "agent"],
+                "metrics": {"relevance": 0.61, "coverage": 0.72,
+                            "diversity": 0.83, "chunk_details": []},
+                "chunk_count": 7,
+            })
+        # Neither the parent row nor any metric exists yet — so a row present at
+        # the end can only have come from the post-create_session flush.
+        seen["sessions_rows_during_stream"] = database.get_db().execute(
+            "SELECT COUNT(*) FROM sessions"
+        ).fetchone()[0]
+        seen["metric_rows_during_stream"] = database.get_db().execute(
+            "SELECT COUNT(*) FROM rag_metrics"
+        ).fetchone()[0]
+        yield ("sse", 'data: {"type":"progress"}\n\n')
+        yield ("result", [{"id": 1, "question": "q1", "difficulty": 3}])
+
+    monkeypatch.setattr(
+        job_prep_router, "stream_generate_job_prep_questions", fake_questions,
+    )
+    monkeypatch.setattr(job_prep_router, "_match_jd_topics", lambda *_a, **_k: ["python"],
+                        raising=False)
+    monkeypatch.setattr(job_prep, "load_topics", lambda _uid: TOPICS)
+    monkeypatch.setattr(job_prep_router, "save_live", lambda *_a, **_k: None)
+
+    app = FastAPI()
+    app.include_router(job_prep_router.router)
+    app.dependency_overrides[get_current_user] = lambda: "u1"
+    client = TestClient(app)
+
+    response = client.post("/api/job-prep/start", json={
+        "jd_text": "Agent 平台研发，Python 后端，负责 RAG 检索链路的设计与落地实现。" * 3,
+        "preview_data": {"company": "X", "position": "后端"},
+    })
+    assert response.status_code == 200
+    body = response.text
+
+    assert seen["metrics_out_passed"] is True
+    assert seen["sessions_rows_during_stream"] == 0
+    assert seen["metric_rows_during_stream"] == 0
+
+    conn = database.get_db()
+    session_row = conn.execute("SELECT session_id FROM sessions").fetchone()
+    assert session_row is not None, f"session was never created: {body[:300]}"
+
+    metric = conn.execute(
+        "SELECT session_id, stage, context_relevance, coverage, diversity, "
+        "chunk_count, topic FROM rag_metrics"
+    ).fetchall()
+    assert len(metric) == 1, "the JD path must appear on the RAG dashboard"
+    assert metric[0]["session_id"] == session_row["session_id"]
+    assert metric[0]["stage"] == "question_gen"
+    assert metric[0]["context_relevance"] == 0.61
+    assert metric[0]["chunk_count"] == 7
+    assert set(metric[0]["topic"].split(",")) == {"python", "agent"}
 
 
 def test_pre_upgrade_string_cache_entries_are_still_readable(monkeypatch):
@@ -511,7 +638,7 @@ def test_pre_upgrade_string_cache_entries_are_still_readable(monkeypatch):
     jd = "Agent 平台研发，Python 后端。"
     cache.data[job_prep._jd_cache_key(jd, "u1")] = "legacy cached context"
 
-    result = asyncio.run(job_prep._get_knowledge_for_jd(jd, "u1", session_id="sid-2"))
+    result = asyncio.run(job_prep._get_knowledge_for_jd(jd, "u1", metrics_out=[]))
 
     assert result == "legacy cached context"
 

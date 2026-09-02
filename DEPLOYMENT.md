@@ -198,6 +198,67 @@ volumes:
 
 > ⚠️ **服务器迁移时请一并备份 `data/` 目录和 `.env` 文件。**
 
+### 备份注意：不能直接 `cp` SQLite
+
+`interviews.db` / `checkpoints.db` 都是 WAL 模式。运行中直接 `cp` 复制到的可能是不
+一致快照（数据在 `-wal` 里还没合并进主文件）。正确做法：
+
+```bash
+# SQLite —— 在线一致快照
+docker compose exec backend python -c   "import sqlite3;src=sqlite3.connect('/app/data/interviews.db');dst=sqlite3.connect('/app/data/backup-interviews.db');src.backup(dst);dst.close();src.close()"
+
+# Qdrant —— 用 snapshot API，不要 cp data/qdrant
+curl -X POST -H "api-key: $QDRANT_API_KEY"   http://localhost:6333/collections/<collection>/snapshots
+```
+
+### SQLite 完整性修复
+
+迁移或启用严格外键前，先执行只读检查：
+
+```bash
+python scripts/check_sqlite_integrity.py --db data/interviews.db
+```
+
+发现孤儿记录时，先预览，再显式执行隔离。隔离会在同一事务中把完整
+payload（含二进制字段）写入 `integrity_quarantine`，然后移除业务表记录；
+失败会自动回滚，不会静默丢数据：
+
+```bash
+python scripts/quarantine_sqlite_orphans.py --db data/interviews.db --json
+python scripts/quarantine_sqlite_orphans.py --db data/interviews.db --apply
+python scripts/check_sqlite_integrity.py --db data/interviews.db
+```
+
+隔离表是恢复依据。完成复核前不要删除其中记录；修复后的 SQLite 再执行
+`scripts/migrate_sqlite_to_postgres.py --dry-run`，该预检还会验证目标 PostgreSQL
+的 `NOT NULL`、唯一键和状态 `CHECK` 约束。
+
+还要一并备份 `.env` 与 `data/ai_config.json`（渠道密钥所在，权限已收紧为 0600）。
+**备份写完请真正演练一次恢复** —— 没验证过的备份等于没有备份。
+
+### 数据留存
+
+后台维护任务（默认每 6 小时，见 `MAINTENANCE_INTERVAL_HOURS`）只清理遥测与瞬时账本：
+
+| 表 | 默认留存 | 环境变量 |
+|---|---|---|
+| `rag_metrics` | 90 天 | `RETENTION_DAYS_RAG_METRICS` |
+| `audit_logs` | 180 天 | `RETENTION_DAYS_AUDIT_LOGS` |
+| `qa_ingest_requests` / `rag_eval_start_requests` | 7 天 | `RETENTION_DAYS_IDEMPOTENCY` |
+
+设为 `0` 表示永久保留。
+
+**训练历史永不自动删除**：`sessions`、`qa_messages`、`assistant_chats`、
+`knowledge_cards`、`rag_eval_runs` 是长期画像、趋势图和 SM-2 调度的输入，静默过期会
+直接摧毁产品核心价值。它们的行数在 `/diagnostics` 页面上报，增长由你判断。
+
+同一个维护任务还会：截断 WAL（`wal_checkpoint(TRUNCATE)`，此前从未执行过，长跑进程
+的 -wal 会持续膨胀）、清理 24 小时未更新的 live session、剪除孤儿 LangGraph
+checkpoint（被放弃的面试留下的状态；有 24 小时宽限期，且 `sessions` 表为空时拒绝执行）。
+
+`VACUUM` **不在**自动路径里 —— 它需要排它锁和与库等大的空闲磁盘。要执行时在
+`/diagnostics` 页面点「维护 + VACUUM」。
+
 ---
 
 ## 容器间通信架构
@@ -250,7 +311,85 @@ deploy:
       memory: 2G
 ```
 
-如果服务器内存紧张，可适当调低该值，但建议不低于 1GB。
+**⚠️ 旧的 2G 默认值在 2C2G 主机上等于没设限。** 限制值等于整机内存,永远不会先于内核
+OOM killer 触发;而 OOM killer 按 `oom_score` 自己挑受害者,很可能杀掉 qdrant 或
+redis 而不是 backend —— Qdrant 在写入中被 SIGKILL,最坏情况 collection 损坏。
+
+现在 compose 为**四个服务全部**设了 CPU + 内存上限,总量按「本项目最多占用共享主机一半」
+配平:
+
+| 服务 | CPU 配额 | 内存上限 | 覆盖环境变量 |
+|---|---|---|---|
+| backend | 0.50 | 576M | `BACKEND_CPUS` / `BACKEND_MEMORY` |
+| qdrant | 0.20 | 192M | `QDRANT_CPUS` / `QDRANT_MEMORY` |
+| redis | 0.10 | 80M | `REDIS_CPUS` / `REDIS_MEMORY` |
+| frontend | 0.05 | 32M | `FRONTEND_CPUS` / `FRONTEND_MEMORY` |
+| **合计** | **0.85 核(42%)** | **880M(43%)** | |
+
+**CPU 配额是保护同机其他项目的那一半。** 之前完全没有 CPU 限制,一次知识库全量重建会
+吃满两个核,同机邻居会明显变慢。配额是限流不是预留:空闲时其他项目照常用满,本项目突发
+时被节流而不是被拒绝。
+
+配套的应用层收敛(compose 里已注入,`config.py` 的默认值仍面向独占主机):
+
+| 变量 | 本部署值 | 代码默认 | 为什么 |
+|---|---|---|---|
+| `INDEX_CACHE_MAX_SIZE` | 8 | 50 | 每个常驻索引把 docstore 放在 backend 堆里,50 个会吃光上面的内存上限 |
+| `EMBEDDING_QUEUE_WORKERS` | 1 | 2 | 亚 1.0 核配额下,第二个 worker 只是和事件循环抢 CPU |
+| `EMBED_NUM_WORKERS` | 2 | 4 | LlamaIndex 内部线程池的并发批数,上游默认假设有空闲核 |
+| `REDIS_MAXMEMORY` | 48mb | 256mb | ≤10 用户的缓存工作集只有几十 MB;`allkeys-lru` 保证溢出是淘汰而非报错 |
+
+**这些数字是起点,不是结论。** 部署后用 owner 账号打开 `/diagnostics`,「进程内存」卡片
+直接上报 RSS 与生效的 cgroup 限额和百分比:
+
+- 比例长期低于 50% → 可以把 `BACKEND_MEMORY` 再压低,把余量还给其他项目
+- 比例接近 100%,或 backend 反复重启(`docker compose ps` 看 restart 次数)→ 提高
+  `BACKEND_MEMORY`。**这是 OOM 的正确修法,不要靠调低 worker 数硬扛。**
+- 重点观察知识库全量重建期间的峰值,那是内存和 CPU 的双高点
+
+再加一个 1-2GB swapfile(`vm.swappiness=10`)作为保险:极端情况下变慢,而不是被杀。
+
+### 想再省 250MB:去掉 Qdrant 和 Redis
+
+qdrant + redis 两个容器占了预算里的 272M(31%)。在 ≤10 用户的规模上,它们**不是必需的**:
+
+```bash
+# .env
+VECTOR_BACKEND=numpy
+REDIS_URL=          # 留空 → 自动退回进程内 LRU(容量 5000 条)
+```
+
+然后从 compose 里移除这两个服务及 backend 的 `depends_on`。
+
+代价是真实的,不是零成本:
+- 知识库索引改为本地 persist,**加载进 backend 进程自己的堆** —— 省下的 192M 有一部分
+  变成 backend 的 RSS(按你 3.8MB 知识库估算,每个 topic 索引约 10MB 量级,
+  `INDEX_CACHE_MAX_SIZE` 决定同时常驻几个)
+- 首次检索的冷启动代价回到请求路径上(Docker 默认选 Qdrant 正是为了把大索引的进程内冷
+  加载挪出去)
+- 两条后端路径的增量重建语义并不完全相同,见 `CLAUDE.md` 的部署视角差异一节
+
+净收益大概是 150-200M,换来冷启动变慢。**建议先按当前配置跑,看 `/diagnostics` 的真实
+数字再决定** —— 现在有测量手段了,不必靠猜。
+
+### Qdrant 内存画像
+
+Qdrant 默认把原始向量和 HNSW 图**全部放在 RAM**。本项目新建的 collection 一律使用低
+内存画像（向量 `on_disk` + HNSW `on_disk` + int8 量化常驻 RAM），RAM 占用约降到原始
+向量体积的四分之一，代价是重打分时读一次磁盘 —— 在 LLM 一轮对话的时间尺度上不可感知。
+设 `QDRANT_LOW_MEMORY=false` 可恢复 Qdrant 原生默认。
+
+**存量 collection 不会自动改**（Qdrant 会在后台重整分片，占 CPU，不适合在启动时无预警
+执行）。`/diagnostics` 页面会列出仍是 RAM 常驻的 collection，点「优化」按钮下发。
+
+### 日志占满磁盘
+
+Docker 的 json-file 驱动**默认不轮转**。compose 已为所有服务配置 10MB × 3 上限；
+如果你是从旧版本升级，现有容器需要重建才会生效：
+
+```bash
+docker compose up -d --force-recreate
+```
 
 ### 端口被占用
 
@@ -267,7 +406,7 @@ ss -tulnp | grep -E '9000'
 
 `docker-compose.yml` 已内置健康检查：
 
-- **backend**：每 30s 检查一次 `http://localhost:8000/docs` 是否可访问，最多重试 3 次，启动宽限期 30s
+- **backend**：每 30s 检查一次 `http://localhost:8000/health/ready` 是否可访问，最多重试 3 次，启动宽限期 30s
 - **frontend**：backend 健康后才启动，每 30s 检查一次 `http://localhost:80/`
 - **qdrant**：基于 distroless 镜像无 shell，未配 exec 健康检查；服务只在内部网络监听并启用 API key。backend 为 qdrant-only（不降级 numpy）：Qdrant 不可用时知识库检索降级为空上下文并委派后台重建，服务本身不崩
 

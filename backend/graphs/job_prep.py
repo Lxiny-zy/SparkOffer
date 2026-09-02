@@ -15,6 +15,7 @@ from backend.llm_provider import get_langchain_llm
 from backend.memory import get_profile_summary
 from backend.utils.sse_helpers import iter_llm_stream, chunk_text
 from backend.utils.stream_parser import extract_complete_objects
+from backend.utils.safe_logging import log_content_failure
 from backend.redis_cache import get_cache
 from backend.prompts.job_prep import (
     JOB_PREP_EVAL_PROMPT,
@@ -87,31 +88,114 @@ def _jd_cache_key(jd_text: str, user_id: str) -> str:
     return f"jdknow:{user_id}:{digest}"
 
 
-def _save_jd_rag_metrics(
-    session_id: str, user_id: str, topics: list[str],
-    metrics: dict, chunk_count: int | None,
+def save_jd_rag_metrics(
+    session_id: str, user_id: str, collected: list[dict],
 ) -> None:
-    """Persist JD retrieval health so the RAG dashboard covers this path too.
+    """Persist collected JD retrieval health so the RAG dashboard covers this path.
 
     Mirrors the drill's question_gen write (drill_pipeline). The topic column
     holds the joined matched topics — a JD session has no single one.
+
+    **Must be called after the session row exists.** ``save_rag_metrics`` fences
+    every write on ``EXISTS (SELECT 1 FROM sessions …)`` to keep orphan telemetry
+    out of the table, and the JD flow deliberately creates that row only once
+    question generation has succeeded. Retrieval therefore happens *before* the
+    parent exists, so the metrics are collected during the stream (see
+    ``_get_knowledge_for_jd``'s ``metrics_out``) and flushed here afterwards —
+    writing them inline would silently drop every JD row.
     """
-    try:
-        from backend.storage.rag_metrics_store import save_rag_metrics
-        save_rag_metrics(
-            session_id, user_id, ",".join(topics) or "jd_prep", "question_gen",
-            relevance=metrics.get("relevance"),
-            coverage=metrics.get("coverage"),
-            diversity=metrics.get("diversity"),
-            chunk_count=chunk_count,
-            detail={"chunk_details": metrics.get("chunk_details", [])},
-        )
-    except Exception as exc:
-        logger.warning("Failed to persist JD RAG metrics: %s", exc)
+    from backend.storage.rag_metrics_store import save_rag_metrics
+
+    for payload in collected:
+        metrics = payload.get("metrics") or {}
+        try:
+            saved = save_rag_metrics(
+                session_id, user_id,
+                ",".join(payload.get("topics") or []) or "jd_prep", "question_gen",
+                relevance=metrics.get("relevance"),
+                coverage=metrics.get("coverage"),
+                diversity=metrics.get("diversity"),
+                chunk_count=payload.get("chunk_count"),
+                detail={"chunk_details": metrics.get("chunk_details", [])},
+            )
+        except Exception as exc:
+            log_content_failure(
+                logger, "Failed to persist JD RAG metrics", exc=exc,
+                level=logging.WARNING, session_id=session_id,
+            )
+            continue
+        if not saved:
+            # A refused write means the parent row is missing — i.e. this was
+            # called too early. Loud, because the symptom is otherwise invisible:
+            # the dashboard just never shows the JD path.
+            logger.warning(
+                "JD RAG metrics rejected for session=%s: no matching sessions row",
+                session_id,
+            )
+
+
+# Markers for the requirement-bearing part of a JD. A JD conventionally opens with
+# company boilerplate (成立于 / 融资 / 团队氛围 / 福利) and closes with 岗位职责 +
+# 任职要求, so a PREFIX slice is close to the least informative slice available.
+_JD_SIGNAL_MARKERS = (
+    "要求", "技能", "职责", "熟悉", "精通", "掌握", "经验", "了解",
+    "负责", "加分", "优先", "岗位", "任职",
+)
+
+
+def _jd_signal_excerpt(jd_text: str, budget: int) -> str:
+    """Up to ``budget`` chars of the JD's requirement-bearing text.
+
+    Prefers lines carrying a requirement marker; falls back to the TAIL rather
+    than the head, because that is where the tech stack lives when the JD arrives
+    as one unstructured blob.
+    """
+    if budget <= 0:
+        return ""
+    lines = [line.strip() for line in jd_text.splitlines() if line.strip()]
+    picked: list[str] = []
+    used = 0
+    for line in lines:
+        if not any(marker in line for marker in _JD_SIGNAL_MARKERS):
+            continue
+        if used + len(line) + 1 > budget:
+            break
+        picked.append(line)
+        used += len(line) + 1
+    if picked:
+        return " ".join(picked)
+    return jd_text.strip()[-budget:]
+
+
+def _jd_rerank_query(topics: list[str], jd_text: str) -> str:
+    """Distilled query for the rerank stage.
+
+    The dense fan-out searches with ``jd_text[:_JD_QUERY_CHARS]`` (1500 chars), but
+    the reranker caps queries at ``MAX_QUERY_CHARS`` (512) and truncates — so
+    handing it the raw prefix made the FINAL ranking authority judge on the first
+    third of the JD, i.e. the company blurb rather than the tech-stack
+    requirements. (Simply shortening the prefix does not help: the problem is
+    *which* part, not how much.)
+
+    Leads with the matched topics, which are already the JD's extracted signal
+    (``_match_jd_topics`` matched them against the topic catalog), then spends the
+    remaining budget on the requirement-bearing text. The cap is imported rather
+    than copied so the two constants cannot drift apart again.
+    """
+    from backend.reranker import MAX_QUERY_CHARS
+
+    head = " ".join(t for t in topics if t).strip()
+    if not head:
+        return _jd_signal_excerpt(jd_text, MAX_QUERY_CHARS)
+    budget = MAX_QUERY_CHARS - len(head) - 1
+    if budget <= 0:
+        return head[:MAX_QUERY_CHARS]
+    body = _jd_signal_excerpt(jd_text, budget)
+    return f"{head} {body}".strip() if body else head
 
 
 async def _get_knowledge_for_jd(
-    jd_text: str, user_id: str, *, session_id: str | None = None,
+    jd_text: str, user_id: str, *, metrics_out: list[dict] | None = None,
 ) -> str:
     """Retrieve knowledge base context for a JD via the shared RAG pipeline.
 
@@ -124,8 +208,9 @@ async def _get_knowledge_for_jd(
     The previous version issued one fixed query per topic and concatenated the
     raw results, with no fusion, no dedup and no reranking.
 
-    ``session_id`` (question-gen only) persists the retrieval-health metrics so
-    the JD path shows up on the RAG dashboard alongside topic drills.
+    ``metrics_out`` (question-gen only) collects the retrieval-health metrics for
+    the caller to persist once the session row exists — see
+    :func:`save_jd_rag_metrics` for why this cannot be written inline.
     """
     try:
         matched = _match_jd_topics(jd_text, user_id)
@@ -142,14 +227,15 @@ async def _get_knowledge_for_jd(
                 return cached
             context = cached.get("context", "")
             # The preview step warms this cache, so question-gen (the step that
-            # carries session_id) normally short-circuits here — persist the
+            # carries metrics_out) normally short-circuits here — collect the
             # retrieval metrics from the cached run so the JD path still lands
             # on the RAG dashboard.
-            if session_id and cached.get("metrics"):
-                _save_jd_rag_metrics(
-                    session_id, user_id, cached.get("topics") or matched[:5],
-                    cached["metrics"], cached.get("chunk_count"),
-                )
+            if metrics_out is not None and cached.get("metrics"):
+                metrics_out.append({
+                    "topics": cached.get("topics") or matched[:5],
+                    "metrics": cached["metrics"],
+                    "chunk_count": cached.get("chunk_count"),
+                })
             return context
 
         # Query with the JD itself. The old code passed a fixed
@@ -159,16 +245,19 @@ async def _get_knowledge_for_jd(
         query = jd_text.strip()[:_JD_QUERY_CHARS]
         chunks, stats = await retrieve_for_job_prep(
             matched[:5], user_id, [query], query, per_query_top_k=3, final_top_n=12,
+            rerank_query=_jd_rerank_query(matched[:5], jd_text),
         )
         logger.info(
             "JD RAG: topics=%s fanout=%d raw=%d fused=%d final=%d reranker=%s",
             matched[:5], stats.queries, stats.raw_chunks, stats.fused_chunks,
             stats.final_chunks, stats.reranker_status,
         )
-        if session_id and stats.rag_metrics:
-            _save_jd_rag_metrics(
-                session_id, user_id, matched[:5], stats.rag_metrics, stats.final_chunks,
-            )
+        if metrics_out is not None and stats.rag_metrics:
+            metrics_out.append({
+                "topics": matched[:5],
+                "metrics": stats.rag_metrics,
+                "chunk_count": stats.final_chunks,
+            })
         if chunks:
             # Token-budget knowledge (~40% of the input window) instead of the old
             # per-chunk [:500] + total [:3000] two-stage char starvation. Cached below
@@ -188,7 +277,7 @@ async def _get_knowledge_for_jd(
         }, _JD_KNOWLEDGE_TTL)
         return result
     except Exception as e:
-        logger.warning("Knowledge retrieval for JD prep failed: %s", e)
+        log_content_failure(logger, "Knowledge retrieval for JD prep failed", exc=e, level=logging.WARNING)
         return ""
 
 
@@ -210,7 +299,7 @@ def _get_resume_context(user_id: str, use_resume: bool) -> tuple[str, bool]:
             top_k=6,
         )
     except Exception as exc:
-        logger.warning("Failed to load resume context for JD prep: %s", exc)
+        log_content_failure(logger, "Failed to load resume context for JD prep", exc=exc, level=logging.WARNING)
         return "简历检索失败，本次按无简历联动处理", False
 
     # An empty retrieval means the resume produced no usable text (scan-only PDF,
@@ -309,8 +398,7 @@ async def stream_generate_job_prep_preview(
         if not isinstance(parsed, dict):
             raise ValueError(f"Expected dict, got {type(parsed)}")
     except Exception as exc:
-        logger.error(f"JD prep preview failed: {exc}")
-        logger.error(f"LLM raw response: {raw[:800]}")
+        log_content_failure(logger, "JD prep preview failed", exc=exc, content=raw)
         yield ("sse", sse_event({"type": "error", "message": "JD 分析失败，LLM 返回格式异常。请重试。"}))
         return
 
@@ -327,12 +415,12 @@ async def stream_generate_job_prep_questions(
     user_id: str,
     *,
     use_resume: bool = True,
-    session_id: str | None = None,
+    metrics_out: list[dict] | None = None,
 ) -> AsyncGenerator[tuple[str, str | list], None]:
     from backend.utils.sse_helpers import stream_llm_sse, sse_event
 
     resume_context, _ = _get_resume_context(user_id, use_resume)
-    knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id, session_id=session_id)
+    knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id, metrics_out=metrics_out)
     prompt = JOB_PREP_QUESTION_GEN_PROMPT.format(
         preview_json=json.dumps(preview, ensure_ascii=False, indent=2)[:5000],
         company=preview.get("company") or "未提供",
@@ -374,14 +462,13 @@ async def stream_generate_job_prep_questions(
         # objects rather than discarding a nearly-complete generation.
         salvaged, _ = extract_complete_objects(raw)
         if salvaged:
-            logger.warning(
-                "JD prep question JSON parse failed (%s); salvaged %d objects",
-                exc, len(salvaged),
+            log_content_failure(
+                logger, "JD prep question JSON parse failed; salvaged objects",
+                exc=exc, content=raw, level=logging.WARNING, salvaged=len(salvaged),
             )
             questions = salvaged
         else:
-            logger.error(f"JD prep question generation failed: {exc}")
-            logger.error(f"LLM raw response: {raw[:800]}")
+            log_content_failure(logger, "JD prep question generation failed", exc=exc, content=raw)
             yield ("sse", sse_event({"type": "error", "message": "JD 备面出题失败，LLM 返回格式异常。请重试。"}))
             return
 
@@ -471,7 +558,7 @@ async def stream_evaluate_job_prep_answers(
                     chars_since_heartbeat = 0
                     yield f"data: {json.dumps({'type': 'eval_progress', 'message': f'正在分析评估中... ({len(accumulated)} 字)'}, ensure_ascii=False)}\n\n"
     except Exception as e:
-        logger.error("JD prep streaming evaluation failed: %s", e)
+        log_content_failure(logger, "JD prep streaming evaluation failed", exc=e)
         yield f"data: {json.dumps({'type': 'eval_result', 'data': {'scores': _fallback_scores(), 'overall': _fallback_overall()}}, ensure_ascii=False)}\n\n"
         return
 
@@ -480,7 +567,7 @@ async def stream_evaluate_job_prep_answers(
         if not isinstance(result, dict):
             raise ValueError(f"Expected dict, got {type(result)}")
     except Exception as e:
-        logger.error("JD prep evaluation parse failed: %s", e)
+        log_content_failure(logger, "JD prep evaluation parse failed", exc=e, content=accumulated)
         result = {"scores": _fallback_scores(), "overall": _fallback_overall()}
 
     yield f"data: {json.dumps({'type': 'eval_result', 'data': result}, ensure_ascii=False)}\n\n"

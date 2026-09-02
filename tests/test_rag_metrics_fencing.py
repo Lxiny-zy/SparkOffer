@@ -130,22 +130,23 @@ def test_invalid_supplied_token_cannot_bypass_fence(isolated_db, token):
     assert count == 0
 
 
-def test_omitted_token_preserves_legacy_unfenced_writer(isolated_db):
+def test_omitted_token_still_requires_existing_parent(isolated_db):
     assert save_rag_metrics(
         "background-only",
         "user-1",
         "rag",
         "question_gen",
         relevance=0.5,
-    ) is True
+    ) is False
     count = database.get_db().execute(
         "SELECT COUNT(*) FROM rag_metrics WHERE session_id = ?",
         ("background-only",),
     ).fetchone()[0]
-    assert count == 1
+    assert count == 0
 
 
 def test_repeated_stage_writes_upsert_one_latest_row(isolated_db):
+    create_session("repeat", "resume", topic="rag", user_id="user-1")
     assert save_rag_metrics(
         "repeat", "user-1", "rag", "question_gen",
         relevance=0.25, detail={"attempt": 1},
@@ -248,6 +249,8 @@ def test_metrics_migration_keeps_latest_duplicate_and_adds_unique_index(isolated
 
 
 def test_concurrent_stage_writes_are_serialized_by_unique_upsert(isolated_db):
+    create_session("concurrent", "resume", topic="rag", user_id="user-1")
+
     def write(value):
         return save_rag_metrics(
             "concurrent", "user-1", "rag", "question_gen", relevance=value,

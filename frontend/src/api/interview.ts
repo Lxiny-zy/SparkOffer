@@ -1,4 +1,4 @@
-import { API_BASE, authFetch, iterSSEFrames } from "./client";
+import { API_BASE, authFetch, iterSSEFrames, readApiError } from "./client";
 import { fetchSSE, withSSETimeout, SSETerminalError, type SSECallbacks } from "./sse";
 import type {
   Question,
@@ -185,8 +185,7 @@ export async function withdrawResumeTurn(
     body: JSON.stringify({ message, force: false }),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || err.message || `请求失败 (${res.status})`);
+    throw await readApiError(res);
   }
   return res.json();
 }

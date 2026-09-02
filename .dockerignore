@@ -1,12 +1,56 @@
+# Build context excludes. The backend image only needs requirements.txt,
+# backend/, scripts/ and data/eval/rag_queries.json — everything else here is
+# either runtime state, docs, or dev tooling, and shipping it to the daemon slows
+# every build on a small host.
 __pycache__
 *.pyc
 .env
-frontend/node_modules
-frontend/dist
-data/models
+.git
+.venv
+venv
+
+# Frontend has its own build context (./frontend); nothing of it belongs here.
+frontend
+
+# ── Runtime data volumes ──
+# data/ is bind-mounted at runtime, so nothing under it belongs in the image
+# EXCEPT data/eval/rag_queries.json, which the Dockerfile copies as the immutable
+# fallback eval set (the bind mount would otherwise hide an image-time copy).
+# Listed explicitly rather than as `data/**` + `!data/eval` so a future addition
+# under data/ fails loudly in review instead of silently entering the context.
 data/interviews.db
+data/interviews.db-wal
+data/interviews.db-shm
+data/checkpoints.db
+data/checkpoints.db-wal
+data/checkpoints.db-shm
+data/ai_config.json
 data/.index_cache
+data/models
 data/resume
 data/user_profile
-images
-.git
+data/users
+data/knowledge
+data/knowledge.backup-*
+data/high_freq
+data/qa_notes
+data/seed_pool
+# Service-owned persistence — can grow to hundreds of MB and must never be read
+# by the backend directly (compose masks both with read-only tmpfs).
+data/qdrant
+data/redis
+
+# ── Dev / docs / assets ──
+tests
+interview-docs
+项目技术文档
+面试答辩
+in
+deploy
+*.md
+*.png
+clear_data.sh
+verify_recall.py
+pytest.ini
+requirements-dev.txt
+docker-compose.yml

@@ -29,7 +29,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from backend.graphs.topic_drill import (
     _get_topic_display, _load_high_freq, _parse_json_response,
 )
-from backend.graphs.rag_retrieval import retrieve_for_drill
+from backend.graphs.rag_retrieval import RetrievalStats, retrieve_for_drill
 from backend.graphs.seed_pool import draft_from_seed_pool, has_pool
 from backend.graphs.validators import (
     DEFAULT_VALIDATORS, ValidationContext, ValidationResult,
@@ -156,7 +156,13 @@ class DrillPipeline:
             n = self.ctx.get("knowledge_chunks", 0)
             queries = self.ctx.get("retrieval_queries", 0)
             if self.ctx.get("knowledge_cache_hit"):
-                return f"缓存命中 · {n} 个片段 (跳过 RAG)"
+                # Checked before the stats branch on purpose: a cache hit now
+                # carries rehydrated stats, but the retrieval counters in them
+                # describe the ORIGINAL run, so rendering them as this round's
+                # fan-out would be misleading. Say where the numbers came from.
+                stats = self.ctx.get("retrieval_stats")
+                cached_seg = " · 指标沿用缓存那次检索" if stats is not None else ""
+                return f"缓存命中 · {n} 个片段 (跳过 RAG){cached_seg}"
             stats = self.ctx.get("retrieval_stats")
             if stats is not None:
                 rerank_seg = {
@@ -268,7 +274,14 @@ class DrillPipeline:
             self.ctx["knowledge_ctx"] = cached_payload.get("knowledge_ctx", "")
             self.ctx["knowledge_chunks"] = cached_payload.get("chunks", 0)
             self.ctx["retrieval_queries"] = cached_payload.get("queries", 0)
-            self.ctx["retrieval_stats"] = None
+            # Rehydrate the retrieval metrics from the cached run. Without this the
+            # RAG dashboard only ever sees the FIRST drill per (topic, weak-point
+            # set) — and since that set changes only after an evaluation updates
+            # the profile, every later drill in a sitting hits this branch, so the
+            # dashboard both under-samples and samples only cold-cache runs.
+            # These chunks really did feed this session's prompt, so the row is
+            # honest; `from_cache` in the detail says where the numbers came from.
+            self.ctx["retrieval_stats"] = self._stats_from_cache(cached_payload)
             self.ctx["knowledge_cache_hit"] = True
             return
 
@@ -319,7 +332,35 @@ class DrillPipeline:
                 "knowledge_ctx": knowledge_ctx,
                 "chunks": len(chunks),
                 "queries": stats.queries if stats else 0,
+                # Carried so a cache hit can still report retrieval health — see
+                # the rehydration branch above. Mirrors what the JD path caches.
+                "rag_metrics": stats.rag_metrics if stats else None,
+                "reranker_status": stats.reranker_status if stats else "off",
             }, 3600)
+
+    def _stats_from_cache(self, payload: dict) -> RetrievalStats | None:
+        """Rebuild the reportable slice of RetrievalStats from a cached payload.
+
+        Only the fields the metrics writer and the timeline actually read are
+        restored; per-query diagnostics (failure codes, stage latencies) describe
+        a retrieval that did not run this time and are deliberately left empty.
+        Returns None for pre-upgrade entries written before ``rag_metrics`` was
+        cached, so those simply behave as before rather than logging a fake row.
+        """
+        metrics = payload.get("rag_metrics")
+        if not metrics:
+            return None
+        chunks = int(payload.get("chunks") or 0)
+        return RetrievalStats(
+            queries=int(payload.get("queries") or 0),
+            raw_chunks=chunks,
+            fused_chunks=chunks,
+            final_chunks=chunks,
+            embed_cache_hits=0,
+            embed_cache_misses=0,
+            reranker_status=payload.get("reranker_status", "off"),
+            rag_metrics={**metrics, "from_cache": True},
+        )
 
     def _knowledge_cache_key(self, weak_points: list[str]) -> str:
         import hashlib
@@ -854,7 +895,12 @@ class DrillPipeline:
                     coverage=m.get("coverage"),
                     diversity=m.get("diversity"),
                     chunk_count=stats.final_chunks,
-                    detail={"chunk_details": m.get("chunk_details", [])},
+                    detail={
+                        "chunk_details": m.get("chunk_details", []),
+                        # True when the knowledge cache served this round, so the
+                        # dashboard can tell a fresh measurement from a reused one.
+                        "from_cache": bool(m.get("from_cache")),
+                    },
                 )
             except Exception as exc:
                 logger.warning("Failed to persist RAG metrics: %s", exc)

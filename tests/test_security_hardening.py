@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi import HTTPException
+from pydantic import ValidationError
 from fastapi.security import HTTPAuthorizationCredentials
 from starlette.requests import Request
 
@@ -11,6 +12,23 @@ from backend import auth, rate_limit
 from backend.config import Settings
 from backend.routers import auth as auth_router
 from backend.storage.sessions import new_session_id
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("embedding_queue_workers", 0),
+        ("embedding_queue_max_size", 0),
+        ("index_cache_max_size", 0),
+        ("index_cache_ttl_seconds", 0),
+        ("error_ring_size", 0),
+        ("maintenance_interval_hours", 0),
+        ("retention_days_rag_metrics", -1),
+    ],
+)
+def test_resource_settings_reject_invalid_bounds(field, value):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, app_env="development", **{field: value})
 
 
 def _request(peer: str, **headers: str) -> Request:

@@ -49,8 +49,11 @@ async def job_prep_start(req: JobPrepStartRequest, user_id: str = Depends(get_cu
         preview = req.preview_data if isinstance(req.preview_data, dict) else None
         # Allocate the id up front so retrieval metrics can be attributed to this
         # session. The row itself is still only created once questions succeed,
-        # so an aborted generation leaves no session behind.
+        # so an aborted generation leaves no session behind — which is why the
+        # retrieval metrics are collected here and written after create_session
+        # rather than inline (see graphs.job_prep.save_jd_rag_metrics).
         session_id = new_session_id()
+        jd_rag_metrics: list[dict] = []
 
         if not preview:
             got_preview = False
@@ -78,7 +81,7 @@ async def job_prep_start(req: JobPrepStartRequest, user_id: str = Depends(get_cu
         questions_error = False
         async for kind, value in stream_generate_job_prep_questions(
             jd_text, preview, user_id, use_resume=req.use_resume,
-            session_id=session_id,
+            metrics_out=jd_rag_metrics,
         ):
             if kind == "sse":
                 yield value
@@ -115,6 +118,13 @@ async def job_prep_start(req: JobPrepStartRequest, user_id: str = Depends(get_cu
             create_session, session_id, InterviewMode.JD_PREP.value,
             questions=questions, meta=meta, user_id=user_id,
         )
+        # Only now can the retrieval metrics land: save_rag_metrics fences writes
+        # on an existing sessions row.
+        if jd_rag_metrics:
+            from backend.graphs.job_prep import save_jd_rag_metrics
+            await asyncio.to_thread(
+                save_jd_rag_metrics, session_id, user_id, jd_rag_metrics,
+            )
         await asyncio.to_thread(save_live, job_prep_sessions, session_id, "job_prep", user_id, {
             "questions": questions, "preview": preview, "meta": meta, "user_id": user_id,
         })

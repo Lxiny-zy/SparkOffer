@@ -1,17 +1,26 @@
 """FastAPI entry point — SparkOffer interview training system."""
 import logging
+import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.config import settings
+from backend.utils import request_context
+from backend.utils.error_store import get_error_store, init_error_store
+from backend.utils.obs_logging import install_structured_logging, resolve_log_format
 from backend.utils.request_limits import RequestBodyLimitMiddleware
+from backend.utils.request_middleware import RequestContextMiddleware
 from backend.routers import (
     auth, settings_router, resume, interview,
     profile, knowledge, job_prep, algorithm, favorites,
     assistant, graph_router, qa_arena, rag_eval, debug,
-    knowledge_training,
+    knowledge_training, diagnostics,
 )
 
 logger = logging.getLogger("uvicorn")
@@ -20,6 +29,16 @@ logger = logging.getLogger("uvicorn")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup / shutdown lifecycle."""
+    # Logging first: everything below this line should already be emitting in the
+    # configured format, and the error ring buffer must exist before the first
+    # warning is logged or that warning is lost.
+    init_error_store(settings.error_ring_size)
+    resolved_format = install_structured_logging(
+        log_format=resolve_log_format(settings.log_format, settings.is_development()),
+        level=settings.log_level,
+    )
+    logger.info("Logging initialized: format=%s level=%s", resolved_format, settings.log_level)
+
     security_issues = settings.validate_security_settings()
     for issue in security_issues:
         logger.warning("Insecure development setting: %s", issue)
@@ -59,20 +78,48 @@ async def lifespan(app: FastAPI):
     from backend.embedding_tasks import get_task_queue
     await get_task_queue().start()
 
+    # Recover rebuild work that an earlier process never finished. The queue is
+    # in-process, so without this a deploy/OOM/reboot mid-rebuild leaves the topic
+    # permanently un-indexed while the UI still reports the upload as successful.
+    # Must run AFTER the queue is started so submissions are accepted.
+    #
+    # Called directly rather than via asyncio.to_thread: it ends in
+    # EmbeddingTaskQueue.submit(), which does put_nowait() on an asyncio queue —
+    # not thread-safe. It reads a handful of rows, so the few ms of blocking here
+    # are irrelevant next to the embedding init above.
+    from backend.storage.rebuild_queue import requeue_pending
+    import asyncio
+    recovered = requeue_pending()
+    if recovered["found"]:
+        logger.info("Rebuild recovery: %s", recovered)
+
     # Pre-warm knowledge indices in the background. The first retrieval per topic
     # otherwise pays a 12-27s cold start (synchronous index load / full rebuild +
     # re-embedding). Fire-and-forget so startup isn't blocked; lazy-load still
     # covers any topic that hasn't finished warming. Keep a reference so the task
     # isn't garbage-collected mid-flight.
-    import asyncio
     from backend.indexer import warmup_user_indices
     app.state.warmup_task = asyncio.create_task(warmup_user_indices())
+
+    # Periodic SQLite housekeeping (retention + WAL truncation + orphaned
+    # checkpoint pruning). Self-delays its first pass so it doesn't compete with
+    # warmup for the same two cores.
+    from backend.storage.maintenance import maintenance_loop
+    app.state.maintenance_task = asyncio.create_task(maintenance_loop())
 
     logger.info("Startup complete.")
 
     yield
 
     # Graceful shutdown: cancel warmup if still running, then stop the task queue
+    maintenance_task = getattr(app.state, "maintenance_task", None)
+    if maintenance_task is not None and not maintenance_task.done():
+        maintenance_task.cancel()
+        try:
+            await maintenance_task
+        except asyncio.CancelledError:
+            pass
+
     warmup_task = getattr(app.state, "warmup_task", None)
     if warmup_task is not None:
         if not warmup_task.done():
@@ -110,7 +157,6 @@ def health_live():
 @app.get("/health/ready", include_in_schema=False)
 def health_ready():
     """Readiness probe covering the database and configured vector backend."""
-    from fastapi import HTTPException
     from backend.storage.database import get_db
 
     try:
@@ -123,18 +169,174 @@ def health_ready():
         raise HTTPException(status_code=503, detail="dependencies not ready") from exc
     return {"status": "ok", "vector_backend": settings.vector_backend_mode()}
 
+
+@app.get("/version", include_in_schema=False)
+def version():
+    """Which build is actually running.
+
+    APP_GIT_SHA is baked into the image at build time but was previously only read
+    by the RAG eval manifest — so there was no way to confirm from outside which
+    commit a container was serving. Unauthenticated on purpose: it is the first
+    thing you check while debugging a deploy, and it reveals nothing an attacker
+    cannot infer from the frontend bundle.
+    """
+    return {
+        "name": "SparkOffer",
+        "version": app.version,
+        "git_sha": os.getenv("APP_GIT_SHA", "unknown"),
+        "app_env": settings.app_env,
+    }
+
+
+# ── Error responses carry the correlation id ──
+# Every handler below preserves the existing body shape and only ADDS
+# `request_id`, so current frontend code that reads `detail` keeps working while
+# gaining the id it needs to look the failure up in /api/diagnostics/errors.
+
+def _error_body(detail, status: int) -> JSONResponse:
+    request_id = request_context.get_request_id()
+    payload = {"detail": detail}
+    if request_id:
+        payload["request_id"] = request_id
+    return JSONResponse(status_code=status, content=payload)
+
+
+def _safe_validation_errors(errors) -> list[dict]:
+    """Return client-safe validation details without echoing rejected values.
+
+    FastAPI's default 422 serializer includes ``input`` and ``ctx``. Both are
+    untrusted and may contain credentials or entire uploaded payloads. The
+    stable contract clients need is the location, error type, message and docs
+    URL; keep only those fields and redact a scalar value if a custom validator
+    interpolated it into its message.
+    """
+    safe_errors: list[dict] = []
+    for error in errors:
+        raw = error.get("input")
+        item = {}
+        for key in ("type", "loc", "msg", "url"):
+            value = error.get(key)
+            if key == "msg" and isinstance(value, str) and isinstance(raw, str) and raw:
+                if raw in value:
+                    value = value.replace(raw, "[redacted]")
+                # Custom validators often include only a fragment of the
+                # rejected value in their message. If a substantial prefix is
+                # present, discard the whole message rather than risk leaking
+                # the remainder of a credential or token.
+                elif len(raw) >= 8 and raw[:8] in value:
+                    value = "Invalid value"
+            if value is not None:
+                item[key] = value
+        safe_errors.append(item)
+    return safe_errors
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    # Registered on Starlette's HTTPException, not FastAPI's subclass: handler
+    # lookup walks the raised class's MRO upward, so registering only the subclass
+    # would miss the ones the router itself raises (404 on an unmatched path, 405
+    # on a wrong method) — exactly the errors a frontend hits while integrating.
+    #
+    # 5xx only for capture: a 4xx is usually the caller's problem, and recording
+    # every one would flood the bounded ring buffer with 401s from expired tokens.
+    if exc.status_code >= 500:
+        get_error_store().record(
+            level="ERROR",
+            message=f"HTTP {exc.status_code} on {request.method} {request.url.path}",
+            logger_name="http",
+            status=exc.status_code,
+            method=request.method,
+            extra={
+                "error_type": type(exc.detail).__name__,
+                "detail_len": len(exc.detail) if isinstance(exc.detail, str) else 0,
+            },
+        )
+    response = _error_body(exc.detail, exc.status_code)
+    # Preserve headers the raising code set deliberately (WWW-Authenticate,
+    # Retry-After on rate limits).
+    for key, value in (getattr(exc, "headers", None) or {}).items():
+        response.headers[key] = value
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    """422s are a frequent frontend-debugging case ("which field did it reject?"),
+    so they get the id too — and are recorded, since a validation failure the UI
+    can trigger is usually a contract bug worth seeing."""
+    # Pydantic's error dictionaries include the rejected value under ``input``.
+    # That value can be a password, token, or uploaded document, so never copy
+    # the raw dictionaries into logs or the diagnostics ring buffer.
+    safe_errors = _safe_validation_errors(exc.errors())
+
+    get_error_store().record(
+        level="WARNING",
+        message=f"Validation failed on {request.method} {request.url.path}: {safe_errors}",
+        logger_name="validation",
+        status=422,
+        method=request.method,
+    )
+    request_id = request_context.get_request_id()
+    payload = {"detail": safe_errors}
+    if request_id:
+        payload["request_id"] = request_id
+    return JSONResponse(status_code=422, content=jsonable_encoder(payload))
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Genuine last resort, and normally unreachable.
+
+    Starlette hoists this handler into ``ServerErrorMiddleware``, which is always
+    the outermost layer — outside ``RequestContextMiddleware`` (so the contextvar
+    is already unbound and ``_error_body`` would emit no id, and the response
+    bypasses ``send_wrapper`` so it carries no ``X-Request-Id``) and outside
+    ``CORSMiddleware`` (so a browser could not read it cross-origin). That is why
+    ``RequestContextMiddleware`` answers unhandled exceptions itself and this
+    handler only ever sees one raised *above* it. Kept so such a failure still
+    returns JSON rather than uvicorn's bare text 500; the middleware owns the
+    ring-buffer record, so nothing is filed here.
+    """
+    logger.error(
+        "Unhandled exception above the context middleware on %s %s",
+        request.method, request.url.path,
+    )
+    return _error_body("Internal server error", 500)
+
+
+# ── Middleware order ──
+# add_middleware() PREPENDS, so the last registered runs first. Resulting stack,
+# outermost → innermost:
+#
+#   ServerErrorMiddleware  (Starlette's, always outermost — see the handler above)
+#   CORSMiddleware              decorates every response below it, 500s included
+#   RequestContextMiddleware    binds the id, stamps X-Request-Id, answers 500s
+#   RequestBodyLimitMiddleware  its 413 is inside both, so it gets id + CORS
+#   ExceptionMiddleware   (Starlette's — runs the HTTPException/422 handlers)
+#
+# CORS sits outside the context middleware so the 500 that middleware generates
+# still gets its CORS headers; a split-origin frontend would otherwise be unable
+# to read the very error it needs. The context middleware sits outside the body
+# limit so the id is bound before an oversized body can be rejected.
 app.add_middleware(
     RequestBodyLimitMiddleware,
     max_bytes=settings.max_request_body_bytes,
     path_limit_resolver=_request_limit_for_path,
 )
+app.add_middleware(RequestContextMiddleware)
 _cors_origins = [o.strip() for o in settings.cors_allow_origins.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
+    # Without this the browser cannot READ X-Request-Id off a cross-origin
+    # response, so the frontend error card would have no id to show. Same-origin
+    # deployments ignore it; a split-origin setup depends on it.
+    expose_headers=[request_context.HEADER_NAME],
 )
+
 
 app.include_router(auth.router)
 app.include_router(settings_router.router)
@@ -151,3 +353,4 @@ app.include_router(graph_router.router)
 app.include_router(qa_arena.router)
 app.include_router(rag_eval.router)
 app.include_router(debug.router)
+app.include_router(diagnostics.router)

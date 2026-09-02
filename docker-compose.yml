@@ -1,7 +1,16 @@
 services:
   redis:
     image: redis:7-alpine
-    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --save 60 1
+    # --save "" disables RDB snapshots. This instance is a pure cache (see the
+    # allkeys-lru policy): losing it on restart costs one round of cache misses,
+    # while snapshotting costs a fork whose copy-on-write can transiently double
+    # RSS — the worst kind of spike on a memory-constrained host.
+    #
+    # maxmemory is a CEILING, not a reservation, but it has to sit under the
+    # container limit or redis will happily grow until the kernel kills it. At
+    # ≤10 users the working set (embedding + prompt-fragment cache) is tens of MB,
+    # so 64mb is generous; allkeys-lru means overflow evicts rather than fails.
+    command: redis-server --maxmemory ${REDIS_MAXMEMORY:-48mb} --maxmemory-policy allkeys-lru --save ""
     volumes:
       - ./data/redis:/data
     healthcheck:
@@ -10,6 +19,19 @@ services:
       timeout: 5s
       retries: 3
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "${REDIS_CPUS:-0.10}"
+          memory: ${REDIS_MEMORY:-80M}
+    logging: &default-logging
+      # Docker's json-file driver does NOT rotate by default. A long-running SSE
+      # service fills the host disk with logs, and a full disk means SQLite write
+      # failures — i.e. a total outage from a cause unrelated to the app.
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - data
 
@@ -23,6 +45,15 @@ services:
     volumes:
       - ./data/qdrant:/qdrant/storage
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          # Vectors and the HNSW graph are on disk with an int8 copy in RAM (see
+          # vector_store/qdrant_tuning.py), so this holds the process baseline plus
+          # the quantized working set — not the raw vector volume.
+          cpus: "${QDRANT_CPUS:-0.20}"
+          memory: ${QDRANT_MEMORY:-192M}
+    logging: *default-logging
     networks:
       - data
     # qdrant/qdrant 基于 distroless，无 shell/curl —— 无法配 exec healthcheck。
@@ -56,6 +87,19 @@ services:
       - QDRANT_API_KEY=${QDRANT_API_KEY:?Set QDRANT_API_KEY in .env}
       # Trust the frontend and the proxy-network gateway used by host TLS ingress.
       - TRUSTED_PROXY_CIDRS=${TRUSTED_PROXY_CIDRS:-172.30.10.1/32,172.30.10.10/32}
+      # ── Resource-shaped knobs ──
+      # config.py keeps defaults sized for a dedicated host; this deployment is a
+      # slice of a shared 2C2G box, so narrow them here rather than editing code.
+      # Every cached index holds its docstore in the backend's heap: at ≤10 users
+      # only a handful are ever hot, and 50 residents would dominate the memory
+      # limit above.
+      - INDEX_CACHE_MAX_SIZE=${INDEX_CACHE_MAX_SIZE:-8}
+      # One background embedding worker: with a sub-1.0 CPU quota, a second worker
+      # only adds contention with the event loop serving SSE heartbeats.
+      - EMBEDDING_QUEUE_WORKERS=${EMBEDDING_QUEUE_WORKERS:-1}
+      # Concurrent embedding batches inside LlamaIndex's own thread pool. The
+      # upstream default (4) is throughput-oriented and assumes spare cores.
+      - EMBED_NUM_WORKERS=${EMBED_NUM_WORKERS:-2}
     depends_on:
       redis:
         condition: service_healthy
@@ -70,8 +114,24 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2G
+          # Sized for "this project gets about half of a shared 2C2G host".
+          #
+          # A limit equal to the host total (the old 2G) never binds: the kernel
+          # OOM killer fires first and picks its own victim by oom_score, which may
+          # well be qdrant mid-write rather than this container. A real limit makes
+          # the failure land here, where a restart is harmless.
+          #
+          # The CPU cap is the half that protects the OTHER projects on the box: a
+          # full knowledge-base rebuild will otherwise saturate every core. It is a
+          # quota, not a reservation — bursts are throttled, not rejected.
+          #
+          # Verify against reality: /api/diagnostics/summary reports this process's
+          # RSS next to the effective cgroup limit. Raise if you see the ratio near
+          # 100%; lower if it sits far below. See DEPLOYMENT.md.
+          cpus: "${BACKEND_CPUS:-0.50}"
+          memory: ${BACKEND_MEMORY:-576M}
     restart: unless-stopped
+    logging: *default-logging
     networks:
       - proxy
       - data
@@ -93,6 +153,12 @@ services:
       timeout: 5s
       retries: 3
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "${FRONTEND_CPUS:-0.05}"
+          memory: ${FRONTEND_MEMORY:-32M}
+    logging: *default-logging
     networks:
       proxy:
         ipv4_address: 172.30.10.10

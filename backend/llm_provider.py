@@ -37,6 +37,11 @@ _EMBED_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)  
 # get throughput from concurrency (num_workers) instead — 10×4 ≈ 40 texts in flight.
 # Only raise EMBED_BATCH_SIZE if your provider allows it. If you hit 429, lower
 # EMBED_NUM_WORKERS first.
+#
+# On a CPU-constrained or shared host, lower EMBED_NUM_WORKERS as well: these
+# batches run on LlamaIndex's own thread pool inside this process, so N concurrent
+# batches compete with the event loop that is serving SSE heartbeats. A rebuild
+# that saturates the cores shows up to the user as slow question generation.
 _EMBED_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "10"))
 _EMBED_NUM_WORKERS = int(os.getenv("EMBED_NUM_WORKERS", "4"))
 # The QUERY embedding instance fails fast (1 text, latency-sensitive, bounded by the

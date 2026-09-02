@@ -567,7 +567,14 @@ def test_profile_operation_retry_finishes_artifacts_without_double_counting(
 
 def test_resume_profile_operation_reuses_persisted_result(tmp_path, monkeypatch):
     profile_path = tmp_path / "profile.json"
+    artifact_calls = []
     monkeypatch.setattr(memory, "_profile_path", lambda _user_id: profile_path)
+    monkeypatch.setattr(memory, "_save_insight", lambda *_args, **_kwargs: True)
+
+    async def capture_index(**kwargs):
+        artifact_calls.append(kwargs)
+
+    monkeypatch.setattr(vector_memory, "index_session_memory", capture_index)
     extraction = {
         "session_summary": "cached",
         "weak_points": [{"point": "weak"}],
@@ -591,6 +598,10 @@ def test_resume_profile_operation_reuses_persisted_result(tmp_path, monkeypatch)
         operation_id="session-sync:resume-cache:profile",
     ))
     assert result == extraction
+    assert len(artifact_calls) == 1
+    assert artifact_calls[0]["summary"] == "cached"
+    assert artifact_calls[0]["weak_points"] == [{"point": "weak"}]
+    assert artifact_calls[0]["require_complete"] is True
 
 
 def test_knowledge_operation_markers_deduplicate_and_recover_index(

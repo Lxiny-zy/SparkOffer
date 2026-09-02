@@ -14,6 +14,7 @@ from backend.memory import get_profile_summary_for_drill, get_topic_context_for_
 from backend.prompts.interviewer import DRILL_QUESTION_GEN_PROMPT, DRILL_BATCH_EVAL_PROMPT
 from backend.utils.sse_helpers import iter_llm_stream, chunk_text
 from backend.utils.stream_parser import extract_complete_objects
+from backend.utils.safe_logging import log_content_failure
 
 _logger = logging.getLogger("uvicorn")
 
@@ -32,10 +33,13 @@ def _safe_retrieve(topic: str, question: str, user_id: str, top_k: int = 5) -> l
         future = executor.submit(retrieve_topic_context, topic, question, user_id, top_k)
         return future.result(timeout=_RETRIEVAL_TIMEOUT)
     except concurrent.futures.TimeoutError:
-        _logger.warning(f"Knowledge retrieval timed out ({_RETRIEVAL_TIMEOUT}s) for topic={topic}")
+        log_content_failure(
+            _logger, "Knowledge retrieval timed out", level=logging.WARNING,
+            timeout_seconds=_RETRIEVAL_TIMEOUT,
+        )
         return []
     except Exception as e:
-        _logger.warning(f"Knowledge retrieval failed for topic={topic}: {e}")
+        log_content_failure(_logger, "Knowledge retrieval failed", exc=e, level=logging.WARNING)
         return []
     finally:
         executor.shutdown(wait=False)
@@ -227,12 +231,14 @@ def generate_drill_questions(topic: str, user_id: str) -> list[dict]:
         # question objects that did stream rather than failing the whole request.
         salvaged, _ = extract_complete_objects(raw)
         if salvaged:
-            _logger.warning("Drill question JSON parse failed (%s); salvaged %d complete objects", e, len(salvaged))
+            log_content_failure(
+                _logger, "Drill question JSON parse failed; salvaged complete objects",
+                exc=e, content=raw, level=logging.WARNING, salvaged=len(salvaged),
+            )
             questions = salvaged
         else:
-            _logger.error(f"Drill question generation failed: {e}")
-            _logger.error(f"LLM raw response: {raw[:500]}")
-            raise RuntimeError(f"出题失败，LLM 返回格式异常: {e}")
+            log_content_failure(_logger, "Drill question generation failed", exc=e, content=raw)
+            raise RuntimeError("出题失败，LLM 返回格式异常，请重试") from e
 
     # Force contiguous integer ids — don't trust LLM-provided ids (it emits
     # strings like "Q2", which break the frontend's per-question persistence).
@@ -290,8 +296,7 @@ def evaluate_drill_answers(topic: str, questions: list[dict], answers: list[dict
     except (json.JSONDecodeError, ValueError, IndexError) as e:
         import logging
         logger = logging.getLogger("uvicorn")
-        logger.error(f"Drill evaluation failed: {e}")
-        logger.error(f"LLM raw response: {content[:500]}")
+        log_content_failure(logger, "Drill evaluation failed", exc=e, content=content)
         # Evaluation fallback is acceptable — better than crashing
         return {
             "scores": [{"question_id": q["id"], "score": None, "assessment": "评估解析失败，请重试"} for q in questions],
@@ -367,7 +372,7 @@ async def stream_evaluate_drill_answers(
                     chars_since_heartbeat = 0
                     yield f"data: {json.dumps({'type': 'eval_progress', 'message': f'正在分析评估中... ({len(accumulated)} 字)'}, ensure_ascii=False)}\n\n"
     except Exception as e:
-        _logger.error("Drill streaming evaluation failed: %s", e)
+        log_content_failure(_logger, "Drill streaming evaluation failed", exc=e)
         yield f"data: {json.dumps({'type': 'eval_result', 'data': {'scores': [{'question_id': q['id'], 'score': None, 'assessment': '评估失败'} for q in questions], 'overall': {'avg_score': None, 'summary': '评估过程出错，请重试。', 'new_weak_points': [], 'new_strong_points': []}}}, ensure_ascii=False)}\n\n"
         return
 
@@ -376,8 +381,7 @@ async def stream_evaluate_drill_answers(
         if not isinstance(result, dict):
             raise ValueError(f"Expected a dict, got {type(result)}")
     except (json.JSONDecodeError, ValueError) as e:
-        _logger.error("Drill evaluation parse failed: %s (content len=%d)", e, len(accumulated))
-        _logger.error("LLM raw response: %r", accumulated[:1000])
+        log_content_failure(_logger, "Drill evaluation parse failed", exc=e, content=accumulated)
         # Empty visible content == the model spent its whole budget on reasoning
         # and emitted no answer. Surface the actionable cause instead of a generic
         # parse error (the channel's reasoning_effort is too high / max_tokens too low).

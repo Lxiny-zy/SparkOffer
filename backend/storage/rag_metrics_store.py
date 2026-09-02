@@ -76,9 +76,15 @@ def save_rag_metrics(
             context_relevance, coverage, diversity,
             faithfulness, answer_relevance, answer_correctness,
             chunk_count, detail_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1
+             FROM sessions
+             WHERE session_id = ?
+               AND user_id = ?
+           )
            {_UPSERT_RAG_METRICS}""",
-            values,
+            (*values, session_id, user_id),
         )
     conn.commit()
     return cursor.rowcount > 0

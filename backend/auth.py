@@ -15,6 +15,7 @@ from jose import jwt, JWTError
 
 from backend.config import settings
 from backend.storage.database import get_db
+from backend.utils import request_context
 from backend.user_vector_migration import (
     cleanup_qdrant_legacy_user,
     prepare_qdrant_user_migration,
@@ -556,6 +557,10 @@ def get_current_user(
             raise HTTPException(503, "Authentication service unavailable")
         if record_version != token_version:
             raise HTTPException(401, "Invalid or expired token")
+        # Attach the identity to the request-correlation context so every log line
+        # and captured error from here on names the user without each call site
+        # having to thread it through.
+        request_context.set_user_id(user_id)
         return user_id
     except JWTError:
         raise HTTPException(401, "Invalid or expired token")

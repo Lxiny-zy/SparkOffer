@@ -211,9 +211,12 @@ def init_config():
         if _cache and _migrate_flat_to_channels(_cache):
             AI_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
             AI_CONFIG_PATH.write_text(json.dumps(_cache, indent=2, ensure_ascii=False), encoding="utf-8")
+            _restrict_permissions(AI_CONFIG_PATH)
             logger.info("Migrated flat AI config to channels format")
     if _cache:
         logger.info(f"Loaded AI config overrides from {AI_CONFIG_PATH}")
+        # Tighten an existing file created before this was enforced.
+        _restrict_permissions(AI_CONFIG_PATH)
     _reload_channel_manager()
 
 
@@ -312,6 +315,21 @@ def get_channels(section: str) -> list[dict]:
     return []
 
 
+def _restrict_permissions(path) -> None:
+    """Best-effort 0600 on the config file.
+
+    ai_config.json holds provider API keys in plaintext inside the mounted data
+    volume. It was previously created with the process umask (commonly 0644), i.e.
+    world-readable to anything else sharing the volume or the host directory.
+    Silently ignored where chmod is meaningless (Windows dev boxes) — a failure
+    here must never block a config save.
+    """
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def _write_and_bump():
     global _config_version
     AI_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -322,6 +340,9 @@ def _write_and_bump():
     tmp.write_text(
         json.dumps(_cache, indent=2, ensure_ascii=False), encoding="utf-8",
     )
+    # Tighten the temp file BEFORE it becomes the real path: doing it after
+    # os.replace leaves a window where the live file is world-readable.
+    _restrict_permissions(tmp)
     os.replace(tmp, AI_CONFIG_PATH)
     _config_version += 1
 

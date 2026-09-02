@@ -16,6 +16,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable
 
+from backend.config import settings
+from backend.utils import request_context
+
 logger = logging.getLogger("uvicorn")
 
 
@@ -213,6 +216,13 @@ class EmbeddingTask:
     topic: str = field(compare=False, default="")
     label: str = field(compare=False, default="")  # human-readable, e.g. "rebuild python"
     file_count: int = field(compare=False, default=0)
+    # Correlation id of the request that queued this task, captured at submit
+    # time. Workers are long-lived tasks created at startup, so they inherit the
+    # startup context and NOT the submitter's — without carrying the id on the
+    # task, a rebuild that fails minutes after its upload records against no
+    # request at all, and "the upload succeeded but retrieval is empty" cannot be
+    # traced from the id the user was shown. See utils/request_context.py.
+    origin_request_id: str = field(compare=False, default="")
 
 
 @dataclass
@@ -278,6 +288,25 @@ class EmbeddingTaskQueue:
         self._statuses: dict[str, "TaskStatus"] = {}
         self._status_retention = 3600.0  # keep finished tasks 1 hour
         self._last_gc_at = 0.0           # rate-limit GC sweeps
+
+    @staticmethod
+    def _record_durable_failure(task: "EmbeddingTask", error: str) -> None:
+        """Count terminal queue failures for rebuilds in the durable ledger.
+
+        A rebuild can fail before its callable starts (bounded queue, shutdown,
+        or an open circuit). Those paths must consume the same durable retry
+        budget as callable failures, otherwise every restart retries them forever.
+        """
+        if not task.task_id.startswith("rebuild:") or not task.user_id or not task.topic:
+            return
+        try:
+            from backend.storage.rebuild_queue import record_failure
+            record_failure(task.user_id, task.topic, error)
+        except Exception as exc:
+            logger.warning(
+                "Could not record durable rebuild queue failure %s/%s: %s",
+                task.user_id, task.topic, exc,
+            )
 
     async def start(self):
         """Start background workers."""
@@ -386,6 +415,9 @@ class EmbeddingTaskQueue:
             topic=topic,
             label=label,
             file_count=file_count,
+            # Captured here, on the submitting request's stack. Reading it inside
+            # the worker would be too late — that context belongs to startup.
+            origin_request_id=request_context.get_request_id(),
         )
         if task_id in self._pending_ids or task_id in self._active_tasks:
             if not coalesce:
@@ -414,6 +446,7 @@ class EmbeddingTaskQueue:
         if queue_full:
             self._stats["dropped"] += 1
             logger.warning(f"Embedding task queue full, dropping: {task_id}")
+            self._record_durable_failure(task, "队列已满，重建任务未入队")
             return False
         # Reserve dedup id + publish a pending status synchronously, even when the
         # loop isn't up yet — otherwise concurrent submits in the startup window
@@ -445,6 +478,7 @@ class EmbeddingTaskQueue:
             self._pending_ids.discard(task.task_id)
             self._stats["dropped"] += 1
             logger.warning(f"Embedding task queue full, dropping: {task.task_id}")
+            self._record_durable_failure(task, "队列已满，重建任务未入队")
             self._update_status(task.task_id, state="failed",
                                 finished_at=time.time(), error="队列已满")
         except Exception:
@@ -553,6 +587,7 @@ class EmbeddingTaskQueue:
             self._pending_ids.discard(task.task_id)
             self._stats["dropped"] += 1
             logger.warning(f"Embedding task queue full, dropping retry: {task.task_id}")
+            self._record_durable_failure(task, "队列已满，重建重试已丢弃")
             self._update_status(task.task_id, state="failed",
                                 finished_at=time.time(), error="队列已满，重试已丢弃")
             self._promote_followup(task.task_id)
@@ -575,6 +610,19 @@ class EmbeddingTaskQueue:
                                 state="running", started_at=time.time(),
                                 message="正在执行")
 
+            # Re-bind the queueing request's correlation context for the whole
+            # attempt. Everything downstream inherits it: _execute_task's retry /
+            # failure logs, the task function itself (asyncio.to_thread copies the
+            # context, so build_topic_index and rebuild_queue.record_failure are
+            # covered), and therefore the error ring buffer. `route` stays empty
+            # and `stage` marks this as deferred work, so a background record is
+            # never mistaken for the request itself.
+            tokens = request_context.bind(
+                request_id=task.origin_request_id,
+                user_id=task.user_id,
+                route="",
+                stage=f"bg:{task.task_id.split(':', 1)[0]}",
+            )
             try:
                 await self._execute_task(task)
             except Exception as e:
@@ -582,6 +630,7 @@ class EmbeddingTaskQueue:
                 self._update_status(task.task_id, state="failed",
                                     finished_at=time.time(), error=str(e)[:300])
             finally:
+                request_context.unbind(tokens)
                 self._active_tasks.discard(task.task_id)
                 self._queue.task_done()
                 # A retry reserves pending_ids. Only promote a dirty rerun once
@@ -612,6 +661,9 @@ class EmbeddingTaskQueue:
             else:
                 self._stats["failed"] += 1
                 logger.warning(f"Task {task.task_id} exhausted retries (circuit open)")
+                self._record_durable_failure(
+                    task, "嵌入任务连续失败触发队列熔断，重建任务已耗尽重试"
+                )
                 self._update_status(task.task_id, state="failed",
                                     finished_at=time.time(),
                                     error="嵌入任务连续失败触发队列熔断，请查看后端日志定位首个失败原因")
@@ -736,7 +788,10 @@ class EmbeddingTaskQueue:
 
 
 # Global task queue singleton
-_task_queue = EmbeddingTaskQueue(max_workers=2, max_queue_size=100)
+_task_queue = EmbeddingTaskQueue(
+    max_workers=settings.embedding_queue_workers,
+    max_queue_size=settings.embedding_queue_max_size,
+)
 
 
 def get_task_queue() -> EmbeddingTaskQueue:
@@ -752,6 +807,16 @@ def try_schedule_index_rebuild(topic: str, user_id: str, file_count: int = 0,
     task_id = f"rebuild:{user_id}:{topic}"
     inflight = _task_queue.get_status(task_id)
     is_inflight = bool(inflight and inflight.state in {"pending", "running"})
+    # Durable intent BEFORE submitting: the in-process queue does not survive a
+    # restart, so without this marker a rebuild interrupted by a deploy/OOM/reboot
+    # is lost silently and retrieval degrades to empty context indefinitely.
+    # Recorded even when the submit below is rejected — queue_full is precisely
+    # the case that most needs recovering on the next start.
+    try:
+        from backend.storage.rebuild_queue import mark_pending
+        mark_pending(user_id, topic, reason="scheduled")
+    except Exception as exc:
+        logger.warning("Could not persist rebuild intent for %s/%s: %s", user_id, topic, exc)
     submitted = _task_queue.submit(
         task_id,
         _do_index_rebuild,
@@ -869,6 +934,7 @@ def schedule_session_memory_index(
 def _do_index_rebuild(topic: str, user_id: str, force_invalidate: bool = False):
     """Synchronous index rebuild (runs in thread pool)."""
     from backend.indexer import build_topic_index, invalidate_topic_index
+    from backend.storage.rebuild_queue import clear_pending, record_failure
     # Report embedding progress back to this task's status so the UI shows a real
     # progress bar. task_id is deterministic (see schedule_index_rebuild).
     task_id = f"rebuild:{user_id}:{topic}"
@@ -876,9 +942,17 @@ def _do_index_rebuild(topic: str, user_id: str, force_invalidate: bool = False):
     def _progress(done: int, total: int):
         _task_queue.set_progress(task_id, done, total)
 
-    if force_invalidate:
-        invalidate_topic_index(topic, user_id)
-    build_topic_index(topic, user_id, force_rebuild=True, progress_cb=_progress)
+    try:
+        if force_invalidate:
+            invalidate_topic_index(topic, user_id)
+        build_topic_index(topic, user_id, force_rebuild=True, progress_cb=_progress)
+    except Exception as exc:
+        # Count the attempt and keep the row visible, then re-raise so the queue's
+        # own exponential-retry path is unchanged. Only a genuinely completed
+        # rebuild clears the durable marker.
+        record_failure(user_id, topic, f"{type(exc).__name__}: {exc}")
+        raise
+    clear_pending(user_id, topic)
     logger.info(f"Background index rebuild completed: topic={topic}, user={user_id}")
 
 

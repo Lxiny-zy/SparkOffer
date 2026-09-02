@@ -25,6 +25,7 @@ import numpy as np
 from backend.indexer import safe_retrieve_topic_context_with_scores, ChunkWithMeta
 from backend.redis_cache import get_cache
 from backend.vector_store.base import _cosine_similarity
+from backend.utils.safe_logging import log_content_failure
 
 logger = logging.getLogger("uvicorn")
 
@@ -119,6 +120,7 @@ async def retrieve_for_job_prep(
     per_query_top_k: int | None = None,
     final_top_n: int | None = None,
     timeout: float | None = None,
+    rerank_query: str | None = None,
 ) -> tuple[list[str], RetrievalStats]:
     """Multi-topic variant for JD prep.
 
@@ -127,11 +129,15 @@ async def retrieve_for_job_prep(
     after retrieval — RRF fusion, semantic dedup, reranking, metrics — is the same
     pipeline the drill uses; previously JD prep had none of it and simply
     concatenated whatever ``gather_topic_contexts`` returned.
+
+    ``rerank_query`` matters here specifically: a JD query is far longer than the
+    reranker's input cap, so the caller distills one instead of letting the
+    provider silently keep only its head.
     """
     return await _retrieve_fused(
         topics, user_id, queries, fallback_query,
         per_query_top_k=per_query_top_k, final_top_n=final_top_n,
-        timeout=timeout,
+        timeout=timeout, rerank_query=rerank_query,
     )
 
 
@@ -147,12 +153,19 @@ async def _retrieve_fused(
     embed_concurrency: int | None = None,
     dedup_threshold: float | None = None,
     reranker_read_timeout: float | None = None,
+    rerank_query: str | None = None,
     strict: bool = False,
 ) -> tuple[list[str], RetrievalStats]:
     """Shared fan-out → RRF → dedup → rerank → metrics pipeline.
 
     ``topics`` holds one entry for the drill and several for JD prep; each query
     is issued against every topic and all rankings are fused together.
+
+    ``rerank_query`` overrides what the rerank stage ranks on. Without it, each
+    retrieval sub-query is reranked and the rankings fused (see
+    :func:`_rerank_if_available`). A caller whose sub-query is too long for the
+    reranker's own cap should pass a distilled one here rather than let it be
+    silently truncated.
     """
     # Resolve retrieval knobs at call time so a settings save hot-applies. An
     # explicit arg (e.g. from an eval harness) still wins over the configured value.
@@ -244,11 +257,14 @@ async def _retrieve_fused(
             failure_details.append({
                 "query_index": query_index,
                 "topic": topic,
-                "query": q[:120],
+                "query_len": len(q),
                 "code": code,
-                "error": str(r).replace("\n", " ")[:300],
+                "error_type": type(r).__name__,
             })
-            logger.warning("RAG sub-query %r (topic=%s) failed: %s", q[:60], topic, r)
+            log_content_failure(
+                logger, "RAG sub-query failed", exc=r, content=q,
+                level=logging.WARNING, topic=topic, query_index=query_index,
+            )
             per_query_chunks.append([])
             per_query_texts.append([])
         else:
@@ -282,10 +298,11 @@ async def _retrieve_fused(
     dedup_embedding_failures = sum(emb is None for emb in dedup_embeddings)
     stage_latency_ms["dedup"] = round((time.perf_counter() - stage_started) * 1000, 2)
 
-    rerank_query = " ".join(weak_points[:5]).strip() or fallback_query
+    rerank_queries = [rerank_query] if rerank_query else (queries or [fallback_query])
     stage_started = time.perf_counter()
     reranked, reranker_status = await _rerank_if_available(
-        rerank_query, deduped, read_timeout=reranker_read_timeout,
+        rerank_queries, deduped,
+        read_timeout=reranker_read_timeout, concurrency=embed_concurrency,
     )
     stage_latency_ms["rerank"] = round((time.perf_counter() - stage_started) * 1000, 2)
 
@@ -332,7 +349,7 @@ async def _retrieve_fused(
         )
         rag_metrics_dict = metrics.to_dict() if metrics is not None else None
     except Exception as exc:
-        logger.warning("RAG metrics computation failed: %s", exc)
+        log_content_failure(logger, "RAG metrics computation failed", exc=exc, level=logging.WARNING)
 
     stats = RetrievalStats(
         queries=len(fanout),
@@ -454,7 +471,10 @@ async def _embed_many(
         from backend.llm_provider import get_embedding
         embed_model = get_embedding()
     except Exception as exc:
-        logger.warning("RAG dedup: embedding backend unavailable (%s); skipping cosine dedup", exc)
+        log_content_failure(
+            logger, "RAG dedup embedding backend unavailable", exc=exc,
+            level=logging.WARNING,
+        )
         return out, hits, len(misses_to_compute)
 
     # Cap concurrency to the same bound as the retrieval fan-out — both hit the
@@ -481,7 +501,10 @@ async def _embed_many(
             try:
                 return await asyncio.to_thread(_embed_and_cache, text)
             except Exception as exc:
-                logger.warning("RAG dedup: embed failed for text=%r... (%s)", text[:60], exc)
+                log_content_failure(
+                    logger, "RAG dedup embed failed", exc=exc,
+                    content=text, level=logging.WARNING,
+                )
                 return None
 
     computed = await asyncio.gather(*[_one(text) for _, text in misses_to_compute])
@@ -494,12 +517,31 @@ async def _embed_many(
 # ── Reranker ──
 
 async def _rerank_if_available(
-    query: str, chunks: list[str], *, read_timeout: float | None = None,
+    queries: list[str],
+    chunks: list[str],
+    *,
+    read_timeout: float | None = None,
+    concurrency: int | None = None,
 ) -> tuple[list[str], str]:
     """Apply Cross-Encoder reranking if configured, otherwise pass through.
 
     Returns (chunks, status): "applied" | "degraded" | "off" — surfaced in the
     pipeline timeline so the user can see whether reranking actually ran.
+
+    One rerank per query, RRF-fused — NOT one call with the queries concatenated.
+    This module's whole premise is that you cannot ask a retriever about five
+    things at once and expect strong ranking, which is why the fan-out issues one
+    query per weak point; handing the cross-encoder ``" ".join(weak_points)``
+    walked straight back into the diluted multi-intent query the fan-out exists to
+    avoid, at the stage that has the FINAL say over what reaches the prompt.
+    Fusing per-query rankings also preserves coverage across every planned weak
+    point, which reranking toward one merged query does not — and coverage is a
+    tracked metric.
+
+    A single-query caller (JD prep) takes the one-call path, so its cost is
+    unchanged; only the multi-weak-point drill pays for the extra calls, bounded
+    by ``concurrency`` because the reranker channel throttles per key the same way
+    the embedding endpoint does.
 
     rerank() already returns (chunks, "off") when no reranker is configured, so
     we don't pre-check the config here — doing so would call get_channel() twice
@@ -507,11 +549,63 @@ async def _rerank_if_available(
     """
     if len(chunks) <= 1:
         return chunks, "off"
-    try:
-        from backend.reranker import rerank
-        return await rerank(
-            query, chunks, top_n=len(chunks), read_timeout=read_timeout,
-        )
-    except Exception as e:
-        logger.warning("Reranker unavailable, skipping: %s", e)
+
+    effective = [q for q in dict.fromkeys(q.strip() for q in queries) if q]
+    if not effective:
+        return chunks, "off"
+
+    from backend.reranker import rerank
+
+    if len(effective) == 1:
+        try:
+            return await rerank(
+                effective[0], chunks, top_n=len(chunks), read_timeout=read_timeout,
+            )
+        except Exception as e:
+            log_content_failure(logger, "Reranker unavailable, skipping", exc=e, level=logging.WARNING)
+            return chunks, "degraded"
+
+    if concurrency is None:
+        from backend.ai_config import get_retrieval_setting
+        concurrency = get_retrieval_setting("embed_concurrency")
+    sem = asyncio.Semaphore(max(1, int(concurrency)))
+
+    async def _one(query: str) -> tuple[list[str], str] | None:
+        async with sem:
+            try:
+                return await rerank(
+                    query, chunks, top_n=len(chunks), read_timeout=read_timeout,
+                )
+            except Exception as e:
+                log_content_failure(
+                    logger, "Reranker sub-query failed", exc=e,
+                    content=query, level=logging.WARNING,
+                )
+                return None
+
+    results = await asyncio.gather(*[_one(q) for q in effective])
+
+    rankings = [
+        ranked for ranked, status in (r for r in results if r is not None)
+        if status == "applied"
+    ]
+    if not rankings:
+        # Distinguish "no reranker configured" (every call reported off) from
+        # "configured but every call failed" — the timeline renders them
+        # differently and the second one is worth investigating.
+        if all(r is not None and r[1] == "off" for r in results):
+            return chunks, "off"
         return chunks, "degraded"
+
+    if len(rankings) < len(effective):
+        logger.warning(
+            "Reranker fused %d/%d sub-queries; the rest failed or were unavailable",
+            len(rankings), len(effective),
+        )
+
+    fused = [text for text, _score in _reciprocal_rank_fusion(rankings, k=RRF_K)]
+    # Any chunk no ranking returned (a provider that dropped documents) keeps its
+    # pre-rerank position at the tail rather than being silently discarded.
+    seen = set(fused)
+    fused.extend(c for c in chunks if c not in seen)
+    return fused, "applied"

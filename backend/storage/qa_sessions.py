@@ -96,6 +96,39 @@ def delete_session_checked(session_id: str, user_id: str) -> str:
     conn = get_db()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        # Resolve ownership before inspecting or deleting dependents.  The
+        # legacy schema has no foreign keys and session ids are opaque, so an
+        # unauthorized delete must never remove a child row and then return
+        # ``missing`` merely because the parent belongs to another user.
+        parent = conn.execute(
+            "SELECT 1 FROM qa_sessions WHERE id = ? AND user_id = ?",
+            (session_id, user_id),
+        ).fetchone()
+        if parent is None:
+            conn.rollback()
+            return "missing"
+
+        # A child with the same session id but a different owner indicates
+        # corruption (or an ID collision).  Deleting only this user's rows
+        # would leave that child orphaned; deleting all rows could destroy
+        # another tenant's data.  Abort the whole operation instead.
+        from backend.storage.integrity import assert_owned_child_rows
+
+        assert_owned_child_rows(
+            conn,
+            table="qa_messages",
+            key_column="session_id",
+            key_value=session_id,
+            user_id=user_id,
+        )
+        assert_owned_child_rows(
+            conn,
+            table="qa_ingest_requests",
+            key_column="session_id",
+            key_value=session_id,
+            user_id=user_id,
+        )
+
         cutoff = (
             datetime.now(timezone.utc) - INGEST_LEASE_TIMEOUT
         ).isoformat()

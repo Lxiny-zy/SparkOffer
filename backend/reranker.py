@@ -12,6 +12,7 @@ import struct
 import httpx
 
 from backend.redis_cache import get_cache
+from backend.utils.safe_logging import log_content_failure
 
 logger = logging.getLogger("uvicorn")
 
@@ -212,7 +213,18 @@ async def rerank(
 
     # Only provider input is bounded. Returned chunks retain their full text.
     chunks = chunks[:MAX_RERANK_DOCS]
-    query = query[:MAX_QUERY_CHARS]
+    if len(query) > MAX_QUERY_CHARS:
+        # Loud on purpose. This truncation is invisible from the caller's side, and
+        # the reranker is the LAST ranking authority — it decides which chunks
+        # actually reach the prompt. A caller that retrieved with a 1500-char query
+        # and re-ranked with its first 512 chars is silently judging on a different
+        # (and usually less informative) question than it searched with.
+        logger.warning(
+            "Reranker query truncated %d→%d chars; the caller should pass a "
+            "distilled query so the rerank stage ranks on the same intent it "
+            "retrieved with", len(query), MAX_QUERY_CHARS,
+        )
+        query = query[:MAX_QUERY_CHARS]
     effective_top_n = min(top_n, len(chunks))
     cache = get_cache()
 
@@ -246,7 +258,7 @@ async def rerank(
         try:
             cached = await asyncio.to_thread(cache.get_json, ck)
         except Exception as exc:
-            logger.warning("Reranker cache read failed: %s", exc)
+            log_content_failure(logger, "Reranker cache read failed", exc=exc, level=logging.WARNING)
             cached = None
         cached_indices = _validated_indices(
             cached,
@@ -295,15 +307,17 @@ async def rerank(
                 response.raise_for_status()
                 data = response.json()
         except httpx.TimeoutException:
-            logger.warning(
-                "Reranker timeout (%ss read): query=%r, %d chunks",
-                read_to, query[:50], len(chunks),
+            log_content_failure(
+                logger, "Reranker timeout", content=query, level=logging.WARNING,
+                read_timeout=read_to, chunk_count=len(chunks),
             )
             _report(channel_id, False, probe_token)
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-            detail = _redact_secret(exc.response.text[:200], api_key)
-            logger.warning("Reranker HTTP error %d: %s", status, detail)
+            log_content_failure(
+                logger, "Reranker HTTP error", exc=exc, level=logging.WARNING,
+                status=status,
+            )
             if status in (400, 413, 422):
                 # These describe deterministic input/shape errors. Switching
                 # providers cannot help, and they must not poison health state.
@@ -311,8 +325,9 @@ async def rerank(
                 return chunks, "degraded"
             _report(channel_id, False, probe_token)
         except Exception as exc:
-            logger.warning(
-                "Reranker failed: %s", _redact_secret(exc, api_key),
+            log_content_failure(
+                logger, "Reranker failed", exc=exc, content=query,
+                level=logging.WARNING,
             )
             _report(channel_id, False, probe_token)
         else:
@@ -350,10 +365,10 @@ async def rerank(
             try:
                 await asyncio.to_thread(cache.set_json, ck, indices, 3600)
             except Exception as exc:
-                logger.warning("Reranker cache write failed: %s", exc)
+                log_content_failure(logger, "Reranker cache write failed", exc=exc, level=logging.WARNING)
             logger.info(
-                "Reranker applied: query=%r, %d chunks -> top %d, model=%s",
-                query[:50], len(chunks), len(reordered), config["api_model"],
+                "Reranker applied: query_len=%d, %d chunks -> top %d, model=%s",
+                len(query), len(chunks), len(reordered), config["api_model"],
             )
             return reordered, "applied"
 

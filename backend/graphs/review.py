@@ -9,6 +9,7 @@ from backend.llm_provider import get_langchain_llm
 from backend.prompts.reviewer import REVIEW_SYSTEM
 from backend.models import InterviewMode
 from backend.utils.sse_helpers import iter_llm_stream
+from backend.utils.safe_logging import log_content_failure
 
 _logger = logging.getLogger("uvicorn")
 
@@ -125,7 +126,7 @@ async def stream_generate_review(
                     chars_since_heartbeat = 0
                     yield f"data: {json.dumps({'type': 'eval_progress', 'message': '正在生成复盘报告...'}, ensure_ascii=False)}\n\n"
     except Exception as e:
-        _logger.error("Review streaming failed: %s", e)
+        log_content_failure(_logger, "Review streaming failed", exc=e)
         stream_error = True
         if not review_text:
             review_text = "复盘报告生成失败，请重试。"
