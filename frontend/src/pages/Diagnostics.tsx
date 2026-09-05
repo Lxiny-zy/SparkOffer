@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import {
@@ -165,22 +165,38 @@ export default function Diagnostics() {
   const [busy, setBusy] = useState("");
   const [requestIdQuery, setRequestIdQuery] = useState("");
   const [levelFilter, setLevelFilter] = useState("");
+  const [appliedFilters, setAppliedFilters] = useState({ requestId: "", level: "" });
+  const [searching, setSearching] = useState(false);
+  // Keep draft controls independent from the filters used by the last query.
+  // Typing in either control must not reload the whole diagnostics page.
+  const appliedFiltersRef = useRef({ requestId: "", level: "" });
+  const loadGenerationRef = useRef(0);
+  const errorGenerationRef = useRef(0);
 
   const loadAll = useCallback(async () => {
+    const loadGeneration = ++loadGenerationRef.current;
+    const errorGeneration = ++errorGenerationRef.current;
+    const { requestId, level } = appliedFiltersRef.current;
     setLoading(true);
+    setSearching(false);
     // Settled rather than all: a single failing section must not blank the page —
     // the operator opens this precisely when something is broken.
     const [s, e, r] = await Promise.allSettled([
       fetchDiagnosticsSummary(),
-      fetchDiagnosticsErrors({ requestId: requestIdQuery || undefined, level: levelFilter || undefined, limit: 50 }),
+      fetchDiagnosticsErrors({ requestId: requestId || undefined, level: level || undefined, limit: 50 }),
       fetchRebuilds(),
     ]);
+    // A later full refresh owns the page-level state. An error-only search may
+    // supersede just the errors response while this refresh is still running.
+    if (loadGeneration !== loadGenerationRef.current) return;
     if (s.status === "fulfilled") setSummary(s.value);
     else toast.error(`健康快照加载失败：${(s.reason as Error)?.message ?? s.reason}`);
-    if (e.status === "fulfilled") setErrors(e.value.items);
+    if (errorGeneration === errorGenerationRef.current && e.status === "fulfilled") {
+      setErrors(e.value.items);
+    }
     if (r.status === "fulfilled") setRebuilds(r.value.items);
     setLoading(false);
-  }, [requestIdQuery, levelFilter]);
+  }, []);
 
   // /version needs no auth and answers even when the owner-only summary does not,
   // so it is the more reliable source for "which build am I actually looking at".
@@ -197,21 +213,40 @@ export default function Diagnostics() {
     else setLoading(false);
   }, [loadAll, isOwner]);
 
-  const searchErrors = useCallback(async () => {
+  const searchErrors = useCallback(async (filters?: { requestId?: string; level?: string }) => {
+    const nextFilters = {
+      requestId: filters?.requestId ?? requestIdQuery,
+      level: filters?.level ?? levelFilter,
+    };
+    appliedFiltersRef.current = nextFilters;
+    setAppliedFilters(nextFilters);
+    const generation = ++errorGenerationRef.current;
+    setSearching(true);
     try {
       const data = await fetchDiagnosticsErrors({
-        requestId: requestIdQuery || undefined,
-        level: levelFilter || undefined,
+        requestId: nextFilters.requestId || undefined,
+        level: nextFilters.level || undefined,
         limit: 50,
       });
+      if (generation !== errorGenerationRef.current) return;
       setErrors(data.items);
-      if (requestIdQuery && data.items.length === 0) {
+      if (nextFilters.requestId && data.items.length === 0) {
         toast.info("该诊断号没有对应的后端错误记录（可能是前端错误，或已被环形缓冲淘汰）");
       }
     } catch (err) {
-      toast.error((err as Error).message);
+      if (generation === errorGenerationRef.current) {
+        toast.error((err as Error).message);
+      }
+    } finally {
+      if (generation === errorGenerationRef.current) setSearching(false);
     }
   }, [requestIdQuery, levelFilter]);
+
+  const clearFilters = useCallback(() => {
+    setRequestIdQuery("");
+    setLevelFilter("");
+    void searchErrors({ requestId: "", level: "" });
+  }, [searchErrors]);
 
   const act = useCallback(async (name: string, fn: () => Promise<any>, done: (r: any) => string) => {
     setBusy(name);
@@ -388,7 +423,7 @@ export default function Diagnostics() {
           onChange={(e) => setRequestIdQuery(e.target.value.trim())}
           placeholder="诊断号，例如 649c1b2812bc4510"
           className="max-w-[280px] font-mono text-xs"
-          onKeyDown={(e) => { if (e.key === "Enter") searchErrors(); }}
+          onKeyDown={(e) => { if (e.key === "Enter" && !searching) void searchErrors(); }}
         />
         <select
           className="sig-input text-xs h-9 px-2"
@@ -399,11 +434,11 @@ export default function Diagnostics() {
           <option value="WARNING">WARNING</option>
           <option value="ERROR">ERROR</option>
         </select>
-        <Button variant="outline" size="sm" onClick={searchErrors}>
+        <Button variant="outline" size="sm" onClick={() => void searchErrors()} disabled={searching}>
           <Search size={14} />查询
         </Button>
-        {requestIdQuery && (
-          <Button variant="ghost" size="sm" onClick={() => { setRequestIdQuery(""); loadAll(); }}>
+        {(requestIdQuery || levelFilter) && (
+          <Button variant="ghost" size="sm" onClick={clearFilters} disabled={searching}>
             清除筛选
           </Button>
         )}
@@ -418,7 +453,7 @@ export default function Diagnostics() {
       <div className="space-y-2 mb-6">
         {errors.length === 0 ? (
           <div className="sig-card p-6 text-center text-xs text-dim">
-            {requestIdQuery
+            {appliedFilters.requestId
               ? "没有匹配该诊断号的记录。可能是纯前端错误，或已被环形缓冲淘汰（重启也会清空）。"
               : "暂无错误记录。"}
           </div>

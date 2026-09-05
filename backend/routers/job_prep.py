@@ -41,6 +41,24 @@ async def job_prep_preview(req: JobPrepPreviewRequest, user_id: str = Depends(ge
 
 @router.post("/job-prep/start")
 async def job_prep_start(req: JobPrepStartRequest, user_id: str = Depends(get_current_user)):
+    return await build_job_prep_response(req, user_id)
+
+
+async def build_job_prep_response(req: JobPrepStartRequest, user_id: str, *,
+                                  task_claim: tuple[str, str] | None = None,
+                                  session_meta: dict | None = None):
+    if req.job_target_id:
+        from backend.storage.workspace import get_target, target_meta
+        target = await asyncio.to_thread(get_target, user_id, req.job_target_id)
+        if not target:
+            raise HTTPException(404, "目标岗位不存在。")
+        if target["status"] != "active" or req.job_target_version != target["version"]:
+            raise HTTPException(409, "岗位已更新，请刷新后再开始训练。")
+        req = req.model_copy(update={
+            "jd_text": target["jd_text"], "company": target["company"], "position": target["position"],
+            "use_resume": target["use_resume"], "preview_data": target.get("preview"),
+        })
+        session_meta = target_meta(target)
     jd_text = req.jd_text.strip()
     if len(jd_text) < 50:
         raise HTTPException(400, "JD 内容太短，无法生成训练。")
@@ -103,6 +121,7 @@ async def job_prep_start(req: JobPrepStartRequest, user_id: str = Depends(get_cu
         from backend.graphs.job_prep import _match_jd_topics
         jd_topics = await asyncio.to_thread(_match_jd_topics, jd_text, user_id)
         meta = {
+            **(session_meta or {}),
             "company": preview.get("company") or (req.company or "").strip(),
             "position": preview.get("position") or (req.position or "").strip() or "JD 备面",
             "jd_excerpt": jd_text[:1500],
@@ -117,6 +136,7 @@ async def job_prep_start(req: JobPrepStartRequest, user_id: str = Depends(get_cu
         await asyncio.to_thread(
             create_session, session_id, InterviewMode.JD_PREP.value,
             questions=questions, meta=meta, user_id=user_id,
+            **({"task_claim": task_claim} if task_claim else {}),
         )
         # Only now can the retrieval metrics land: save_rag_metrics fences writes
         # on an existing sessions row.

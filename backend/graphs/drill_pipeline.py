@@ -95,10 +95,13 @@ class DrillPipeline:
     compatible.
     """
 
-    def __init__(self, topic: str, user_id: str, mode: str = "topic_drill"):
+    def __init__(self, topic: str, user_id: str, mode: str = "topic_drill", *,
+                 task_claim: tuple[str, str] | None = None, session_meta: dict | None = None):
         self.topic = topic
         self.user_id = user_id
         self.mode = mode
+        self.task_claim = task_claim
+        self.session_meta = session_meta
         # Mutable state accumulated across stages.
         self.ctx: dict = {}
         self.questions: list[dict] = []
@@ -881,6 +884,7 @@ class DrillPipeline:
         create_session(
             self.session_id, self.mode, self.topic,
             questions=self.questions, user_id=self.user_id,
+            **({"task_claim": self.task_claim, "meta": self.session_meta} if self.task_claim else {}),
         )
 
         # Persist retrieval-stage RAG metrics

@@ -5,7 +5,7 @@ import {
   XCircle, Lock, AlertTriangle, KeyRound,
 } from "lucide-react";
 import { toast } from "sonner";
-import { cn } from "@/lib/utils";
+import { cn, safeStorageGet, safeStorageSet } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -28,19 +28,13 @@ const SECTION_DEFAULTS: Record<string, () => ChannelData> = {
   reranker: () => ({ id: "", name: "", api_base: "", keys: [""], api_model: "", priority: 1, enabled: true, proxy: "" }),
 };
 
-function readLocalStorage(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function SecretInput({ value, onChange, placeholder }: { value: string; onChange: (v: string) => void; placeholder?: string }) {
+function SecretInput({ value, onChange, placeholder, id, ariaLabel = "API key" }: { value: string; onChange: (v: string) => void; placeholder?: string; id?: string; ariaLabel?: string }) {
   const [visible, setVisible] = useState(false);
   return (
     <div className="relative">
       <Input
+        id={id}
+        aria-label={ariaLabel}
         type={visible ? "text" : "password"}
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -51,6 +45,8 @@ function SecretInput({ value, onChange, placeholder }: { value: string; onChange
         type="button"
         className="absolute right-2 top-1/2 -translate-y-1/2 text-dim hover:text-text"
         onClick={() => setVisible(!visible)}
+        aria-label={`${visible ? "Hide" : "Show"} ${ariaLabel}`}
+        aria-pressed={visible}
       >
         {visible ? <EyeOff size={15} /> : <Eye size={15} />}
       </button>
@@ -77,7 +73,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
   const loadGenerationRef = useRef(0);
   const lastEditedKey = `channels:lastEdited:${section}`;
   const lastEditedRef = useRef<string | null>(
-    typeof window !== "undefined" ? readLocalStorage(lastEditedKey) : null
+    safeStorageGet(lastEditedKey)
   );
 
   const load = useCallback(async () => {
@@ -117,7 +113,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
     const ch = channels[idx];
     if (ch?.id) {
       lastEditedRef.current = ch.id;
-      try { localStorage.setItem(lastEditedKey, ch.id); } catch { /* ignore */ }
+      safeStorageSet(lastEditedKey, ch.id);
     }
     markEdited();
   };
@@ -262,6 +258,8 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
         const autoOpen = channels.length === 1 || isUnhealthy || isLastEdited;
         const isOpen = expanded[chId] ?? autoOpen;
         const testState = testing[chId];
+        const fieldId = (name: string, keyIndex?: number) =>
+          `channel-${section}-${idx}-${name}${keyIndex == null ? "" : `-${keyIndex}`}`;
 
         return (
           <Card
@@ -275,6 +273,16 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
             <div
               className="flex items-center gap-3 px-4 py-3 cursor-pointer select-none hover:bg-muted/30"
               onClick={() => !saving && setExpanded((prev) => ({ ...prev, [chId]: !isOpen }))}
+              role="button"
+              tabIndex={0}
+              aria-expanded={isOpen}
+              aria-label={`${isOpen ? "Collapse" : "Expand"} ${ch.name || `Channel ${idx + 1}`}`}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  if (!saving) setExpanded((prev) => ({ ...prev, [chId]: !isOpen }));
+                }
+              }}
             >
               {isOpen ? <ChevronDown size={14} className="text-dim" /> : <ChevronRight size={14} className="text-dim" />}
               <HealthDot health={health} />
@@ -288,8 +296,8 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
               <CardContent className="pt-0 pb-4 space-y-3">
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <Label className="text-xs">Name</Label>
-                    <Input value={ch.name} onChange={(e) => updateChannel(idx, { name: e.target.value })} placeholder="My Channel" className="h-8 text-sm" />
+                      <Label htmlFor={fieldId("name")} className="text-xs">Name</Label>
+                      <Input id={fieldId("name")} name={fieldId("name")} autoComplete="off" value={ch.name} onChange={(e) => updateChannel(idx, { name: e.target.value })} placeholder="My Channel" className="h-8 text-sm" />
                   </div>
                   <div className="flex items-end gap-1">
                     <div className="flex-1">
@@ -299,29 +307,32 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                         size="sm"
                         className="w-full h-8 text-xs"
                         onClick={() => updateChannel(idx, { enabled: !ch.enabled })}
+                        aria-pressed={!!ch.enabled}
                       >
                         {ch.enabled ? "Enabled" : "Disabled"}
                       </Button>
                     </div>
                     <div className="flex gap-0.5">
-                      <Button variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={(e) => { e.stopPropagation(); movePriority(idx, -1); }} disabled={idx === 0}>
+                      <Button aria-label="Move channel up" variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={(e) => { e.stopPropagation(); movePriority(idx, -1); }} disabled={idx === 0}>
                         <ArrowUp size={14} />
+                        <span className="sr-only">Move channel up</span>
                       </Button>
-                      <Button variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={(e) => { e.stopPropagation(); movePriority(idx, 1); }} disabled={idx === channels.length - 1}>
+                      <Button aria-label="Move channel down" variant="ghost" size="sm" className="h-8 w-8 p-0" onClick={(e) => { e.stopPropagation(); movePriority(idx, 1); }} disabled={idx === channels.length - 1}>
                         <ArrowDown size={14} />
+                        <span className="sr-only">Move channel down</span>
                       </Button>
                     </div>
                   </div>
                 </div>
 
                 <div>
-                  <Label className="text-xs">API Base URL</Label>
-                  <Input value={ch.api_base || ""} onChange={(e) => updateChannel(idx, { api_base: e.target.value })} placeholder="https://api.openai.com/v1" className="h-8 text-sm" />
+                  <Label htmlFor={fieldId("api-base")} className="text-xs">API Base URL</Label>
+                  <Input id={fieldId("api-base")} name={fieldId("api-base")} type="url" inputMode="url" value={ch.api_base || ""} onChange={(e) => updateChannel(idx, { api_base: e.target.value })} placeholder="https://api.openai.com/v1" className="h-8 text-sm" />
                 </div>
 
                 <div>
-                  <Label className="text-xs">Proxy URL <span className="text-dim font-normal">(optional)</span></Label>
-                  <Input value={ch.proxy || ""} onChange={(e) => updateChannel(idx, { proxy: e.target.value })} placeholder="http://127.0.0.1:7890 or http://user:pass@host:port" className="h-8 text-sm" />
+                  <Label htmlFor={fieldId("proxy")} className="text-xs">Proxy URL <span className="text-dim font-normal">(optional)</span></Label>
+                  <Input id={fieldId("proxy")} name={fieldId("proxy")} type="url" inputMode="url" value={ch.proxy || ""} onChange={(e) => updateChannel(idx, { proxy: e.target.value })} placeholder="http://127.0.0.1:7890 or http://user:pass@host:port" className="h-8 text-sm" />
                 </div>
 
                 <div>
@@ -336,14 +347,17 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                       <div key={ki} className="flex gap-1.5">
                         <div className="flex-1">
                           <SecretInput
+                            id={fieldId("api-key", ki)}
+                            ariaLabel={`API key ${ki + 1}`}
                             value={key}
                             onChange={(v) => handleKeyChange(idx, ki, v)}
                             placeholder="sk-..."
                           />
                         </div>
                         {(ch.keys || []).length > 1 && (
-                          <Button variant="ghost" size="sm" className="h-9 w-9 p-0 text-dim hover:text-red" onClick={() => removeKey(idx, ki)}>
+                          <Button aria-label={`Remove API key ${ki + 1}`} variant="ghost" size="sm" className="h-9 w-9 p-0 text-dim hover:text-red" onClick={() => removeKey(idx, ki)}>
                             <Trash2 size={14} />
+                            <span className="sr-only">Remove API key {ki + 1}</span>
                           </Button>
                         )}
                       </div>
@@ -354,7 +368,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                 <div className="grid grid-cols-2 gap-3">
                   {section === "embedding" ? (
                     <div>
-                      <Label className="text-xs flex items-center gap-1">
+                      <Label htmlFor={fieldId("model")} className="text-xs flex items-center gap-1">
                         Model
                         {idx > 0 && embeddingModel && <Lock size={10} className="text-dim" />}
                       </Label>
@@ -370,10 +384,12 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                             markEdited();
                           }}
                           placeholder="Qwen3-Embedding-8B"
+                          id={fieldId("model")}
+                          name={fieldId("model")}
                           className="h-8 text-sm"
                         />
                       ) : (
-                        <Input value={embeddingModel} disabled className="h-8 text-sm opacity-60" />
+                        <Input id={fieldId("model")} name={fieldId("model")} value={embeddingModel} disabled className="h-8 text-sm opacity-60" />
                       )}
                       {idx === 0 && channels.length > 1 && (
                         <p className="text-[10px] text-dim mt-1 flex items-center gap-1">
@@ -383,19 +399,19 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                     </div>
                   ) : section === "reranker" ? (
                     <div>
-                      <Label className="text-xs">Model</Label>
-                      <Input value={ch.api_model || ""} onChange={(e) => updateChannel(idx, { api_model: e.target.value })} placeholder="Qwen3-Reranker-8B" className="h-8 text-sm" />
+                      <Label htmlFor={fieldId("model")} className="text-xs">Model</Label>
+                      <Input id={fieldId("model")} name={fieldId("model")} value={ch.api_model || ""} onChange={(e) => updateChannel(idx, { api_model: e.target.value })} placeholder="Qwen3-Reranker-8B" className="h-8 text-sm" />
                     </div>
                   ) : (
                     <div>
-                      <Label className="text-xs">Model</Label>
-                      <Input value={ch.model || ""} onChange={(e) => updateChannel(idx, { model: e.target.value })} placeholder="gpt-4o" className="h-8 text-sm" />
+                      <Label htmlFor={fieldId("model")} className="text-xs">Model</Label>
+                      <Input id={fieldId("model")} name={fieldId("model")} value={ch.model || ""} onChange={(e) => updateChannel(idx, { model: e.target.value })} placeholder="gpt-4o" className="h-8 text-sm" />
                     </div>
                   )}
                   {section === "llm" && (
                     <div>
-                      <Label className="text-xs">Temperature</Label>
-                      <Input type="number" min={0} max={2} step={0.1} value={ch.temperature ?? 0.7} onChange={(e) => updateChannel(idx, { temperature: e.target.value === "" ? "" : Number(e.target.value) })} className="h-8 text-sm" />
+                      <Label htmlFor={fieldId("temperature")} className="text-xs">Temperature</Label>
+                      <Input id={fieldId("temperature")} name={fieldId("temperature")} type="number" min={0} max={2} step={0.1} value={ch.temperature ?? 0.7} onChange={(e) => updateChannel(idx, { temperature: e.target.value === "" ? "" : Number(e.target.value) })} className="h-8 text-sm" />
                     </div>
                   )}
                 </div>
@@ -403,18 +419,18 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                 {section === "llm" && (
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <Label className="text-xs">Max Tokens</Label>
-                      <Input type="number" min={256} step={256} value={ch.max_tokens ?? 32768} onChange={(e) => updateChannel(idx, { max_tokens: parseInt(e.target.value) || 32768 })} className="h-8 text-sm" />
+                      <Label htmlFor={fieldId("max-tokens")} className="text-xs">Max Tokens</Label>
+                      <Input id={fieldId("max-tokens")} name={fieldId("max-tokens")} type="number" min={256} step={256} value={ch.max_tokens ?? 32768} onChange={(e) => updateChannel(idx, { max_tokens: parseInt(e.target.value) || 32768 })} className="h-8 text-sm" />
                       <p className="text-[10px] text-dim mt-1">单次回复上限（非上下文窗口）；推理模型含思考 token，建议 ≥8192</p>
                     </div>
                     <div>
-                      <Label className="text-xs">Context Window</Label>
-                      <Input type="number" min={0} step={1000} value={ch.context_window ?? 0} placeholder="0 = 用全局默认" onChange={(e) => updateChannel(idx, { context_window: parseInt(e.target.value) || 0 })} className="h-8 text-sm" />
+                      <Label htmlFor={fieldId("context-window")} className="text-xs">Context Window</Label>
+                      <Input id={fieldId("context-window")} name={fieldId("context-window")} type="number" min={0} step={1000} value={ch.context_window ?? 0} placeholder="0 = 用全局默认" onChange={(e) => updateChannel(idx, { context_window: parseInt(e.target.value) || 0 })} className="h-8 text-sm" />
                       <p className="text-[10px] text-dim mt-1">输入上下文窗口（token）；0 = 用全局默认。决定出题等的 token 预算</p>
                     </div>
                     <div>
-                      <Label className="text-xs">Timeout (秒)</Label>
-                      <Input type="number" min={0} step={10} value={ch.timeout ?? 0} placeholder="默认 240" onChange={(e) => updateChannel(idx, { timeout: parseInt(e.target.value) || 0 })} className="h-8 text-sm" />
+                      <Label htmlFor={fieldId("timeout")} className="text-xs">Timeout (秒)</Label>
+                      <Input id={fieldId("timeout")} name={fieldId("timeout")} type="number" min={0} step={10} value={ch.timeout ?? 0} placeholder="默认 240" onChange={(e) => updateChannel(idx, { timeout: parseInt(e.target.value) || 0 })} className="h-8 text-sm" />
                       <p className="text-[10px] text-dim mt-1">读取超时；0 = 默认 240s</p>
                     </div>
                   </div>
@@ -422,7 +438,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
 
                 {section === "llm" && (
                   <div>
-                    <Label className="text-xs flex items-center gap-1.5">
+                    <Label htmlFor={fieldId("reasoning-effort")} className="text-xs flex items-center gap-1.5">
                       Reasoning Effort
                       <span className="text-dim font-normal">(thinking 模型生效)</span>
                       {ch.reasoning_effort && REASONING_EFFORT_HINT[ch.reasoning_effort] && (
@@ -432,6 +448,8 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                       )}
                     </Label>
                     <select
+                      id={fieldId("reasoning-effort")}
+                      name={fieldId("reasoning-effort")}
                       value={ch.reasoning_effort || ""}
                       onChange={(e) => updateChannel(idx, { reasoning_effort: e.target.value })}
                       className="flex h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 ring-offset-[color:var(--sig-bg)] transition-colors hover:border-primary/40"
@@ -449,11 +467,13 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
 
                 {section === "llm" && (
                   <div>
-                    <Label className="text-xs flex items-center gap-1.5">
+                    <Label htmlFor={fieldId("tier")} className="text-xs flex items-center gap-1.5">
                       Tier
                       <span className="text-dim font-normal">(出题/评估分层路由)</span>
                     </Label>
                     <select
+                      id={fieldId("tier")}
+                      name={fieldId("tier")}
                       value={ch.tier || "large"}
                       onChange={(e) => updateChannel(idx, { tier: e.target.value })}
                       className="flex h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 ring-offset-[color:var(--sig-bg)] transition-colors hover:border-primary/40"

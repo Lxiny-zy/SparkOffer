@@ -619,4 +619,7 @@ def init_all_tables():
     ensure_rebuild_tables()
     ensure_maintenance_tables()
 
+    from backend.storage.workspace import ensure_tables as ensure_workspace_tables
+    ensure_workspace_tables()
+
     logger.info("All database tables and indexes initialized.")

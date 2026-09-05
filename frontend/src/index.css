@@ -217,10 +217,13 @@
 
   html {
     font-size: var(--font-size);
-    scrollbar-gutter: stable;
     /* Firefox scrollbar — translucent brand thumb, transparent track */
     scrollbar-width: thin;
     scrollbar-color: color-mix(in srgb, var(--primary) 32%, transparent) transparent;
+  }
+
+  @media (min-width: 768px) {
+    html { scrollbar-gutter: stable; }
   }
 
   body {
@@ -1946,6 +1949,14 @@
   transform: translateY(-3px);
   border-color: var(--sig-line-2);
   box-shadow: 10px 10px 0 color-mix(in srgb, var(--sig-accent) 14%, transparent);
+}
+
+@media (max-width: 639px) {
+  .sig-spec-panel { padding: 1rem 1rem 0.25rem; }
+  .sig-spec-panel .sig-spec-item { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 0.5rem; }
+  .sig-spec-panel .sig-spec-item .flex { padding-top: 0.65rem; padding-bottom: 0.65rem; }
+  .sig-spec-panel .sig-spec-item .sig-num { font-size: 1.35rem; }
+  .sig-spec-panel .sig-spec-item > .sig-hr { grid-column: 1 / -1; }
 }
 
 /* 卡片内可滚动列表（首页到期复习等）——细滚动条，颜色跟随卡片的警示色调，

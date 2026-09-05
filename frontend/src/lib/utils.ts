@@ -5,6 +5,38 @@ export function cn(...inputs) {
   return twMerge(clsx(inputs));
 }
 
+/** Read browser storage without making restricted/private contexts fatal. */
+export function safeStorageGet(key: string): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+/** Persist browser storage when available; callers can continue in-memory. */
+export function safeStorageSet(key: string, value: string): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    window.localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Remove a browser storage entry without failing in restricted contexts. */
+export function safeStorageRemove(key: string): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    window.localStorage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Scroll an element within its nearest scrollable container without moving
  * unrelated ancestors (notably the fixed app shell and sidebars). */
 export function scrollToElement(element: HTMLElement | null, behavior: ScrollBehavior = "smooth") {

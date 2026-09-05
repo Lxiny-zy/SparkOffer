@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { BriefcaseBusiness, Loader2, Sparkles, FileText, Target, ShieldAlert, ArrowRight, CheckCircle2, AlertTriangle } from "lucide-react";
+import { BriefcaseBusiness, Loader2, Sparkles, FileText, Target, ShieldAlert, ArrowRight, Save, Play } from "lucide-react";
 import { getResumeStatus, previewJobPrep, startJobPrep } from "../api/interview";
+import { saveTarget, type JobTarget } from "../api/workspace";
+import { useAuth } from "../contexts/AuthContext";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,6 +25,10 @@ interface JobPrepDraft {
   jdText: string;
   preview: any;
   previewSignature: string;
+  interviewDate?: string;
+  dailyMinutes?: number;
+  useResume?: boolean;
+  targetVersion?: number;
 }
 
 function priorityVariant(priority: string): "destructive" | "blue" | "secondary" {
@@ -35,15 +42,20 @@ interface ResumeFile {
   size: number;
 }
 
-export default function JobPrep() {
+export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: JobTarget; onSaved: (target: JobTarget) => void }) {
   const navigate = useNavigate();
-  const [company, setCompany] = useState<string>("");
-  const [position, setPosition] = useState<string>("");
-  const [jdText, setJdText] = useState<string>("");
+  const { user } = useAuth();
+  const [savedTarget, setSavedTarget] = useState(initialTarget);
+  const [company, setCompany] = useState(initialTarget?.company ?? "");
+  const [position, setPosition] = useState(initialTarget?.position ?? "");
+  const [jdText, setJdText] = useState(initialTarget?.jd_text ?? "");
+  const [interviewDate, setInterviewDate] = useState(initialTarget?.interview_date ?? "");
+  const [dailyMinutes, setDailyMinutes] = useState(initialTarget?.daily_minutes ?? 30);
+  const [saving, setSaving] = useState(false);
   const [resumeFile, setResumeFile] = useState<ResumeFile | null>(null);
-  const [useResume, setUseResume] = useState<boolean>(true);
-  const [preview, setPreview] = useState<any>(null);
-  const [previewSignature, setPreviewSignature] = useState<string>("");
+  const [useResume, setUseResume] = useState(initialTarget?.use_resume ?? false);
+  const [preview, setPreview] = useState<any>(initialTarget?.preview ?? null);
+  const [previewSignature, setPreviewSignature] = useState(() => initialTarget?.preview ? JSON.stringify({ company: initialTarget.company || null, position: initialTarget.position || null, jd_text: initialTarget.jd_text, use_resume: initialTarget.use_resume }) : "");
   const [loadingResume, setLoadingResume] = useState<boolean>(true);
   const [previewing, setPreviewing] = useState<boolean>(false);
   const [previewProgress, setPreviewProgress] = useState<string>("");
@@ -52,17 +64,30 @@ export default function JobPrep() {
   const [error, setError] = useState<string>("");
   // Aborts the in-flight preview/start stream on unmount so the SSE connection
   // is released instead of lingering and firing setState on an unmounted page.
-  const abortRef = useRef<AbortController | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const startAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(false);
 
-  useEffect(() => () => abortRef.current?.abort(), []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      previewAbortRef.current?.abort();
+      startAbortRef.current?.abort();
+    };
+  }, []);
 
   const { clear: clearJobPrepDraft } = useDraftPersist<JobPrepDraft>({
-    key: JOB_PREP_DRAFT_KEY,
-    value: { company, position, jdText, preview, previewSignature },
+    key: user ? `${JOB_PREP_DRAFT_KEY}:${user.id}:${initialTarget?.id ?? "new"}` : null,
+    value: { company, position, jdText, preview, previewSignature, interviewDate, dailyMinutes, useResume, targetVersion: savedTarget?.version },
     onRestore: (d) => {
+      if (initialTarget && d.targetVersion !== initialTarget.version) return;
       setCompany(d.company || "");
       setPosition(d.position || "");
       setJdText(d.jdText || "");
+      setInterviewDate(d.interviewDate || "");
+      setDailyMinutes(d.dailyMinutes || 30);
+      setUseResume(d.useResume ?? false);
       if (d.preview) {
         setPreview(d.preview);
         setPreviewSignature(d.previewSignature || "");
@@ -76,12 +101,9 @@ export default function JobPrep() {
       .then((data: any) => {
         if (data.has_resume) {
           setResumeFile({ filename: data.filename, size: data.size });
-          setUseResume(true);
-        } else {
-          setUseResume(false);
         }
       })
-      .catch(() => setUseResume(false))
+      .catch(() => setError("简历状态加载失败，请刷新后重试。"))
       .finally(() => setLoadingResume(false));
   }, []);
 
@@ -89,15 +111,40 @@ export default function JobPrep() {
     company: company.trim() || null,
     position: position.trim() || null,
     jd_text: jdText.trim(),
-    use_resume: !!(useResume && resumeFile),
-  }), [company, position, jdText, useResume, resumeFile]);
+    use_resume: useResume,
+  }), [company, position, jdText, useResume]);
 
   const signature = JSON.stringify(payload);
   const previewStale = !!preview && previewSignature !== signature;
-  const canPreview = payload.jd_text.length >= 50 && !previewing;
-  const canStart = !!preview && !previewStale && !starting;
+  const busy = previewing || starting || saving;
+  const canSave = payload.jd_text.length >= 50 && !!position.trim() && dailyMinutes >= 30 && dailyMinutes <= 180 && !busy && savedTarget?.status !== "archived";
+  const canPreview = canSave && !loadingResume && (!useResume || !!resumeFile);
+  const canStart = canPreview && !!preview && !previewStale;
+
+  const persistTarget = async () => {
+    const result = await saveTarget({
+      company: company.trim(), position: position.trim(), jd_text: jdText.trim(),
+      interview_date: interviewDate || null, daily_minutes: dailyMinutes, use_resume: useResume,
+      preview: previewStale ? null : preview, version: savedTarget?.version,
+    }, savedTarget?.id);
+    setSavedTarget(result);
+    clearJobPrepDraft();
+    return result;
+  };
+
+  const handleSave = async () => {
+    if (!canSave) return;
+    setSaving(true);
+    try {
+      const result = await persistTarget();
+      if (mountedRef.current) { toast.success("目标岗位已保存"); onSaved(result); }
+    } catch (err) {
+      if (mountedRef.current) setError(err instanceof Error ? err.message : "保存失败");
+    } finally { if (mountedRef.current) setSaving(false); }
+  };
 
   const handlePreview = async () => {
+    if (!canPreview) return;
     // Warn on re-analysis, as it discards "你现在能打的点" and other analysis results.
     if (preview && !confirm('重新分析将覆盖当前的岗位分析结果（含"你现在能打的点"），确定继续？')) {
       return;
@@ -105,72 +152,89 @@ export default function JobPrep() {
     setPreviewing(true);
     setPreviewProgress("");
     setError("");
-    abortRef.current?.abort();
+    previewAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    previewAbortRef.current = controller;
     try {
-      const data = await previewJobPrep(payload, { onProgress: (msg) => setPreviewProgress(msg) }, controller.signal);
+      const data = await previewJobPrep(payload, {
+        onProgress: (msg) => {
+          if (mountedRef.current && previewAbortRef.current === controller) setPreviewProgress(msg);
+        },
+      }, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted || previewAbortRef.current !== controller) return;
       setPreview(data.preview);
       setPreviewSignature(signature);
     } catch (err: any) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !mountedRef.current || previewAbortRef.current !== controller) return;
       setError("JD 分析失败: " + err.message);
     } finally {
-      if (!controller.signal.aborted) setPreviewing(false);
-      if (abortRef.current === controller) abortRef.current = null;
+      if (previewAbortRef.current === controller) {
+        previewAbortRef.current = null;
+        if (mountedRef.current) setPreviewing(false);
+      }
     }
   };
 
   const handleStart = async () => {
+    if (!canStart) return;
     setStarting(true);
     setStartProgress("");
     setError("");
-    abortRef.current?.abort();
+    startAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    startAbortRef.current = controller;
     try {
-      const data = await startJobPrep({ ...payload, preview_data: preview }, {
-        onProgress: (msg) => setStartProgress(msg),
+      const target = await persistTarget();
+      if (!mountedRef.current || controller.signal.aborted) return;
+      const data = await startJobPrep({ ...payload, preview_data: preview, job_target_id: target.id, job_target_version: target.version }, {
+        onProgress: (msg) => {
+          if (mountedRef.current && startAbortRef.current === controller) setStartProgress(msg);
+        },
       }, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted || startAbortRef.current !== controller) return;
       // The session is created — this form's job is done. Clear the draft so
       // returning to the page starts fresh instead of resurrecting a used JD.
       clearJobPrepDraft();
       navigate(`/interview/${data.session_id}`, { state: data });
     } catch (err: any) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !mountedRef.current || startAbortRef.current !== controller) return;
       setError("启动失败: " + err.message);
-      setStarting(false);
     } finally {
-      if (abortRef.current === controller) abortRef.current = null;
+      if (startAbortRef.current === controller) {
+        startAbortRef.current = null;
+        if (mountedRef.current) setStarting(false);
+      }
     }
   };
 
   return (
-    <div className="sig-page flex-1 overflow-y-auto min-h-0 flex flex-col items-center px-4 pt-8 pb-10 md:px-6 md:pt-12">
-      <div className="w-full max-w-[860px]">
+    <div className="job-editor">
+      <div className="w-full">
         <div className="mb-8 animate-fade-in">
-          <div className="sig-kicker mb-2">// JD 定向备面 / JOB PREP</div>
-          <h1 className="sig-display text-2xl md:text-[28px] mb-2">定向备战<span className="sig-accent-c">.</span></h1>
-          <p className="text-sm text-dim">贴入岗位 JD，AI 先拆解岗位重点，再结合你的简历和历史画像生成定向追问。</p>
+          <h2 className="text-xl font-semibold">{savedTarget ? savedTarget.position : "新建目标岗位"}</h2>
+          {savedTarget && <p className="text-xs text-dim mt-2">版本 {savedTarget.version} · {savedTarget.status === "archived" ? "已归档" : "已保存"}</p>}
         </div>
 
-        <Card className="mb-6 animate-fade-in-up">
-          <CardContent className="p-5 md:p-6 space-y-5">
+        <fieldset disabled={busy || savedTarget?.status === "archived"} className="mb-6 space-y-5 min-w-0">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <Label className="text-xs">公司（可选）</Label>
-                <Input placeholder="例：字节跳动" value={company} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setCompany(e.target.value)} />
+                <Label htmlFor="target-company" className="text-xs">公司（可选）</Label>
+                <Input id="target-company" maxLength={200} placeholder="公司名称" value={company} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setCompany(e.target.value)} />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">岗位（建议填写）</Label>
-                <Input placeholder="例：AI 后台开发实习生" value={position} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPosition(e.target.value)} />
+                <Label htmlFor="target-position" className="text-xs">岗位</Label>
+                <Input id="target-position" maxLength={200} placeholder="例：AI 后端工程师" value={position} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPosition(e.target.value)} />
               </div>
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-1.5"><Label htmlFor="target-date" className="text-xs">面试日期（可选）</Label><Input id="target-date" type="date" value={interviewDate} onChange={(event) => setInterviewDate(event.target.value)} /></div>
+              <div className="space-y-1.5"><Label htmlFor="target-budget" className="text-xs">每日预算（分钟）</Label><Input id="target-budget" type="number" min={30} max={180} step={15} value={dailyMinutes} onChange={(event) => setDailyMinutes(Number(event.target.value))} /></div>
+            </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">岗位 JD</Label>
+              <Label htmlFor="target-jd" className="text-xs">岗位 JD</Label>
               <Textarea
-                className="min-h-[240px] resize-none md:resize-y"
+                id="target-jd" maxLength={200000} className="min-h-[200px] resize-y"
                 placeholder="粘贴完整 JD。内容越完整，问题预测和岗位匹配分析越准。"
                 value={jdText}
                 onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setJdText(e.target.value)}
@@ -183,8 +247,8 @@ export default function JobPrep() {
                 <input
                   type="checkbox"
                   className="mt-0.5"
-                  checked={!!(useResume && resumeFile)}
-                  disabled={!resumeFile}
+                  checked={useResume}
+                  disabled={loadingResume}
                   onChange={(e: React.ChangeEvent<HTMLInputElement>) => setUseResume(e.target.checked)}
                 />
                 <div className="flex-1">
@@ -202,8 +266,7 @@ export default function JobPrep() {
                 </div>
               </label>
             </div>
-          </CardContent>
-        </Card>
+        </fieldset>
 
         {error && (
           <div className="mb-4 px-4 py-3 rounded-md border text-sm animate-shake" style={{ borderColor: "color-mix(in srgb, var(--sig-danger) 35%, transparent)", background: "color-mix(in srgb, var(--sig-danger) 8%, transparent)", color: "var(--sig-danger)" }}>
@@ -348,59 +411,24 @@ export default function JobPrep() {
           </div>
         )}
 
-        <div className="mt-6">
-          <Button variant="ghost" onClick={() => navigate("/")}>返回首页</Button>
+        <div className="job-editor-actions">
+          <Button variant="outline" disabled={!canSave} onClick={handleSave}>
+            {saving ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}保存岗位
+          </Button>
+          <Button variant="outline" disabled={!canPreview} onClick={handlePreview}>
+            {previewing ? <Loader2 size={16} className="animate-spin" /> : <Sparkles size={16} />}{preview ? "重新分析" : "分析岗位"}
+          </Button>
+          <Button disabled={!canStart} onClick={handleStart}>
+            {starting ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}开始定向训练
+          </Button>
         </div>
-
-        {/* Spacer for sticky action bar */}
-        <div className="h-24" />
-
-        {/* Sticky action bar — always-visible Preview / Start CTA */}
-        <div className="sticky bottom-0 z-20 -mx-4 md:-mx-6 px-4 md:px-6 pb-4 pt-3 mt-2" style={{ background: "linear-gradient(to top, var(--sig-bg), color-mix(in srgb, var(--sig-bg) 80%, transparent) 70%, transparent)" }}>
-          <div className="max-w-[860px] mx-auto">
-            <div className="sig-card p-3 shadow-[0_-4px_24px_rgba(0,0,0,0.12)]">
-              <div className="flex flex-col md:flex-row gap-2.5">
-                <Button
-                  variant="default"
-                  size="lg"
-                  className="md:flex-1 transition-all"
-                  disabled={!canPreview}
-                  onClick={handlePreview}
-                >
-                  {previewing
-                    ? <><Loader2 size={18} className="animate-spin" /> {previewProgress || "分析中..."}</>
-                    : <><Sparkles size={18} /> {preview ? "重新分析岗位" : "先分析这个岗位"}</>}
-                </Button>
-                <Button
-                  variant={canStart ? "default" : "outline"}
-                  size="lg"
-                  className="md:w-[240px] transition-all"
-                  disabled={!canStart}
-                  onClick={handleStart}
-                >
-                  {starting
-                    ? <><Loader2 size={18} className="animate-spin" /> {startProgress || "初始化中..."}</>
-                    : "开始定向训练"}
-                </Button>
-              </div>
-              {/* Status hint line */}
-              <div className="mt-2 flex items-center justify-center gap-2 text-[11px] text-dim">
-                {!canPreview && payload.jd_text.length < 50 && (
-                  <span className="flex items-center gap-1.5"><FileText size={12} aria-hidden="true" /> JD 至少 50 字才能开始分析（当前 {payload.jd_text.length}）</span>
-                )}
-                {canPreview && !preview && (
-                  <span className="text-primary flex items-center gap-1.5"><ArrowRight size={12} aria-hidden="true" /> 表单已就绪，点击分析</span>
-                )}
-                {preview && !previewStale && (
-                  <span className="text-green flex items-center gap-1.5"><CheckCircle2 size={12} aria-hidden="true" /> 分析完成，可以开始训练</span>
-                )}
-                {previewStale && (
-                  <span className="text-warning flex items-center gap-1.5"><AlertTriangle size={12} aria-hidden="true" /> 表单已修改，请重新分析</span>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
+        {(previewing || starting) && <p role="status" className="text-sm text-dim mt-3 break-words">{previewing ? previewProgress || "正在分析岗位..." : startProgress || "正在准备训练..."}</p>}
+        {savedTarget?.recent_sessions && savedTarget.recent_sessions.length > 0 && <section className="mt-8 border-t border-border pt-5">
+          <h3 className="text-base font-semibold mb-3">关联训练</h3>
+          {savedTarget.recent_sessions.map((session) => <button key={session.session_id} className="workspace-session-row w-full text-left" onClick={() => navigate(`/${session.status === "completed" ? "review" : "interview"}/${session.session_id}`)}>
+            <FileText size={16} /><span className="flex-1">{session.position || session.topic || "面试训练"}</span><span className="text-xs text-dim">{session.status === "completed" ? `得分 ${session.avg_score ?? "-"}` : "进行中"} · v{session.job_target_version ?? 1}</span><ArrowRight size={15} />
+          </button>)}
+        </section>}
       </div>
     </div>
   );

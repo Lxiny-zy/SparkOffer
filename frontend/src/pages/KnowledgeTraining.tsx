@@ -351,22 +351,26 @@ export default function KnowledgeTraining() {
           <div className="sig-workspace-toolbar flex flex-wrap items-center gap-2">
             <div className="flex rounded-md border border-[color:var(--sig-line-2)] p-0.5 text-sm">
               <button
+                type="button"
                 className={cn(
                   "rounded px-3 py-1 transition-colors",
                   studyMode === "new" ? "bg-primary text-primary-foreground" : "text-dim hover:text-text",
                 )}
                 onClick={() => setStudyMode("new")}
                 disabled={generating}
+                aria-pressed={studyMode === "new"}
               >
                 新卡生成
               </button>
               <button
+                type="button"
                 className={cn(
                   "flex items-center gap-1 rounded px-3 py-1 transition-colors",
                   studyMode === "review" ? "bg-primary text-primary-foreground" : "text-dim hover:text-text",
                 )}
                 onClick={() => setStudyMode("review")}
                 disabled={generating}
+                aria-pressed={studyMode === "review"}
               >
                 到期复习
                 {dueCount > 0 && (
@@ -377,12 +381,14 @@ export default function KnowledgeTraining() {
                 )}
               </button>
               <button
+                type="button"
                 className={cn(
                   "flex items-center gap-1 rounded px-3 py-1 transition-colors",
                   studyMode === "saved" ? "bg-primary text-primary-foreground" : "text-dim hover:text-text",
                 )}
                 onClick={() => setStudyMode("saved")}
                 disabled={generating}
+                aria-pressed={studyMode === "saved"}
               >
                 已保存
                 {savedCount > 0 && (
@@ -394,6 +400,7 @@ export default function KnowledgeTraining() {
               </button>
             </div>
             <select
+              aria-label="Knowledge topic"
               className="h-9 min-w-[150px] rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
               value={selected}
               onChange={(e) => setSelected(e.target.value)}
@@ -409,6 +416,7 @@ export default function KnowledgeTraining() {
             {studyMode === "new" && (
               <>
                 <select
+                  aria-label="Number of training cards"
                   className="h-9 rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
                   value={count}
                   onChange={(e) => setCount(Number(e.target.value))}
@@ -417,6 +425,7 @@ export default function KnowledgeTraining() {
                   {COUNT_OPTIONS.map((n) => <option key={n} value={n}>{n} 张</option>)}
                 </select>
                 <select
+                  aria-label="Training mode"
                   className="h-9 rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
                   value={mode}
                   onChange={(e) => setMode(e.target.value as KnowledgeTrainingMode)}
@@ -425,6 +434,7 @@ export default function KnowledgeTraining() {
                   {MODE_OPTIONS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
                 </select>
                 <select
+                  aria-label="Training depth"
                   className="h-9 rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
                   value={depth}
                   onChange={(e) => setDepth(e.target.value as KnowledgeTrainingDepth)}

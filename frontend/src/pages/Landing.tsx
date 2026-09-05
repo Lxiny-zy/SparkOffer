@@ -9,7 +9,7 @@ import {
 import CatAvatar from "@/components/CatAvatar";
 import GeometricNetwork from "@/components/GeometricNetwork";
 import ParticleField from "@/components/ParticleField";
-import { scrollToElement } from "@/lib/utils";
+import { safeStorageGet, safeStorageSet, scrollToElement } from "@/lib/utils";
 
 /* ─────────────────────────────────────────────────────────────
    访客首页 · 设计假设（sig 系统内深化，不引入新设计语言）
@@ -335,12 +335,12 @@ export default function Landing() {
   const navigate = useNavigate();
   const [theme, setTheme] = useState<string>(() => {
     if (typeof window === "undefined") return "dark";
-    return localStorage.getItem("theme") || "dark";
+    return safeStorageGet("theme") || "dark";
   });
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
-    localStorage.setItem("theme", theme);
+    safeStorageSet("theme", theme);
   }, [theme]);
 
   useScrollReveal();
@@ -417,7 +417,7 @@ export default function Landing() {
             <div className="sig-kicker mb-4">规格 / SPEC</div>
             <div className="sig-hr" />
             {SPECS.map((s) => (
-              <div key={s.k}>
+              <div key={s.k} className="sig-spec-item">
                 <div className="flex items-baseline justify-between py-4">
                   <span className="sig-kicker">{s.k}</span>
                   <span className="sig-num text-2xl md:text-3xl font-semibold">{s.v}</span>

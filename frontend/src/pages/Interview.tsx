@@ -9,7 +9,7 @@ import { formatQuestionLabel } from "@/lib/question";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
-import { scrollToElement } from "@/lib/utils";
+import { safeStorageGet, safeStorageRemove, safeStorageSet, scrollToElement } from "@/lib/utils";
 import type { Question, ChatMessage } from "../types/api";
 
 interface HintState {
@@ -28,7 +28,7 @@ interface ResumePendingTurn {
 function readResumePendingTurn(key: string | null): ResumePendingTurn | null {
   if (!key) return null;
   try {
-    const raw = localStorage.getItem(key);
+    const raw = safeStorageGet(key);
     if (!raw) return null;
     try {
       const parsed = JSON.parse(raw);
@@ -58,7 +58,7 @@ function writeResumePendingTurn(
 ) {
   if (!key) return;
   try {
-    localStorage.setItem(key, JSON.stringify({
+    safeStorageSet(key, JSON.stringify({
       version: 1,
       message,
       transcriptLength,
@@ -71,7 +71,7 @@ function writeResumePendingTurn(
 
 function clearResumePendingTurn(key: string | null) {
   if (!key) return;
-  try { localStorage.removeItem(key); } catch { /* noop */ }
+  safeStorageRemove(key);
 }
 
 export default function Interview() {
@@ -151,7 +151,7 @@ export default function Interview() {
     if (isBatchMode || !resumeDraftKey || resumeDraftRestoredRef.current) return;
     resumeDraftRestoredRef.current = true;
     try {
-      const raw = localStorage.getItem(resumeDraftKey);
+      const raw = safeStorageGet(resumeDraftKey);
       if (raw) setInput(raw);
     } catch { /* storage unavailable */ }
   }, [resumeDraftKey, isBatchMode]);
@@ -162,8 +162,8 @@ export default function Interview() {
     if (isBatchMode || !resumeDraftKey || finished) return;
     const timer = window.setTimeout(() => {
       try {
-        if (input) localStorage.setItem(resumeDraftKey, input);
-        else localStorage.removeItem(resumeDraftKey);
+        if (input) safeStorageSet(resumeDraftKey, input);
+        else safeStorageRemove(resumeDraftKey);
       } catch { /* quota / private mode */ }
     }, 300);
     return () => window.clearTimeout(timer);
@@ -289,7 +289,7 @@ export default function Interview() {
         );
         if (!backendHasProgress && draftKey) {
           try {
-            const raw = localStorage.getItem(draftKey);
+            const raw = safeStorageGet(draftKey);
             if (raw) {
               const local = JSON.parse(raw);
               if (local.partial_answers && Object.keys(local.partial_answers).length) {
@@ -352,7 +352,7 @@ export default function Interview() {
       // Tier 1: localStorage — synchronous, never fails on network issues
       if (draftKey) {
         try {
-          localStorage.setItem(
+          safeStorageSet(
             draftKey,
             JSON.stringify({ ...payload, savedAt: Date.now() }),
           );
@@ -369,7 +369,7 @@ export default function Interview() {
           saveErrorShownRef.current = false;
           // Successful upload — drop the local fallback to avoid stale data
           if (draftKey) {
-            try { localStorage.removeItem(draftKey); } catch { /* noop */ }
+            safeStorageRemove(draftKey);
           }
         })
         .catch((err: any) => {
@@ -408,7 +408,7 @@ export default function Interview() {
     if (!snap.enabled || !snap.payload || !sessionId) return;
     if (draftKey) {
       try {
-        localStorage.setItem(draftKey, JSON.stringify({ ...snap.payload, savedAt: Date.now() }));
+        safeStorageSet(draftKey, JSON.stringify({ ...snap.payload, savedAt: Date.now() }));
       } catch { /* quota / private mode */ }
     }
     saveDrillProgress(sessionId, snap.payload, { keepalive: true }).catch(() => { /* localStorage still holds it */ });
@@ -507,7 +507,7 @@ export default function Interview() {
     if (!isBatchMode || !sessionId || restoring || finished) return;
     const payload = { current_index: idx, partial_answers: answersObj, hints: hintsObj };
     if (draftKey) {
-      try { localStorage.setItem(draftKey, JSON.stringify({ ...payload, savedAt: Date.now() })); } catch { /* */ }
+      try { safeStorageSet(draftKey, JSON.stringify({ ...payload, savedAt: Date.now() })); } catch { /* */ }
     }
     setSaveStatus("saving");
     saveDrillProgress(sessionId, payload)
@@ -515,7 +515,7 @@ export default function Interview() {
         setSaveStatus("saved");
         setLastSavedAt(Date.now());
         saveErrorShownRef.current = false;
-        if (draftKey) { try { localStorage.removeItem(draftKey); } catch { /* */ } }
+        if (draftKey) safeStorageRemove(draftKey);
       })
       .catch(() => {
         setSaveStatus("error");
@@ -622,7 +622,7 @@ export default function Interview() {
         saveTimerRef.current = null;
       }
       if (draftKey) {
-        try { localStorage.removeItem(draftKey); } catch { /* noop */ }
+        safeStorageRemove(draftKey);
       }
       navigate(`/review/${sessionId}`, {
         state: {
@@ -668,7 +668,7 @@ export default function Interview() {
     setInput("");
     // The message is now tracked by the pending-turn entry; drop the draft so
     // it doesn't resurrect this text after the turn completes.
-    if (resumeDraftKey) { try { localStorage.removeItem(resumeDraftKey); } catch { /* noop */ } }
+    if (resumeDraftKey) safeStorageRemove(resumeDraftKey);
     setSending(true);
     sendingRef.current = true;
     setSendProgress("");

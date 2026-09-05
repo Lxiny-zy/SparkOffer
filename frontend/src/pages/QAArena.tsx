@@ -955,7 +955,7 @@ export default function QAArena() {
     <div className="sig-page sig-workspace flex flex-1 min-h-0 overflow-hidden">
       {/* ── Left sidebar: session list ── */}
       {/* Desktop sidebar */}
-      <aside className="sig-workspace-sidebar hidden md:flex flex-col border-r border-border bg-bg shrink-0 w-64">
+      <aside className="sig-workspace-sidebar hidden lg:flex flex-col border-r border-border bg-bg shrink-0 w-64">
         <div className="sig-workspace-sidebar-head p-3 flex items-center gap-2 border-b border-border">
           <span className="sig-workspace-sidebar-label flex-1">SESSION INDEX</span>
           <Button variant="outline" size="sm" className="flex-1 gap-1.5" onClick={handleNewSession} disabled={sessionLoading || sessionListBusy}>
@@ -982,11 +982,11 @@ export default function QAArena() {
 
       {/* Mobile sidebar overlay */}
       {sidebarOpen && (
-        <div className="fixed inset-0 z-50 md:hidden flex">
+        <div className="fixed inset-0 z-50 lg:hidden flex">
           <aside className="sig-workspace-sidebar flex flex-col border-r border-border bg-bg w-72 max-w-[85vw] shadow-2xl animate-slide-in-right z-10">
             <div className="sig-workspace-sidebar-head p-3 border-b border-border flex items-center justify-between">
               <span className="sig-workspace-sidebar-label">SESSION INDEX</span>
-              <button onClick={() => setSidebarOpen(false)} className="p-1 rounded-lg hover:bg-secondary text-dim">
+              <button type="button" onClick={() => setSidebarOpen(false)} className="p-1 rounded-lg hover:bg-secondary text-dim" aria-label="关闭会话列表">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1026,7 +1026,7 @@ export default function QAArena() {
       <div className="sig-workspace-main flex-1 flex flex-col min-w-0 min-h-0">
         {/* Header */}
         <div className="sig-workspace-header px-3 py-2.5 md:px-4 border-b border-border flex items-center gap-2">
-          <button onClick={() => setSidebarOpen(!sidebarOpen)} className="p-1.5 rounded-lg hover:bg-secondary text-dim md:hidden shrink-0">
+          <button type="button" onClick={() => setSidebarOpen(!sidebarOpen)} className="p-1.5 rounded-lg hover:bg-secondary text-dim lg:hidden shrink-0" aria-label="打开会话列表">
             <PanelLeftOpen className="w-5 h-5" />
           </button>
           <div className="sig-workspace-heading flex-1 min-w-0">
@@ -1092,7 +1092,7 @@ export default function QAArena() {
                 {isSummarizing ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileText className="w-4 h-4" />}
               </Button>
               {isSummarizing && summaryProgress && (
-                <span className="text-xs text-dim hidden md:inline">{summaryProgress}</span>
+                <span className="text-xs text-dim hidden lg:inline">{summaryProgress}</span>
               )}
             </div>
           )}
@@ -1172,6 +1172,7 @@ export default function QAArena() {
                         type="button"
                         onClick={() => removeAttachment(i)}
                         className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-bg border border-border flex items-center justify-center text-dim hover:text-destructive shadow-sm"
+                        aria-label={`移除附件 ${i + 1}`}
                         title="移除"
                       >
                         <X className="w-3 h-3" />
@@ -1193,6 +1194,7 @@ export default function QAArena() {
                   size="icon"
                   variant="outline"
                   className="h-11 w-11 md:h-10 md:w-10 shrink-0"
+                  aria-label="上传图片"
                   onClick={() => fileInputRef.current?.click()}
                   disabled={sessionLoading || isStreaming || !!sessionLoadError || attachments.length >= MAX_IMAGES}
                   title="上传图片（最多 4 张，支持粘贴截图）"
@@ -1214,12 +1216,14 @@ export default function QAArena() {
                     t.style.height = Math.min(t.scrollHeight, 160) + "px";
                   }}
                   disabled={sessionLoading || isStreaming || !!sessionLoadError}
+                  aria-label="输入问题"
                 />
                 {isStreaming ? (
                   <Button
                     size="icon"
                     variant="destructive"
                     className="h-11 w-11 md:h-10 md:w-10 shrink-0"
+                    aria-label="停止生成"
                     onClick={handleStop}
                     title="停止生成"
                   >
@@ -1231,6 +1235,7 @@ export default function QAArena() {
                     className="h-11 w-11 md:h-10 md:w-10 shrink-0"
                     onClick={() => handleSend()}
                     disabled={sessionLoading || !!sessionLoadError || (!input.trim() && attachments.length === 0)}
+                    aria-label="发送问题"
                   >
                     <Send className="w-4 h-4" />
                   </Button>
@@ -1248,15 +1253,16 @@ export default function QAArena() {
             className="w-full max-w-2xl bg-bg h-full overflow-y-auto shadow-2xl animate-slide-in-right flex flex-col md:max-w-2xl border-l border-border"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 border-b border-border flex items-center justify-between sticky top-0 bg-bg z-10">
+            <div className="px-3 sm:px-5 py-3 sm:py-4 border-b border-border flex items-center justify-between gap-2 sticky top-0 bg-bg z-10">
               <h3 className="font-medium text-base">知识卡片预览</h3>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1 sm:gap-2 shrink-0">
                 <Button
                   variant="outline"
                   size="sm"
-                  className="gap-1"
+                  className="gap-1 h-9 px-2 sm:h-8 sm:px-3 text-[0px] sm:text-xs"
                   onClick={handleIngestKnowledge}
                   disabled={sessionLoading || ingesting || !!ingestResult?.ok}
+                  aria-label="收录到知识库"
                   title="把卡片中确定的知识清洗后收录进知识库，供今后出题检索（自我进化）"
                 >
                   {ingesting ? <Loader2 className="w-4 h-4 animate-spin" /> : <BookPlus className="w-4 h-4" />}
@@ -1265,12 +1271,13 @@ export default function QAArena() {
                 <Button
                   variant="outline"
                   size="sm"
-                  className="gap-1"
+                  className="gap-1 h-9 px-2 sm:h-8 sm:px-3 text-[0px] sm:text-xs"
                   onClick={() => downloadMarkdown(summaryResult.content, summaryResult.filename)}
+                  aria-label="下载 Markdown"
                 >
                   <Download className="w-4 h-4" /> 下载 Markdown
                 </Button>
-                <button onClick={() => setShowSummary(false)} className="p-1 rounded-lg hover:bg-secondary text-dim">
+                <button type="button" onClick={() => setShowSummary(false)} className="p-1 rounded-lg hover:bg-secondary text-dim" aria-label="关闭知识卡片预览">
                   <X className="w-5 h-5" />
                 </button>
               </div>
@@ -1504,11 +1511,22 @@ function SessionList({
         <div
           key={s.id}
           data-active={s.id === activeId}
+          role="button"
+          tabIndex={0}
+          aria-current={s.id === activeId ? "page" : undefined}
+          aria-label={`打开会话：${s.title}`}
           className={cn(
-            "sig-workspace-row group flex items-center gap-2 px-3 py-2.5 cursor-pointer transition-colors border-b border-border/50",
+            "sig-workspace-row group flex items-center gap-2 px-3 py-2.5 cursor-pointer transition-colors border-b border-border/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary",
             s.id === activeId ? "bg-secondary" : "hover:bg-secondary/50",
           )}
           onClick={() => onSelect(s.id)}
+          onKeyDown={(e) => {
+            if ((e.target as HTMLElement).closest("button,input,a,textarea,select")) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onSelect(s.id);
+            }
+          }}
         >
           <MessageSquare className="w-4 h-4 shrink-0 text-dim" />
           {editingId === s.id ? (
@@ -1522,24 +1540,28 @@ function SessionList({
                 disabled={busy}
                 onClick={(e) => e.stopPropagation()}
               />
-              <button disabled={busy} onClick={(e) => { e.stopPropagation(); onRename(s.id); }} className="text-primary"><Check className="w-3.5 h-3.5" /></button>
-              <button onClick={(e) => { e.stopPropagation(); onCancelEdit(); }} className="text-dim"><X className="w-3.5 h-3.5" /></button>
+                  <button type="button" disabled={busy} onClick={(e) => { e.stopPropagation(); onRename(s.id); }} className="text-primary" aria-label="保存会话标题"><Check className="w-3.5 h-3.5" /></button>
+              <button type="button" onClick={(e) => { e.stopPropagation(); onCancelEdit(); }} className="text-dim" aria-label="取消编辑会话标题"><X className="w-3.5 h-3.5" /></button>
             </div>
           ) : (
             <>
               <span className="flex-1 text-sm truncate">{s.title}</span>
               <div className={cn("items-center gap-0.5", touch ? "flex" : "hidden group-hover:flex")}>
                 <button
+                  type="button"
                   disabled={busy}
                   onClick={(e) => { e.stopPropagation(); onStartEdit(s.id, s.title); }}
                   className="p-0.5 rounded hover:bg-muted text-dim"
+                  aria-label={`编辑会话 ${s.title}`}
                 >
                   <Pencil className="w-3.5 h-3.5" />
                 </button>
                 <button
+                  type="button"
                   disabled={busy}
                   onClick={(e) => { e.stopPropagation(); onDelete(s.id); }}
                   className="p-0.5 rounded hover:bg-destructive/10 text-dim hover:text-destructive"
+                  aria-label={`删除会话 ${s.title}`}
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>

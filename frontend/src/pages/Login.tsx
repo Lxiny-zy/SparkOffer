@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext";
 import { ArrowLeft, ArrowRight, BrainCircuit, Database, ShieldCheck } from "lucide-react";
 import CatAvatar from "@/components/CatAvatar";
@@ -17,6 +17,7 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
   const { login } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
 
   useEffect(() => {
     fetch("/api/auth/config")
@@ -61,7 +62,8 @@ export default function Login() {
 
       const data = await res.json();
       login(data.token, data.user);
-      navigate("/", { replace: true });
+      const returnTo = (location.state as { returnTo?: unknown } | null)?.returnTo;
+      navigate(typeof returnTo === "string" && returnTo.startsWith("/") ? returnTo : "/", { replace: true, state: null });
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -140,6 +142,7 @@ export default function Login() {
                   <label htmlFor="login-name" className="sig-kicker block">昵称 / Name</label>
                   <input
                     id="login-name"
+                    name="name" autoComplete="name"
                     type="text" className="sig-field" placeholder="你的称呼（选填）"
                     value={name} onChange={(e) => setName(e.target.value)}
                   />
@@ -148,18 +151,20 @@ export default function Login() {
 
               <div className="space-y-2">
                 <label htmlFor="login-email" className="sig-kicker block">邮箱 / Email</label>
-                <input
-                  id="login-email"
-                  type="email" className="sig-field" placeholder="your@email.com"
+                  <input
+                    id="login-email"
+                    name="email" autoComplete="email"
+                    type="email" className="sig-field" placeholder="your@email.com"
                   value={email} onChange={(e) => setEmail(e.target.value)} required
                 />
               </div>
 
               <div className="space-y-2">
                 <label htmlFor="login-password" className="sig-kicker block">密码 / Password</label>
-                <input
-                  id="login-password"
-                  type="password" className="sig-field"
+                  <input
+                    id="login-password"
+                    name="password" autoComplete={isRegister ? "new-password" : "current-password"}
+                    type="password" className="sig-field"
                   placeholder={isRegister ? "至少 6 个字符" : "输入密码"}
                   value={password} onChange={(e) => setPassword(e.target.value)} required
                 />
@@ -170,6 +175,7 @@ export default function Login() {
                   <label htmlFor="login-invite" className="sig-kicker block">邀请码 / Invite Code</label>
                   <input
                     id="login-invite"
+                    name="invite_code" autoComplete="one-time-code"
                     type="text" className="sig-field" placeholder="向管理员索取"
                     value={inviteCode} onChange={(e) => setInviteCode(e.target.value)} required
                   />

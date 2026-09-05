@@ -11,11 +11,14 @@ interface TopicCardProps {
 
 export default function TopicCard({ topicKey, name, icon, onClick, selected }: TopicCardProps) {
   return (
-    <div
+    <button
+      type="button"
       data-spotlight={selected ? undefined : ""}
+      aria-pressed={selected}
+      aria-label={`${selected ? "已选择" : "选择"}领域 ${name}`}
       style={selected ? { borderColor: "var(--sig-accent)", background: "color-mix(in srgb, var(--sig-accent) 8%, transparent)" } : undefined}
       className={cn(
-        "sig-card flex items-center gap-3 px-5 py-4 cursor-pointer text-left active:scale-[0.97] relative overflow-hidden",
+        "sig-card w-full flex items-center gap-3 px-5 py-4 cursor-pointer text-left active:scale-[0.97] relative overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
         selected ? "" : "sig-hover-lift spotlight"
       )}
       onClick={onClick}
@@ -27,6 +30,6 @@ export default function TopicCard({ topicKey, name, icon, onClick, selected }: T
         <div className="text-[15px] font-medium text-text">{name}</div>
         <div className="text-xs text-dim mt-0.5">{topicKey}</div>
       </div>
-    </div>
+    </button>
   );
 }

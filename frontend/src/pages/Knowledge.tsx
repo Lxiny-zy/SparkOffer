@@ -625,14 +625,15 @@ export default function Knowledge() {
       <Button
         variant="default"
         size="icon"
-        className="sig-workspace-mobile-toggle fixed bottom-4 right-4 z-50 md:hidden rounded-full w-12 h-12"
+        className="sig-workspace-mobile-toggle fixed bottom-4 left-4 z-40 lg:hidden rounded-full w-12 h-12"
         onClick={() => setSidebarOpen(!sidebarOpen)}
+        aria-label={sidebarOpen ? "关闭知识领域列表" : "打开知识领域列表"}
       >
         {sidebarOpen ? <X size={20} /> : <Menu size={20} />}
       </Button>
 
       <div className={cn(
-        "sig-workspace-sidebar fixed inset-y-0 left-0 z-30 w-[200px] border-r border-border/50 p-4 flex flex-col transition-transform duration-200 md:static md:translate-x-0 md:shrink-0",
+        "sig-workspace-sidebar fixed inset-y-0 left-0 z-30 w-[200px] border-r border-border/50 p-4 flex flex-col transition-transform duration-200 lg:static lg:translate-x-0 lg:shrink-0",
         sidebarOpen ? "translate-x-0" : "-translate-x-full"
       )} style={{ background: "var(--sig-bg)" }}>
         <div className="sig-workspace-sidebar-head -mx-4 -mt-4 mb-3 px-4">
@@ -679,7 +680,7 @@ export default function Knowledge() {
       </div>
 
       {sidebarOpen && (
-        <div className="fixed inset-0 z-20 md:hidden" style={{ background: "var(--sig-overlay)" }} onClick={() => setSidebarOpen(false)} />
+        <div className="fixed inset-0 z-20 lg:hidden" style={{ background: "var(--sig-overlay)" }} onClick={() => setSidebarOpen(false)} />
       )}
 
       {showAddTopic && (
@@ -736,7 +737,7 @@ export default function Knowledge() {
           ))}
           <div className="sig-workspace-toolbar ml-auto pr-1 relative flex items-center gap-2">
             {hasActiveTask && (
-              <div className="hidden md:flex items-center gap-2 text-xs text-dim px-3 py-1.5 rounded-lg bg-primary/8 border border-primary/20 max-w-[280px]">
+              <div className="hidden lg:flex items-center gap-2 text-xs text-dim px-3 py-1.5 rounded-lg bg-primary/8 border border-primary/20 max-w-[280px]">
                 <Loader2 size={14} className="animate-spin text-primary shrink-0" />
                 <span className="truncate">
                   {(() => {

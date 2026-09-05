@@ -70,6 +70,13 @@ export async function readApiError(res: Response, fallback?: string): Promise<Ap
 type SessionExpiredListener = () => void;
 const _sessionExpiredListeners: SessionExpiredListener[] = [];
 let _sessionExpiredFired = false;
+// Keep auth usable when a browser blocks localStorage (private mode or an
+// embedded webview). AuthContext updates this value whenever the session changes.
+let _memoryToken: string | null = null;
+
+export function setMemoryAuthToken(token: string | null) {
+  _memoryToken = token;
+}
 
 export function onSessionExpired(listener: SessionExpiredListener) {
   _sessionExpiredListeners.push(listener);
@@ -90,9 +97,16 @@ export function resetSessionExpired() {
 }
 
 export function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  const token = localStorage.getItem("token");
+  let token: string | null = null;
+  try {
+    token = localStorage.getItem("token");
+  } catch {
+    // Authentication can still proceed in-memory when browser storage is
+    // blocked (private mode, embedded webviews, or quota/security errors).
+  }
   const headers: Record<string, string> = { ...extra };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const activeToken = token || _memoryToken;
+  if (activeToken) headers["Authorization"] = `Bearer ${activeToken}`;
   return headers;
 }
 

@@ -1,0 +1,443 @@
+import React, { useState, useEffect, useRef } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { FileText, ArrowRight, Target, Zap, BriefcaseBusiness, CheckCircle2, Brain, AlertCircle } from "lucide-react";
+import { toast } from "sonner";
+import TopicCard from "../components/TopicCard";
+import { getTopics, startInterview, startInterviewStream, getResumeStatus, uploadResume } from "../api/interview";
+import { cn } from "@/lib/utils";
+import { formatQuestionLabel } from "@/lib/question";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { PipelineTimeline, applyStageEvent, type PipelineStages } from "@/components/PipelineTimeline";
+import { RAGMetricsPanel } from "@/components/RAGMetricsPanel";
+import type { Question, TopicInfo } from "../types/api";
+
+interface ModeCard {
+  mode: string;
+  icon: React.ComponentType<any>;
+  title: string;
+  desc: string;
+  tag: string;
+}
+
+const MODE_CARDS: ModeCard[] = [
+  {
+    mode: "resume",
+    icon: FileText,
+    title: "模拟面试",
+    desc: "AI 读取你的简历，模拟真实面试官。从自我介绍到项目深挖，完整走一遍面试流程。",
+    tag: "沉浸体验",
+  },
+  {
+    mode: "topic_drill",
+    icon: Target,
+    title: "专项训练",
+    desc: "选一个领域集中训练，AI 根据你的回答动态调整难度，精准定位薄弱点。",
+    tag: "精准打击",
+  },
+  {
+    mode: "job_prep",
+    icon: BriefcaseBusiness,
+    title: "岗位训练",
+    desc: "贴入岗位 JD，AI 拆解岗位重点，结合简历生成高概率问题和岗位匹配复盘。",
+    tag: "定向突破",
+  },
+  {
+    mode: "knowledge_training",
+    icon: Brain,
+    title: "知识复习",
+    desc: "AI 把知识库拆成记忆卡片，正反翻面强化记忆，三档深度循序渐进，配合 SM-2 到期复习。",
+    tag: "记忆强化",
+  },
+];
+
+export default function Training() {
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const [mode, setMode] = useState<string | null>(() => searchParams.get("mode") || "topic_drill");
+  const [topics, setTopics] = useState<Record<string, TopicInfo>>({});
+  const [selectedTopic, setSelectedTopic] = useState<string | null>(() => searchParams.get("topic"));
+  const [loading, setLoading] = useState(false);
+  const [startProgress, setStartProgress] = useState("");
+  const [resumeFile, setResumeFile] = useState<{ filename: string; size: number } | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [pageLoading, setPageLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [streamingQuestions, setStreamingQuestions] = useState<Question[]>([]);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [pipelineStages, setPipelineStages] = useState<PipelineStages>({});
+  const [readyToStart, setReadyToStart] = useState<{
+    session_id: string;
+    mode: string;
+    topic: string;
+    questions: Question[];
+  } | null>(null);
+  const streamedQuestionsRef = useRef<Question[]>([]);
+  const pipelineStagesRef = useRef<PipelineStages>({});
+  // Generation counter + abort handle for the question stream. resetStreaming
+  // bumps the generation so callbacks from a superseded stream are ignored,
+  // and aborts the fetch so the old SSE connection is actually released.
+  const streamGenRef = useRef(0);
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  const resetStreaming = () => {
+    streamGenRef.current += 1;
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    setIsStreaming(false);
+    setLoading(false);
+    setReadyToStart(null);
+    setPipelineStages({});
+    setStreamingQuestions([]);
+    pipelineStagesRef.current = {};
+    streamedQuestionsRef.current = [];
+  };
+
+  // Abort any in-flight question stream on unmount. Bump the generation too so
+  // the abort doesn't surface as a "启动失败" toast from the catch block.
+  useEffect(() => () => {
+    streamGenRef.current += 1;
+    streamAbortRef.current?.abort();
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([getTopics(), getResumeStatus()]).then(([t, s]) => {
+      if (!active) return;
+      setTopics(t);
+      if (s.has_resume) setResumeFile({ filename: s.filename, size: s.size });
+    }).catch((error: Error) => {
+      if (active) setLoadError(error.message);
+    }).finally(() => { if (active) setPageLoading(false); });
+    return () => { active = false; };
+  }, []);
+
+  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploading(true);
+    try {
+      const data = await uploadResume(file);
+      setResumeFile({ filename: data.filename, size: data.size });
+      toast.success("简历上传成功");
+    } catch (err: any) {
+      toast.error("上传失败: " + err.message);
+    } finally {
+      setUploading(false);
+      e.target.value = "";
+    }
+  };
+
+  const handleStart = async () => {
+    if (!mode) return;
+    if (mode === "job_prep") { navigate("/job-prep"); return; }
+    if (mode === "knowledge_training") { navigate("/knowledge-training"); return; }
+    if (mode === "topic_drill" && !selectedTopic) return;
+
+    if (mode === "topic_drill") {
+      setLoading(true);
+      setIsStreaming(true);
+      streamedQuestionsRef.current = [];
+      setStreamingQuestions([]);
+      setPipelineStages({});
+      pipelineStagesRef.current = {};
+      // Tag this stream with a generation; any callback from a stream that has
+      // been superseded (mode/topic switch, unmount) is dropped.
+      const gen = ++streamGenRef.current;
+      const controller = new AbortController();
+      streamAbortRef.current = controller;
+      const isCurrent = () => streamGenRef.current === gen;
+      try {
+        await startInterviewStream(mode, selectedTopic, {
+          onQuestion: (q: Question) => {
+            if (!isCurrent()) return;
+            streamedQuestionsRef.current = [...streamedQuestionsRef.current, q];
+            setStreamingQuestions((prev) => [...prev, q]);
+          },
+          onQuestionUpdate: (q: Question) => {
+            if (!isCurrent()) return;
+            // Validator repair / difficulty calibration replaces by id rather
+            // than appends. Without this branch the user would see duplicate
+            // cards (one repaired, one original).
+            const updateById = (list: Question[]) =>
+              list.map((existing) => (existing.id === q.id ? { ...existing, ...q } : existing));
+            streamedQuestionsRef.current = updateById(streamedQuestionsRef.current);
+            setStreamingQuestions((prev) => updateById(prev));
+          },
+          onStage: (evt) => {
+            if (!isCurrent()) return;
+            setPipelineStages((prev) => {
+              const next = applyStageEvent(prev, evt);
+              pipelineStagesRef.current = next;
+              return next;
+            });
+          },
+          onDone: (event: any) => {
+            if (!isCurrent()) return;
+            setIsStreaming(false);
+            setLoading(false);
+            // Stash the timing breakdown so the Interview page (or future
+            // analytics) can read the last run without re-fetching.
+            try {
+              sessionStorage.setItem(
+                `drill:lastPipeline:${event.session_id}`,
+                JSON.stringify({
+                  topic: event.topic,
+                  stages: pipelineStagesRef.current,
+                  finishedAt: Date.now(),
+                }),
+              );
+            } catch {
+              // sessionStorage may be unavailable in private mode — ignore.
+            }
+            setReadyToStart({
+              session_id: event.session_id,
+              mode: event.mode,
+              topic: event.topic,
+              questions: streamedQuestionsRef.current,
+            });
+          },
+          onError: (msg: string) => {
+            if (!isCurrent()) return;
+            setIsStreaming(false);
+            setLoading(false);
+            setReadyToStart(null);
+            toast.error("出题失败: " + msg);
+          },
+        }, controller.signal);
+      } catch (err: any) {
+        // A superseded / aborted stream is not a user-facing failure.
+        if (!isCurrent()) return;
+        if (err?.handled) return;
+        setIsStreaming(false);
+        setLoading(false);
+        toast.error("启动失败: " + err.message);
+      } finally {
+        if (streamAbortRef.current === controller) streamAbortRef.current = null;
+      }
+      return;
+    }
+
+    setLoading(true);
+    setStartProgress("");
+    try {
+      const data = await startInterview(mode, selectedTopic, {
+        onProgress: (msg) => setStartProgress(msg),
+      });
+      navigate(`/interview/${data.session_id}`, { state: data });
+    } catch (err: any) {
+      toast.error("启动失败: " + err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const canStart = (mode === "resume" && resumeFile) || (mode === "topic_drill" && selectedTopic) || mode === "job_prep" || mode === "knowledge_training";
+
+  return (
+    <div className="sig-page training-page flex-1 overflow-y-auto min-h-0 px-4 py-6 md:px-8">
+      <div className="mx-auto w-full max-w-[960px] flex flex-col items-center">
+        <header className="w-full mb-6 flex items-center justify-between gap-4">
+          <h1 className="text-2xl font-semibold">训练</h1>
+          <Button variant="ghost" onClick={() => navigate("/")}>返回今日任务</Button>
+        </header>
+        <div className="training-modes w-full mb-6" role="group" aria-label="训练模式">
+          {MODE_CARDS.map((card) => {
+            const Icon = card.icon;
+            return <button key={card.mode} type="button" aria-pressed={mode === card.mode}
+              onClick={() => {
+                if (mode !== card.mode) resetStreaming();
+                setMode(card.mode);
+                if (card.mode !== "topic_drill") setSelectedTopic(null);
+              }}>
+              <Icon size={17} /><span>{card.title}</span>
+            </button>;
+          })}
+        </div>
+        {pageLoading && <p role="status" className="text-sm text-dim py-6">正在加载训练资料...</p>}
+        {loadError && <div role="alert" className="workspace-error w-full mb-4"><AlertCircle size={16} />{loadError}</div>}
+      {/* Resume upload */}
+      {mode === "resume" && (
+        <div className="w-full max-w-[700px] mb-8 animate-fade-in">
+          {resumeFile ? (
+            <Card hoverLift>
+              <CardContent className="p-4 md:p-5 flex items-center justify-between">
+                <div className="flex items-center gap-2.5 text-sm text-text">
+                  <div className="w-9 h-9 rounded-lg bg-primary/10 flex items-center justify-center">
+                    <FileText size={18} className="text-primary" />
+                  </div>
+                  <div>
+                    <div className="font-medium">{resumeFile.filename}</div>
+                    <div className="text-xs text-dim">{(resumeFile.size / 1024).toFixed(0)} KB</div>
+                  </div>
+                </div>
+                <label className={cn("cursor-pointer", uploading && "opacity-50 pointer-events-none")}>
+                  <Button variant="outline" size="sm" asChild>
+                    <span>{uploading ? "上传中..." : "重新上传"}</span>
+                  </Button>
+                  <input type="file" accept=".pdf" className="hidden" onChange={handleUpload} disabled={uploading} />
+                </label>
+              </CardContent>
+            </Card>
+          ) : (
+            <label className={cn(
+              "flex flex-col items-center gap-3 px-5 py-8 bg-card border-2 border-dashed border-[color:var(--sig-line-2)] rounded-xl cursor-pointer transition-all text-sm text-dim hover:border-primary/50 hover:bg-card/80",
+              uploading && "opacity-50 pointer-events-none"
+            )}>
+              <div className="w-12 h-12 rounded-xl bg-secondary flex items-center justify-center">
+                <FileText size={24} className="text-dim" />
+              </div>
+              <div>
+                <span className="font-medium text-text">{uploading ? "正在上传..." : "点击上传简历（PDF）"}</span>
+              </div>
+              <input type="file" accept=".pdf" className="hidden" onChange={handleUpload} disabled={uploading} />
+            </label>
+          )}
+        </div>
+      )}
+
+      {/* Topic selection */}
+      {mode === "topic_drill" && (
+        <div className="w-full max-w-[700px] animate-fade-in">
+          <div className="flex items-center gap-2 mb-4">
+            <Zap size={18} className="text-green" />
+            <span className="text-lg font-semibold">选择训练领域</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-3 mb-8 stagger-children">
+            {Object.entries(topics).map(([key, info]) => (
+              <TopicCard
+                key={key}
+                topicKey={key}
+                name={info.name || key}
+                icon={info.icon}
+                selected={selectedTopic === key}
+                onClick={() => {
+                  if (selectedTopic !== key) resetStreaming();
+                  setSelectedTopic(key);
+                }}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Streaming progress */}
+      {isStreaming && (
+        <Card className="w-full max-w-[700px] mb-6 animate-fade-in">
+          <CardContent className="p-4 md:p-5 space-y-3">
+            <div className="flex items-center gap-2">
+              <div className="flex gap-1.5">
+                <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse" />
+                <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse [animation-delay:0.2s]" />
+                <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse [animation-delay:0.4s]" />
+              </div>
+              <span className="text-sm font-medium">
+                AI 正在出题... ({streamingQuestions.length}/10)
+              </span>
+            </div>
+
+            <PipelineTimeline stages={pipelineStages} />
+            {pipelineStages.retrieve?.rag_metrics && (
+              <RAGMetricsPanel metrics={pipelineStages.retrieve.rag_metrics} />
+            )}
+
+            {streamingQuestions.length > 0 && (
+              <>
+                <div className="sig-progress">
+                  <div className="sig-progress-fill" style={{ width: `${(streamingQuestions.length / 10) * 100}%` }} />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  {streamingQuestions.map((q) => (
+                    <div key={q.id} className="flex items-center gap-2 text-[13px] text-dim animate-fade-in">
+                      <Badge variant="outline" className="text-xs shrink-0">{formatQuestionLabel(q.id)}</Badge>
+                      <span className="truncate">{q.question}</span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Ready to start — 出题完成后等用户确认 */}
+      {readyToStart && (
+        <Card className="w-full max-w-[700px] mb-6 animate-fade-in">
+          <CardContent className="p-4 md:p-5 space-y-3">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 size={18} style={{ color: "var(--sig-success)" }} />
+              <span className="text-sm font-medium">
+                出题完成 · {readyToStart.questions.length} 道题已准备就绪
+              </span>
+            </div>
+
+            <PipelineTimeline stages={pipelineStages} />
+            {pipelineStages.retrieve?.rag_metrics && (
+              <RAGMetricsPanel metrics={pipelineStages.retrieve.rag_metrics} />
+            )}
+
+            <div className="flex items-center gap-2 text-[12px] text-dim flex-wrap">
+              <span className="mr-1">难度分布：</span>
+              {(() => {
+                const dist = readyToStart.questions.reduce(
+                  (acc, q) => {
+                    const d = q.difficulty ?? 3;
+                    if (d <= 2) acc.easy++;
+                    else if (d === 3) acc.medium++;
+                    else acc.hard++;
+                    return acc;
+                  },
+                  { easy: 0, medium: 0, hard: 0 },
+                );
+                return (
+                  <>
+                    <Badge variant="outline" className="font-mono">简单 {dist.easy}</Badge>
+                    <Badge variant="outline" className="font-mono">中等 {dist.medium}</Badge>
+                    <Badge variant="outline" className="font-mono">困难 {dist.hard}</Badge>
+                  </>
+                );
+              })()}
+            </div>
+
+            <Button
+              variant="cta"
+              size="lg"
+              className="w-full"
+              onClick={() => {
+                const payload = readyToStart;
+                setReadyToStart(null);
+                navigate(`/interview/${payload.session_id}`, {
+                  state: {
+                    session_id: payload.session_id,
+                    mode: payload.mode,
+                    topic: payload.topic,
+                    questions: payload.questions,
+                  },
+                });
+              }}
+            >
+              开始答题 <ArrowRight size={16} aria-hidden="true" />
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Start button */}
+      {mode && !readyToStart && (
+        <div className="w-full max-w-[700px] animate-fade-in-up">
+          <Button
+            variant="cta"
+            size="xl"
+            className="w-full"
+            disabled={!canStart || loading || pageLoading || !!loadError}
+            onClick={handleStart}
+          >
+            {isStreaming ? `出题中 (${streamingQuestions.length}/10)...` : loading ? (startProgress || "正在初始化面试...") : mode === "job_prep" ? "进入 JD 备面" : mode === "knowledge_training" ? "进入知识训练" : "开始面试"}
+          </Button>
+        </div>
+      )}
+      </div>
+    </div>
+  );
+}

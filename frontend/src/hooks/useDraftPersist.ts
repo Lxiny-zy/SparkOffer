@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { safeStorageGet, safeStorageRemove, safeStorageSet } from "@/lib/utils";
 
 interface UseDraftPersistOptions<T> {
   /** Stable storage key. When null/empty, persistence is disabled. */
@@ -30,11 +31,11 @@ const DEFAULT_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 export function readDraft<T>(key: string | null, maxAgeMs = DEFAULT_MAX_AGE): T | null {
   if (!key) return null;
   try {
-    const raw = localStorage.getItem(key);
+    const raw = safeStorageGet(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as StoredDraft<T>;
     if (typeof parsed?.savedAt === "number" && Date.now() - parsed.savedAt > maxAgeMs) {
-      localStorage.removeItem(key);
+      safeStorageRemove(key);
       return null;
     }
     return parsed && "value" in parsed ? parsed.value : null;
@@ -82,11 +83,7 @@ export default function useDraftPersist<T>({
   const clear = () => {
     if (!key) return;
     cancelPendingSave();
-    try {
-      localStorage.removeItem(key);
-    } catch {
-      /* noop */
-    }
+    safeStorageRemove(key);
   };
 
   // Restore once per key, and skip the first save for that key so previous
@@ -96,11 +93,11 @@ export default function useDraftPersist<T>({
     skipInitialSaveKeyRef.current = key;
     if (!key) return;
     try {
-      const raw = localStorage.getItem(key);
+      const raw = safeStorageGet(key);
       if (!raw) return;
       const parsed = JSON.parse(raw) as StoredDraft<T>;
       if (typeof parsed?.savedAt === "number" && Date.now() - parsed.savedAt > maxAgeMs) {
-        localStorage.removeItem(key);
+        safeStorageRemove(key);
         return;
       }
       if (parsed && "value" in parsed) {
@@ -123,15 +120,11 @@ export default function useDraftPersist<T>({
     timerRef.current = setTimeout(() => {
       const current = valueRef.current;
       if (isEmpty?.(current)) {
-        try {
-          localStorage.removeItem(key);
-        } catch {
-          /* noop */
-        }
+        safeStorageRemove(key);
         return;
       }
       try {
-        localStorage.setItem(key, JSON.stringify({ value: current, savedAt: Date.now() } as StoredDraft<T>));
+        safeStorageSet(key, JSON.stringify({ value: current, savedAt: Date.now() } as StoredDraft<T>));
       } catch {
         /* quota / serialization failure: non-fatal */
       }

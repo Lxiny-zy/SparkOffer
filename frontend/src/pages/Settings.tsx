@@ -98,9 +98,11 @@ interface SecretInputProps {
   onChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
   placeholder?: string;
   id?: string;
+  autoComplete?: string;
+  ariaLabel?: string;
 }
 
-function SecretInput({ value, onChange, placeholder, id }: SecretInputProps) {
+function SecretInput({ value, onChange, placeholder, id, autoComplete, ariaLabel = "password" }: SecretInputProps) {
   const [visible, setVisible] = useState(false);
   return (
     <div className="relative">
@@ -110,12 +112,15 @@ function SecretInput({ value, onChange, placeholder, id }: SecretInputProps) {
         value={value}
         onChange={onChange}
         placeholder={placeholder}
+        autoComplete={autoComplete}
         className="pr-10"
       />
       <button
         type="button"
         onClick={() => setVisible(!visible)}
         className="absolute right-3 top-1/2 -translate-y-1/2 text-dim hover:text-text transition-colors"
+        aria-label={`${visible ? "Hide" : "Show"} ${ariaLabel}`}
+        aria-pressed={visible}
       >
         {visible ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
       </button>
@@ -194,12 +199,12 @@ function AccountSection() {
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-1.5">
-            <Label className="text-sm font-medium">昵称</Label>
-            <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="你的称呼" />
+            <Label htmlFor="account-name" className="text-sm font-medium">昵称</Label>
+            <Input id="account-name" name="name" autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} placeholder="你的称呼" />
           </div>
           <div className="space-y-1.5">
-            <Label className="text-sm font-medium">邮箱</Label>
-            <Input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" />
+            <Label htmlFor="account-email" className="text-sm font-medium">邮箱</Label>
+            <Input id="account-email" name="email" type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" />
           </div>
           <div className="flex justify-end">
             <Button onClick={handleSaveProfile} disabled={savingProfile} size="sm" className="gap-2">
@@ -224,16 +229,16 @@ function AccountSection() {
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-1.5">
-            <Label className="text-sm font-medium">当前密码</Label>
-            <SecretInput value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} placeholder="输入当前密码" />
+            <Label htmlFor="account-current-password" className="text-sm font-medium">当前密码</Label>
+            <SecretInput id="account-current-password" autoComplete="current-password" ariaLabel="current password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} placeholder="输入当前密码" />
           </div>
           <div className="space-y-1.5">
-            <Label className="text-sm font-medium">新密码</Label>
-            <SecretInput value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="至少 6 个字符" />
+            <Label htmlFor="account-new-password" className="text-sm font-medium">新密码</Label>
+            <SecretInput id="account-new-password" autoComplete="new-password" ariaLabel="new password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="至少 6 个字符" />
           </div>
           <div className="space-y-1.5">
-            <Label className="text-sm font-medium">确认新密码</Label>
-            <SecretInput value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="重复输入新密码" />
+            <Label htmlFor="account-confirm-password" className="text-sm font-medium">确认新密码</Label>
+            <SecretInput id="account-confirm-password" autoComplete="new-password" ariaLabel="confirm password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="重复输入新密码" />
           </div>
           <div className="flex justify-end">
             <Button onClick={handleChangePassword} disabled={savingPassword} size="sm" variant="outline" className="gap-2">

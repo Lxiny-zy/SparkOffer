@@ -27,12 +27,23 @@ export default function AlgorithmSolver() {
   const navigate = useNavigate();
   const location = useLocation();
   const chatEndRef = useRef<HTMLDivElement>(null);
-  // Aborts the in-flight solve/chat stream on unmount or when a new one starts,
-  // so the SSE connection is released immediately instead of lingering to the
-  // 6-minute timeout and firing setState on an unmounted component.
-  const abortRef = useRef<AbortController | null>(null);
+  // Solve and follow-up chat have independent request lifecycles. The UI keeps
+  // them mutually exclusive, while request identity checks protect against a
+  // late SSE callback from an aborted request writing into a newer session.
+  const solveAbortRef = useRef<AbortController | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const solveRequestRef = useRef(0);
+  const chatRequestRef = useRef(0);
+  const mountedRef = useRef(false);
 
-  useEffect(() => () => abortRef.current?.abort(), []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      solveAbortRef.current?.abort();
+      chatAbortRef.current?.abort();
+    };
+  }, []);
 
   // Input state
   const [problemText, setProblemText] = useState("");
@@ -115,24 +126,29 @@ export default function AlgorithmSolver() {
     setChatMessages([]);
     setSessionId(null);
     setReviewing(false);
-    abortRef.current?.abort();
+    chatAbortRef.current?.abort();
+    solveAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    solveAbortRef.current = controller;
+    const requestId = ++solveRequestRef.current;
     try {
       const data = await solveAlgorithm(problemText.trim(), language, sourceUrl.trim(), {
-        onProgress: (msg) => setSolveProgress(msg),
-        onContent: (delta) => setSolution((prev) => prev + delta),
+        onProgress: (msg) => { if (mountedRef.current && solveRequestRef.current === requestId) setSolveProgress(msg); },
+        onContent: (delta) => { if (mountedRef.current && solveRequestRef.current === requestId) setSolution((prev) => prev + delta); },
       }, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted || solveRequestRef.current !== requestId) return;
       setSessionId(data.session_id);
       setSolution(data.solution);
       clearProblemDraft(); // Problem committed — clear draft
     } catch (e) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !mountedRef.current || solveRequestRef.current !== requestId) return;
       console.error("解题失败:", e);
       setSolution("解题请求失败，请检查后端服务是否正常运行。");
     } finally {
-      if (!controller.signal.aborted) setSolving(false);
-      if (abortRef.current === controller) abortRef.current = null;
+      if (solveAbortRef.current === controller) {
+        solveAbortRef.current = null;
+        if (mountedRef.current && solveRequestRef.current === requestId) setSolving(false);
+      }
     }
   };
 
@@ -151,14 +167,17 @@ export default function AlgorithmSolver() {
         if (last && last.role === "assistant") next[next.length - 1] = { ...last, content: last.content + delta };
         return next;
       });
-    abortRef.current?.abort();
+    solveAbortRef.current?.abort();
+    chatAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    chatAbortRef.current = controller;
+    const requestId = ++chatRequestRef.current;
     try {
       const data = await chatAlgorithm(sessionId, userMsg, {
-        onProgress: (msg) => setChatProgress(msg),
-        onContent: appendToLast,
+        onProgress: (msg) => { if (mountedRef.current && chatRequestRef.current === requestId) setChatProgress(msg); },
+        onContent: (delta) => { if (mountedRef.current && chatRequestRef.current === requestId) appendToLast(delta); },
       }, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted || chatRequestRef.current !== requestId) return;
       // 用 complete 事件的完整文本兜底校正（防止逐字增量在边界丢字）
       setChatMessages((prev) => {
         const next = [...prev];
@@ -167,7 +186,7 @@ export default function AlgorithmSolver() {
         return next;
       });
     } catch (e) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !mountedRef.current || chatRequestRef.current !== requestId) return;
       console.error("对话失败:", e);
       setChatMessages((prev) => {
         const next = [...prev];
@@ -176,8 +195,10 @@ export default function AlgorithmSolver() {
         return next;
       });
     } finally {
-      if (!controller.signal.aborted) setChatLoading(false);
-      if (abortRef.current === controller) abortRef.current = null;
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null;
+        if (mountedRef.current && chatRequestRef.current === requestId) setChatLoading(false);
+      }
     }
   };
 
@@ -228,6 +249,8 @@ export default function AlgorithmSolver() {
       <Card className="mb-6 animate-fade-in">
         <CardContent className="p-4 md:p-5 space-y-3">
           <Textarea
+            id="algorithm-problem"
+            aria-label="算法题目描述"
             placeholder="在这里粘贴算法题目描述..."
             className="min-h-[160px] text-sm leading-relaxed resize-y"
             value={problemText}
@@ -236,6 +259,8 @@ export default function AlgorithmSolver() {
           />
           <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3">
             <Input
+              id="algorithm-source-url"
+              aria-label="题目链接"
               placeholder="题目链接 (可选)"
               className="w-full sm:flex-1 sm:min-w-0 h-10 sm:h-9 text-sm"
               value={sourceUrl}
@@ -243,6 +268,8 @@ export default function AlgorithmSolver() {
               disabled={solving}
             />
             <select
+              id="algorithm-language"
+              aria-label="编程语言"
               className="h-10 sm:h-9 w-full sm:w-40 shrink-0 rounded border bg-transparent px-3 text-sm transition-colors focus:outline-none focus:border-[color:var(--sig-accent)]"
               style={{ borderColor: "var(--sig-line-2)", color: "var(--sig-fg)" }}
               value={language}
@@ -329,6 +356,8 @@ export default function AlgorithmSolver() {
           {sessionId && !solving && (
             <div className="flex items-center gap-2">
               <Input
+                id="algorithm-follow-up"
+                aria-label="追问或修改要求"
                 placeholder="追问或要求修改解答..."
                 className="flex-1 h-10"
                 value={chatInput}
@@ -336,7 +365,7 @@ export default function AlgorithmSolver() {
                 onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && handleChat()}
                 disabled={chatLoading}
               />
-              <Button onClick={handleChat} disabled={!chatInput.trim() || chatLoading} size="icon" className="h-10 w-10">
+              <Button onClick={handleChat} disabled={!chatInput.trim() || chatLoading} size="icon" className="h-10 w-10" aria-label="发送追问">
                 <Send size={16} />
               </Button>
             </div>
@@ -361,14 +390,15 @@ export default function AlgorithmSolver() {
             <CardContent className="p-5 space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-lg font-semibold">保存到算法收藏</h3>
-                <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setShowSave(false)}>
+                <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setShowSave(false)} aria-label="关闭保存对话框">
                   <X size={16} />
                 </Button>
               </div>
               <div className="space-y-3">
                 <div>
-                  <label className="text-sm font-medium text-dim mb-1 block">标题</label>
+                  <label htmlFor="algorithm-save-title" className="text-sm font-medium text-dim mb-1 block">标题</label>
                   <Input
+                    id="algorithm-save-title"
                     value={saveTitle}
                     onChange={(e) => setSaveTitle(e.target.value)}
                     placeholder="例: 两数之和"
@@ -376,8 +406,9 @@ export default function AlgorithmSolver() {
                   />
                 </div>
                 <div>
-                  <label className="text-sm font-medium text-dim mb-1 block">难度</label>
+                  <label htmlFor="algorithm-save-difficulty" className="text-sm font-medium text-dim mb-1 block">难度</label>
                   <select
+                    id="algorithm-save-difficulty"
                     className="sig-field w-full px-3 py-2 text-sm"
                     value={saveDifficulty}
                     onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setSaveDifficulty(e.target.value)}
@@ -389,16 +420,18 @@ export default function AlgorithmSolver() {
                   </select>
                 </div>
                 <div>
-                  <label className="text-sm font-medium text-dim mb-1 block">标签 (逗号分隔)</label>
+                  <label htmlFor="algorithm-save-tags" className="text-sm font-medium text-dim mb-1 block">标签 (逗号分隔)</label>
                   <Input
+                    id="algorithm-save-tags"
                     value={saveTags}
                     onChange={(e) => setSaveTags(e.target.value)}
                     placeholder="例: 数组, 哈希表, 双指针"
                   />
                 </div>
                 <div>
-                  <label className="text-sm font-medium text-dim mb-1 block">笔记 (可选)</label>
+                  <label htmlFor="algorithm-save-note" className="text-sm font-medium text-dim mb-1 block">笔记 (可选)</label>
                   <Textarea
+                    id="algorithm-save-note"
                     value={saveNote}
                     onChange={(e) => setSaveNote(e.target.value)}
                     placeholder="你的理解和心得..."

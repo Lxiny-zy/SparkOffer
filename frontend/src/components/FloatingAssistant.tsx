@@ -4,7 +4,7 @@ import { Markdown } from "./ChatBubble";
 import { X, Send, Trash2 } from "lucide-react";
 import { streamAssistantChat, fetchAssistantHistory, clearAssistantHistory, fetchWelcomeMessage } from "../api/assistant";
 import { startInterview } from "../api/interview";
-import { cn } from "@/lib/utils";
+import { cn, safeStorageGet, safeStorageSet } from "@/lib/utils";
 import CatAvatar from "./CatAvatar";
 
 interface Message {
@@ -34,7 +34,7 @@ interface SavedPosition {
 function loadSavedPosition(): SavedPosition {
   if (typeof window === "undefined") return { x: 20, y: 0, peeking: false };
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = safeStorageGet(STORAGE_KEY);
     if (!raw) return { x: 20, y: 0, peeking: false };
     const p = JSON.parse(raw);
     const vw = window.innerWidth;
@@ -50,11 +50,8 @@ function loadSavedPosition(): SavedPosition {
 }
 
 function savePosition(pos: SavedPosition) {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(pos));
-  } catch {
-    // ignore storage failures (quota, private mode, etc.)
-  }
+  // Ignore storage failures (quota, private mode, etc.).
+  safeStorageSet(STORAGE_KEY, JSON.stringify(pos));
 }
 
 export default function FloatingAssistant() {
@@ -94,14 +91,14 @@ export default function FloatingAssistant() {
   const rafRef = useRef<number | null>(null);
   const isStreamingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
-  const mountedRef = useRef(true);
+  const mountedRef = useRef(false);
   const navigate = useNavigate();
   const location = useLocation();
 
   // On mobile answer pages (interview / review / arena / card training) the 64px
   // bubble sits right on top of the composer & send button. Retreat to the slim
   // edge-peek strip there, unless the user has dragged the bubble this session.
-  const isAnswerRoute = /^\/(interview|review|qa-arena|knowledge-training)/.test(location.pathname);
+  const isAnswerRoute = /^\/(interview|review|qa-arena|knowledge-training|knowledge)(?:\/|$)/.test(location.pathname);
   const effectivePeeking = isPeeking || (isMobile && isAnswerRoute && !userMovedRef.current);
 
   // Detect mobile
@@ -113,9 +110,19 @@ export default function FloatingAssistant() {
   }, []);
 
   // Abort any in-flight assistant stream on unmount and block setState afterwards.
-  useEffect(() => () => {
-    mountedRef.current = false;
-    abortRef.current?.abort();
+  // Set the flag during setup as well: React StrictMode intentionally runs an
+  // effect's cleanup and setup pair once during development, so an initial
+  // `true` ref would otherwise stay permanently false after that probe.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
   }, []);
 
   // Load chat history & welcome message on first open
@@ -358,8 +365,12 @@ export default function FloatingAssistant() {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
-      // Skip state updates if the component unmounted or this stream was aborted.
-      if (mountedRef.current && !controller.signal.aborted) {
+      // Only the active request may settle the shared busy state. An abort is
+      // still a normal completion for the active request (for example when a
+      // future caller replaces it), while an old request must not clear a new
+      // request's busy indicator.
+      const isCurrent = abortRef.current === controller;
+      if (mountedRef.current && isCurrent) {
         setMessages((prev) => {
           const updated = [...prev];
           updated[updated.length - 1] = { role: "assistant", content: assistantContent };
@@ -403,6 +414,7 @@ export default function FloatingAssistant() {
                 <button
                   onClick={handleClearHistory}
                   className="w-8 h-8 rounded-md flex items-center justify-center text-muted-fg hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all active:scale-[0.93]"
+                  aria-label="Clear conversation"
                   title="清空对话"
                 >
                   <Trash2 size={14} />
@@ -411,6 +423,7 @@ export default function FloatingAssistant() {
               <button
                 onClick={() => setIsOpen(false)}
                 className="w-8 h-8 rounded-md flex items-center justify-center text-muted-fg hover:text-text hover:bg-secondary transition-all active:scale-[0.93]"
+                aria-label="Close assistant"
               >
                 <X size={16} />
               </button>
@@ -508,11 +521,13 @@ export default function FloatingAssistant() {
                 placeholder="和小鱼聊聊吧～"
                 rows={1}
                 className="sig-textarea flex-1 max-h-[80px]"
+                aria-label="Assistant message"
               />
               <button
                 onClick={handleSend}
                 disabled={!input.trim() || isStreaming}
                 className="sig-btn sig-btn-accent w-10 h-10 p-0 shrink-0"
+                aria-label="Send message"
               >
                 <Send size={16} />
               </button>
@@ -532,6 +547,7 @@ export default function FloatingAssistant() {
           onMouseEnter={() => setIsPeekHovered(true)}
           onMouseLeave={() => setIsPeekHovered(false)}
           className="fixed right-0 z-50 flex items-end cursor-pointer group transition-[bottom] duration-200"
+          aria-label="Open assistant"
           style={{ height: "80px", bottom: peekBottom }}
         >
           {/* Peek body — a strip showing the cat peeking from right edge */}

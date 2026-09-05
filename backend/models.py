@@ -69,6 +69,8 @@ class JobPrepPreviewRequest(BaseModel):
 
 class JobPrepStartRequest(JobPrepPreviewRequest):
     preview_data: dict | None = None
+    job_target_id: str | None = Field(default=None, max_length=64)
+    job_target_version: int | None = Field(default=None, ge=1)
 
 
 class ChatRequest(BaseModel):

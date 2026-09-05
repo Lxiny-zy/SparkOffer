@@ -20,7 +20,7 @@ from backend.routers import (
     auth, settings_router, resume, interview,
     profile, knowledge, job_prep, algorithm, favorites,
     assistant, graph_router, qa_arena, rag_eval, debug,
-    knowledge_training, diagnostics,
+    knowledge_training, diagnostics, workspace,
 )
 
 logger = logging.getLogger("uvicorn")
@@ -346,6 +346,7 @@ app.include_router(profile.router)
 app.include_router(knowledge.router)
 app.include_router(knowledge_training.router)
 app.include_router(job_prep.router)
+app.include_router(workspace.router)
 app.include_router(algorithm.router)
 app.include_router(favorites.router)
 app.include_router(assistant.router)

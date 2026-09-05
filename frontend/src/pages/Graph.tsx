@@ -128,6 +128,15 @@ export default function Graph() {
     fgRef.current?.refresh?.();    // repaint canvas highlight without a prop change
   }, []);
 
+  // The canvas is intentionally a visual enhancement. Keep the same selected
+  // node state available to the keyboard-friendly list below the graph.
+  const selectNode = useCallback((node: any) => {
+    setTappedNode(node);
+    setHoveredNode(null);
+    hoveredNodeRef.current = node;
+    fgRef.current?.refresh?.();
+  }, []);
+
   const paintLink = useCallback((link: any, ctx: CanvasRenderingContext2D) => {
     const alpha = Math.max(0.08, (link.similarity - SIMILARITY_THRESHOLD) * 3);
     ctx.strokeStyle = `rgba(161, 161, 170, ${alpha})`;
@@ -209,6 +218,7 @@ export default function Graph() {
           )}
 
           {selectedTopic && !loading && graphData && graphData.nodes.length > 0 && (
+            <div aria-hidden="true">
             <ForceGraph2D
               ref={fgRef}
               graphData={graphData}
@@ -230,9 +240,7 @@ export default function Graph() {
                 const isTouch = window.matchMedia?.("(hover: none)").matches;
                 if (isTouch && tappedNode !== node) {
                   // First tap on touch: pin the detail card instead of navigating.
-                  setTappedNode(node);
-                  hoveredNodeRef.current = node;
-                  fgRef.current?.refresh?.();
+                  selectNode(node);
                   return;
                 }
                 if (node.session_id) navigate(`/review/${node.session_id}`);
@@ -241,13 +249,20 @@ export default function Graph() {
               d3AlphaDecay={0.03}
               d3VelocityDecay={0.3}
             />
+            </div>
           )}
 
           {(() => {
             const activeNode = hoveredNode || tappedNode;
             if (!activeNode) return null;
             return (
-              <div className="absolute top-3 right-3 bg-secondary border border-border rounded-lg px-4 py-3 max-w-[280px] text-sm pointer-events-none animate-fade-in z-10 shadow-lg">
+              <div
+                role="region"
+                aria-live="polite"
+                aria-label="当前节点详情"
+                className="absolute top-3 right-3 bg-secondary border border-border rounded-lg px-4 py-3 max-w-[280px] text-sm pointer-events-none animate-fade-in z-10 shadow-lg"
+              >
+                <h2 className="sr-only">当前节点详情</h2>
                 <div className="font-medium text-text leading-snug mb-2">{activeNode.question}</div>
                 <div className="flex items-center gap-3 text-[13px] text-dim">
                   <span style={{ color: scoreToColor(activeNode.score) }}>{activeNode.score}/10</span>
@@ -264,6 +279,51 @@ export default function Graph() {
           })()}
         </CardContent>
       </Card>
+
+      {selectedTopic && graphData && graphData.nodes.length > 0 && (
+        <details className="mt-4 border border-border rounded-lg overflow-hidden animate-fade-in">
+          <summary className="cursor-pointer px-4 py-3 text-sm font-medium hover:bg-[color-mix(in_srgb,var(--sig-fg)_4%,transparent)]">
+            题目列表
+            <span className="ml-2 text-xs text-dim font-normal">{graphData.nodes.length} 题，可用键盘选择</span>
+          </summary>
+          <ul className="border-t border-border divide-y divide-border" aria-label="能力图谱题目列表">
+            {graphData.nodes.map((node: any, index: number) => {
+              const activeNode = hoveredNode || tappedNode;
+              const isSelected = activeNode === node;
+              return (
+                <li key={node.id ?? node.session_id ?? index} className="flex items-center gap-2 px-3 py-2.5">
+                  <button
+                    type="button"
+                    className="min-w-0 flex-1 text-left rounded px-2 py-1.5 hover:bg-[color-mix(in_srgb,var(--sig-fg)_4%,transparent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                    onClick={() => selectNode(node)}
+                    aria-pressed={isSelected}
+                    aria-label={`选择题目：${node.question}`}
+                  >
+                    <span className="block truncate text-xs font-medium">{node.question}</span>
+                    <span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-dim">
+                      <span style={{ color: scoreToColor(node.score) }}>得分 {node.score}/10</span>
+                      {node.focus_area && <span>{node.focus_area}</span>}
+                      {node.date && <span>{node.date}</span>}
+                    </span>
+                  </button>
+                  {node.session_id && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="shrink-0 text-xs"
+                      onClick={() => navigate(`/review/${node.session_id}`)}
+                      aria-label={`查看题目“${node.question}”的回顾`}
+                    >
+                      查看回顾 <ArrowRight size={13} aria-hidden="true" />
+                    </Button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      )}
 
       {selectedTopic && graphData && graphData.nodes.length > 0 && (
         <div className="flex items-center gap-5 mt-4 text-[13px] text-dim animate-fade-in">

@@ -12,20 +12,18 @@ def new_session_id() -> str:
 
 
 def create_session(session_id: str, mode: str, topic: str | None = None,
-                   questions: list | None = None, meta: dict | None = None, *, user_id: str):
+                   questions: list | None = None, meta: dict | None = None, *, user_id: str,
+                   task_claim: tuple[str, str] | None = None):
     conn = get_db()
-    conn.execute(
-        "INSERT INTO sessions (session_id, mode, topic, meta, questions, user_id) VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            session_id,
-            mode,
-            topic,
-            json.dumps(meta or {}, ensure_ascii=False),
-            json.dumps(questions or [], ensure_ascii=False),
-            user_id,
-        ),
-    )
-    conn.commit()
+    with conn:
+        conn.execute(
+            "INSERT INTO sessions (session_id, mode, topic, meta, questions, user_id) VALUES (?, ?, ?, ?, ?, ?)",
+            (session_id, mode, topic, json.dumps(meta or {}, ensure_ascii=False),
+             json.dumps(questions or [], ensure_ascii=False), user_id),
+        )
+        if task_claim:
+            from backend.storage.workspace import link_task_session
+            link_task_session(conn, user_id, *task_claim, session_id)
 
 
 def append_messages(session_id: str, messages: list[dict], *, user_id: str) -> bool:

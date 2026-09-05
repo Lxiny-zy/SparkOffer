@@ -3,10 +3,10 @@ import { useNavigate, useLocation } from "react-router-dom";
 import {
   Home, User, BookOpen, GitFork, Clock, Star, BriefcaseBusiness, Code2,
   Sun, Moon, LogOut, Menu, X, ChevronLeft, ChevronRight, Settings, MessageSquare, BarChart3,
-  Brain, Stethoscope, LucideIcon,
+  Brain, Stethoscope, LucideIcon, Target,
 } from "lucide-react";
 import { useAuth } from "../contexts/AuthContext";
-import { cn } from "@/lib/utils";
+import { cn, safeStorageGet, safeStorageSet } from "@/lib/utils";
 import CatAvatar from "./CatAvatar";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,29 +32,30 @@ interface NavGroup {
 
 const NAV_GROUPS: NavGroup[] = [
   {
-    label: "训练",
+    label: "备战",
     items: [
-      { path: "/", label: "我的基地", icon: Home },
+      { path: "/", label: "今日", icon: Home },
+      { path: "/job-prep", label: "目标岗位", icon: BriefcaseBusiness },
+      { path: "/training", label: "面试训练", icon: Target },
       { path: "/algorithm", label: "算法竞技场", icon: Code2 },
       { path: "/qa-arena", label: "问答演练场", icon: MessageSquare },
       { path: "/knowledge-training", label: "知识训练场", icon: Brain },
-      { path: "/job-prep", label: "定向备战", icon: BriefcaseBusiness },
     ],
   },
   {
-    label: "数据",
+    label: "成长",
     items: [
       { path: "/profile", label: "成长报告", icon: User },
       { path: "/graph", label: "能力星图", icon: GitFork },
-      { path: "/history", label: "时光机", icon: Clock },
-      { path: "/favorites", label: "宝藏夹", icon: Star },
-      { path: "/rag-dashboard", label: "RAG 仪表盘", icon: BarChart3 },
+      { path: "/history", label: "训练记录", icon: Clock },
+      { path: "/favorites", label: "收藏", icon: Star },
     ],
   },
   {
     label: "工具",
     items: [
       { path: "/knowledge", label: "知识库", icon: BookOpen },
+      { path: "/rag-dashboard", label: "RAG 质量", icon: BarChart3 },
       { path: "/diagnostics", label: "运维诊断", icon: Stethoscope, ownerOnly: true },
       { path: "/settings", label: "设置", icon: Settings },
     ],
@@ -66,30 +67,73 @@ export default function Sidebar() {
   const location = useLocation();
   const { user, logout } = useAuth();
   const isOwner = !!user?.is_owner;
-  const [theme, setTheme] = useState(() => localStorage.getItem("theme") || "dark");
+  const [theme, setTheme] = useState(() => safeStorageGet("theme") || "dark");
   const [openForLocation, setOpenForLocation] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState(() => localStorage.getItem("sidebar-collapsed") === "true");
+  const [collapsed, setCollapsed] = useState(() => safeStorageGet("sidebar-collapsed") === "true");
   const open = openForLocation === location.key;
   const drawerRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const mobileCollapsedRef = useRef<boolean | null>(null);
 
-  // Mobile drawer is modal: close on Escape, move focus into it on open.
+  const closeDrawer = () => {
+    if (mobileCollapsedRef.current !== null) {
+      setCollapsed(mobileCollapsedRef.current);
+      mobileCollapsedRef.current = null;
+    }
+    setOpenForLocation(null);
+  };
+  const toggleDrawer = () => {
+    if (open) {
+      closeDrawer();
+      return;
+    }
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    mobileCollapsedRef.current = collapsed;
+    setCollapsed(false);
+    setOpenForLocation(location.key);
+  };
+
+  // Mobile drawer is modal: close on Escape, trap focus, and restore focus.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      const target = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (target) requestAnimationFrame(() => target.focus());
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpenForLocation(null);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeDrawer();
+        return;
+      }
+      if (e.key !== "Tab" || !drawerRef.current) return;
+      const focusable = Array.from(drawerRef.current.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      ));
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
     };
     document.addEventListener("keydown", onKey);
-    drawerRef.current?.querySelector("button")?.focus();
+    requestAnimationFrame(() => drawerRef.current?.querySelector<HTMLElement>("button:not([disabled])")?.focus());
     return () => document.removeEventListener("keydown", onKey);
   }, [open]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
-    localStorage.setItem("theme", theme);
+    safeStorageSet("theme", theme);
   }, [theme]);
 
   useEffect(() => {
-    localStorage.setItem("sidebar-collapsed", String(collapsed));
+    safeStorageSet("sidebar-collapsed", String(collapsed));
   }, [collapsed]);
 
   const toggleTheme = () => setTheme((t: string) => t === "dark" ? "light" : "dark");
@@ -101,29 +145,32 @@ export default function Sidebar() {
     navigate("/login", { replace: true });
   };
 
-  const renderNavItem = ({ path, label, icon: Icon }: NavItem) => {
+  const renderNavItem = ({ path, label, icon: Icon }: NavItem, forceExpanded = false) => {
     const active = isActive(path);
+    const isCollapsed = forceExpanded ? false : collapsed;
     const btn = (
       <button
+        type="button"
         onClick={() => {
-          setOpenForLocation(null);
+          closeDrawer();
           navigate(path);
         }}
         className={cn(
           "sig-navitem active:scale-[0.97]",
-          active && !collapsed && "sig-navitem-active",
-          collapsed && "justify-center px-0"
+          active && !isCollapsed && "sig-navitem-active",
+          isCollapsed && "justify-center px-0"
         )}
+        aria-current={active ? "page" : undefined}
       >
         <Icon
           size={18}
           className={cn("shrink-0 transition-colors", active && "text-[color:var(--sig-accent)]")}
         />
-        {!collapsed && <span className="truncate">{label}</span>}
+        {!isCollapsed && <span className="truncate">{label}</span>}
       </button>
     );
 
-    if (collapsed) {
+    if (isCollapsed) {
       return (
         <Tooltip key={path} delayDuration={0}>
           <TooltipTrigger asChild>
@@ -139,20 +186,23 @@ export default function Sidebar() {
     return <div key={path}>{btn}</div>;
   };
 
-  const renderGroup = (group: NavGroup, index: number) => (
-    <div key={group.label} className={cn("mb-1", !collapsed && "mb-4")}>
-      {!collapsed && (
+  const renderGroup = (group: NavGroup, index: number, forceExpanded = false) => {
+    const isCollapsed = forceExpanded ? false : collapsed;
+    return (
+    <div key={group.label} className={cn("mb-1", !isCollapsed && "mb-4")}>
+      {!isCollapsed && (
         <div className="px-3 mb-2 flex items-center justify-between sig-kicker">
           <span>{group.label}</span>
           <span className="sig-num text-[9px] text-[color:var(--sig-faint)]">0{index + 1}</span>
         </div>
       )}
-      {collapsed && <div className="h-2" />}
+      {isCollapsed && <div className="h-2" />}
       <div className="flex flex-col gap-0.5">
-        {group.items.filter((item) => !item.ownerOnly || isOwner).map(renderNavItem)}
+        {group.items.filter((item) => !item.ownerOnly || isOwner).map((item) => renderNavItem(item, forceExpanded))}
       </div>
     </div>
-  );
+    );
+  };
 
   const nav = (
     <aside
@@ -178,7 +228,7 @@ export default function Sidebar() {
 
       <TooltipProvider delayDuration={0}>
         <nav className={cn("flex-1 flex flex-col overflow-y-auto py-3 relative z-10", collapsed ? "px-2" : "px-3")}>
-          {NAV_GROUPS.map(renderGroup)}
+        {NAV_GROUPS.map((group, index) => renderGroup(group, index))}
         </nav>
 
         <div className="sig-hr" />
@@ -203,7 +253,7 @@ export default function Sidebar() {
               </div>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <button onClick={handleLogout} className="text-muted-fg hover:text-[color:var(--sig-danger)] transition-colors p-1 rounded">
+                  <button type="button" onClick={handleLogout} aria-label="logout" className="text-muted-fg hover:text-[color:var(--sig-danger)] transition-colors p-1 rounded">
                     <LogOut size={14} />
                   </button>
                 </TooltipTrigger>
@@ -214,7 +264,7 @@ export default function Sidebar() {
           {user && collapsed && (
             <Tooltip>
               <TooltipTrigger asChild>
-                <button onClick={handleLogout} className="sig-navitem justify-center px-0 hover:text-[color:var(--sig-danger)]">
+                <button type="button" onClick={handleLogout} aria-label="logout" className="sig-navitem justify-center px-0 hover:text-[color:var(--sig-danger)]">
                   <LogOut size={18} />
                 </button>
               </TooltipTrigger>
@@ -224,7 +274,7 @@ export default function Sidebar() {
 
           <Tooltip>
             <TooltipTrigger asChild>
-              <button onClick={toggleTheme} className={cn("sig-navitem", collapsed && "justify-center px-0")}>
+              <button type="button" onClick={toggleTheme} aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"} className={cn("sig-navitem", collapsed && "justify-center px-0")}>
                 {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
                 {!collapsed && (theme === "dark" ? "浅色模式" : "深色模式")}
               </button>
@@ -234,7 +284,7 @@ export default function Sidebar() {
 
           <Tooltip>
             <TooltipTrigger asChild>
-              <button onClick={() => setCollapsed((c: boolean) => !c)} className={cn("sig-navitem group", collapsed && "justify-center px-0")}>
+              <button type="button" onClick={() => setCollapsed((c: boolean) => !c)} aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"} className={cn("sig-navitem group", collapsed && "justify-center px-0")}>
                 <span className="transition-transform duration-300 group-hover:translate-x-0.5">
                   {collapsed ? <ChevronRight size={18} /> : <ChevronLeft size={18} />}
                 </span>
@@ -254,20 +304,21 @@ export default function Sidebar() {
         className="sig-mobile-header md:hidden flex items-center justify-between px-4 py-3 shrink-0 border-b"
         style={{ background: "var(--sig-bg)", borderColor: "var(--sig-line)" }}
       >
-        <div
-          className="flex items-center gap-2.5 cursor-pointer"
+        <button
+          type="button"
+          className="flex items-center gap-2.5 cursor-pointer text-left"
           onClick={() => {
-            setOpenForLocation(null);
+            closeDrawer();
             navigate("/");
           }}
         >
           <CatAvatar size={28} mood="static" />
           <span className="sig-display text-base tracking-[-0.02em]">SparkOffer</span>
-        </div>
+        </button>
         <Button
           variant="ghost"
           size="icon"
-          onClick={() => setOpenForLocation((current) => current === location.key ? null : location.key)}
+          onClick={toggleDrawer}
           aria-label={open ? "关闭导航" : "打开导航"}
         >
           {open ? <X size={18} /> : <Menu size={18} />}
@@ -285,7 +336,7 @@ export default function Sidebar() {
           className="fixed inset-0 z-50 md:hidden flex"
         >
           <div className="animate-slide-in-left">{nav}</div>
-          <div className="flex-1 animate-fade-in" style={{ background: "var(--sig-overlay)" }} onClick={() => setOpenForLocation(null)} aria-hidden="true" />
+          <div className="flex-1 animate-fade-in" style={{ background: "var(--sig-overlay)" }} onClick={closeDrawer} aria-hidden="true" />
         </div>
       )}
     </>

@@ -1,6 +1,8 @@
 ﻿import { lazy, Suspense, ReactNode, useState, useEffect, useCallback } from "react";
 import { BrowserRouter, Routes, Route, Navigate, useNavigate, useLocation } from "react-router-dom";
-import { Loader2, AlertTriangle, Activity, Cpu } from "lucide-react";
+import { useRef } from "react";
+import { Loader2, AlertTriangle, Cpu } from "lucide-react";
+import * as Dialog from "@radix-ui/react-dialog";
 import { Toaster } from "sonner";
 import { AuthProvider, useAuth } from "./contexts/AuthContext";
 import { onSessionExpired, resetSessionExpired } from "./api/client";
@@ -11,9 +13,11 @@ import PointerFX from "./components/PointerFX";
 import Landing from "./pages/Landing";
 import Login from "./pages/Login";
 import Home from "./pages/Home";
+import "./workspace.css";
 
 // Lazy-loaded pages — only fetched when the route is visited
 const Interview = lazy(() => import("./pages/Interview"));
+const Training = lazy(() => import("./pages/Training"));
 const Review = lazy(() => import("./pages/Review"));
 const History = lazy(() => import("./pages/History"));
 const Profile = lazy(() => import("./pages/Profile"));
@@ -21,7 +25,7 @@ const TopicDetail = lazy(() => import("./pages/TopicDetail"));
 const Knowledge = lazy(() => import("./pages/Knowledge"));
 const KnowledgeTraining = lazy(() => import("./pages/KnowledgeTraining"));
 const Graph = lazy(() => import("./pages/Graph"));
-const JobPrep = lazy(() => import("./pages/JobPrep"));
+const JobPrep = lazy(() => import("./pages/JobTargets"));
 const Favorites = lazy(() => import("./pages/Favorites"));
 const AlgorithmSolver = lazy(() => import("./pages/AlgorithmSolver"));
 const AlgorithmCollection = lazy(() => import("./pages/AlgorithmCollection"));
@@ -70,6 +74,7 @@ function AuthPage() {
 
 function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation();
+  const mainRef = useRef<HTMLElement>(null);
   const routeLabel = (() => {
     const path = location.pathname;
     if (path === "/") return "BASE / HOME";
@@ -83,6 +88,7 @@ function AppShell({ children }: { children: ReactNode }) {
       "/knowledge-training": "TRAIN / KNOWLEDGE",
       "/graph": "DATA / GRAPH",
       "/job-prep": "TRAIN / JOB PREP",
+      "/training": "TRAIN / WORKSPACE",
       "/favorites": "DATA / FAVORITES",
       "/algorithm": "TRAIN / ALGORITHM",
       "/algorithm/collection": "DATA / COLLECTION",
@@ -93,12 +99,35 @@ function AppShell({ children }: { children: ReactNode }) {
     return labels[path] || "SYSTEM / WORKSPACE";
   })();
 
+  // Move the reading cursor to the new page after navigation. This gives
+  // keyboard and screen-reader users a deterministic starting point instead
+  // of leaving focus on the control that triggered the previous route.
+  useEffect(() => {
+    document.title = `${routeLabel} | SparkOffer`;
+    const timer = window.setTimeout(() => {
+      mainRef.current?.focus({ preventScroll: true });
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [location.key, routeLabel]);
+
   return (
     // h-dvh (dynamic viewport height) tracks the mobile browser chrome expanding/
     // collapsing — plain 100vh clips the composer on mobile when the URL bar shows.
     <div className="sig-root sig-app-shell flex flex-col md:flex-row h-dvh">
       <Sidebar />
-      <main className="sig-app-main flex-1 overflow-hidden flex flex-col relative">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[110] focus:px-3 focus:py-2 focus:bg-bg focus:text-text focus:border focus:border-primary"
+      >
+        Skip to main content
+      </a>
+      <main
+        ref={mainRef}
+        id="main-content"
+        tabIndex={-1}
+        aria-label={routeLabel}
+        className="sig-app-main flex-1 overflow-hidden flex flex-col relative focus:outline-none"
+      >
         <div className="sig-system-bar hidden md:flex shrink-0" aria-label="系统状态">
           <div className="flex items-center gap-2 min-w-0">
             <Cpu size={13} aria-hidden="true" />
@@ -106,10 +135,6 @@ function AppShell({ children }: { children: ReactNode }) {
           </div>
           <div className="flex items-center gap-5 shrink-0">
             <span className="sig-system-route">{routeLabel}</span>
-            <span className="sig-system-online">
-              <Activity size={12} aria-hidden="true" />
-              SYSTEM ONLINE
-            </span>
           </div>
         </div>
         {/* Sticky wrapper (height 0) keeps the static blueprint grid glued to the
@@ -160,6 +185,7 @@ function AppRoutes() {
                 <Route path="/knowledge-training" element={<KnowledgeTraining />} />
                 <Route path="/graph" element={<Graph />} />
                 <Route path="/job-prep" element={<JobPrep />} />
+                <Route path="/training" element={<Training />} />
                 <Route path="/favorites" element={<Favorites />} />
                 <Route path="/algorithm" element={<AlgorithmSolver />} />
                 <Route path="/algorithm/collection" element={<AlgorithmCollection />} />
@@ -200,33 +226,46 @@ function SessionExpiredModal() {
   const [show, setShow] = useState(false);
   const { logout } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
 
   useEffect(() => {
     return onSessionExpired(() => setShow(true));
   }, []);
 
   const handleReLogin = useCallback(() => {
+    const returnTo = `${location.pathname}${location.search}${location.hash}`;
     setShow(false);
     resetSessionExpired();
     logout();
-    navigate("/login", { replace: true });
-  }, [logout, navigate]);
+    navigate("/login", { replace: true, state: { returnTo } });
+  }, [location.hash, location.pathname, location.search, logout, navigate]);
 
   if (!show) return null;
 
   return (
-    <div className="sig-root fixed inset-0 z-[100] flex items-center justify-center p-4" style={{ background: "var(--sig-overlay)" }}>
-      <div className="sig-card max-w-sm w-full p-6 animate-fade-in text-center space-y-4">
-        <div className="w-12 h-12 rounded-full flex items-center justify-center mx-auto" style={{ background: "color-mix(in srgb, var(--sig-warning) 14%, transparent)" }}>
-          <AlertTriangle className="w-6 h-6" style={{ color: "var(--sig-warning)" }} />
-        </div>
-        <h3 className="text-lg font-semibold">登录已过期</h3>
-        <p className="text-sm text-[color:var(--sig-dim)]">你的登录状态已失效，请重新登录。当前页面内容不会丢失。</p>
-        <button onClick={handleReLogin} className="sig-btn sig-btn-accent w-full justify-center">
-          重新登录
-        </button>
-      </div>
-    </div>
+    <Dialog.Root open={show} onOpenChange={(next) => { if (next) setShow(true); }}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-[100]" style={{ background: "var(--sig-overlay)" }} />
+        <Dialog.Content
+          className="sig-root sig-card fixed left-1/2 top-1/2 z-[101] w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 p-6 text-center animate-fade-in"
+          onEscapeKeyDown={(event) => event.preventDefault()}
+          onPointerDownOutside={(event) => event.preventDefault()}
+        >
+          <div className="space-y-4">
+            <div className="w-12 h-12 rounded-full flex items-center justify-center mx-auto" style={{ background: "color-mix(in srgb, var(--sig-warning) 14%, transparent)" }}>
+              <AlertTriangle className="w-6 h-6" style={{ color: "var(--sig-warning)" }} aria-hidden="true" />
+            </div>
+            <Dialog.Title className="text-lg font-semibold">登录已过期</Dialog.Title>
+            <Dialog.Description className="text-sm text-[color:var(--sig-dim)]">
+              你的登录状态已失效，请重新登录。登录后会回到当前页面，未保存的表单内容可能需要重新填写。
+            </Dialog.Description>
+            <button onClick={handleReLogin} className="sig-btn sig-btn-accent w-full justify-center">
+              重新登录
+            </button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 

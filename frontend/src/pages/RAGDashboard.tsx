@@ -22,11 +22,11 @@ import {
   type RagEvalQuestionDetail,
   type RagEvalManifest,
 } from "../api/ragEval";
-import { cn } from "@/lib/utils";
+import { cn, safeStorageGet, safeStorageRemove, safeStorageSet } from "@/lib/utils";
 import { fmtPct01, metricColorVar, METRIC_SPEC } from "@/lib/metrics";
 import { MetricInfoTooltip } from "@/components/MetricInfoTooltip";
 import { Card, CardContent } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
+import { Badge, badgeVariants } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 /** newer-half mean − older-half mean. records arrive DESC (newest first),
@@ -316,12 +316,7 @@ function createEvalOwnerToken(): string {
 
 function persistPendingRagEval(scope: RagEvalStorageScope, pending: PendingRagEval): boolean {
   if (pending.user_id !== scope.userId) return false;
-  try {
-    localStorage.setItem(scope.key, JSON.stringify(pending));
-    return true;
-  } catch {
-    return false;
-  }
+  return safeStorageSet(scope.key, JSON.stringify(pending));
 }
 
 function promotePendingRagEval(
@@ -339,23 +334,17 @@ function promotePendingRagEval(
     owner_token: ownerToken,
   };
   if (!pendingWasPersisted) {
-    try {
-      localStorage.setItem(scope.key, JSON.stringify(active));
-    } catch {
-      // Current-tab polling still works when storage is unavailable.
-    }
+    // Current-tab polling still works when storage is unavailable.
+    safeStorageSet(scope.key, JSON.stringify(active));
     return true;
   }
   try {
-    const raw = localStorage.getItem(scope.key);
+    const raw = safeStorageGet(scope.key);
     if (!raw) return false;
     const pending = parsePendingRagEval(raw, scope.userId);
     if (pending?.owner_token === ownerToken) {
-      try {
-        localStorage.setItem(scope.key, JSON.stringify(active));
-      } catch {
-        // Keep ownership in the current tab even if the durable promotion failed.
-      }
+      // Keep ownership in the current tab even if the durable promotion failed.
+      safeStorageSet(scope.key, JSON.stringify(active));
       return true;
     }
     const existing = parseActiveRagEval(raw, scope.userId);
@@ -367,10 +356,10 @@ function promotePendingRagEval(
 
 function clearPendingRagEval(scope: RagEvalStorageScope, ownerToken: string): void {
   try {
-    const raw = localStorage.getItem(scope.key);
+    const raw = safeStorageGet(scope.key);
     if (!raw) return;
     if (parsePendingRagEval(raw, scope.userId)?.owner_token === ownerToken) {
-      localStorage.removeItem(scope.key);
+      safeStorageRemove(scope.key);
     }
   } catch {
     // Storage can be unavailable in private/restricted browser contexts.
@@ -379,7 +368,7 @@ function clearPendingRagEval(scope: RagEvalStorageScope, ownerToken: string): vo
 
 function getActiveRagEvalForOwner(scope: RagEvalStorageScope, ownerToken: string): ActiveRagEval | null {
   try {
-    const raw = localStorage.getItem(scope.key);
+    const raw = safeStorageGet(scope.key);
     if (!raw) return null;
     const active = parseActiveRagEval(raw, scope.userId);
     return active?.owner_token === ownerToken ? active : null;
@@ -391,12 +380,12 @@ function getActiveRagEvalForOwner(scope: RagEvalStorageScope, ownerToken: string
 function clearActiveRagEval(scope: RagEvalStorageScope, expectedJobId?: string): void {
   try {
     if (expectedJobId) {
-      const raw = localStorage.getItem(scope.key);
+      const raw = safeStorageGet(scope.key);
       if (!raw) return;
       const active = parseActiveRagEval(raw, scope.userId);
       if (!active || active.job_id !== expectedJobId) return;
     }
-    localStorage.removeItem(scope.key);
+    safeStorageRemove(scope.key);
   } catch {
     // Storage can be unavailable in private/restricted browser contexts.
   }
@@ -556,7 +545,7 @@ export default function RAGDashboard() {
         if (terminalClientError) {
           if (status === 404) {
             try {
-              const raw = localStorage.getItem(scope.key);
+              const raw = safeStorageGet(scope.key);
               const active = raw ? parseActiveRagEval(raw, scope.userId) : null;
               if (active?.job_id === jobId && active.owner_token) {
                 const pending: PendingRagEval = {
@@ -751,7 +740,7 @@ export default function RAGDashboard() {
     if (authLoading || !evalStorageScope) return;
 
     try {
-      const raw = localStorage.getItem(evalStorageScope.key);
+      const raw = safeStorageGet(evalStorageScope.key);
       if (!raw) return;
       const pending = parsePendingRagEval(raw, evalStorageScope.userId);
       if (pending) {
@@ -830,7 +819,7 @@ export default function RAGDashboard() {
     }
     if (!pending) {
       try {
-        const raw = localStorage.getItem(evalStorageScope.key);
+        const raw = safeStorageGet(evalStorageScope.key);
         pending = raw ? parsePendingRagEval(raw, evalStorageScope.userId) : null;
         pendingWasPersisted = pending !== null;
       } catch {
@@ -1031,22 +1020,24 @@ export default function RAGDashboard() {
 
       {/* Filter */}
       <div className="flex items-center gap-2 flex-wrap">
-        <Badge
-          variant={selectedTopic === "" ? "default" : "outline"}
-          className="cursor-pointer hover:-translate-y-px hover:brightness-110"
+        <button
+          type="button"
+          aria-pressed={selectedTopic === ""}
+          className={cn(badgeVariants({ variant: selectedTopic === "" ? "default" : "outline" }), "cursor-pointer hover:-translate-y-px hover:brightness-110")}
           onClick={() => selectTopic("")}
         >
           全部
-        </Badge>
+        </button>
         {topicKeys.map((k) => (
-          <Badge
+          <button
+            type="button"
             key={k}
-            variant={selectedTopic === k ? "default" : "outline"}
-            className="cursor-pointer hover:-translate-y-px hover:brightness-110"
+            aria-pressed={selectedTopic === k}
+            className={cn(badgeVariants({ variant: selectedTopic === k ? "default" : "outline" }), "cursor-pointer hover:-translate-y-px hover:brightness-110")}
             onClick={() => selectTopic(k)}
           >
             {topics[k]?.name || k}
-          </Badge>
+          </button>
         ))}
       </div>
 

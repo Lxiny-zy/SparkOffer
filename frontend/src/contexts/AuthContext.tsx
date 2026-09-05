@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useEffect, useMemo, useCallback, ReactNode } from "react";
 import { User } from "../types/api";
+import { setMemoryAuthToken } from "../api/client";
 
 interface AuthContextValue {
   user: User | null;
@@ -37,6 +38,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(() => token ? readStoredUser() : null);
   const [loading, setLoading] = useState(() => Boolean(token));
 
+  useEffect(() => {
+    setMemoryAuthToken(token);
+  }, [token]);
+
   const logout = useCallback(() => {
     try {
       localStorage.removeItem("token");
@@ -46,6 +51,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     setToken(null);
     setUser(null);
+    setMemoryAuthToken(null);
     setLoading(false);
   }, []);
 
@@ -113,11 +119,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     setToken(tokenStr);
     setUser(userData);
+    setMemoryAuthToken(tokenStr);
   }, []);
 
   const replaceToken = useCallback((tokenStr: string) => {
     try { localStorage.setItem("token", tokenStr); } catch { /* storage unavailable */ }
     setToken(tokenStr);
+    setMemoryAuthToken(tokenStr);
   }, []);
 
   const updateUser = useCallback((userData: User) => {

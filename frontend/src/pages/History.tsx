@@ -177,10 +177,20 @@ export default function History() {
                 <Card
                   key={s.session_id}
                   hoverLift
-                  className="group cursor-pointer overflow-hidden"
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`打开${statusFilter === "in_progress" ? "面试" : "回顾"}记录：${title}`}
+                  className="group cursor-pointer overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                   onClick={() => navigate(
                     statusFilter === "in_progress" ? `/interview/${s.session_id}` : `/review/${s.session_id}`
                   )}
+                  onKeyDown={(e) => {
+                    if ((e.target as HTMLElement).closest("button,a,input,textarea,select")) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      navigate(statusFilter === "in_progress" ? `/interview/${s.session_id}` : `/review/${s.session_id}`);
+                    }
+                  }}
                 >
                   <CardContent className="p-3.5 md:p-4">
                     <div className="flex items-start justify-between gap-3">
@@ -246,8 +256,9 @@ export default function History() {
                           </Button>
                         )}
                         <button
-                          className="p-1.5 rounded-md text-dim sm:opacity-0 sm:group-hover:opacity-100 hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all cursor-pointer"
+                          className="p-1.5 rounded-md text-dim sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all cursor-pointer"
                           title="删除"
+                          aria-label={`删除记录 ${title}`}
                           onClick={(e) => handleDelete(e, s.session_id)}
                         >
                           <X size={14} />
