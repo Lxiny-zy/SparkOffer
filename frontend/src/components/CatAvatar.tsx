@@ -1,322 +1,108 @@
-import { useState, useEffect, useId, useSyncExternalStore } from "react";
+import { useState, useEffect, useId, useSyncExternalStore, useRef, type PointerEvent } from "react";
 import { cn } from "@/lib/utils";
+import "./cat-avatar.css";
 
-// Reactive dark-mode detection via MutationObserver on <html> class
 const darkListeners = new Set<() => void>();
 let darkSnapshot = typeof document !== "undefined" && document.documentElement.classList.contains("dark");
-
 if (typeof document !== "undefined") {
-  const observer = new MutationObserver(() => {
+  new MutationObserver(() => {
     const next = document.documentElement.classList.contains("dark");
     if (next !== darkSnapshot) {
       darkSnapshot = next;
       darkListeners.forEach((fn) => fn());
     }
-  });
-  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+  }).observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
 }
-
 function subscribeDark(cb: () => void) { darkListeners.add(cb); return () => { darkListeners.delete(cb); }; }
 function getDark() { return darkSnapshot; }
 
-interface CatAvatarProps {
-  size?: number;
-  className?: string;
-  mood?: "idle" | "curious" | "happy" | "thinking" | "sleepy" | "static";
-}
+const motionQuery = typeof window !== "undefined" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+function subscribeMotion(cb: () => void) { motionQuery?.addEventListener("change", cb); return () => motionQuery?.removeEventListener("change", cb); }
+function getReducedMotion() { return motionQuery?.matches ?? false; }
 
-/**
- * Premium cat avatar with 6 mood states, gradient fur, body/tail, and animations.
- * Moods: idle | curious | happy | thinking | sleepy | static
- */
-export default function CatAvatar({ size = 48, className = "", mood = "idle" }: CatAvatarProps) {
+type Mood = "idle" | "curious" | "happy" | "thinking" | "sleepy" | "static";
+interface CatAvatarProps { size?: number; className?: string; mood?: Mood; gaze?: { x: number; y: number }; }
+
+/** Layered vector mascot. Head, ears and face share a pose; eyes blink as a
+ * group so highlights never float outside them. Small avatars omit fine details. */
+export default function CatAvatar({ size = 48, className = "", mood = "idle", gaze = { x: 0, y: 0 } }: CatAvatarProps) {
   const uid = useId().replace(/:/g, "");
   const isDark = useSyncExternalStore(subscribeDark, getDark, () => false);
-  const prefersReducedMotion = typeof window !== "undefined"
-    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-  const useFancyFills = size > 24;
-  const useFilters = size > 32;
-
-  // Theme colors
-  const bodyColor = isDark ? "#9373D1" : "#F5A623";
-  const bodyColorDarker = isDark ? "#5B4A8A" : "#D4891A";
-  const bodyColorLight = isDark ? "#C9B8E8" : "#FFEAA7";
-  const eyeColor = isDark ? "#E8DEFF" : "#2D3436";
-  const pupilColor = isDark ? "#381E72" : "#2D3436";
-  const noseColor = isDark ? "#EFB8C8" : "#E17055";
-  const cheekColorCenter = isDark ? "rgba(208,188,255,0.4)" : "rgba(255,118,117,0.4)";
-  const cheekColorEdge = isDark ? "rgba(208,188,255,0)" : "rgba(255,118,117,0)";
-  const innerEarColor = isDark ? "#EFB8C8" : "#FF7675";
-  const whiskerColor = isDark ? "#A89DB8" : "#636E72";
-
-  // Bounce-in on first render for happy mood
-  const [justMounted, setJustMounted] = useState(true);
-  useEffect(() => {
-    if (justMounted) {
-      const timer = setTimeout(() => setJustMounted(false), 600);
-      return () => clearTimeout(timer);
-    }
-  }, [justMounted]);
-
-  const canAnimate = !prefersReducedMotion && mood !== "static";
-
-  // --- Eye rendering per mood ---
-  function renderEyes() {
-    // Happy / static: squint arcs ^_^
-    if (mood === "happy" || mood === "static") {
-      return (
-        <>
-          <path d="M20 28C20 28 23 25 26 28" stroke={eyeColor} strokeWidth="2.5" strokeLinecap="round" fill="none" />
-          <path d="M38 28C38 28 41 25 44 28" stroke={eyeColor} strokeWidth="2.5" strokeLinecap="round" fill="none" />
-        </>
-      );
-    }
-
-    // Thinking: round eyes with pupils shifted left
-    if (mood === "thinking") {
-      return (
-        <>
-          <ellipse cx="23" cy="28" rx="4.5" ry="4.5" fill={eyeColor} />
-          <ellipse cx="41" cy="28" rx="4.5" ry="4.5" fill={eyeColor} />
-          <ellipse cx="21" cy="28" rx="2.5" ry="3" fill={pupilColor} />
-          <ellipse cx="39" cy="28" rx="2.5" ry="3" fill={pupilColor} />
-          <circle cx="22" cy="26.5" r="1.2" fill="white" />
-          <circle cx="40" cy="26.5" r="1.2" fill="white" />
-          {/* Thinking eyebrow */}
-          <path d="M37 22Q41 20 45 22" stroke={eyeColor} strokeWidth="1.5" strokeLinecap="round" fill="none" />
-        </>
-      );
-    }
-
-    // Sleepy: very narrow eyes with heavy lids
-    if (mood === "sleepy") {
-      return (
-        <>
-          <ellipse cx="23" cy="28" rx="4" ry="1.5" fill={eyeColor} />
-          <ellipse cx="41" cy="28" rx="4" ry="1.5" fill={eyeColor} />
-          <ellipse cx="23" cy="28" rx="2" ry="1" fill={pupilColor} />
-          <ellipse cx="41" cy="28" rx="2" ry="1" fill={pupilColor} />
-          {/* Heavy eyelids */}
-          <path d="M18 26C18 26 23 24 28 26" stroke={bodyColor} strokeWidth="3.5" strokeLinecap="round" fill="none" />
-          <path d="M36 26C36 26 41 24 46 26" stroke={bodyColor} strokeWidth="3.5" strokeLinecap="round" fill="none" />
-          {canAnimate && (
-            <>
-              <ellipse cx="23" cy="28" rx="4" ry="1.5" fill={eyeColor}>
-                <animate attributeName="ry" values="1.5;1.5;0.3;1.5;1.5" keyTimes="0;0.45;0.5;0.55;1" dur="6s" repeatCount="indefinite" />
-              </ellipse>
-            </>
-          )}
-        </>
-      );
-    }
-
-    // Curious: extra large sparkly eyes
-    if (mood === "curious") {
-      return (
-        <>
-          {useFilters && isDark && <ellipse cx="23" cy="28" rx="6" ry="6" fill={eyeColor} opacity="0.15" filter={`url(#glow-${uid})`} />}
-          {useFilters && isDark && <ellipse cx="41" cy="28" rx="6" ry="6" fill={eyeColor} opacity="0.15" filter={`url(#glow-${uid})`} />}
-          <ellipse cx="23" cy="28" rx="5.5" ry="5.5" fill={eyeColor} />
-          <ellipse cx="41" cy="28" rx="5.5" ry="5.5" fill={eyeColor} />
-          <ellipse cx="23" cy="28" rx="3.5" ry="4" fill={pupilColor} />
-          <ellipse cx="41" cy="28" rx="3.5" ry="4" fill={pupilColor} />
-          {/* Double sparkle highlights */}
-          <circle cx="25.5" cy="26" r="2" fill="white" />
-          <circle cx="43.5" cy="26" r="2" fill="white" />
-          <circle cx="21.5" cy="30" r="1" fill="white" opacity="0.7" />
-          <circle cx="39.5" cy="30" r="1" fill="white" opacity="0.7" />
-        </>
-      );
-    }
-
-    // Idle: theme-dependent eyes with blink
-    if (isDark) {
-      // Sleepy-ish half-open eyes
-      return (
-        <>
-          <ellipse cx="23" cy="28" rx="4" ry="3" fill={eyeColor} />
-          <ellipse cx="41" cy="28" rx="4" ry="3" fill={eyeColor} />
-          <ellipse cx="23" cy="28" rx="2.5" ry="2.5" fill={pupilColor} />
-          <ellipse cx="41" cy="28" rx="2.5" ry="2.5" fill={pupilColor} />
-          <path d="M18 26C18 26 23 24 28 26" stroke={bodyColor} strokeWidth="3" strokeLinecap="round" fill="none" />
-          <path d="M36 26C36 26 41 24 46 26" stroke={bodyColor} strokeWidth="3" strokeLinecap="round" fill="none" />
-          <circle cx="24" cy="27" r="1" fill="white" opacity="0.8" />
-          <circle cx="42" cy="27" r="1" fill="white" opacity="0.8" />
-          {canAnimate && (
-            <>
-              {/* Blink overlay — body-colored ellipses briefly cover eyes */}
-              <ellipse cx="23" cy="28" rx="4.5" ry="0" fill={bodyColor}>
-                <animate attributeName="ry" values="0;0;4;0;0" keyTimes="0;0.46;0.5;0.54;1" dur="5s" repeatCount="indefinite" />
-              </ellipse>
-              <ellipse cx="41" cy="28" rx="4.5" ry="0" fill={bodyColor}>
-                <animate attributeName="ry" values="0;0;4;0;0" keyTimes="0;0.46;0.5;0.54;1" dur="5s" repeatCount="indefinite" />
-              </ellipse>
-            </>
-          )}
-        </>
-      );
-    }
-
-    // Idle light mode: big sparkly eyes with blink
-    return (
-      <>
-        <ellipse cx="23" cy="28" rx="5" ry="5" fill={eyeColor} />
-        <ellipse cx="41" cy="28" rx="5" ry="5" fill={eyeColor} />
-        <ellipse cx="23" cy="28" rx="3" ry="3.5" fill={pupilColor} />
-        <ellipse cx="41" cy="28" rx="3" ry="3.5" fill={pupilColor} />
-        <circle cx="25" cy="26" r="1.5" fill="white" />
-        <circle cx="43" cy="26" r="1.5" fill="white" />
-        <circle cx="22" cy="30" r="0.8" fill="white" opacity="0.6" />
-        <circle cx="40" cy="30" r="0.8" fill="white" opacity="0.6" />
-        {canAnimate && (
-          <>
-            {/* Blink overlay — briefly covers eyes */}
-            <ellipse cx="23" cy="28" rx="5.5" ry="0" fill={bodyColor}>
-              <animate attributeName="ry" values="0;0;5.5;0;0" keyTimes="0;0.46;0.5;0.54;1" dur="4s" repeatCount="indefinite" />
-            </ellipse>
-            <ellipse cx="41" cy="28" rx="5.5" ry="0" fill={bodyColor}>
-              <animate attributeName="ry" values="0;0;5.5;0;0" keyTimes="0;0.46;0.5;0.54;1" dur="4s" repeatCount="indefinite" />
-            </ellipse>
-          </>
-        )}
-      </>
-    );
-  }
+  const reducedMotion = useSyncExternalStore(subscribeMotion, getReducedMotion, () => true);
+  const detailed = size > 32;
+  const still = reducedMotion || mood === "static";
+  const happy = mood === "happy" || mood === "static";
+  const lookX = still ? 0 : Math.max(-2, Math.min(2, gaze.x));
+  const lookY = still ? 0 : Math.max(-1.5, Math.min(1.5, gaze.y));
+  const color = isDark ? {
+    fur: "#A590DD", light: "#E5DBFF", shadow: "#7257A8", cream: "#F1E9FF", stripe: "#7656AB", innerEar: "#F0B6CE", blush: "#EEA5D4", eye: "#332B52", iris: "#7B68AA", collar: "#A0DDD3",
+  } : {
+    fur: "#F4B267", light: "#FFE5B7", shadow: "#D7803E", cream: "#FFF3DF", stripe: "#D98A43", innerEar: "#F4ACA7", blush: "#EC9690", eye: "#382B37", iris: "#AD795B", collar: "#7B64B3",
+  };
+  const fill = (name: string) => `url(#${uid}-${name})`;
 
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 64 64"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={cn(
-        "transition-all duration-500",
-        `cat-mood-${mood}`,
-        mood === "happy" && justMounted && "animate-bounce-in",
-        className
-      )}
-    >
-      {/* Defs: gradients + filters */}
+    <svg width={size} height={size} viewBox="0 0 120 120" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false" className={cn("mascot", `mascot-mood-${mood}`, className)} data-motion={still ? "still" : "active"}>
       <defs>
-        {useFancyFills && (
-          <>
-            <linearGradient id={`fur-${uid}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={bodyColor} />
-              <stop offset="100%" stopColor={bodyColorDarker} />
-            </linearGradient>
-            <radialGradient id={`belly-${uid}`} cx="50%" cy="60%" r="50%">
-              <stop offset="0%" stopColor={bodyColorLight} stopOpacity="0.6" />
-              <stop offset="100%" stopColor={bodyColorLight} stopOpacity="0" />
-            </radialGradient>
-            <linearGradient id={`ear-${uid}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={innerEarColor} stopOpacity="0.8" />
-              <stop offset="100%" stopColor={innerEarColor} stopOpacity="0.4" />
-            </linearGradient>
-            <radialGradient id={`blush-${uid}`} cx="50%" cy="50%" r="50%">
-              <stop offset="0%" stopColor={cheekColorCenter} />
-              <stop offset="100%" stopColor={cheekColorEdge} />
-            </radialGradient>
-          </>
-        )}
-        {useFilters && (
-          <>
-            <filter id={`shadow-${uid}`} x="-10%" y="-10%" width="120%" height="130%">
-              <feGaussianBlur in="SourceAlpha" stdDeviation="1.5" />
-              <feOffset dy="1" />
-              <feComponentTransfer><feFuncA type="linear" slope="0.12" /></feComponentTransfer>
-              <feMerge>
-                <feMergeNode />
-                <feMergeNode in="SourceGraphic" />
-              </feMerge>
-            </filter>
-            {isDark && (
-              <filter id={`glow-${uid}`} x="-50%" y="-50%" width="200%" height="200%">
-                <feGaussianBlur stdDeviation="2" />
-              </filter>
-            )}
-          </>
-        )}
+        <radialGradient id={`${uid}-fur`} cx="32%" cy="22%" r="80%"><stop stopColor={color.light} /><stop offset="0.48" stopColor={color.fur} /><stop offset="1" stopColor={color.shadow} /></radialGradient>
+        <radialGradient id={`${uid}-cream`} cx="40%" cy="15%" r="85%"><stop stopColor="#FFFFFF" /><stop offset="1" stopColor={color.cream} /></radialGradient>
+        <linearGradient id={`${uid}-ear`} x2="0" y2="1"><stop stopColor={color.innerEar} /><stop offset="1" stopColor={color.cream} /></linearGradient>
+        <radialGradient id={`${uid}-eye`} cx="50%" cy="90%" r="90%"><stop stopColor={color.iris} /><stop offset="0.55" stopColor={color.eye} /><stop offset="1" stopColor="#241F30" /></radialGradient>
+        <radialGradient id={`${uid}-blush`}><stop stopColor={color.blush} stopOpacity="0.7" /><stop offset="1" stopColor={color.blush} stopOpacity="0" /></radialGradient>
       </defs>
 
-      {/* Layer 1: Body + Tail */}
-      <g className="cat-body" style={{ transformOrigin: "32px 52px" }}>
-        {/* Tail */}
-        <g className="cat-tail" style={{ transformOrigin: "44px 52px" }}>
-          <path
-            d="M44 52Q54 48,56 38Q58 34,54 32"
-            stroke={useFancyFills ? `url(#fur-${uid})` : bodyColor}
-            strokeWidth="4"
-            strokeLinecap="round"
-            fill="none"
-          />
-        </g>
-        {/* Body */}
-        <ellipse
-          cx="32" cy="52" rx="14" ry="9"
-          fill={useFancyFills ? `url(#fur-${uid})` : bodyColor}
-          filter={useFilters ? `url(#shadow-${uid})` : undefined}
-        />
-        {/* Belly highlight */}
-        <ellipse
-          cx="32" cy="54" rx="9" ry="5"
-          fill={useFancyFills ? `url(#belly-${uid})` : bodyColorLight}
-          opacity={useFancyFills ? undefined : "0.5"}
-        />
+      {detailed && <ellipse cx="61" cy="112" rx="33" ry="4" fill={color.shadow} opacity="0.12" />}
+      <g className="mascot-body">
+        <g className="mascot-tail"><path d="M80 98C104 104 111 84 106 73C102 65 97 69 99 75" stroke={color.shadow} strokeWidth="12" strokeLinecap="round" /><path d="M81 95C101 102 108 84 104 74C102 70 100 70 100 73" stroke={fill("fur")} strokeWidth="9" strokeLinecap="round" />{detailed && <path d="M103 86L109 88M98 95L102 100" stroke={color.stripe} strokeWidth="3.5" strokeLinecap="round" opacity="0.7" />}</g>
+        <path d="M39 73C31 80 28 94 31 104C36 114 82 114 88 104C90 94 86 79 80 74Z" fill={fill("fur")} />
+        <ellipse cx="59" cy="94" rx="17" ry="16" fill={fill("cream")} />
+        <ellipse cx="42" cy="108" rx="12" ry="5" fill={fill("cream")} /><ellipse cx="76" cy="108" rx="12" ry="5" fill={fill("cream")} />
+        {detailed && <g stroke={color.shadow} strokeWidth="1" strokeLinecap="round" opacity="0.35"><path d="M38 108V111M43 109V112M73 109V112M78 108V111" /></g>}
+        <path d="M37 78Q59 88 82 78" stroke={color.collar} strokeWidth="5" strokeLinecap="round" />
+        {detailed && <g><circle cx="60" cy="86" r="5" fill="#FFD878" stroke="#D8A646" strokeWidth="0.8" /><path d="M60 82.8L60.9 85.1L63.2 86L60.9 86.9L60 89.2L59.1 86.9L56.8 86L59.1 85.1Z" fill="#AD7633" /></g>}
+        <g className="mascot-paw-left"><path d="M36 84C28 88 31 103 37 104C44 105 45 92 43 87" fill={fill("fur")} /><ellipse cx="37" cy="100" rx="5" ry="4" fill={color.cream} /></g>
       </g>
 
-      {/* Layer 2: Head */}
-      <g className="cat-head" style={{ transformOrigin: "32px 30px" }}>
-        <ellipse
-          cx="32" cy="30" rx="22" ry="18"
-          fill={useFancyFills ? `url(#fur-${uid})` : bodyColor}
-          filter={useFilters ? `url(#shadow-${uid})` : undefined}
-        />
-        {/* Face lighter area */}
-        <ellipse
-          cx="32" cy="34" rx="14" ry="10"
-          fill={useFancyFills ? `url(#belly-${uid})` : bodyColorLight}
-          opacity={useFancyFills ? undefined : "0.5"}
-        />
-      </g>
-
-      {/* Layer 3: Ears — rounded cat ears, not pointy */}
-      <g className="cat-ears" style={{ transformOrigin: "32px 20px" }}>
-        <g className="cat-ear-left" style={{ transformOrigin: "16px 18px" }}>
-          <path d="M12 24Q6 14 14 8Q20 12 26 18Z" fill={useFancyFills ? `url(#fur-${uid})` : bodyColor} />
-          <path d="M14 22Q9 15 15 10Q19 13 24 18Z" fill={useFancyFills ? `url(#ear-${uid})` : innerEarColor} opacity="0.6" />
-        </g>
-        <g className="cat-ear-right" style={{ transformOrigin: "48px 18px" }}>
-          <path d="M52 24Q58 14 50 8Q44 12 38 18Z" fill={useFancyFills ? `url(#fur-${uid})` : bodyColor} />
-          <path d="M50 22Q55 15 49 10Q45 13 40 18Z" fill={useFancyFills ? `url(#ear-${uid})` : innerEarColor} opacity="0.6" />
+      <g className="mascot-head-look" transform={`rotate(${lookX * 0.65} 60 75)`}>
+        <g className="mascot-head">
+          <g className="mascot-ear-left"><path d="M22 43C17 32 15 11 22 10C29 9 42 24 44 30Z" fill={fill("fur")} /><path d="M25 33C22 27 21 18 24 17C27 17 33 24 36 29Z" fill={fill("ear")} /></g>
+          <g className="mascot-ear-right"><path d="M78 29C82 22 93 9 98 11C104 14 102 33 97 44Z" fill={fill("fur")} /><path d="M85 29C89 23 94 18 96 18C99 21 96 30 95 34Z" fill={fill("ear")} /></g>
+          <path d="M34 24Q42 14 47 20Q53 12 59 20Q63 16 68 21" fill={color.fur} />
+          <path d="M59 21C35 19 21 30 19 46C17 50 13 54 14 57L18 59L14 63L20 66C23 80 38 85 59 86C80 86 96 80 100 67L107 63L102 59L105 55L100 50C100 32 84 20 59 21Z" fill={fill("fur")} />
+          {detailed && <><path d="M31 33C36 27 44 25 49 25" stroke="white" strokeWidth="2.5" strokeLinecap="round" opacity="0.3" /><path d="M52 24L54 32M60 23V33M68 24L66 32" stroke={color.stripe} strokeWidth="3.5" strokeLinecap="round" opacity="0.5" /><path d="M21 50L28 52M20 58L27 59M99 50L92 52M100 58L93 59" stroke={color.stripe} strokeWidth="2.8" strokeLinecap="round" opacity="0.45" /></>}
+          <path d="M29 63C30 55 43 53 51 57Q60 61 68 57C78 52 89 56 90 64C92 75 76 81 60 81C43 81 27 75 29 63Z" fill={fill("cream")} opacity="0.96" />
+          <g className="mascot-face-look" transform={`translate(${lookX * 0.4} ${lookY * 0.3})`}>
+            {[42, 78].map((x) => <g key={x}>{happy ? <path d={`M${x - 7} 51Q${x} 42 ${x + 7} 51`} stroke={color.eye} strokeWidth="3.5" strokeLinecap="round" /> : mood === "sleepy" ? <path d={`M${x - 7} 50Q${x} 56 ${x + 7} 50`} stroke={color.eye} strokeWidth="2.8" strokeLinecap="round" /> : <g className="mascot-eye" style={{ transformOrigin: `${x}px 50px` }}><ellipse cx={x} cy="50" rx={mood === "curious" ? 10 : 9} ry={mood === "curious" ? 12 : 10.5} fill={fill("eye")} /><g transform={`translate(${lookX + (mood === "thinking" ? -1 : 0)} ${lookY})`}><ellipse cx={x} cy="51" rx="5.8" ry="7.8" fill={color.eye} /><ellipse cx={x - 3} cy="46.5" rx="3.1" ry="3.6" fill="white" /><circle cx={x + 3.5} cy="54" r="1.5" fill="white" opacity="0.85" /></g></g>}</g>)}
+            {mood === "thinking" && <path d="M70 36Q76 33 83 36" stroke={color.stripe} strokeWidth="2" strokeLinecap="round" />}
+            <ellipse cx="29" cy="62" rx="10" ry="6" fill={fill("blush")} /><ellipse cx="91" cy="62" rx="10" ry="6" fill={fill("blush")} />
+            <path d="M56 62Q56 60 60 61Q64 60 64 62Q63 64 60 66Q57 64 56 62Z" fill="#C67982" /><path d="M60 65V68M52 68Q56 73 60 68Q64 73 68 68" stroke="#A46570" strokeWidth="1.6" strokeLinecap="round" />
+            {mood === "happy" && <path d="M56 71Q60 81 64 71Q60 74 56 71Z" fill="#E8A0AC" />}
+            {detailed && <g stroke={color.shadow} strokeWidth="1" strokeLinecap="round" opacity="0.5"><path d="M17 63L30 65M18 70L30 68M90 65L103 63M90 68L102 70" /></g>}
+          </g>
         </g>
       </g>
-
-      {/* Layer 4: Face features */}
-      <g className="cat-face">
-        {/* Eyes */}
-        {renderEyes()}
-
-        {/* Cheek blush */}
-        <circle cx="13" cy="34" r={useFancyFills ? "6" : "4"} fill={useFancyFills ? `url(#blush-${uid})` : cheekColorCenter} />
-        <circle cx="51" cy="34" r={useFancyFills ? "6" : "4"} fill={useFancyFills ? `url(#blush-${uid})` : cheekColorCenter} />
-
-        {/* Nose */}
-        <path d="M30 36L32 38.5L34 36Z" fill={noseColor} />
-
-        {/* Mouth */}
-        <path d="M28 40C28 40 30 42 32 40" stroke={noseColor} strokeWidth="1.2" strokeLinecap="round" fill="none" />
-        <path d="M32 40C32 40 34 42 36 40" stroke={noseColor} strokeWidth="1.2" strokeLinecap="round" fill="none" />
-
-        {/* Whiskers */}
-        <g opacity="0.5">
-          <line x1="4" y1="32" x2="16" y2="34" stroke={whiskerColor} strokeWidth="0.8" />
-          <line x1="4" y1="38" x2="16" y2="36" stroke={whiskerColor} strokeWidth="0.8" />
-          <line x1="48" y1="34" x2="60" y2="32" stroke={whiskerColor} strokeWidth="0.8" />
-          <line x1="48" y1="36" x2="60" y2="38" stroke={whiskerColor} strokeWidth="0.8" />
-        </g>
-      </g>
+      <g className="mascot-paw-right"><path d="M80 84C90 86 90 101 82 104C76 105 74 90 77 87Z" fill={fill("fur")} /><ellipse cx="82" cy="100" rx="5" ry="4" fill={color.cream} />{mood === "happy" && detailed && <g fill={color.innerEar}><ellipse cx="82" cy="95" rx="3" ry="3.5" /><circle cx="79" cy="90" r="1.2" /><circle cx="82" cy="89" r="1.2" /><circle cx="85" cy="90" r="1.2" /></g>}</g>
+      {mood === "happy" && detailed && <g className="mascot-sparkle" fill={color.innerEar}><path d="M106 29C99 22 105 18 109 22C114 18 119 24 106 29Z" /><path d="M10 35L11.5 39L15 40.5L11.5 42L10 46L8.5 42L5 40.5L8.5 39Z" fill="#EBC16E" /></g>}
     </svg>
   );
+}
+
+interface CatCompanionProps { size?: number; className?: string; mood?: Mood; label?: string; }
+export function CatCompanion({ size = 112, className = "", mood = "idle", label = "摸摸小鱼" }: CatCompanionProps) {
+  const [gaze, setGaze] = useState({ x: 0, y: 0 });
+  const [petted, setPetted] = useState(false);
+  const resetTimer = useRef<number | null>(null);
+  useEffect(() => () => { if (resetTimer.current !== null) window.clearTimeout(resetTimer.current); }, []);
+  const handlePointerMove = (event: PointerEvent<HTMLButtonElement>) => {
+    if (event.pointerType !== "mouse" || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    setGaze({ x: ((event.clientX - rect.left) / rect.width - 0.5) * 4, y: ((event.clientY - rect.top) / rect.height - 0.5) * 3 });
+  };
+  const pet = () => {
+    if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
+    setPetted(true); setGaze({ x: 0, y: 0 });
+    resetTimer.current = window.setTimeout(() => setPetted(false), 1600);
+  };
+  return <div className={cn("cat-companion", className)}><button type="button" className="cat-companion-button" aria-label={label} onClick={pet} onPointerMove={handlePointerMove} onPointerLeave={() => setGaze({ x: 0, y: 0 })}><CatAvatar size={size} mood={petted ? "happy" : mood} gaze={gaze} /></button><span className={cn("cat-companion-message", !petted && "is-hidden")} role="status" aria-live="polite" aria-atomic="true">{petted ? "喵～一起加油！" : ""}</span></div>;
 }

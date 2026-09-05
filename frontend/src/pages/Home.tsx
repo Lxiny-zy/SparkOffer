@@ -4,7 +4,7 @@ import { ArrowRight, BookOpen, BriefcaseBusiness, CalendarDays, Check, Clock3, F
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import CatAvatar from "@/components/CatAvatar";
+import { CatCompanion } from "@/components/CatAvatar";
 import { createPlan, getWorkspace, localDay, setCurrentTarget, startTask, updateTask, type TrainingTask, type WorkspaceData, type WorkspaceSession } from "../api/workspace";
 
 const ScoreTrendChart = lazy(() => import("../components/charts/ScoreTrendChart"));
@@ -135,7 +135,7 @@ export default function Home() {
         {!data && loading ? <div className="space-y-6 py-4"><Skeleton className="h-20 w-full" /><Skeleton className="h-64 w-full" /></div> : data && <>
           <section className="workspace-command" aria-labelledby="workspace-brand">
             <div className="workspace-identity">
-              <div className="workspace-mascot" aria-hidden="true"><CatAvatar size={112} mood={mascotMood} /></div>
+              <div className="workspace-mascot"><CatCompanion size={112} mood={mascotMood} label="摸摸小鱼" /></div>
               <div className="workspace-brand-copy">
                 <h1 id="workspace-brand">Spark<span>Offer</span></h1>
                 <h2>{stateTitle}</h2>
