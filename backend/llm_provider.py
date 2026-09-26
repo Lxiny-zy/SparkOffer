@@ -228,6 +228,88 @@ def _resolve_temperature(value, default: float = 0.7) -> float:
     return float(value)
 
 
+def _extract_usage(result: object) -> dict:
+    """Pull provider-reported token counts off a LangChain response.
+
+    Reads ``usage_metadata`` (langchain-core's normalized shape) and falls back to
+    the raw ``response_metadata["usage"]`` / ``token_usage`` block that OpenAI-
+    compatible gateways return. Every field stays ``None`` when absent —
+    "not reported" must not become 0, or a silent gateway would be indistinguishable
+    from a genuine cache miss (see storage/llm_usage_store).
+    """
+    out = {
+        "input_tokens": None, "output_tokens": None,
+        "cache_read_tokens": None, "reasoning_tokens": None,
+    }
+    usage = getattr(result, "usage_metadata", None)
+    if isinstance(usage, dict) and usage:
+        out["input_tokens"] = usage.get("input_tokens")
+        out["output_tokens"] = usage.get("output_tokens")
+        details = usage.get("input_token_details")
+        if isinstance(details, dict):
+            out["cache_read_tokens"] = details.get("cache_read")
+        out_details = usage.get("output_token_details")
+        if isinstance(out_details, dict):
+            out["reasoning_tokens"] = out_details.get("reasoning")
+
+    meta = getattr(result, "response_metadata", None)
+    if isinstance(meta, dict):
+        raw = meta.get("token_usage") or meta.get("usage")
+        if isinstance(raw, dict):
+            if out["input_tokens"] is None:
+                out["input_tokens"] = raw.get("prompt_tokens")
+            if out["output_tokens"] is None:
+                out["output_tokens"] = raw.get("completion_tokens")
+            if out["cache_read_tokens"] is None:
+                # OpenAI-compatible gateways nest this under prompt_tokens_details.
+                nested = raw.get("prompt_tokens_details")
+                if isinstance(nested, dict):
+                    out["cache_read_tokens"] = nested.get("cached_tokens")
+    return out
+
+
+def _record_usage_fields(
+    usage: dict, channel: dict, call_kind: str, started: float,
+) -> None:
+    """Persist already-extracted token counts. Never raises — telemetry is not the payload.
+
+    Attribution reuses the observability contextvars, so a cost row is joinable
+    with the log lines and error entries for the same ``request_id``.
+    """
+    try:
+        from backend.storage.llm_usage_store import record_usage
+        from backend.utils.request_context import get_request_id, get_route, get_stage, get_user_id
+
+        record_usage(
+            request_id=get_request_id(), user_id=get_user_id(),
+            route=get_route(), stage=get_stage(),
+            channel=channel.get("name", ""), model=channel.get("model", ""),
+            call_kind=call_kind,
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+            **usage,
+        )
+    except Exception:
+        logger.debug("LLM usage telemetry skipped", exc_info=True)
+
+
+def _record_usage(
+    result: object, channel: dict, call_kind: str, started: float,
+) -> None:
+    """Extract usage off a completed response and persist it.
+
+    Extraction is inside the guard, not just the write: this runs AFTER the call
+    already succeeded and its result is about to be returned to the caller, so a
+    response object with a hostile ``__getattr__`` must not turn a good response
+    into a failed request for the sake of telemetry.
+    """
+    try:
+        usage = _extract_usage(result)
+    except Exception:
+        logger.debug("LLM usage extraction skipped", exc_info=True)
+        return
+    _record_usage_fields(usage, channel, call_kind, started)
+
+
 def _release_unreported_probe(section: str, channel: dict) -> None:
     """Release a channel probe selected only to construct a long-lived client.
 
@@ -297,11 +379,13 @@ class ResilientChatModel:
             probe_token = channel.get("_probe_token")
             for attempt in range(_MAX_SAME_CHANNEL_ATTEMPTS):
                 try:
+                    started = time.perf_counter()
                     result = self._make_and_bind(channel).invoke(messages, **kwargs)
                     if probe_token is None:
                         report_success("llm", channel["id"])
                     else:
                         report_success("llm", channel["id"], probe_token)
+                    _record_usage(result, channel, "invoke", started)
                     return result
                 except Exception as e:
                     _reraise_if_fatal(e, channel)
@@ -334,11 +418,13 @@ class ResilientChatModel:
             probe_token = channel.get("_probe_token")
             for attempt in range(_MAX_SAME_CHANNEL_ATTEMPTS):
                 try:
+                    started = time.perf_counter()
                     result = await self._make_and_bind(channel).ainvoke(messages, **kwargs)
                     if probe_token is None:
                         report_success("llm", channel["id"])
                     else:
                         report_success("llm", channel["id"], probe_token)
+                    _record_usage(result, channel, "ainvoke", started)
                     return result
                 except Exception as e:
                     _reraise_if_fatal(e, channel)
@@ -371,6 +457,7 @@ class ResilientChatModel:
             probe_token = channel.get("_probe_token")
             # Phase 1 — fetch the first chunk. Safe to fail over: nothing has been
             # yielded to the client yet.
+            started = time.perf_counter()
             try:
                 llm = self._make_and_bind(channel)
                 aiter = llm.astream(messages, **kwargs).__aiter__()
@@ -403,9 +490,36 @@ class ResilientChatModel:
                 report_success("llm", channel["id"])
             else:
                 report_success("llm", channel["id"], probe_token)
+            # Usage rides on a chunk (usually the last) only when the gateway was
+            # asked for it via stream_options.include_usage. We accumulate whatever
+            # shows up instead of requesting it: some OpenAI-compatible gateways
+            # reject the unknown stream_options field outright, and breaking a live
+            # interview stream to collect telemetry is the wrong trade. When nothing
+            # reports, the row is simply absent from the ledger rather than logged
+            # as zero tokens.
+            usage_seen: dict = {}
+
+            def _absorb(chunk: object) -> None:
+                # Guarded per chunk: this runs inside the committed-stream loop, so
+                # an unexpected chunk shape must never abort a response already being
+                # delivered to the user.
+                try:
+                    found = _extract_usage(chunk)
+                except Exception:
+                    return
+                for key, val in found.items():
+                    if val is not None:
+                        usage_seen[key] = val
+
             yield first_chunk
-            async for chunk in aiter:
-                yield chunk
+            _absorb(first_chunk)
+            try:
+                async for chunk in aiter:
+                    _absorb(chunk)
+                    yield chunk
+            finally:
+                if usage_seen:
+                    _record_usage_fields(usage_seen, channel, "astream", started)
             return
         raise RuntimeError("All LLM channels exhausted")
 

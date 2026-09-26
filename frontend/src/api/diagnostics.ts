@@ -44,6 +44,32 @@ export interface RebuildItem {
   updated_at_iso: string;
 }
 
+/** LLM token ledger rollup. `token_hit_rate` is null when the gateway never
+ *  reported cached-token counts — that is "unmeasured", NOT a 0% cache hit, and
+ *  the UI must render the two differently. See backend/storage/llm_usage_store.py. */
+export interface LlmUsageSummary {
+  available: boolean;
+  window_hours: number;
+  calls: number;
+  tokens: { input: number; output: number; reasoning: number; cache_read: number };
+  prefix_cache: {
+    calls_total: number;
+    calls_reported: number;
+    provider_reports_cache: boolean;
+    reported_input_tokens: number;
+    cache_read_tokens: number;
+    token_hit_rate: number | null;
+  };
+  by_stage: {
+    stage: string;
+    calls: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    p50_latency_ms: number | null;
+  }[];
+}
+
 /** Sections are independently fault-isolated server-side, so any one may be an
  *  `{ error }` object while the rest render. Kept loose on purpose. */
 export interface DiagnosticsSummary {
@@ -57,6 +83,7 @@ export interface DiagnosticsSummary {
   cache?: Record<string, any>;
   index_cache?: Record<string, any>;
   vector_store?: Record<string, any>;
+  llm_usage?: LlmUsageSummary & { error?: string };
   rebuilds?: Record<string, any>;
   errors?: DiagnosticsErrorStats & { error?: string };
   [key: string]: any;

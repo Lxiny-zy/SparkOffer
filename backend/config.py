@@ -118,6 +118,10 @@ class Settings(BaseSettings):
     # expired automatically — interview sessions, QA messages, assistant chats and
     # knowledge cards are the user's training history and are never auto-deleted.
     retention_days_rag_metrics: int = Field(default=90, ge=0)
+    # Per-call LLM token ledger. One row per provider call, so this is the
+    # fastest-growing telemetry table — 30 days keeps month-over-month cost
+    # comparisons while bounding the DB.
+    retention_days_llm_usage: int = Field(default=30, ge=0)
     retention_days_audit_logs: int = Field(default=180, ge=0)
     retention_days_idempotency: int = Field(default=7, ge=0)
 

@@ -4,6 +4,9 @@
 
 ### Added / Changed / Fixed
 
+- Added a per-call LLM token ledger that closes the prompt-prefix-cache loop: usage is read off every response (including the OpenAI-compatible `prompt_tokens_details.cached_tokens` shape), attributed to the existing `request_id`/`stage` trace axis, retained for 30 days, and surfaced on the diagnostics panel. Unreported cached-token counts stay NULL and are excluded from the hit-rate denominator, so a silent gateway reads as "unmeasured" rather than as a 0% cache hit. Extraction and persistence are both fault-isolated — telemetry cannot fail the call it measures, including mid-stream.
+- Bound the pipeline `stage` contextvar in the drill pipeline so log lines, captured errors and cost rows carry the stage that produced them; previously only the background embedding queue set it, leaving every request path's stage empty.
+- Made the frozen retrieval benchmark reproducible: `rag_recall` now emits a JSON summary with provenance (eval-set SHA-256, git SHA, retrieval path, top-k, embedding target, resolved vector backend), computes the Wilson 95% lower bound in-tool instead of by hand, and reports p50/p95 latency. The pinned `baseline.json` is tracked and guarded by a regression test that fails on metric regression or eval-set hash drift, and skips with a generation command when no baseline exists.
 - Added validation/repair SSE heartbeats and bounded timeouts, explicit LLM `extra_body` forwarding, deterministic audit ordering, early-close detection for interview streams, and refreshed project documentation.
 - Added durable Resume interview reply recovery across SSE/network failures, including pending-turn replay, refresh restoration, evaluation fencing, empty-response rejection, and reverse-QA completion fixes.
 - Hardened production authentication and Docker defaults, trusted-proxy handling, bounded/atomic rate limiting, deleted-user token checks, and transactional default-user ID migration.

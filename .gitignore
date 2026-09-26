@@ -41,6 +41,11 @@ data/.index_cache/
 data/models/
 backend/eval/reports/*
 !backend/eval/reports/.gitkeep
+# …but the committed baseline IS the artifact: it's what makes a quoted Hit@k
+# number checkable (provenance = eval-set hash + git SHA + embedding target).
+# Ad-hoc timestamped runs stay ignored; only the pinned baseline is tracked.
+!backend/eval/reports/baseline.json
+!backend/eval/reports/README.md
 data/eval/reports/
 .DS_Store
 llm.md
@@ -72,6 +77,11 @@ Lxiny_01.png
 
 # Local runtime logs / scratch
 .local-backend.*.log
+.local-sparkoffer-backend.*.log
+# Playwright UI-check screenshots + throwaway probe scripts
+frontend/.tmp-ui-check/
+# Unrelated local scratch artifact
+pelican-bicycle.html
 verify_recall.py
 # vite dev-server transform dump (accidental shell redirect artifact)
 /in

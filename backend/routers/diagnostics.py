@@ -197,7 +197,7 @@ def diagnostics_summary(_owner: str = Depends(require_owner)):
     single broken subsystem still lets the page render the rest."""
     from backend.embedding_tasks import get_task_queue
     from backend.redis_cache import get_cache
-    from backend.storage import maintenance, rebuild_queue
+    from backend.storage import llm_usage_store, maintenance, rebuild_queue
 
     sections: dict = {}
 
@@ -222,6 +222,7 @@ def diagnostics_summary(_owner: str = Depends(require_owner)):
         "interval_hours": settings.maintenance_interval_hours,
         "retention_days": {
             "rag_metrics": settings.retention_days_rag_metrics,
+            "llm_usage": settings.retention_days_llm_usage,
             "audit_logs": settings.retention_days_audit_logs,
             "idempotency": settings.retention_days_idempotency,
         },
@@ -233,6 +234,7 @@ def diagnostics_summary(_owner: str = Depends(require_owner)):
     _collect("cache", lambda: get_cache().health())
     _collect("index_cache", _index_cache)
     _collect("vector_store", _qdrant_state)
+    _collect("llm_usage", lambda: llm_usage_store.summary(window_hours=24))
     _collect("rebuilds", rebuild_queue.stats)
     _collect("errors", lambda: get_error_store().stats())
     return sections

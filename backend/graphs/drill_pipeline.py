@@ -47,6 +47,7 @@ from backend.prompts.strategies import allocate_slots, render_strategy_block, di
 from backend.redis_cache import get_cache
 from backend.spaced_repetition import get_due_reviews, init_sr_for_existing_points
 from backend.storage.sessions import create_session, new_session_id
+from backend.utils.request_context import set_stage
 from backend.utils.sse_helpers import sse_event, iter_llm_stream, stream_awaitable_sse
 from backend.utils.stream_parser import extract_complete_objects
 
@@ -110,6 +111,20 @@ class DrillPipeline:
     async def run(self) -> AsyncGenerator[str, None]:
         for stage in STAGE_NAMES:
             t0 = time.perf_counter()
+            # Bind the stage onto the request context so every log line, captured
+            # error and LLM cost row emitted inside the stage carries it. The SSE
+            # timeline already showed the user WHICH stage was slow; this makes the
+            # same question answerable from the server side, which is the half that
+            # matters when a stage fails in production.
+            #
+            # set_stage rather than the stage() context manager: holding a contextvar
+            # token across a yield is a fragile shape — if a resumption ever happens
+            # in a different context (a different task driving the generator), reset
+            # raises "token created in a different Context". StreamingResponse
+            # currently iterates within one task, so the CM would work today; a plain
+            # set has no token to invalidate and so does not depend on that detail.
+            # The loop overwrites it per stage and clears it on exit.
+            set_stage(stage)
             yield _stage_event(stage, "start")
             try:
                 handler = getattr(self, f"_stage_{stage}")
@@ -140,6 +155,9 @@ class DrillPipeline:
             if stage == "retrieve":
                 extra = self._rag_metrics_payload()
             yield _stage_event(stage, "ok", duration_ms=duration_ms, detail=self._stage_detail(stage), **extra)
+        # All stages done: stop attributing later log lines on this request to the
+        # last stage that happened to run.
+        set_stage("")
 
     # ── stage_detail: short string summarizing what the stage produced ──
 

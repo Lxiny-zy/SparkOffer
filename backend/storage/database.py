@@ -388,6 +388,37 @@ def init_all_tables():
         "ON rag_metrics(user_id, session_id, stage)"
     )
 
+    # ── llm_usage ──
+    # 每次 LLM 调用一行的 token 账本（backend/storage/llm_usage_store.py）。
+    # 存在的理由：项目在 resume_interview 里刻意把跨轮不变的前缀冻结成逐字节一致，
+    # 以命中网关的前缀缓存，但此前**从未读取过响应里的 usage**，所以「结构上做对了」
+    # 无法收敛成「缓存真的命中了」。本表就是那个闭环。
+    #
+    # cache_read_tokens 可为 NULL，且 NULL 的语义是「网关没报」，**不是 0**。
+    # 两者合并会把沉默的网关算成 0% 命中率 —— 恰好是这张表要排除的误判。
+    # 聚合时命中率只以 reported 调用为分母，见 llm_usage_store.summary()。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS llm_usage (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id        TEXT DEFAULT '',
+            user_id           TEXT DEFAULT '',
+            route             TEXT DEFAULT '',
+            stage             TEXT DEFAULT '',
+            channel           TEXT DEFAULT '',
+            model             TEXT DEFAULT '',
+            call_kind         TEXT DEFAULT '',
+            input_tokens      INTEGER,
+            cache_read_tokens INTEGER,
+            output_tokens     INTEGER,
+            reasoning_tokens  INTEGER,
+            latency_ms        REAL,
+            created_at        TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage(created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_request ON llm_usage(request_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_stage ON llm_usage(stage, created_at DESC)")
+
     # ── rag_eval_runs ──
     # 离线 RAGAS 基准评测结果（每次评测一行）。与 rag_metrics（线上免费健康度仪表，
     # 按 session/stage 记录）刻意分表：本表是 run 级、带 gold 标注的基准指标

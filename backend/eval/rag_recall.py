@@ -44,6 +44,7 @@ import json
 import logging
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from backend.config import settings
@@ -156,16 +157,49 @@ def _mean(rows: list[dict], key: str) -> float:
     return sum(r[key] for r in rows) / len(rows) if rows else 0.0
 
 
+def wilson_lower_bound(successes: int, n: int, z: float = 1.96) -> float:
+    """Lower bound of the 95% Wilson score interval for a hit-rate proportion.
+
+    Why Wilson and not the normal approximation: this eval's headline number
+    saturates (every query hits at K≥5), and at p=1 the normal interval has zero
+    width — it would report "100%, ±0", which is exactly the overclaim a small
+    sample cannot support. Wilson stays informative at the boundary: 55/55 yields
+    ~0.935, i.e. "we measured 100% and the true rate is at least ~94%".
+
+    Computed here rather than by hand in a doc so the bound is always consistent
+    with the run that produced it.
+    """
+    if n <= 0:
+        return 0.0
+    p = successes / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = p + z2 / (2 * n)
+    margin = z * ((p * (1 - p) / n + z2 / (4 * n * n)) ** 0.5)
+    return max(0.0, (center - margin) / denom)
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    """Nearest-rank percentile. Reported instead of the mean because retrieval
+    latency is long-tailed — a single cold index load would move an average."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round(pct / 100.0 * len(ordered) + 0.5)) - 1))
+    return ordered[idx]
+
+
 def _print_group(label: str, rows: list[dict]):
     if not rows:
         return
+    hits = sum(1 for r in rows if r["hit_rate"] > 0)
     print(
         f"  {label:<22} "
         f"HitRate={_mean(rows, 'hit_rate'):.3f}  "
         f"MRR={_mean(rows, 'mrr'):.3f}  "
         f"KwCov={_mean(rows, 'kw_cov'):.3f}  "
         f"Prec={_mean(rows, 'precision'):.3f}  "
-        f"(n={len(rows)})"
+        f"(n={len(rows)}, wilson95≥{wilson_lower_bound(hits, len(rows)):.3f})"
     )
 
 
@@ -278,7 +312,80 @@ async def _main_async(args: argparse.Namespace) -> int:
         writer.writeheader()
         writer.writerows(results)
     print(f"\nWrote {len(results)} rows to {out_path}")
+
+    # Companion JSON summary. The CSV is per-query detail; this is the citable
+    # headline plus the provenance needed to answer "reproduce it": which eval-set
+    # hash, which git SHA, which embedding target, which retrieval path. Without
+    # these a quoted Hit@3 is a number without a measurement attached.
+    summary = build_summary(results, args, user_id)
+    json_path = out_path.with_suffix(".json")
+    json_path.write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    print(f"Wrote summary to {json_path}")
     return 0
+
+
+def build_summary(results: list[dict], args: argparse.Namespace, user_id: str) -> dict:
+    """Citable headline metrics + the provenance that makes them reproducible."""
+    from backend.eval.rag_manifest import hash_file, _git_sha
+
+    hits = sum(1 for r in results if r["hit_rate"] > 0)
+    latencies = [float(r["ms"]) for r in results]
+    by_difficulty: dict[str, list[dict]] = {}
+    for r in results:
+        by_difficulty.setdefault(r["difficulty"], []).append(r)
+
+    return {
+        "headline": {
+            "n_queries": len(results),
+            f"hit_rate_at_{args.top_k}": round(_mean(results, "hit_rate"), 4),
+            # The bound is part of the headline, not a footnote: a saturated
+            # hit rate on 55 samples must never be quoted as a bare 100%.
+            "hit_rate_wilson95_lower": round(wilson_lower_bound(hits, len(results)), 4),
+            "mrr": round(_mean(results, "mrr"), 4),
+            "kw_coverage": round(_mean(results, "kw_cov"), 4),
+            "precision": round(_mean(results, "precision"), 4),
+            "latency_ms": {
+                "p50": round(_percentile(latencies, 50), 1),
+                "p95": round(_percentile(latencies, 95), 1),
+            },
+        },
+        "by_difficulty": {
+            d: {
+                "n": len(rows),
+                "hit_rate": round(_mean(rows, "hit_rate"), 4),
+                "mrr": round(_mean(rows, "mrr"), 4),
+            }
+            for d, rows in sorted(by_difficulty.items())
+        },
+        "full_misses": [r["id"] for r in results if r["hit_rate"] == 0.0],
+        "provenance": {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "git_sha": _git_sha(),
+            # as_posix() so a report generated on Windows and one from the Linux
+            # container carry the identical path string and stay diffable.
+            "eval_set_path": QUERIES_PATH.relative_to(settings.base_dir).as_posix(),
+            "eval_set_sha256": hash_file(QUERIES_PATH),
+            "retrieval_path": args.via,
+            "top_k": args.top_k,
+            "user_id": user_id,
+            "topic_filter": args.topic or "all",
+            "embedding_target": settings.active_embedding_target(),
+            # Resolved mode, not the raw setting: the field is empty by default and
+            # inferred from qdrant_url, so recording it verbatim would log a blank
+            # for the very deployment difference this provenance exists to capture.
+            "vector_backend": settings.vector_backend_mode(),
+        },
+        "caveats": [
+            "Keyword-proxy relevance judgment, not exhaustive per-chunk IR labels; "
+            "deltas across retrieval changes are meaningful, absolute values less so.",
+            "Hit rate at this K may be saturated — read hit_rate_wilson95_lower, not the point estimate.",
+            "latency covers the retrieval hop only (query embedding + vector search), "
+            "not fusion/dedup/rerank/generation.",
+        ],
+    }
 
 
 def main():

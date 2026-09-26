@@ -3,12 +3,13 @@ import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import {
   Activity, AlertTriangle, RefreshCw, Search, Trash2, Wrench,
-  Database, HardDrive, Cpu, Copy, ChevronDown, ChevronUp, Layers,
+  Database, HardDrive, Cpu, Copy, ChevronDown, ChevronUp, Layers, Coins,
 } from "lucide-react";
 import {
   fetchDiagnosticsSummary, fetchDiagnosticsErrors, clearDiagnosticsErrors,
   fetchRebuilds, runMaintenance, optimizeVectorStore, fetchVersion,
   type DiagnosticsSummary, type DiagnosticsErrorItem, type DiagnosticsErrorStats,
+  type LlmUsageSummary,
   type RebuildItem,
 } from "../api/diagnostics";
 import { useAuth } from "../contexts/AuthContext";
@@ -267,6 +268,7 @@ export default function Diagnostics() {
   const queue = summary?.embedding_queue ?? {};
   const cache = summary?.cache ?? {};
   const vector = summary?.vector_store ?? {};
+  const usage = (summary?.llm_usage ?? {}) as Partial<LlmUsageSummary> & { error?: string };
   const errStats = (summary?.errors ?? {}) as Partial<DiagnosticsErrorStats> & { error?: string };
   const needsOptimization: string[] = vector.needs_optimization ?? [];
   const failedRebuilds = rebuilds.filter((r) => r.status === "failed");
@@ -505,6 +507,68 @@ export default function Diagnostics() {
           ))
         )}
       </div>
+
+      {/* ── LLM token 成本 ──
+          前缀缓存的命中率必须区分「网关没报」和「真的 0%」：把未上报显示成 0%
+          会凭空造出一个「缓存没生效」的结论，而那恰好是这张表要排除的误判。 */}
+      <div className="flex items-center gap-2 mb-3">
+        <Coins size={15} />
+        <h2 className="font-bold text-sm">LLM token 成本</h2>
+        <span className="text-[11px] text-dim">近 {usage.window_hours ?? 24} 小时</span>
+      </div>
+      {usage.error ? <SectionError error={usage.error} /> : usage.available === false ? (
+        <div className="sig-card p-3 text-xs text-dim mb-10">账本尚未建表或不可读。</div>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
+            <Stat label="调用次数" value={(usage.calls ?? 0).toLocaleString()}
+                  hint="一行 = 一次计费调用" />
+            <Stat label="输入 token" value={(usage.tokens?.input ?? 0).toLocaleString()}
+                  hint={`输出 ${(usage.tokens?.output ?? 0).toLocaleString()}`} />
+            <Stat
+              label="前缀缓存命中"
+              value={
+                usage.prefix_cache?.token_hit_rate == null
+                  ? "未上报"
+                  : `${(usage.prefix_cache.token_hit_rate * 100).toFixed(1)}%`
+              }
+              tone={usage.prefix_cache?.token_hit_rate == null ? "warn" : "normal"}
+              hint={
+                usage.prefix_cache?.token_hit_rate == null
+                  ? "网关未返回 cached_tokens，无法测量（≠ 0%）"
+                  : `${(usage.prefix_cache.cache_read_tokens ?? 0).toLocaleString()} / ${(usage.prefix_cache.reported_input_tokens ?? 0).toLocaleString()} 已上报输入 token`
+              }
+            />
+            <Stat
+              label="可测量调用"
+              value={`${usage.prefix_cache?.calls_reported ?? 0} / ${usage.prefix_cache?.calls_total ?? 0}`}
+              hint="命中率只以已上报的调用为分母"
+            />
+          </div>
+          {(usage.by_stage ?? []).length > 0 && (
+            <div className="sig-card p-3 mb-10">
+              <div className="sig-kicker text-[10px] mb-2">按阶段（token 消耗降序）</div>
+              <div className="space-y-1">
+                {(usage.by_stage ?? []).map((row: any) => (
+                  <div key={row.stage} className="flex items-center justify-between gap-3 text-[11px]">
+                    <span className="font-mono truncate">{row.stage}</span>
+                    <span className="text-dim tabular-nums shrink-0">
+                      {row.calls} 次 · 入 {row.input_tokens.toLocaleString()} · 出 {row.output_tokens.toLocaleString()}
+                      {row.cache_read_tokens > 0 && ` · 缓存 ${row.cache_read_tokens.toLocaleString()}`}
+                      {row.p50_latency_ms != null && ` · ${row.p50_latency_ms}ms`}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {(usage.calls ?? 0) === 0 && (
+            <div className="sig-card p-3 text-xs text-dim mb-10">
+              窗口内没有 LLM 调用记录。
+            </div>
+          )}
+        </>
+      )}
 
       {/* ── 存储 ── */}
       <div className="flex items-center gap-2 mb-3">
