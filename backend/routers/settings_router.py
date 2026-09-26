@@ -30,6 +30,24 @@ def _validate_test_network(api_base: str = "", proxy: str = "") -> str | None:
     return None
 
 
+def _probe_client(proxy: str | None = None, **kw) -> _httpx.AsyncClient:
+    """Build the async client a connection probe must use.
+
+    Probes await ``ainvoke`` / ``aget_text_embedding``, which read the SDK's
+    *async* client parameter. Passing a sync ``httpx.Client`` there is silently
+    ignored, so the SDK falls back to a default client that follows redirects
+    and skips the proxy — defeating the SSRF guard in ``_validate_test_network``.
+    Callers must close it (``async with``).
+    """
+    from backend.llm_provider import _normalize_proxy_url
+
+    kw.setdefault("headers", {"User-Agent": "curl/7.88.1"})
+    kw["follow_redirects"] = False
+    if proxy:
+        kw["proxy"] = _normalize_proxy_url(proxy)
+    return _httpx.AsyncClient(**kw)
+
+
 def _resolve_test_api_key(section: str, channel: dict) -> str:
     """Resolve a masked key from the persisted channel for a connection test."""
     from backend.ai_config import SECRET_MASK, is_secret_mask
@@ -108,22 +126,20 @@ async def test_llm_connection(req: TestLLMRequest, user_id: str = Depends(requir
     try:
         from langchain_openai import ChatOpenAI
         from backend.llm_provider import _resolve_reasoning_effort
-        http_client = _httpx.Client(
-            headers={"User-Agent": "curl/7.88.1"}, follow_redirects=False
-        )
         effort = _resolve_reasoning_effort(req.reasoning_effort)
         extra_body = {"reasoning_effort": effort} if effort else None
-        llm = ChatOpenAI(
-            model=req.model,
-            api_key=req.api_key,
-            base_url=req.api_base,
-            temperature=req.temperature,
-            http_client=http_client,
-            default_headers={"User-Agent": "curl/7.88.1"},
-            max_tokens=20,
-            extra_body=extra_body,
-        )
-        resp = await llm.ainvoke("Say hello in one word.")
+        async with _probe_client() as http_client:
+            llm = ChatOpenAI(
+                model=req.model,
+                api_key=req.api_key,
+                base_url=req.api_base,
+                temperature=req.temperature,
+                http_async_client=http_client,
+                default_headers={"User-Agent": "curl/7.88.1"},
+                max_tokens=20,
+                extra_body=extra_body,
+            )
+            resp = await llm.ainvoke("Say hello in one word.")
         return {"ok": True, "message": resp.content[:100]}
     except Exception as e:
         return {"ok": False, "error": _redact_probe_error(e, req.api_key)}
@@ -138,17 +154,16 @@ async def test_embedding_connection(req: TestEmbeddingRequest, user_id: str = De
     try:
         if req.backend == "api":
             from llama_index.embeddings.openai import OpenAIEmbedding
-            kwargs = {
-                "model_name": req.api_model,
-                "api_key": req.api_key,
-                "http_client": _httpx.Client(
-                    headers={"User-Agent": "curl/7.88.1"}, follow_redirects=False,
-                ),
-            }
-            if req.api_base:
-                kwargs["api_base"] = req.api_base
-            embed = OpenAIEmbedding(**kwargs)
-            result = await embed.aget_text_embedding("hello")
+            async with _probe_client() as http_client:
+                kwargs = {
+                    "model_name": req.api_model,
+                    "api_key": req.api_key,
+                    "async_http_client": http_client,
+                }
+                if req.api_base:
+                    kwargs["api_base"] = req.api_base
+                embed = OpenAIEmbedding(**kwargs)
+                result = await embed.aget_text_embedding("hello")
             return {"ok": True, "dimensions": len(result)}
         else:
             return {"ok": False, "error": "Local embedding test is not supported via API. Requires server-side model files."}
@@ -327,23 +342,21 @@ async def test_channel(req: TestChannelRequest, user_id: str = Depends(require_o
     if section == "llm":
         try:
             from langchain_openai import ChatOpenAI
-            from backend.llm_provider import _normalize_proxy_url, _resolve_reasoning_effort
-            client_kw: dict = {"headers": {"User-Agent": "curl/7.88.1"}, "follow_redirects": False}
-            if proxy:
-                client_kw["proxy"] = _normalize_proxy_url(proxy)
+            from backend.llm_provider import _resolve_reasoning_effort
             effort = _resolve_reasoning_effort(ch.get("reasoning_effort"))
             extra_body = {"reasoning_effort": effort} if effort else None
-            llm = ChatOpenAI(
-                model=ch.get("model", ""),
-                api_key=test_api_key,
-                base_url=api_base,
-                temperature=float(ch.get("temperature", 0.7)),
-                http_client=_httpx.Client(**client_kw),
-                default_headers={"User-Agent": "curl/7.88.1"},
-                max_tokens=20,
-                extra_body=extra_body,
-            )
-            resp = await llm.ainvoke("Say hello in one word.")
+            async with _probe_client(proxy) as http_client:
+                llm = ChatOpenAI(
+                    model=ch.get("model", ""),
+                    api_key=test_api_key,
+                    base_url=api_base,
+                    temperature=float(ch.get("temperature", 0.7)),
+                    http_async_client=http_client,
+                    default_headers={"User-Agent": "curl/7.88.1"},
+                    max_tokens=20,
+                    extra_body=extra_body,
+                )
+                resp = await llm.ainvoke("Say hello in one word.")
             return {"ok": True, "message": resp.content[:100]}
         except Exception as e:
             return {"ok": False, "error": _redact_probe_error(e, test_api_key, proxy, *(ch.get("keys") or []))}
@@ -351,19 +364,16 @@ async def test_channel(req: TestChannelRequest, user_id: str = Depends(require_o
     elif section == "embedding":
         try:
             from llama_index.embeddings.openai import OpenAIEmbedding
-            from backend.llm_provider import _normalize_proxy_url
-            emb_kw: dict = {"headers": {"User-Agent": "curl/7.88.1"}, "follow_redirects": False}
-            if proxy:
-                emb_kw["proxy"] = _normalize_proxy_url(proxy)
-            kwargs = {
-                "model_name": ch.get("api_model", ""),
-                "api_key": test_api_key,
-                "http_client": _httpx.Client(**emb_kw),
-            }
-            if api_base:
-                kwargs["api_base"] = api_base
-            embed = OpenAIEmbedding(**kwargs)
-            result = await embed.aget_text_embedding("hello")
+            async with _probe_client(proxy) as http_client:
+                kwargs = {
+                    "model_name": ch.get("api_model", ""),
+                    "api_key": test_api_key,
+                    "async_http_client": http_client,
+                }
+                if api_base:
+                    kwargs["api_base"] = api_base
+                embed = OpenAIEmbedding(**kwargs)
+                result = await embed.aget_text_embedding("hello")
             return {"ok": True, "dimensions": len(result)}
         except Exception as e:
             return {"ok": False, "error": _redact_probe_error(e, test_api_key, proxy, *(ch.get("keys") or []))}

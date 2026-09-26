@@ -29,9 +29,8 @@ python-multipart>=0.0.12
 
 # Storage
 aiosqlite>=0.20.0
-# PostgreSQL migration/runtime foundation. The current SQLite storage layer is
-# still the default until its SQL dialect conversion is completed.
-psycopg[binary]>=3.2
+# PostgreSQL is not a runtime backend yet; its driver lives in
+# requirements.migrate.txt (only scripts/migrate_sqlite_to_postgres.py needs it).
 
 # Auth
 bcrypt>=4.0.0

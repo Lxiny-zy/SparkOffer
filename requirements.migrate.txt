@@ -1,0 +1,5 @@
+# Offline SQLite -> PostgreSQL migration tooling only - NOT installed into the
+# production Docker image (the running backend is SQLite-only, see
+# deploy/postgres/README.md).
+# Install with:  pip install -r requirements.migrate.txt
+psycopg[binary]>=3.2

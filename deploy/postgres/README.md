@@ -20,7 +20,9 @@ silently discarded. A non-empty PostgreSQL target is rejected.
 
 ## Import
 
-Install `psycopg[binary]`, create a dedicated PostgreSQL database, and run:
+Install the driver with `pip install -r requirements.migrate.txt` (it is not in
+`requirements.txt`, so the production image does not ship it), create a
+dedicated PostgreSQL database, and run:
 
 ```text
 python scripts/migrate_sqlite_to_postgres.py \
