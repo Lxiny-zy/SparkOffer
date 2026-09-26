@@ -3,7 +3,7 @@ import { useNavigate, useLocation } from "react-router-dom";
 import {
   Home, User, BookOpen, GitFork, Clock, Star, BriefcaseBusiness, Code2,
   Sun, Moon, LogOut, Menu, X, ChevronLeft, ChevronRight, Settings, MessageSquare, BarChart3,
-  Brain, Stethoscope, LucideIcon, Target,
+  Brain, Stethoscope, LucideIcon, Target, LayoutDashboard,
 } from "lucide-react";
 import { useAuth } from "../contexts/AuthContext";
 import { cn, safeStorageGet, safeStorageSet } from "@/lib/utils";
@@ -34,7 +34,8 @@ const NAV_GROUPS: NavGroup[] = [
   {
     label: "备战",
     items: [
-      { path: "/", label: "今日", icon: Home },
+      { path: "/", label: "首页", icon: Home },
+      { path: "/workspace", label: "备战工作台", icon: LayoutDashboard },
       { path: "/job-prep", label: "目标岗位", icon: BriefcaseBusiness },
       { path: "/training", label: "面试训练", icon: Target },
       { path: "/algorithm", label: "算法竞技场", icon: Code2 },

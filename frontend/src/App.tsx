@@ -12,10 +12,11 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import PointerFX from "./components/PointerFX";
 import Landing from "./pages/Landing";
 import Login from "./pages/Login";
-import Home from "./pages/Home";
+import Welcome from "./pages/Welcome";
 import "./workspace.css";
 
 // Lazy-loaded pages — only fetched when the route is visited
+const Home = lazy(() => import("./pages/Home"));
 const Interview = lazy(() => import("./pages/Interview"));
 const Training = lazy(() => import("./pages/Training"));
 const Review = lazy(() => import("./pages/Review"));
@@ -59,7 +60,7 @@ function PublicHome() {
   if (token)
     return (
       <AppShell>
-        <Home />
+        <Welcome />
       </AppShell>
     );
   return <Landing />;
@@ -82,6 +83,7 @@ function AppShell({ children }: { children: ReactNode }) {
     if (path.startsWith("/review/")) return "SESSION / REVIEW";
     if (path.startsWith("/profile/topic/")) return "PROFILE / TOPIC";
     const labels: Record<string, string> = {
+      "/workspace": "TRAIN / DASHBOARD",
       "/history": "DATA / HISTORY",
       "/profile": "DATA / PROFILE",
       "/knowledge": "SYSTEM / KNOWLEDGE",
@@ -176,6 +178,7 @@ function AppRoutes() {
           <ProtectedRoute>
             <AppShell>
               <Routes>
+                <Route path="/workspace" element={<Home />} />
                 <Route path="/interview/:sessionId" element={<Interview />} />
                 <Route path="/review/:sessionId" element={<Review />} />
                 <Route path="/history" element={<History />} />

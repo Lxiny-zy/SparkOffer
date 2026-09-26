@@ -240,7 +240,7 @@ export default function Training() {
       <div className="mx-auto w-full max-w-[960px] flex flex-col items-center">
         <header className="w-full mb-6 flex items-center justify-between gap-4">
           <h1 className="text-2xl font-semibold">训练</h1>
-          <Button variant="ghost" onClick={() => navigate("/")}>返回今日任务</Button>
+          <Button variant="ghost" onClick={() => navigate("/workspace")}>返回今日任务</Button>
         </header>
         <div className="training-modes w-full mb-6" role="group" aria-label="训练模式">
           {MODE_CARDS.map((card) => {
