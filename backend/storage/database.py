@@ -465,8 +465,8 @@ def init_all_tables():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_rag_eval_runs_topic ON rag_eval_runs(user_id, topic, created_at DESC)")
 
     # Compatibility migration for databases created before the frozen benchmark
-    # and run-manifest fields existed. Keep this in startup DDL because Docker
-    # does not run backend/migrate.py automatically.
+    # and run-manifest fields existed. Keep this in startup DDL because the
+    # container never runs a separate migration step before the app boots.
     rag_eval_columns = {
         "hit_at_k_strict": "REAL",
         "eval_kind": "TEXT DEFAULT 'synthetic_e2e'",
