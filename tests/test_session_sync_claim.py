@@ -31,6 +31,19 @@ from backend.storage.sessions import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_profile_io(tmp_path, monkeypatch):
+    """Keep profile IO inside tmp_path for every test in this module.
+
+    Several tests here drive the real profile transaction for user ``u1``. Left
+    unpatched, that writes ``data/users/u1/profile/.profile.json.lock`` into the
+    workspace on every ``pytest`` run — a stray artifact under ``data/`` that
+    looks like leaked user data and survives between runs.
+    """
+    monkeypatch.setattr(memory, "_profile_path", lambda _uid: tmp_path / "profile.json")
+    monkeypatch.setattr(memory, "_insights_dir", lambda _uid: tmp_path / "insights")
+
+
 @pytest.fixture
 def isolated_db(tmp_path):
     original_path = database.DB_PATH
