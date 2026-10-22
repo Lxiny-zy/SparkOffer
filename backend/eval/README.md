@@ -13,7 +13,7 @@ Smoke test (no LLM tokens, ~1s):
 python -m backend.eval.run --smoke
 ```
 
-Deterministic-only run (no LLM judge — fast + free):
+Run without LLM judges (generation and embedding can still consume API quota):
 
 ```bash
 python -m backend.eval.run --judges coverage,difficulty_kl,diversity
@@ -42,6 +42,13 @@ stdout.
 The personalized strategy creates a temp user under `data/users/eval_<id>_<hex>/`
 and cleans up after the run. It depends on at least one channel being
 configured in `llm` section (see `backend/channel_manager.py`).
+
+Personalized evaluation applies `question_update` events by question ID and
+requires the durable `complete` event. Partial/failed streams are not valid
+question sets. The three strategies compare overall systems, not a controlled
+ablation of profile context alone: their retrieval, repair and difficulty
+policies differ. Do not interpret the score delta as the isolated effect of
+memory. Real runs and comparable manifests are required for any benefit claim.
 
 ## Judges
 
@@ -379,8 +386,7 @@ progress heartbeat, and lock remain in process memory. A restart interrupts an
 in-flight run; production multi-worker/replica deployment requires a durable job
 table/queue and distributed lock before this module can provide run recovery.
 
-The current index manifest records source files but not the embedding model that
-originally built each vector. Qdrant loading checks vector dimension only, so a
-same-dimension model switch can reuse semantically incompatible old vectors.
-Until index metadata persists an embedding fingerprint and forces a rebuild on
-change, treat that scenario as a known limit of `index_revision`.
+The current index loader persists an embedding fingerprint and rejects stale
+same-dimension indices. File/config generations are also checked before a build
+publishes its manifest; the model identity and source bytes must match the
+completed build. See `tests/test_index_fingerprint.py` for these guarantees.

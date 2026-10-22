@@ -1,6 +1,9 @@
 # Retrieval eval reports
 
-Ad-hoc runs land here and are gitignored. **One file is tracked: `baseline.json`.**
+Ad-hoc runs land here and are gitignored. **`baseline.json` is explicitly allowed
+by .gitignore, but is only supplied after a real measurement.** The current
+checkout has no committed baseline; headline metrics are not independently
+verified here and baseline-guard tests skip.
 
 ## Why the baseline is committed
 
@@ -9,10 +12,10 @@ tracked baseline makes "Hit@3 is 92.7%" answerable in one command: it records th
 numbers *and* the provenance that produced them — eval-set SHA-256, git SHA,
 retrieval path, top-k, embedding target, resolved vector backend.
 
-That also makes regressions visible. `tests/test_rag_baseline_guard.py` reads this
-file and fails if a later change drops the headline metrics below the recorded
-floor, so a chunking or rerank change that quietly degrades retrieval cannot land
-unnoticed.
+`tests/test_rag_baseline_guard.py` compares against `latest.json` when a fresh
+measurement is present. Without that file it only validates the recorded
+baseline; it does not run retrieval. A real regression gate must generate a
+fresh comparable run and check it against the approved baseline.
 
 ## Producing / refreshing it
 

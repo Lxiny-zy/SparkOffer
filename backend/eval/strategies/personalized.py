@@ -4,8 +4,8 @@ We materialize the persona JSON into a temporary user directory under
 ``data/users/<eval_user_id>/profile/profile.json`` (using ``settings.user_profile_dir``)
 plus a minimal ``topics.json`` so the pipeline can resolve topic display names.
 
-The pipeline yields SSE strings; we parse out ``type=="question"`` events and
-collect them.
+The pipeline yields SSE strings. Apply question updates by ID and require a
+durable completion event so judges see the same final questions as the user.
 
 NOTE: this strategy depends on:
   - At least one ``llm`` channel being configured (real LLM call).
@@ -115,7 +115,8 @@ class PersonalizedStrategy(Strategy):
 
         user_id = _materialize_persona(persona, topic)
         try:
-            questions: list[dict] = []
+            questions: dict[int, dict] = {}
+            completed = False
             pipeline = DrillPipeline(topic=topic, user_id=user_id)
             async for raw_event in pipeline.run():
                 # raw_event format: "data: {json}\n\n"
@@ -125,12 +126,16 @@ class PersonalizedStrategy(Strategy):
                     payload = json.loads(raw_event[len("data: "):].rstrip())
                 except json.JSONDecodeError:
                     continue
-                if payload.get("type") == "question":
+                if payload.get("type") in {"question", "question_update"}:
                     q = payload.get("data") or {}
-                    if q:
-                        questions.append(q)
+                    if isinstance(q, dict) and isinstance(q.get("id"), int):
+                        questions[q["id"]] = dict(q)
                 elif payload.get("type") == "error":
-                    logger.warning("Pipeline error during eval: %s", payload.get("message"))
-            return questions[:n_questions]
+                    raise RuntimeError("Personalized generation failed before completion")
+                elif payload.get("type") == "complete":
+                    completed = bool((payload.get("data") or {}).get("session_id"))
+            if not completed or not questions:
+                raise RuntimeError("Personalized generation produced no complete question set")
+            return list(questions.values())[:n_questions]
         finally:
             _cleanup_persona(user_id)

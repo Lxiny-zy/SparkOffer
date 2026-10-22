@@ -2,7 +2,7 @@ import { useState, useRef, useEffect, useCallback, KeyboardEvent } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { Markdown } from "./ChatBubble";
 import { X, Send, Trash2 } from "lucide-react";
-import { streamAssistantChat, fetchAssistantHistory, clearAssistantHistory, fetchWelcomeMessage } from "../api/assistant";
+import { streamAssistantChat, fetchAssistantHistory, clearAssistantHistory, fetchWelcomeMessage, reportAssistantAction } from "../api/assistant";
 import { startInterview } from "../api/interview";
 import { cn, safeStorageGet, safeStorageSet } from "@/lib/utils";
 import CatAvatar from "./CatAvatar";
@@ -285,16 +285,31 @@ export default function FloatingAssistant() {
       setIsOpen(false);
     } else if (action.action === "start_interview") {
       setActionProgress("正在为你准备面试...");
+      let createdSessionId: string | undefined;
       try {
         const data = await startInterview(action.mode, action.topic, {
           onProgress: (msg) => {
             if (mountedRef.current) setActionProgress(msg || "正在为你准备面试...");
           },
         });
+        createdSessionId = data.session_id;
+        if (action.action_id) {
+          try {
+            await reportAssistantAction(action.action_id, true, data.session_id);
+          } catch (receiptError) {
+            // Creation already succeeded. Do not run it again because a receipt
+            // failed; the actual session remains available in history.
+            console.warn("Assistant action receipt failed", receiptError);
+          }
+        }
         if (!mountedRef.current) return;
         navigate(`/interview/${data.session_id}`, { state: data });
         setIsOpen(false);
       } catch (err: any) {
+        if (action.action_id && !createdSessionId) {
+          try { await reportAssistantAction(action.action_id, false); }
+          catch (receiptError) { console.warn("Assistant action receipt failed", receiptError); }
+        }
         if (!mountedRef.current) return;
         setMessages((prev) => [
           ...prev,
@@ -356,9 +371,11 @@ export default function FloatingAssistant() {
       if (!controller.signal.aborted) {
         // Append the error to whatever streamed successfully — replacing would
         // wipe a half-useful answer the user may already be reading.
-        assistantContent = assistantContent
-          ? `${assistantContent}\n\n> ⚠️ 回复中断：${err.message}`
-          : `出错了: ${err.message}`;
+        if (!assistantContent.includes(err.message)) {
+          assistantContent = assistantContent
+            ? `${assistantContent}\n\n> ⚠️ 本轮未完成：${err.message}`
+            : `出错了: ${err.message}`;
+        }
       }
     } finally {
       if (rafRef.current) {

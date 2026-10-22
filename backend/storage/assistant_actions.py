@@ -1,0 +1,65 @@
+"""Persist action intent separately from its client-observed execution result."""
+import json
+import uuid
+
+from backend.storage.database import get_db
+
+
+def create_action(user_id: str, mode: str, topic: str | None) -> str:
+    action_id = uuid.uuid4().hex
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO assistant_actions(action_id, user_id, mode, topic) VALUES (?, ?, ?, ?)",
+        (action_id, user_id, mode, topic),
+    )
+    conn.commit()
+    return action_id
+
+
+def record_result(action_id: str, user_id: str, succeeded: bool, session_id: str | None) -> dict:
+    """Verify owner/mode/topic/readiness and commit a receipt exactly once.
+
+    This confirms an existing session; it does not make client-side session
+    creation exactly-once. Replayed identical receipts are harmless, conflicting
+    receipts fail instead of overwriting history.
+    """
+    conn = get_db()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM assistant_actions WHERE action_id=? AND user_id=?",
+            (action_id, user_id),
+        ).fetchone()
+        if row is None:
+            raise LookupError("Action not found")
+        status = "succeeded" if succeeded else "failed"
+        session_id = session_id if succeeded else None
+        if row["status"] != "pending":
+            if row["status"] != status or row["session_id"] != session_id:
+                raise ValueError("Action already has a different result")
+            return {"status": status, "session_id": session_id, "reused": True}
+        if succeeded:
+            session = conn.execute(
+                "SELECT * FROM sessions WHERE session_id=? AND user_id=? "
+                "AND julianday(created_at) >= julianday(?)",
+                (session_id, user_id, row["created_at"]),
+            ).fetchone()
+            if session is None or session["mode"] != row["mode"] or session["topic"] != row["topic"]:
+                raise ValueError("Session does not match the action")
+            if row["mode"] == "resume":
+                meta = json.loads(session["meta"] or "{}")
+                if meta.get("initialization_status") != "ready":
+                    raise ValueError("Session is not ready")
+            elif not json.loads(session["questions"] or "[]"):
+                raise ValueError("Session has no questions")
+        conn.execute(
+            "UPDATE assistant_actions SET status=?, session_id=?, completed_at=CURRENT_TIMESTAMP WHERE action_id=?",
+            (status, session_id, action_id),
+        )
+        message = (f"训练已创建，会话 ID：{session_id}。" if succeeded else
+                   "浏览器报告训练启动失败或连接中断，创建结果尚未确认，请先检查训练历史。")
+        conn.execute(
+            "INSERT INTO assistant_chats(user_id, role, content) VALUES (?, 'assistant', ?)",
+            (user_id, message),
+        )
+    return {"status": status, "session_id": session_id, "message": message, "reused": False}

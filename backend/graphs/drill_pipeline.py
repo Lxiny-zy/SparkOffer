@@ -10,12 +10,11 @@ Stage map:
     prepare   — load profile / SR / weak_points / topic context
     retrieve  — RAG knowledge-base chunks
     generate  — LLM streaming generation + incremental question emission
-    validate  — placeholder hook for Phase 4 (currently a no-op pass-through)
+    validate  — validate and selectively repair once
     finalize  — persist session, emit ``done``
 
-Phase 1 scope: NO behavioral change vs the legacy inline implementation. This
-file just wraps the same logic into stages, so we have a stable observation
-surface for Phases 2-7 to plug into.
+Final validation runs after difficulty calibration, before persisting the
+questions. Degraded results remain usable but carry an explicit quality status.
 """
 from __future__ import annotations
 
@@ -68,7 +67,7 @@ STAGE_LABELS = {
     "retrieve": "检索知识库",
     "generate": "AI 生成题目",
     "validate": "校验",
-    "finalize": "持久化",
+    "finalize": "最终验收与保存",
 }
 
 
@@ -216,9 +215,14 @@ class DrillPipeline:
             return " / ".join(summaries) or "无校验项"
         if stage == "finalize":
             cal = self.ctx.get("difficulty_calibrated")
+            quality = self.ctx.get("final_validation", {}).get("status")
+            quality_label = {
+                "passed": "校验通过", "degraded": "部分校验未通过",
+                "not_applicable": "冷启动未启用个性化校验",
+            }.get(quality, "")
             if cal:
-                return f"session={self.session_id} · 难度校准 {cal[0]}/{cal[1]}"
-            return f"session={self.session_id}"
+                return f"{quality_label} · 难度校准 {cal[0]}/{cal[1]}"
+            return quality_label or f"session={self.session_id}"
         return ""
 
     # ── Stage 1: prepare ──
@@ -898,11 +902,51 @@ class DrillPipeline:
         except Exception as exc:
             logger.warning("Difficulty calibration skipped: %s", exc)
 
+        # Judge the final artifact, including repaired text and calibrated
+        # difficulty. One repair attempt only; a failed recheck is an explicit
+        # degraded result, never an unbounded generation loop.
+        if self.ctx.get("is_cold_start"):
+            quality = {"status": "not_applicable", "reason": "cold_start"}
+        else:
+            plan = self.ctx.get("plan")
+            validation_ctx = ValidationContext(
+                topic=self.topic, user_id=self.user_id,
+                target_difficulty_distribution=(plan.difficulty_distribution() if plan else None),
+                weak_points=[s.weak_point for s in (plan.slots if plan else []) if s.weak_point]
+                            or self.ctx.get("all_weak", []),
+                recent_questions=self.ctx.get("drill_ctx", {}).get("recent_questions", []),
+            )
+            final_validation = None
+            try:
+                async for kind, value in stream_awaitable_sse(
+                    asyncio.to_thread(self._run_validators, validation_ctx),
+                    heartbeat_interval=PIPELINE_HEARTBEAT_SECONDS,
+                    timeout=VALIDATION_TIMEOUT_SECONDS,
+                    cancel_on_exit=False,
+                ):
+                    if kind == "sse":
+                        yield value
+                    else:
+                        final_validation = value
+                bad_ids, reasons, summaries = final_validation or ([], {}, [])
+                checked = len(summaries) == len(DEFAULT_VALIDATORS)
+                quality = {
+                    "status": "passed" if checked and not bad_ids else "degraded",
+                    "bad_ids": bad_ids, "checks": summaries,
+                    "reason": "validation_incomplete" if not checked else "",
+                }
+            except TimeoutError:
+                quality = {"status": "degraded", "reason": "validation_timeout"}
+        self.ctx["final_validation"] = quality
+        yield sse_event({"type": "quality", "data": quality})
+
         self.session_id = new_session_id()
+        final_meta = {**(self.session_meta or {}), "question_quality": quality}
         create_session(
             self.session_id, self.mode, self.topic,
             questions=self.questions, user_id=self.user_id,
-            **({"task_claim": self.task_claim, "meta": self.session_meta} if self.task_claim else {}),
+            meta=final_meta,
+            **({"task_claim": self.task_claim} if self.task_claim else {}),
         )
 
         # Persist retrieval-stage RAG metrics
@@ -937,6 +981,7 @@ class DrillPipeline:
             "topic": self.topic,
             "mode": self.mode,
             "total": len(self.questions),
+            "quality": quality,
         }
         # ``complete`` carries the durable result; ``done`` is only the
         # transport terminator.  Keep the legacy fields on ``done`` so older

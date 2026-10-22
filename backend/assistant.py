@@ -9,7 +9,11 @@ from typing import AsyncGenerator
 import weakref
 
 from backend.llm_provider import get_langchain_llm
-from backend.context_assembler import resolve_input_budget, count_tokens, pack_messages
+from backend.context_assembler import resolve_input_budget, pack_tool_messages, ContextBudgetExceeded
+from backend.assistant_runtime import (
+    MAX_TOOL_ROUNDS, MAX_TOOLS_PER_ROUND, TOOL_CONCURRENCY, TURN_TIMEOUT_SECONDS,
+    build_tool_validators, execute_checked, tool_error,
+)
 from backend.memory import get_profile, get_profile_summary, _load_profile, profile_transaction, ProfileTransactionAbort
 from backend.storage.sessions import list_sessions, list_distinct_topics, get_session
 from backend.storage.favorites import list_favorites
@@ -26,6 +30,7 @@ from backend.utils.sse_helpers import (
     sse_error,
     sse_event,
 )
+from backend.utils.request_context import set_stage
 
 logger = logging.getLogger("uvicorn")
 
@@ -50,7 +55,7 @@ def _get_assistant_turn_lock(user_id: str) -> asyncio.Lock:
 IDLE_HEARTBEAT_SECONDS = 30
 MAX_RESPONSE_STORE_LENGTH = 8000
 
-from backend.prompts.assistant import ASSISTANT_SYSTEM_PROMPT as SYSTEM_PROMPT  # 人设 prompt 已集中到 prompts/
+from backend.prompts.assistant import ASSISTANT_SYSTEM_PROMPT as SYSTEM_PROMPT, ASSISTANT_SUMMARY_PROMPT
 
 TOOLS = [
     {
@@ -285,6 +290,8 @@ TOOLS = [
     },
 ]
 
+TOOL_VALIDATORS = build_tool_validators(TOOLS)
+
 
 async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
     """Execute a tool and return the result."""
@@ -295,7 +302,16 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         mode = args.get("mode")
         if mode == "job_prep":
             return {"action": "navigate", "path": "/job-prep"}
-        return {"action": "start_interview", "mode": mode, "topic": args.get("topic")}
+        topic = args.get("topic") if mode == "topic_drill" else None
+        if mode == "topic_drill" and topic not in load_topics(user_id):
+            return tool_error("invalid_topic", "该训练领域不存在，请先查询可用领域。")
+        from backend.storage.assistant_actions import create_action
+        action_id = await asyncio.to_thread(create_action, user_id, mode, topic)
+        return {
+            "action": "start_interview", "mode": mode, "topic": topic,
+            "action_id": action_id, "state": "awaiting_client",
+            "data": "已向浏览器发送启动请求，尚未确认训练创建成功。执行结果将写入会话历史。",
+        }
 
     elif name == "check_profile":
         profile = get_profile(user_id)
@@ -572,7 +588,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             results = await search_memory(query, user_id, topic=topic, top_k=8)
         except Exception as e:
             logger.warning(f"Vector search failed: {e}")
-            return {"data": "语义搜索暂不可用（可能未配置 Embedding 模型）。"}
+            return tool_error("memory_unavailable", "语义搜索暂不可用，请稍后重试。", retryable=True)
         if not results:
             return {"data": "没有找到相关的历史记忆。"}
         type_labels = {
@@ -675,10 +691,10 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             )
         except asyncio.TimeoutError:
             logger.warning(f"Knowledge base query timed out (60s) for topic={topic}")
-            return {"data": "知识库查询超时（索引可能正在构建），请稍后重试。"}
+            return tool_error("retrieval_timeout", "知识库查询超时，请稍后重试。", retryable=True)
         except Exception as e:
             logger.warning(f"Knowledge base query failed: {e}")
-            return {"data": "知识库查询失败，该领域可能还没有知识内容。"}
+            return tool_error("retrieval_failed", "知识库查询失败，请检查知识库状态。", retryable=True)
         if not results:
             return {"data": f"在「{topic}」知识库中没有找到与「{query}」相关的内容。"}
         lines = [f"「{topic}」知识库检索结果 (共 {len(results)} 条):"]
@@ -686,7 +702,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             lines.append(f"\n--- 片段 {i} ---\n{chunk[:500]}")
         return {"data": "\n".join(lines)}
 
-    return {"data": "未知操作"}
+    return tool_error("unknown_tool", "未知操作")
 
 
 async def _stream_assistant_chat_unlocked(
@@ -708,153 +724,171 @@ async def _stream_assistant_chat_unlocked(
 
 **重要：** 你已经了解这位同学的情况，回复时要体现你对 ta 的了解。比如知道 ta 的薄弱点可以主动关心进展，知道 ta 的强项可以适时肯定。不要重复告诉用户你知道他们的画像，自然地融入对话即可。"""
 
-    # ── Load history server-side, budgeted to the input window ──
     history = load_history(user_id, limit=30)
-    # Reserve room for the system prompt, the bound tool schemas (~14 tools carry
-    # a non-trivial fixed cost the model always sees), and the user message; the
-    # rest is the budget for prior turns. pack_messages drops oldest turns first.
-    _TOOLS_TOKEN_RESERVE = 4000
-    hist_budget = max(
-        1000,
-        resolve_input_budget() - count_tokens(dynamic_prompt) - count_tokens(message) - _TOOLS_TOKEN_RESERVE,
-    )
-    history, _hist_report = pack_messages(history, hist_budget, keep_last=2)
-
     lc_messages = [{"role": "system", "content": dynamic_prompt}]
-    for m in history:
-        lc_messages.append({"role": m["role"], "content": m["content"]})
+    lc_messages.extend({"role": m["role"], "content": m["content"]} for m in history)
     lc_messages.append({"role": "user", "content": message})
-
-    # ── Persist the user message ──
     if message:
         save_message(user_id, "user", message)
 
     final_content = ""
-    max_tool_rounds = 3
-    for round_idx in range(max_tool_rounds):
-        # Stream the LLM response; detect tool calls from chunks
+    failures: set[str] = set()
+    successful_tools = 0
+    pending_actions = False
+    exhausted = False
+    semaphore = asyncio.Semaphore(TOOL_CONCURRENCY)
+    action_results: dict[str, dict] = {}
+    # The last call is reserved for a grounded summary, with tools unbound.
+    for round_idx in range(MAX_TOOL_ROUNDS + 1):
+        summary_only = round_idx == MAX_TOOL_ROUNDS
+        current_messages = list(lc_messages)
+        if summary_only:
+            current_messages.append({"role": "system", "content": ASSISTANT_SUMMARY_PROMPT})
+        current_messages, budget_report = pack_tool_messages(
+            current_messages, [] if summary_only else TOOLS, resolve_input_budget(),
+        )
+        yield sse_event({"type": "context_budget", "round": round_idx + 1, **budget_report})
         full_response = None
         has_tool_chunks = False
         streamed_content = ""
-
         try:
-            aiter = llm_with_tools.astream(lc_messages).__aiter__()
+            set_stage(f"assistant:llm:{round_idx + 1}")
+            model = llm if summary_only else llm_with_tools
+            aiter = model.astream(current_messages).__aiter__()
             last_beat = time.monotonic()
-            async for _kind, chunk in iter_chunks_with_idle(aiter, IDLE_HEARTBEAT_SECONDS):
-                if _kind == "idle":
+            async for kind, chunk in iter_chunks_with_idle(aiter, IDLE_HEARTBEAT_SECONDS):
+                if kind == "idle":
                     last_beat = time.monotonic()
                     yield sse_event({"type": "ping"})
                     continue
                 full_response = chunk if full_response is None else full_response + chunk
-
-                if hasattr(chunk, "tool_call_chunks") and chunk.tool_call_chunks:
+                if getattr(chunk, "tool_call_chunks", None):
                     has_tool_chunks = True
-
-                # Forward thinking as a (throttled) keep-alive: a reasoning model streams
-                # chunks with empty content during its thinking phase, so neither a token
-                # nor the idle ping fires — the stream would go byte-silent until timeout.
                 if chunk_reasoning(chunk) and time.monotonic() - last_beat >= 2.0:
                     last_beat = time.monotonic()
                     yield sse_event({"type": "ping"})
-
                 token = chunk_text(chunk)
                 if token and not has_tool_chunks:
                     streamed_content += token
                     last_beat = time.monotonic()
                     yield sse_event({"type": "token", "content": token})
-        except Exception as e:
-            logger.error("Assistant LLM call failed: %s", e)
-            final_content = streamed_content
+        except Exception as exc:
+            logger.error("Assistant LLM call failed (%s)", type(exc).__name__)
             yield sse_error("AI 服务暂时不可用，请稍后重试")
-            yield sse_done(terminal="error")
+            yield sse_done(terminal="error", status="failed")
             return
 
-        if not has_tool_chunks:
-            final_content = streamed_content
-            yield sse_done()
+        tool_calls = getattr(full_response, "tool_calls", []) or []
+        if summary_only and tool_calls:
+            exhausted = True
+            final_content = "本轮工具调用额度已用完，任务尚未全部完成，请根据已有结果继续提问。"
+            yield sse_event({"type": "token", "content": final_content})
             break
-
-        # Tool calling round — extract tool_calls from accumulated response
-        tool_calls = full_response.tool_calls if full_response and hasattr(full_response, "tool_calls") else []
         if not tool_calls:
-            final_content = full_response.content if full_response else "处理完成。"
-            if not streamed_content:
+            if getattr(full_response, "invalid_tool_calls", None):
+                failures.add("invalid_tool_call")
+            final_content = streamed_content
+            if not final_content:
+                failures.add("empty_response")
+                final_content = "未获得有效回答，请稍后重试。"
                 yield sse_event({"type": "token", "content": final_content})
-            yield sse_done()
             break
 
+        # Guard fan-out before executing anything. Never execute a silent subset
+        # of actions when the model exceeds the declared budget.
+        if len(tool_calls) > MAX_TOOLS_PER_ROUND:
+            exhausted = True
+            final_content = "本轮请求的工具过多，尚未执行。请缩小查询范围后重试。"
+            yield sse_event({"type": "token", "content": final_content})
+            break
         lc_messages.append({
-            "role": "assistant",
-            "content": full_response.content or "",
-            "tool_calls": [
-                {
-                    "id": tc["id"],
-                    "type": "function",
-                    "function": {"name": tc["name"], "arguments": json.dumps(tc["args"])},
-                }
-                for tc in tool_calls
-            ],
+            "role": "assistant", "content": full_response.content or "",
+            "tool_calls": [{"id": tc["id"], "type": "function", "function": {
+                "name": tc["name"], "arguments": json.dumps(tc["args"], ensure_ascii=False),
+            }} for tc in tool_calls],
         })
-
-        # 本轮的多个 tool_call 并发执行：每个工具都是独立的 async DB/向量/索引
-        # 读取，无共享可变状态，墙钟时间从"各延迟之和"降到"取最大值"。结果按
-        # 原顺序消费，保证 action 事件顺序确定、tool 消息与 tool_call_id 对齐。
-        # return_exceptions=True：单个工具抛错（如 LLM 给的参数缺字段）不应整轮
-        # 中断 SSE 流，转成错误结果后继续，前端仍能收到 done。
-        # 工具执行期间不产生任何 SSE（单个知识库查询最长 60s，多轮叠加更久），用
-        # 周期 ping 驱动，避免空闲连接被代理超时掐断。
-        tool_task = asyncio.ensure_future(asyncio.gather(
-            *(_execute_tool(tc["name"], tc["args"], user_id) for tc in tool_calls),
-            return_exceptions=True,
-        ))
-        while True:
-            done, _ = await asyncio.wait({tool_task}, timeout=15)
-            if done:
-                break
-            yield sse_event({"type": "ping"})
-        raw_results = tool_task.result()
-        results = []
-        for tc, r in zip(tool_calls, raw_results):
-            if isinstance(r, Exception):
-                logger.warning("Assistant tool '%s' failed: %s", tc.get("name"), r)
-                results.append({"data": f"工具 {tc.get('name')} 执行失败，已跳过。"})
-            else:
-                results.append(r)
-
+        for tc in tool_calls:
+            yield sse_event({"type": "tool_status", "tool": tc["name"], "call_id": tc["id"], "status": "running"})
+        started = time.monotonic()
+        set_stage(f"assistant:tools:{round_idx + 1}")
+        # Side-effecting frontend actions are issued at most once per turn.
+        # Independent read tools still execute concurrently.
+        action_lock = asyncio.Lock()
+        async def run_tool(tc):
+            if tc.get("name") not in {"start_interview", "navigate"}:
+                return await execute_checked(tc, user_id, TOOL_VALIDATORS, _execute_tool, semaphore)
+            async with action_lock:
+                if action_results:
+                    return tool_error("action_already_issued", "本轮已发送一个页面操作，请等待执行结果后再发起新操作。")
+                result = await execute_checked(tc, user_id, TOOL_VALIDATORS, _execute_tool, semaphore)
+                if result.get("ok"):
+                    action_results[tc["id"]] = result
+                return result
+        tool_task = asyncio.gather(*(run_tool(tc) for tc in tool_calls))
+        try:
+            while not tool_task.done():
+                done, _ = await asyncio.wait({tool_task}, timeout=15)
+                if not done:
+                    yield sse_event({"type": "ping"})
+            results = tool_task.result()
+        finally:
+            if not tool_task.done():
+                tool_task.cancel()
+                await asyncio.gather(tool_task, return_exceptions=True)
         for tc, result in zip(tool_calls, results):
-            # If it's a frontend action, emit it
-            if "action" in result:
-                yield sse_event({"type": "action", **result})
-
-            # Feed result back to LLM
-            tool_content = result.get("data", json.dumps(result, ensure_ascii=False))
-            lc_messages.append({
-                "role": "tool",
-                "tool_call_id": tc["id"],
-                "content": str(tool_content),
+            identity = json.dumps([tc["name"], tc["args"]], sort_keys=True, ensure_ascii=False)
+            if result["ok"]:
+                successful_tools += 1
+                failures.discard(identity)
+            else:
+                failures.add(identity)
+            yield sse_event({
+                "type": "tool_status", "tool": tc["name"], "call_id": tc["id"],
+                "status": "completed" if result["ok"] else "failed",
+                "error": result.get("error"), "batch_duration_ms": round((time.monotonic() - started) * 1000),
             })
-    else:
-        # Fallback if max rounds exceeded
-        final_content = "操作完成。"
-        yield sse_event({"type": "token", "content": final_content})
-        yield sse_done()
+            if result["ok"] and "action" in result:
+                pending_actions = True
+                yield sse_event({"type": "action", **result})
+            lc_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(result, ensure_ascii=False)})
 
-    # ── Persist assistant reply ──
+    status = "completed"
+    if exhausted:
+        status = "budget_exhausted"
+    elif failures:
+        status = "partial" if successful_tools else "failed"
+        note = "\n\n部分查询未完成，请稍后重试。" if successful_tools else "\n\n本轮查询未成功，请稍后重试。"
+        final_content += note
+        yield sse_event({"type": "token", "content": note})
+    elif pending_actions:
+        status = "awaiting_action"
     if final_content:
         save_message(user_id, "assistant", final_content[:MAX_RESPONSE_STORE_LENGTH])
-
-    # ── Lightweight preference extraction (file lock + atomic write → thread) ──
     if message:
         await asyncio.to_thread(_extract_and_update_preferences, message, user_id)
+    if status in {"failed", "budget_exhausted"}:
+        yield sse_error(final_content if exhausted else "本轮查询未成功，请稍后重试。")
+    yield sse_done(terminal="error" if status in {"failed", "budget_exhausted"} else "success", status=status)
 
 
 async def stream_assistant_chat(
     message: str, user_id: str
 ) -> AsyncGenerator[str, None]:
     """Serialize a complete assistant turn for one user's shared history."""
-    async with _get_assistant_turn_lock(user_id):
-        async for event in _stream_assistant_chat_unlocked(message, user_id):
-            yield event
+    try:
+        async with asyncio.timeout(TURN_TIMEOUT_SECONDS):
+            async with _get_assistant_turn_lock(user_id):
+                async for event in _stream_assistant_chat_unlocked(message, user_id):
+                    yield event
+    except ContextBudgetExceeded:
+        yield sse_error("当前输入或上下文过长，请缩短问题或清空历史后重试。")
+        yield sse_done(terminal="error", status="budget_exhausted")
+    except TimeoutError:
+        yield sse_error("本轮处理超时，尚未全部完成，请稍后重试。")
+        yield sse_done(terminal="error", status="timed_out")
+    finally:
+        set_stage("")
+
 
 
 # ── Preference extraction (keyword-based, no LLM) ──

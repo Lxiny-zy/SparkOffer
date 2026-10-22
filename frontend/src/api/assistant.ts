@@ -2,6 +2,15 @@ import { API_BASE, authHeaders, handleStreamUnauthorized, iterSSEFrames } from "
 import { SSETerminalError, withSSETimeoutGen } from "./sse";
 import type { ChatMessage } from "../types/api";
 
+export async function reportAssistantAction(actionId: string, succeeded: boolean, sessionId?: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/assistant/actions/${encodeURIComponent(actionId)}/result`, {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ succeeded, session_id: sessionId }),
+  });
+  if (!res.ok) throw new Error("执行结果回写失败，请在训练历史中确认。");
+}
+
 /**
  * Load assistant chat history for the current user.
  */
@@ -67,8 +76,9 @@ export function streamAssistantChat(message: string, signal?: AbortSignal): Asyn
       if (event.type === "done") {
         sawDone = true;
         if (event.terminal === "error" && !errorMessage) {
-          errorMessage = "AI 服务暂时不可用，请稍后重试";
+          errorMessage = event.status === "budget_exhausted" ? "本轮已达到处理上限，任务尚未全部完成。" : "本轮查询未成功，请稍后重试。";
         }
+        // Validate stream completion before yielding a terminator to consumers.
         continue;
       }
       yield event;

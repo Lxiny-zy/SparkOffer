@@ -146,6 +146,21 @@ def init_all_tables():
         )
     """)
 
+    # Assistant-issued frontend actions and verified execution receipts.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS assistant_actions (
+            action_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            topic TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            session_id TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            completed_at TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_assistant_actions_user ON assistant_actions(user_id, created_at)")
+
     # ── assistant_chats ──
     conn.execute("""
         CREATE TABLE IF NOT EXISTS assistant_chats (

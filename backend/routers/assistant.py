@@ -1,10 +1,26 @@
 """AI assistant routes — chat, history, welcome."""
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from backend.auth import get_current_user
 
 router = APIRouter(prefix="/api")
+
+
+class ActionResultRequest(BaseModel):
+    succeeded: bool = Field(strict=True)
+    session_id: str | None = Field(default=None, max_length=64)
+
+
+@router.post("/assistant/actions/{action_id}/result")
+def assistant_action_result(action_id: str, req: ActionResultRequest, user_id: str = Depends(get_current_user)):
+    from backend.storage.assistant_actions import record_result
+    try:
+        return record_result(action_id, user_id, req.succeeded, req.session_id)
+    except LookupError:
+        raise HTTPException(404, "Action not found")
+    except ValueError:
+        raise HTTPException(409, "执行结果与动作不一致，请检查训练历史。")
 
 
 class AssistantHistoryMessage(BaseModel):

@@ -17,6 +17,7 @@ decisions, never for billing.
 from __future__ import annotations
 
 import logging
+import json
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -25,8 +26,10 @@ logger = logging.getLogger("uvicorn")
 # Subtracted from the resolved window so prompt-template overhead and tokenizer
 # drift never push the real request over the model's limit.
 _SAFETY_MARGIN = 2000
-# Never hand back a budget so small the prompt becomes useless.
-_MIN_INPUT_BUDGET = 4000
+
+
+class ContextBudgetExceeded(ValueError):
+    """Required context cannot fit; callers must ask for shorter input."""
 
 
 # ── Token counting ──
@@ -137,7 +140,10 @@ def resolve_input_budget(reserve_output: int | None = None) -> int:
     """Token budget available for INPUT context = window − output reserve − margin."""
     window = _resolve_window()
     reserve = reserve_output if reserve_output is not None else _resolve_output_reserve()
-    return max(_MIN_INPUT_BUDGET, window - reserve - _SAFETY_MARGIN)
+    available = window - reserve - _SAFETY_MARGIN
+    if available <= 0:
+        raise ContextBudgetExceeded("Model window leaves no room for input")
+    return available
 
 
 # ── Section packing ──
@@ -147,7 +153,7 @@ class Section:
     """One candidate piece of context.
 
     priority : lower = more important; kept first among non-required sections.
-    required : never dropped or truncated (counted before everything else).
+    required : never dropped or truncated; raise if it cannot fit.
     min_tokens : if the remaining budget can't fit at least this many tokens of
                  a truncatable section, drop it entirely instead of leaving a
                  uselessly tiny fragment.
@@ -192,7 +198,7 @@ def _truncate_on_boundary(text: str, max_tokens: int) -> str:
         except Exception:
             head = None
         if head is not None:
-            return _snap_back(head)
+            return truncate_tokens(_snap_back(head), max_tokens, suffix="")
 
     # Heuristic fallback (no tiktoken): proportional estimate, then verify down.
     total = count_tokens(text)
@@ -202,7 +208,7 @@ def _truncate_on_boundary(text: str, max_tokens: int) -> str:
     head = text[:approx_chars]
     while head and count_tokens(head) > max_tokens:
         head = head[: max(1, int(len(head) * 0.9))]
-    return _snap_back(head)
+    return truncate_tokens(_snap_back(head), max_tokens, suffix="")
 
 
 def _snap_back(head: str) -> str:
@@ -245,6 +251,9 @@ class ContextBudget:
             used += t
             report["by_section"][s.name] = t
 
+        if used > self.budget:
+            raise ContextBudgetExceeded("Required sections exceed the input budget")
+
         for s in optional:
             remaining = self.budget - used
             t = count_tokens(s.content)
@@ -272,8 +281,8 @@ def pack_messages(
 ) -> tuple[list[dict], dict]:
     """Trim a chat ``messages`` list to fit ``budget_tokens``, dropping OLDEST first.
 
-    Always keeps the most recent ``keep_last`` messages regardless of budget so a
-    turn never loses its immediate context. Returns ``(kept_messages, report)``.
+    Keeps the most recent ``keep_last`` messages or raises if they cannot fit,
+    so a turn never silently loses its immediate context. Returns a report.
     Per-message token cost includes a small role/framing overhead.
     """
     if not messages:
@@ -287,6 +296,8 @@ def pack_messages(
     head = messages[: len(messages) - keep_last]
 
     used = sum(_msg_tokens(m) for m in tail)
+    if used > budget_tokens:
+        raise ContextBudgetExceeded("Recent messages exceed the input budget")
     kept_head: list[dict] = []
     # Walk the head newest→oldest, keeping what fits.
     for m in reversed(head):
@@ -305,3 +316,54 @@ def pack_messages(
         "dropped": len(messages) - len(kept),
     }
     return kept, report
+
+
+def truncate_tokens(text: str, limit: int, *, suffix: str = "\n[工具结果已节选]") -> str:
+    """Bound a tool result, preserving an explicit truncation notice."""
+    if count_tokens(text) <= limit:
+        return text
+    if count_tokens(suffix) > limit:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if count_tokens(text[:mid] + suffix) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + suffix
+
+
+def pack_tool_messages(messages: list[dict], tools: list[dict], budget: int) -> tuple[list[dict], dict]:
+    """Budget every model turn without breaking a tool-call/result group.
+
+    Keep the system prompt and current user input intact. Evict older user
+    turns as complete groups, then shorten tool results from this turn. If the
+    required input still cannot fit, fail before making a provider request.
+    Counts include tool schemas and call arguments, with framing headroom.
+    """
+    packed = [dict(m) for m in messages]
+    schema_tokens = count_tokens(json.dumps(tools, ensure_ascii=False)) + 32 if tools else 0
+
+    def total() -> int:
+        return schema_tokens + sum(count_tokens(json.dumps(m, ensure_ascii=False)) + 8 for m in packed)
+
+    dropped = 0
+    trimmed = 0
+    while total() > budget:
+        users = [i for i, m in enumerate(packed) if m.get("role") == "user"]
+        if len(users) < 2:
+            break
+        start, end = users[0], users[1]
+        dropped += end - start
+        del packed[start:end]
+    for m in packed:
+        if m.get("role") == "tool" and total() > budget:
+            text = str(m.get("content", ""))
+            target = max(0, count_tokens(text) - (total() - budget) - 32)
+            m["content"] = truncate_tokens(text, target)
+            trimmed += 1
+    used = total()
+    if used > budget:
+        raise ContextBudgetExceeded("Current question and tool definitions exceed the input budget")
+    return packed, {"budget": budget, "used": used, "dropped": dropped, "trimmed_tool_results": trimmed}

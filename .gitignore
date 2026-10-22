@@ -63,6 +63,7 @@ local_tools/
 # Claude / IDE / playwright local state
 .claude/
 .playwright-mcp/
+.playwright-cli/
 .tocodex/
 
 # Personal interview-prep notes (local only)
