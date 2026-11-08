@@ -1,4 +1,5 @@
 """AI Assistant — floating helper that can chat and execute site actions."""
+from backend.config import settings
 import asyncio
 import json
 import logging
@@ -11,7 +12,7 @@ import weakref
 from backend.llm_provider import get_langchain_llm
 from backend.context_assembler import resolve_input_budget, pack_tool_messages, ContextBudgetExceeded
 from backend.assistant_runtime import (
-    MAX_TOOL_ROUNDS, MAX_TOOLS_PER_ROUND, TOOL_CONCURRENCY, TURN_TIMEOUT_SECONDS,
+    MAX_TOOL_ROUNDS, MAX_TOOLS_PER_ROUND, TOOL_CONCURRENCY,
     build_tool_validators, execute_checked, tool_error,
 )
 from backend.memory import get_profile, get_profile_summary, _load_profile, profile_transaction, ProfileTransactionAbort
@@ -53,7 +54,6 @@ def _get_assistant_turn_lock(user_id: str) -> asyncio.Lock:
         return lock
 
 IDLE_HEARTBEAT_SECONDS = 30
-MAX_RESPONSE_STORE_LENGTH = 8000
 
 from backend.prompts.assistant import ASSISTANT_SYSTEM_PROMPT as SYSTEM_PROMPT, ASSISTANT_SUMMARY_PROMPT
 
@@ -370,7 +370,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         if questions:
             lines.append(f"\n共 {len(questions)} 道题:")
             for i, q in enumerate(questions):
-                q_text = q.get("question", str(q))[:80]
+                q_text = q.get("question", str(q))
                 score_info = ""
                 if i < len(scores) and isinstance(scores[i], dict):
                     score_info = f" (得分: {scores[i].get('score', '?')})"
@@ -382,7 +382,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             pts = [w.get("point", str(w)) if isinstance(w, dict) else str(w) for w in weak[:5]]
             lines.append(f"\n薄弱点: {', '.join(pts)}")
         if session.get("review"):
-            review_text = session["review"][:300]
+            review_text = session["review"]
             lines.append(f"\n评价摘要: {review_text}")
         return {"data": "\n".join(lines)}
 
@@ -448,7 +448,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             return {"data": "没有找到匹配的收藏题目。"}
         lines = [f"收藏题目详情 (共 {total} 条，显示前 {len(favs)} 条):"]
         for i, f in enumerate(favs, 1):
-            lines.append(f"\n{i}. {f.get('question', '?')[:100]}")
+            lines.append(f"\n{i}. {f.get('question', '?')}")
             if f.get("topic"):
                 lines.append(f"   领域: {f['topic']}")
             if f.get("score") is not None:
@@ -456,7 +456,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             if f.get("difficulty"):
                 lines.append(f"   难度: {f['difficulty']}")
             if f.get("assessment"):
-                lines.append(f"   评价: {f['assessment'][:100]}")
+                lines.append(f"   评价: {f['assessment']}")
             if f.get("tags"):
                 lines.append(f"   标签: {', '.join(f['tags'])}")
         return {"data": "\n".join(lines)}
@@ -599,7 +599,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         lines = [f"语义搜索结果 (与「{query}」最相关的 {len(results)} 条记忆):"]
         for i, r in enumerate(results, 1):
             label = type_labels.get(r["chunk_type"], r["chunk_type"])
-            line = f"\n{i}. [{label}] {r['content'][:120]}"
+            line = f"\n{i}. [{label}] {r['content']}"
             meta_parts = []
             if r.get("topic"):
                 meta_parts.append(r["topic"])
@@ -625,9 +625,6 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         for msg in transcript:
             role = "面试官" if msg.get("role") == "assistant" else "你"
             content = msg.get("content", "")
-            # Truncate very long messages
-            if len(content) > 500:
-                content = content[:500] + "...(截断)"
             lines.append(f"[{role}] {content}")
         return {"data": "\n".join(lines)}
 
@@ -642,7 +639,8 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         if topic:
             weak_points = [w for w in weak_points if w.get("topic") == topic]
         if not include_improved:
-            weak_points = [w for w in weak_points if not w.get("improved")]
+            from backend.memory_evidence import active_weak_point
+            weak_points = [w for w in weak_points if active_weak_point(w)]
 
         if not weak_points:
             return {"data": f"{'该领域' if topic else ''}没有{'未改善的' if not include_improved else ''}薄弱点。"}
@@ -699,7 +697,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             return {"data": f"在「{topic}」知识库中没有找到与「{query}」相关的内容。"}
         lines = [f"「{topic}」知识库检索结果 (共 {len(results)} 条):"]
         for i, chunk in enumerate(results, 1):
-            lines.append(f"\n--- 片段 {i} ---\n{chunk[:500]}")
+            lines.append(f"\n--- 片段 {i} ---\n{chunk}")
         return {"data": "\n".join(lines)}
 
     return tool_error("unknown_tool", "未知操作")
@@ -724,7 +722,7 @@ async def _stream_assistant_chat_unlocked(
 
 **重要：** 你已经了解这位同学的情况，回复时要体现你对 ta 的了解。比如知道 ta 的薄弱点可以主动关心进展，知道 ta 的强项可以适时肯定。不要重复告诉用户你知道他们的画像，自然地融入对话即可。"""
 
-    history = load_history(user_id, limit=30)
+    history = load_history(user_id, limit=None)
     lc_messages = [{"role": "system", "content": dynamic_prompt}]
     lc_messages.extend({"role": m["role"], "content": m["content"]} for m in history)
     lc_messages.append({"role": "user", "content": message})
@@ -863,7 +861,7 @@ async def _stream_assistant_chat_unlocked(
     elif pending_actions:
         status = "awaiting_action"
     if final_content:
-        save_message(user_id, "assistant", final_content[:MAX_RESPONSE_STORE_LENGTH])
+        save_message(user_id, "assistant", final_content)
     if message:
         await asyncio.to_thread(_extract_and_update_preferences, message, user_id)
     if status in {"failed", "budget_exhausted"}:
@@ -876,7 +874,7 @@ async def stream_assistant_chat(
 ) -> AsyncGenerator[str, None]:
     """Serialize a complete assistant turn for one user's shared history."""
     try:
-        async with asyncio.timeout(TURN_TIMEOUT_SECONDS):
+        async with asyncio.timeout(settings.ai_task_timeout_seconds):
             async with _get_assistant_turn_lock(user_id):
                 async for event in _stream_assistant_chat_unlocked(message, user_id):
                     yield event

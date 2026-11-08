@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from enum import Enum
 from typing import Annotated, Any, Literal, TypedDict
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from backend.model_limits import DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS
 from langgraph.graph import add_messages
 
 
@@ -58,6 +59,9 @@ class TopicDrillState(TypedDict, total=False):
 class StartInterviewRequest(BaseModel):
     mode: InterviewMode
     topic: str | None = Field(default=None, max_length=200)
+    request_key: str | None = Field(default=None, min_length=1, max_length=100)
+    action_id: str | None = Field(default=None, min_length=1, max_length=64)
+    question_count: Literal[5, 10, 15] = 10
 
 
 class JobPrepPreviewRequest(BaseModel):
@@ -71,6 +75,7 @@ class JobPrepStartRequest(JobPrepPreviewRequest):
     preview_data: dict | None = None
     job_target_id: str | None = Field(default=None, max_length=64)
     job_target_version: int | None = Field(default=None, ge=1)
+    request_key: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class ChatRequest(BaseModel):
@@ -222,41 +227,10 @@ class AlgorithmSaveRequest(BaseModel):
 
 # ── AI Config Models ──
 
-class LLMConfig(BaseModel):
-    api_base: str | None = None
-    api_key: str | None = None
-    model: str | None = None
-    temperature: float | None = None
-
-class EmbeddingConfig(BaseModel):
-    backend: str | None = None
-    api_base: str | None = None
-    api_key: str | None = None
-    api_model: str | None = None
-    local_model: str | None = None
-    local_path: str | None = None
-
-class AIConfigUpdate(BaseModel):
-    llm: LLMConfig | None = None
-    embedding: EmbeddingConfig | None = None
-
-class TestLLMRequest(BaseModel):
-    api_base: str
-    api_key: str
-    model: str
-    temperature: float = 0.7
-    reasoning_effort: str = ""
-
-class TestEmbeddingRequest(BaseModel):
-    backend: str = "api"
-    api_base: str = ""
-    api_key: str = ""
-    api_model: str = ""
-
-
 # ── Multi-Channel Config Models ──
 
 class LLMChannelConfig(BaseModel):
+    capabilities: list[Literal["text", "tools", "vision", "json_schema"]] | None = None
     id: str = ""
     name: str = "Default"
     # Empty values are allowed for disabled channels so the settings UI can
@@ -264,15 +238,31 @@ class LLMChannelConfig(BaseModel):
     api_base: str = ""
     keys: list[str] = Field(default_factory=list)
     model: str = ""
-    temperature: float = 0.7
+    temperature: float | None = Field(default=None, ge=0, le=2)
     reasoning_effort: str = ""
-    max_tokens: int = 32768  # 单次输出上限（OpenAI max_completion_tokens），非上下文窗口；推理模型含思考 token 故抬高
-    context_window: int = 0  # 输入上下文窗口（token）；0 = 用 settings.default_context_window 兜底。被 context_assembler._resolve_window 读取
-    timeout: int = 0  # read timeout 秒；0 = 用全局默认 _LLM_TIMEOUT（read 240s）
-    tier: str = "large"  # "small" for cheap-fast eval, "large" for primary; default large for back-compat
+    max_output_tokens: int = Field(default=DEFAULT_MAX_OUTPUT_TOKENS, gt=0, validation_alias=AliasChoices("max_output_tokens", "max_tokens"))
+    context_window: int = Field(default=DEFAULT_CONTEXT_WINDOW, gt=0)
     priority: int = 1
     enabled: bool = True
     proxy: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_legacy_capacity(cls, value):
+        if isinstance(value, dict):
+            value = dict(value)
+            if not value.get("context_window"):
+                value.pop("context_window", None)
+            if not value.get("max_output_tokens") and not value.get("max_tokens"):
+                value.pop("max_output_tokens", None)
+                value.pop("max_tokens", None)
+        return value
+
+    @model_validator(mode="after")
+    def validate_capacity(self):
+        from backend.model_limits import ModelLimits
+        ModelLimits(self.context_window, self.max_output_tokens).input_budget()
+        return self
 
 class EmbeddingChannelConfig(BaseModel):
     id: str = ""
@@ -297,11 +287,6 @@ class RerankerChannelConfig(BaseModel):
     enabled: bool = True
     proxy: str = ""
 
-class ChannelsConfig(BaseModel):
-    llm: list[LLMChannelConfig] = Field(default_factory=list)
-    embedding: list[EmbeddingChannelConfig] = Field(default_factory=list)
-    reranker: list[RerankerChannelConfig] = Field(default_factory=list)
-
 class TestChannelRequest(BaseModel):
     section: str
     channel: dict
@@ -309,7 +294,7 @@ class TestChannelRequest(BaseModel):
 
 # ── Runtime tuning (context budget + retrieval) ──
 # All fields optional: a None / omitted field means "revert to default" on save.
-# The backend resolver (ai_config.get_tuning / get_retrieval_setting) owns the
+# The backend resolver (ai_config.get_retrieval_setting) owns the
 # defaults + clamping; this model only validates shape for the PUT endpoint.
 class RetrievalTuning(BaseModel):
     preset: str = "balanced"  # fast | balanced | thorough | custom (UI hint only)
@@ -322,6 +307,4 @@ class RetrievalTuning(BaseModel):
     reranker_read_timeout: int | None = None
 
 class TuningConfig(BaseModel):
-    max_output_tokens: int | None = None
-    default_context_window: int | None = None
     retrieval: RetrievalTuning = Field(default_factory=RetrievalTuning)

@@ -10,7 +10,6 @@ MAX_TOOL_ROUNDS = 3
 MAX_TOOLS_PER_ROUND = 4
 TOOL_CONCURRENCY = 2
 TOOL_TIMEOUT_SECONDS = 65.0
-TURN_TIMEOUT_SECONDS = 240.0
 
 
 def build_tool_validators(tools: list[dict]) -> dict:

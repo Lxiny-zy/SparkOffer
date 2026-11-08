@@ -66,6 +66,7 @@ def allocate_slots(
     weak_points: list[dict],
     due_points: set[str],
     seed: int | None = None,
+    total_slots: int = TOTAL_SLOTS,
 ) -> StrategyPlan:
     """Partition the 10-question budget across the user's weak_points.
 
@@ -81,6 +82,13 @@ def allocate_slots(
         StrategyPlan with ``len(slots) == TOTAL_SLOTS``.
     """
     rng = random.Random(seed)
+    if total_slots not in {5, 10, 15}:
+        raise ValueError("Unsupported training size")
+    role_budget = {
+        "focus": round(total_slots * 0.5),
+        "consolidate": round(total_slots * 0.3),
+    }
+    role_budget["graduate"] = total_slots - sum(role_budget.values())
 
     # Default missing mastery to 20 (consistent with init_sr_for_existing_points
     # default — keeps cold weak_points in the "focus" bucket).
@@ -127,9 +135,9 @@ def allocate_slots(
                               difficulty_target=diff,
                               is_due_review=wp["is_due"]))
 
-    _emit("focus", focus_pool, SLOT_BUDGET["focus"])
-    _emit("consolidate", consolidate_pool, SLOT_BUDGET["consolidate"])
-    _emit("graduate", graduate_pool, SLOT_BUDGET["graduate"])
+    _emit("focus", focus_pool, role_budget["focus"])
+    _emit("consolidate", consolidate_pool, role_budget["consolidate"])
+    _emit("graduate", graduate_pool, role_budget["graduate"])
 
     avg_mastery = (sum(w["mastery"] for w in enriched) / len(enriched)) if enriched else 0.0
     counts: dict[str, int] = {}
@@ -155,7 +163,7 @@ def render_strategy_block(plan: StrategyPlan) -> str:
     Output is consumed verbatim as ``question_strategy`` in DRILL_QUESTION_GEN_PROMPT.
     """
     lines: list[str] = [
-        "按以下「槽位计划」生成 10 道题（按顺序，q1=slot1, q2=slot2, ...）：",
+        f"按以下「槽位计划」生成 {len(plan.slots)} 道题（按顺序，q1=slot1, q2=slot2, ...）：",
         "",
     ]
     for i, slot in enumerate(plan.slots, start=1):

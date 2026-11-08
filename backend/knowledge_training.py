@@ -21,7 +21,7 @@ from backend.utils.stream_parser import extract_complete_objects
 
 KNOWLEDGE_EXTS = (".md", ".txt", ".py")
 MAX_FILE_CHARS = 2_000_000
-MAX_SECTION_CHARS = 6_000
+PLAIN_SECTION_TARGET_CHARS = 6_000
 MAX_CANDIDATE_SECTIONS = 600
 MIN_SECTION_CHARS = 80
 SUPPORTED_MODES = {"random", "high_freq"}
@@ -132,17 +132,6 @@ def _is_trainable_section(section: KnowledgeSection) -> bool:
     return _section_quality_score(section) >= 1
 
 
-def _clip_section(content: str) -> str:
-    content = content.strip()
-    if len(content) <= MAX_SECTION_CHARS:
-        return content
-    clipped = content[:MAX_SECTION_CHARS]
-    last_break = max(clipped.rfind("\n\n"), clipped.rfind("\n"), clipped.rfind("。"))
-    if last_break > MAX_SECTION_CHARS * 0.6:
-        clipped = clipped[:last_break]
-    return clipped.rstrip()
-
-
 def _split_long_plain_text(text: str, filename: str) -> list[KnowledgeSection]:
     blocks = [b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
     sections: list[KnowledgeSection] = []
@@ -153,12 +142,12 @@ def _split_long_plain_text(text: str, filename: str) -> list[KnowledgeSection]:
         nonlocal buf, buf_len
         content = "\n\n".join(buf).strip()
         if _is_usable_section(content):
-            sections.append(KnowledgeSection(filename, Path(filename).stem, _clip_section(content)))
+            sections.append(KnowledgeSection(filename, Path(filename).stem, content))
         buf = []
         buf_len = 0
 
     for block in blocks:
-        if buf and buf_len + len(block) > MAX_SECTION_CHARS:
+        if buf and buf_len + len(block) > PLAIN_SECTION_TARGET_CHARS:
             flush()
         buf.append(block)
         buf_len += len(block)
@@ -183,7 +172,7 @@ def split_knowledge_sections(filename: str, text: str) -> list[KnowledgeSection]
     def flush() -> None:
         content = "\n".join(current_lines).strip()
         if _is_usable_section(content):
-            sections.append(KnowledgeSection(filename, current_path, _clip_section(content)))
+            sections.append(KnowledgeSection(filename, current_path, content))
 
     for line in text.splitlines():
         if line.strip().startswith("```"):
@@ -214,7 +203,7 @@ def _dedupe_sections(sections: list[KnowledgeSection]) -> list[KnowledgeSection]
     out: list[KnowledgeSection] = []
     seen: set[str] = set()
     for section in sections:
-        key = hashlib.sha1(re.sub(r"\s+", "", section.content[:800]).encode("utf-8")).hexdigest()
+        key = hashlib.sha1(re.sub(r"\s+", "", section.content).encode("utf-8")).hexdigest()
         if key in seen:
             continue
         seen.add(key)

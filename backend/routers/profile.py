@@ -134,6 +134,69 @@ def delete_topic(key: str, user_id: str = Depends(get_current_user)):
 
 # ── Profile ──
 
+class WeakPointReview(BaseModel):
+    disputed: bool = Field(strict=True)
+    note: str = Field(default="", max_length=2000)
+    expected_point: str = Field(min_length=1, max_length=100_000)
+
+
+class ActivitySample(BaseModel):
+    phase: str = Field(pattern="^(training|review)$")
+    bucket: int = Field(strict=True, ge=0)
+    active_ms: int = Field(strict=True, ge=0, le=15000)
+
+
+class ReflectionInput(BaseModel):
+    note: str = Field(default="", max_length=4000)
+    acknowledged: bool = Field(strict=True)
+
+
+@router.get("/learning/summary")
+def learning_summary(user_id: str = Depends(get_current_user)):
+    from backend.storage.learning_activity import summary
+    return summary(user_id)
+
+
+@router.get("/interview/session/{session_id}/learning")
+def learning_detail(session_id: str, user_id: str = Depends(get_current_user)):
+    from backend.storage.learning_activity import session_activity
+    try:
+        return session_activity(session_id, user_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/interview/session/{session_id}/activity")
+def activity_sample(session_id: str, body: ActivitySample, user_id: str = Depends(get_current_user)):
+    from backend.storage.learning_activity import record_activity
+    try:
+        record_activity(session_id, user_id, body.phase, body.bucket, body.active_ms)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {"ok": True}
+
+
+@router.put("/interview/session/{session_id}/reflection")
+def reflection(session_id: str, body: ReflectionInput, user_id: str = Depends(get_current_user)):
+    from backend.storage.learning_activity import save_reflection
+    try:
+        return save_reflection(session_id, user_id, body.note, body.acknowledged)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/profile/weak-points/{point_id}/review")
+def review_weak_point(point_id: str, body: WeakPointReview, user_id: str = Depends(get_current_user)):
+    from backend.memory_evidence import review_point
+    try:
+        return review_point(user_id, point_id, disputed=body.disputed, note=body.note, expected_point=body.expected_point)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
 @router.get("/profile")
 def get_user_profile(user_id: str = Depends(get_current_user)):
     profile = get_profile(user_id)
@@ -182,7 +245,9 @@ def export_user_profile(user_id: str = Depends(get_current_user)):
 
     weak = profile.get("weak_points", [])
     if weak:
-        active = [w for w in weak if not w.get("improved")]
+        from backend.memory_evidence import active_weak_point
+        active = [w for w in weak if active_weak_point(w)]
+        disputed = [w for w in weak if w.get("review_status") == "disputed"]
         improved = [w for w in weak if w.get("improved")]
         if active:
             lines.append("## 当前薄弱点")
@@ -197,6 +262,11 @@ def export_user_profile(user_id: str = Depends(get_current_user)):
             for w in improved:
                 point = w.get("point", str(w)) if isinstance(w, dict) else str(w)
                 lines.append(f"- ~~{point}~~")
+            lines.append("")
+        if disputed:
+            lines.append("## 用户标记不准确的历史判断")
+            for w in disputed:
+                lines.append(f"- {w['point']}（已暂停训练建议，原始评分保留）")
             lines.append("")
 
     strong = profile.get("strong_points", [])

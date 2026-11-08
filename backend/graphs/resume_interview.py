@@ -10,9 +10,8 @@ from backend.models import ResumeInterviewState, InterviewPhase
 from backend.config import settings
 from backend.llm_provider import get_langchain_llm
 from backend.graphs.checkpointer import get_checkpointer
-from backend.indexer import query_resume, gather_topic_contexts, load_topics
+from backend.indexer import retrieve_resume_chunks, gather_topic_contexts, load_topics
 from backend.memory import get_profile_summary
-from backend.context_assembler import resolve_input_budget, count_tokens, ContextBudget, Section
 from backend.prompts.interviewer import RESUME_INTERVIEWER_SYSTEM, RESUME_TURN_CONTEXT
 from backend.utils.sse_helpers import chunk_text
 from backend.utils.safe_logging import log_content_failure
@@ -37,13 +36,7 @@ def _retrieve_all_topic_knowledge(user_id: str, query: str = "") -> str:
         chunks = [c for topic_chunks in per_topic for c in topic_chunks]
         if not chunks:
             return ""
-        # Token-budget knowledge to a share of the input window (leave room for the
-        # resume + profile prefix and the live conversation history) instead of the
-        # old 3000-char total / 500-char-per-chunk hard cuts.
-        kb_budget = max(1000, int(resolve_input_budget() * 0.4))
-        return ContextBudget(kb_budget).pack(
-            [Section("kb", "\n\n---\n\n".join(chunks), priority=1, min_tokens=200)]
-        ).get("kb")
+        return "\n\n---\n\n".join(chunks)
     except Exception as e:
         log_content_failure(
             logger, "Knowledge retrieval for resume interview failed",
@@ -115,8 +108,13 @@ def _make_init_interview(user_id: str):
     """Create init_interview node bound to a specific user."""
     def init_interview(state: ResumeInterviewState) -> dict:
         """Load resume context, freeze the stable system prefix, prepare the opening."""
-        resume_ctx = query_resume("列出候选人的所有项目经历、技能和教育背景", user_id)
+        resume_chunks = retrieve_resume_chunks("候选人的项目经历、技能和教育背景", user_id, top_k=8)
+        if not resume_chunks:
+            raise RuntimeError("简历未提供可用的原文依据，请检查上传与索引状态")
         knowledge_ctx = _retrieve_all_topic_knowledge(user_id)
+
+        profile = get_profile_summary(user_id)
+        resume_ctx = "\n\n---\n\n".join(resume_chunks)
 
         # Build the STABLE system prefix ONCE. It holds only data fixed for the
         # whole interview (resume / knowledge / long-term profile); the per-turn
@@ -125,7 +123,7 @@ def _make_init_interview(user_id: str):
         system_prompt = RESUME_INTERVIEWER_SYSTEM.format(
             resume_context=resume_ctx,
             knowledge_context=knowledge_ctx or "（暂无知识库数据）",
-            user_profile=get_profile_summary(user_id),
+            user_profile=profile,
         )
 
         llm = get_langchain_llm()
@@ -176,24 +174,10 @@ def _make_interviewer_ask(user_id: str):
             asked_questions=asked_str,
         )
 
-        # Budget the history: keep the newest turns that fit after reserving room
-        # for the stable prefix + turn context. Full history stays in state; we
-        # only trim what we send the model this turn (always keep the latest turn).
-        budget = resolve_input_budget()
-        hist_budget = max(2000, budget - count_tokens(stable) - count_tokens(turn_ctx))
         history = list(state.get("messages", []))
-        kept: list = []
-        used = 0
-        for m in reversed(history):
-            t = count_tokens(getattr(m, "content", "") or "") + 4
-            if kept and used + t > hist_budget:
-                break
-            kept.append(m)
-            used += t
-        kept.reverse()
 
         llm = get_langchain_llm()
-        messages = [SystemMessage(content=stable)] + kept + [SystemMessage(content=turn_ctx)]
+        messages = [SystemMessage(content=stable)] + history + [SystemMessage(content=turn_ctx)]
         response = llm.invoke(messages)
         response_content = chunk_text(response).strip()
         if not response_content:
@@ -207,7 +191,7 @@ def _make_interviewer_ask(user_id: str):
 
         result = {
             "messages": [AIMessage(content=clean_content)],
-            "questions_asked": asked + [clean_content[:100]],
+            "questions_asked": asked + [clean_content],
             "phase_question_count": count + 1,
         }
 

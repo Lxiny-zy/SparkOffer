@@ -103,18 +103,14 @@ def test_final_summary_cannot_restart_the_tool_loop(monkeypatch, isolated_assist
     assert len(executed) == 3
 
 
-def test_budget_is_recomputed_for_tool_results(monkeypatch, isolated_assistant):
+def test_oversized_tool_result_is_explicit_failure_without_silent_truncation(monkeypatch, isolated_assistant):
     model = Model([calls(), AIMessageChunk(content="Summary")])
     monkeypatch.setattr(assistant, "get_langchain_llm", lambda: model)
     async def large_result(*a): return {"data": "x" * 30000}
     monkeypatch.setattr(assistant, "_execute_tool", large_result)
     events = collect()
-    budgets = [e for e in events if e["type"] == "context_budget"]
-    assert len(budgets) == 2
-    assert all(e["used"] <= e["budget"] for e in budgets)
-    assert budgets[1]["trimmed_tool_results"] == 1
-    tool = next(m for m in model.inputs[1] if m["role"] == "tool")
-    assert tool["tool_call_id"] == "call-0"
+    assert events[-1]["status"] == "budget_exhausted"
+    assert len(model.inputs) == 1
 
 
 @pytest.mark.parametrize("name,args", [
@@ -147,7 +143,7 @@ def test_only_one_frontend_action_per_turn(monkeypatch, isolated_assistant):
 def test_turn_timeout_cancels_tool_children(monkeypatch, isolated_assistant):
     model = Model([calls()])
     monkeypatch.setattr(assistant, "get_langchain_llm", lambda: model)
-    monkeypatch.setattr(assistant, "TURN_TIMEOUT_SECONDS", 0.03)
+    monkeypatch.setattr(assistant.settings, "ai_task_timeout_seconds", 0.03)
     finished = []
     async def blocked(*a):
         try: await asyncio.Event().wait()
@@ -157,34 +153,22 @@ def test_turn_timeout_cancels_tool_children(monkeypatch, isolated_assistant):
     assert finished == [True]
 
 
-def test_required_context_cannot_silently_overflow(monkeypatch):
-    monkeypatch.setattr(ca, "count_tokens", len)
-    with pytest.raises(ca.ContextBudgetExceeded):
-        ca.ContextBudget(100).pack([ca.Section("user", "x" * 180, required=True)])
-    with pytest.raises(ca.ContextBudgetExceeded):
-        ca.pack_messages([{"role": "user", "content": "x" * 180}], 100)
-
-
-def test_tool_budget_preserves_protocol_and_evicts_whole_old_turn(monkeypatch):
+def test_tool_context_stays_complete_until_actual_capacity(monkeypatch):
     monkeypatch.setattr(ca, "count_tokens", len)
     messages = [
         {"role": "system", "content": "rules"},
-        {"role": "user", "content": "x" * 2000},
-        {"role": "assistant", "content": "old answer"},
-        {"role": "user", "content": "current question"},
+        {"role": "user", "content": "old" * 1000},
         {"role": "assistant", "content": "", "tool_calls": [{"id": "t", "function": {"name": "f", "arguments": "{}"}}]},
         {"role": "tool", "tool_call_id": "t", "content": "y" * 2000},
     ]
-    packed, report = ca.pack_tool_messages(messages, [], 650)
-    assert report["used"] <= 650
-    assert report["dropped"] == 2
-    assert packed[1]["content"] == "current question"
-    assert packed[2]["tool_calls"][0]["id"] == packed[3]["tool_call_id"]
-    assert len(messages[-1]["content"]) == 2000
+    packed, report = ca.pack_tool_messages(messages, [], 16000)
+    assert packed == messages and report["dropped"] == report["trimmed_tool_results"] == 0
+    with pytest.raises(ca.ContextBudgetExceeded):
+        ca.pack_tool_messages(messages, [], 100)
 
 
 def test_output_reserve_never_creates_a_fictitious_input_budget(monkeypatch):
-    monkeypatch.setattr(ca, "_resolve_window", lambda: 5000)
+    monkeypatch.setattr("backend.channel_manager.get_all_channels", lambda section: [{"context_window": 5000, "max_output_tokens": 4000}])
     assert ca.resolve_input_budget(reserve_output=2500) == 500
     with pytest.raises(ca.ContextBudgetExceeded):
         ca.resolve_input_budget(reserve_output=4000)

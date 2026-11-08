@@ -1,0 +1,40 @@
+import { useState } from "react";
+import { Link } from "react-router-dom";
+import { API_BASE, authFetch, readApiError } from "../api/client";
+import type { WeakPoint } from "../types/api";
+import { Button } from "./ui/button";
+
+export function WeakPointEvidence({ point, onChanged }: { point: WeakPoint; onChanged: () => void }) {
+  const [note, setNote] = useState(point.user_note || "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const disputed = point.review_status === "disputed";
+  return <details className="mt-3 text-xs">
+    <summary className="cursor-pointer text-primary">查看依据与纠错</summary>
+    <div className="space-y-3 mt-3">
+      {point.sr?.next_review && <p className="text-dim">下次复习：{point.sr.next_review}</p>}
+      {point.evidence?.length ? <ul className="space-y-2">{point.evidence.slice(-5).reverse().map((entry, index) => <li key={index}>
+        <span className="text-dim">{entry.observed_at.slice(0, 10)} · 训练观察</span>
+        {entry.point && <p className="my-1">{entry.point}</p>}
+        {entry.questions?.map(q => <p key={q.question_id} className="my-1 text-dim">题目 {q.question_id} · {q.score}/10{q.difficulty != null ? ` · 难度 ${q.difficulty}/5` : ""}{q.assessment ? ` · ${q.assessment}` : ""}</p>)}
+        {entry.match_method === "substring" && <p className="text-dim">由薄弱点关键词匹配关联，可核对原题并纠错。</p>}
+        {entry.session_id && <Link className="text-primary underline" to={`/review/${encodeURIComponent(entry.session_id)}`}>查看原始训练与评分</Link>}
+      </li>)}</ul> : <p className="text-dim">这条历史反馈尚未关联具体训练依据，后续观察会在此记录。</p>}
+      {point.topic && <div className="flex gap-3"><Link className="text-primary underline" to={`/training?mode=topic_drill&topic=${encodeURIComponent(point.topic)}`}>练同类题</Link><Link className="text-primary underline" to={`/knowledge-training?topic=${encodeURIComponent(point.topic)}`}>复习知识卡</Link></div>}
+      {point.id && <>
+        <label className="block">你的说明<textarea aria-label="反馈纠错说明" className="sig-textarea w-full mt-1" maxLength={2000} value={note} onChange={event => setNote(event.target.value)} /></label>
+        <p className="text-dim">标记不准确后暂停按此项推荐和复习，保留原始观察及分数。可随时恢复。</p>
+        {error && <p role="alert" className="text-red">{error}</p>}
+        <Button size="sm" variant="outline" disabled={busy} onClick={async () => {
+          setBusy(true); setError("");
+          try {
+            const response = await authFetch(`${API_BASE}/profile/weak-points/${point.id}/review`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ disputed: !disputed, note, expected_point: point.point }) });
+            if (!response.ok) throw await readApiError(response);
+            onChanged();
+          } catch (err) { setError(err instanceof Error ? err.message : "反馈保存失败"); }
+          finally { setBusy(false); }
+        }}>{busy ? "正在保存" : disputed ? "恢复此项训练建议" : "标记这条判断不准确"}</Button>
+      </>}
+    </div>
+  </details>;
+}

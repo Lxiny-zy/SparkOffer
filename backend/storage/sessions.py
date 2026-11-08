@@ -24,6 +24,14 @@ def create_session(session_id: str, mode: str, topic: str | None = None,
         if task_claim:
             from backend.storage.workspace import link_task_session
             link_task_session(conn, user_id, *task_claim, session_id)
+        from backend.training_runs import current_claim
+        run_claim = current_claim()
+        if run_claim:
+            from backend.storage.ai_runs import link_session
+            run_id, run_user, token = run_claim
+            if user_id != run_user:
+                raise ValueError("training run owner mismatch")
+            link_session(conn, run_id, user_id, token, session_id)
 
 
 def append_messages(session_id: str, messages: list[dict], *, user_id: str) -> bool:
@@ -866,14 +874,25 @@ def get_session(session_id: str, *, user_id: str) -> dict | None:
 
 def mark_resume_session_initialized(session_id: str, *, user_id: str) -> bool:
     conn = get_db()
+    from backend.training_runs import current_claim
+    import time
+    claim = current_claim()
+    fence = ""
+    params = [session_id, user_id]
+    if claim:
+        run_id, run_user, token = claim
+        if run_user != user_id:
+            return False
+        fence = " AND EXISTS (SELECT 1 FROM ai_runs WHERE run_id=? AND user_id=? AND session_id=? AND status='running' AND claim_token=? AND claim_until>?)"
+        params.extend([run_id, user_id, session_id, token, time.time()])
     cur = conn.execute(
         "UPDATE sessions SET meta = json_set("
         "COALESCE(NULLIF(meta, ''), '{}'), "
         "'$.initialization_status', 'ready', "
         "'$.resume_phase', 'greeting', "
         "'$.resume_is_finished', json('false')"
-        "), updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ?",
-        (session_id, user_id),
+        "), updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ?" + fence,
+        params,
     )
     conn.commit()
     return cur.rowcount > 0
@@ -970,13 +989,31 @@ def list_sessions(
     return {"items": items, "total": total}
 
 
-def delete_session(session_id: str, *, user_id: str) -> bool:
+def discard_unready_resume(conn, session_id: str, user_id: str) -> bool:
+    """Caller owns transaction; only discard an initialization with no user work."""
+    row = conn.execute("SELECT mode,meta,transcript,questions,review FROM sessions WHERE session_id=? AND user_id=?", (session_id, user_id)).fetchone()
+    if not row or row["mode"] != "resume" or json.loads(row["meta"] or "{}").get("initialization_status") != "pending":
+        return False
+    if row["review"] or json.loads(row["questions"] or "[]") or any(message.get("role") == "user" for message in json.loads(row["transcript"] or "[]")):
+        return False
+    conn.execute("DELETE FROM live_sessions WHERE session_id=? AND user_id=?", (session_id, user_id))
+    conn.execute("DELETE FROM rag_metrics WHERE session_id=? AND user_id=?", (session_id, user_id))
+    conn.execute("UPDATE ai_runs SET session_id=NULL WHERE session_id=? AND user_id=?", (session_id, user_id))
+    conn.execute("DELETE FROM sessions WHERE session_id=? AND user_id=?", (session_id, user_id))
+    return True
+
+
+def delete_session(session_id: str, *, user_id: str, initialization_failure=False) -> bool:
     conn = get_db()
     try:
         # Lock the parent and its dependents together.  The old implementation
         # deleted the parent first, so a failure while deleting a companion row
         # could leave an orphan even though the API returned an error.
         conn.execute("BEGIN IMMEDIATE")
+        if initialization_failure:
+            discarded = discard_unready_resume(conn, session_id, user_id)
+            conn.commit()
+            return discarded
         parent = conn.execute(
             "SELECT 1 FROM sessions WHERE session_id = ? AND user_id = ?",
             (session_id, user_id),
@@ -1012,6 +1049,11 @@ def delete_session(session_id: str, *, user_id: str) -> bool:
             "DELETE FROM rag_metrics WHERE session_id = ? AND user_id = ?",
             (session_id, user_id),
         )
+        # Run events contain previews of this same user artifact. Keep the
+        # idempotency tombstone so a replay cannot recreate a deleted session,
+        # but remove duplicated content alongside the explicit session delete.
+        conn.execute("DELETE FROM ai_run_events WHERE run_id IN (SELECT run_id FROM ai_runs WHERE session_id=? AND user_id=?)", (session_id, user_id))
+        conn.execute("UPDATE ai_runs SET status='deleted',result=NULL,payload='{}',snapshot='{}',error='该训练记录已删除',updated_at=CURRENT_TIMESTAMP WHERE session_id=? AND user_id=?", (session_id, user_id))
         cursor = conn.execute(
             "DELETE FROM sessions WHERE session_id = ? AND user_id = ?",
             (session_id, user_id),

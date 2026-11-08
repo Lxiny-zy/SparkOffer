@@ -213,6 +213,18 @@
 }
 @media (max-width: 600px) {
   .workspace-inner { padding: 22px 16px 44px; }
+  .workspace-home .workspace-inner { display: flex; flex-direction: column; }
+  .workspace-home .workspace-heading { order: 0; }
+  .workspace-home .workspace-error { order: 1; }
+  .workspace-home .workspace-command { order: 2; padding: 12px 0 18px; gap: 14px; }
+  .workspace-home .workspace-identity { gap: 10px; }
+  .workspace-home .workspace-mascot { width: 44px; height: 44px; }
+  .workspace-home .workspace-brand-copy h1 { display: none; }
+  .workspace-home .workspace-progress-ring { width: 64px; height: 64px; padding: 4px; }
+  .workspace-home .workspace-target-bar { order: 3; margin-bottom: 20px; }
+  .workspace-home .workspace-layout { order: 4; }
+  .workspace-home .workspace-metric-strip { order: 5; margin-top: 24px; }
+  .workspace-home .workspace-bottom { order: 6; }
   .workspace-heading { margin-bottom: 20px; }
   .workspace-heading h1 { font-size: 24px; }
   .workspace-target-bar { gap: 10px; }

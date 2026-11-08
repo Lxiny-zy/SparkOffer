@@ -23,23 +23,6 @@ logger = logging.getLogger("uvicorn")
 # both crash-safe and race-safe. Writes are infrequent, so one global lock is fine.
 _writeback_lock = asyncio.Lock()
 
-# Per-deposit size cap. Auto-extracted knowledge / cleaned QA cards are short by
-# nature; capping each appended block keeps the auto-deposit files from growing
-# without bound (which would slow every retrieval and rebuild on that topic).
-_MAX_DEPOSIT_CHARS = 8000
-
-
-def _cap_deposit(text: str) -> str:
-    """Trim a single deposit block to the per-deposit cap, on a line boundary."""
-    if len(text) <= _MAX_DEPOSIT_CHARS:
-        return text
-    head = text[:_MAX_DEPOSIT_CHARS]
-    nl = head.rfind("\n")
-    if nl > _MAX_DEPOSIT_CHARS * 0.6:
-        head = head[:nl]
-    return head.rstrip() + "\n\n<!-- 已截断（超单次沉淀上限） -->"
-
-
 def _append_sync(path: Path, block: str, marker: str = "") -> bool:
     """Read-dedup-write atomically. Return whether a new block was appended."""
     with exclusive_file_lock(file_mutation_lock_path(path)):
@@ -133,7 +116,6 @@ async def extract_and_writeback(
             f"\n\n---\n\n<!-- 自动沉淀 {datetime.now().strftime('%Y-%m-%d %H:%M')} -->"
             f"{operation_marker}\n\n"
         )
-        extracted = _cap_deposit(extracted)
         appended = await _append_atomic(
             target, header + extracted + "\n", operation_marker,
         )
@@ -293,35 +275,15 @@ async def ingest_qa_card_to_knowledge(
     else:
         # 1) Classify into one existing topic. Persist the resulting write plan
         # before touching disk so a crash/retry cannot drift into another topic.
-        classify_llm = get_langchain_llm(reasoning_effort="low")
+        classify_llm = get_langchain_llm()
         topic_list = "\n".join(
             f"- {k}: {v.get('name', k)}" for k, v in topics.items()
         )
-        from backend.context_assembler import (
-            ContextBudget,
-            Section,
-            count_tokens,
-            resolve_input_budget,
-        )
-
-        def _fit_card(template_filled_blank: str) -> str:
-            budget = max(
-                1000,
-                resolve_input_budget() - count_tokens(template_filled_blank),
-            )
-            return ContextBudget(budget).pack([
-                Section("card", card_content, priority=1)
-            ]).get("card")
-
         try:
             resp = await classify_llm.ainvoke([HumanMessage(
                 content=QA_TOPIC_CLASSIFY_PROMPT.format(
                     topics=topic_list,
-                    card=_fit_card(
-                        QA_TOPIC_CLASSIFY_PROMPT.format(
-                            topics=topic_list, card="",
-                        )
-                    ),
+                    card=card_content,
                 )
             )])
             raw_key = (resp.content or "").strip()
@@ -338,11 +300,11 @@ async def ingest_qa_card_to_knowledge(
             }
 
         # 2) Factualize before it becomes retrieval knowledge.
-        clean_llm = get_langchain_llm(reasoning_effort="low")
+        clean_llm = get_langchain_llm()
         try:
             resp2 = await clean_llm.ainvoke([HumanMessage(
                 content=QA_KNOWLEDGE_CLEAN_PROMPT.format(
-                    card=_fit_card(QA_KNOWLEDGE_CLEAN_PROMPT.format(card=""))
+                    card=card_content
                 )
             )])
             cleaned = (resp2.content or "").strip()
@@ -356,13 +318,11 @@ async def ingest_qa_card_to_knowledge(
                 "topic": None,
                 "reason": "卡片中没有适合长期收录的确定知识，未收录",
             }
-        cleaned = _cap_deposit(cleaned)
 
     # 3) write to a provenance-marked, QA-specific file under the topic dir.
     topic_dir = _get_topic_dir(key, user_id)
     if topic_dir is None:
         return {"ok": False, "topic": None, "reason": "主题目录不存在，未收录"}
-    cleaned = _cap_deposit(cleaned)
     if marker and claim_token:
         from backend.storage.qa_sessions import save_ingest_plan
 
@@ -389,7 +349,7 @@ async def ingest_qa_card_to_knowledge(
             existing = target.read_text(encoding="utf-8") if target.exists() else ""
             if (
                 (marker_comment and marker_comment in existing)
-                or cleaned[:200] in existing
+                or cleaned in existing
             ):
                 return False
             atomic_write_text(target, existing + header + cleaned + "\n")

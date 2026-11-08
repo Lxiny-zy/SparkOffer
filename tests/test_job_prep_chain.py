@@ -417,12 +417,11 @@ def test_job_prep_retrieval_without_topics_returns_empty(monkeypatch):
     assert stats.queries == 0
 
 
-def test_all_three_prep_steps_share_one_retrieval(monkeypatch):
-    """preview / question-gen / eval must hit ONE cache entry.
+def test_preview_and_generation_share_cache_but_legacy_excerpt_is_distinct(monkeypatch):
+    """Full JD reuse must not collide with other JDs sharing its prefix.
 
-    The eval step only has ``preview["jd_excerpt"]`` (truncated to 1500 chars),
-    so digesting the raw JD made it miss the cache and re-run the whole
-    multi-topic retrieval on every evaluation.
+    New evaluation reuses a saved generation snapshot (tested separately).
+    A legacy excerpt without that snapshot has its own retrieval identity.
     """
     retrievals = {"count": 0}
 
@@ -450,7 +449,7 @@ def test_all_three_prep_steps_share_one_retrieval(monkeypatch):
 
     preview_ctx, question_ctx, eval_ctx = asyncio.run(_run())
 
-    assert retrievals["count"] == 1
+    assert retrievals["count"] == 2
     assert preview_ctx == question_ctx == eval_ctx
     assert "chunk A" in preview_ctx
 

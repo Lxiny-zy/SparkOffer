@@ -13,6 +13,9 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import type { Question, Score, Overall } from "../types/api";
+import { QuestionQualityNotice } from "../components/QuestionQualityNotice";
+import { useLearningActivity } from "../hooks/useLearningActivity";
+import LearningReflection from "../components/LearningReflection";
 
 // Score colors come from getScoreBand (lib/badge-presets.ts) — the single
 // source of truth shared with History / Favorites / Graph / TopicDetail.
@@ -996,6 +999,7 @@ export default function Review() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retryAttempt, setRetryAttempt] = useState(0);
   const [syncing, setSyncing] = useState(false);
+  useLearningActivity(sessionId, "review", !loading && !loadError);
   // Fetch the review at most once per session. The effect's deps include
   // review/scores, so an empty backend response for an in-progress session would
   // otherwise let it re-fire getReview on every subsequent render.
@@ -1219,6 +1223,7 @@ export default function Review() {
 
   return (
     <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-3xl mx-auto w-full">
+      {meta.question_quality && <div className="mb-4"><QuestionQualityNotice quality={meta.question_quality} /></div>}
       <div className="mb-8 animate-fade-in flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2 mb-2">
@@ -1303,6 +1308,7 @@ export default function Review() {
         )}
       </div>
 
+      {sessionId && <LearningReflection key={sessionId} sessionId={sessionId} />}
       <Button variant="outline" className="mt-6" onClick={() => navigate("/")}>
         返回首页
       </Button>

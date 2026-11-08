@@ -407,6 +407,9 @@ async def search_memory(
     # rows → keep them off the event loop. get_vector_store() is called inside the
     # worker too, so a Qdrant init/connection error surfaces here and is caught below.
     def _search_and_rank() -> list[dict]:
+        from backend.memory import _load_profile
+        from backend.memory_evidence import reviewed_memory_text
+        current_profile = _load_profile(user_id)
         store = get_vector_store()
         hits = store.search(
             user_id, query_vec,
@@ -414,7 +417,7 @@ async def search_memory(
         )
         results = [
             {
-                "content": h.content,
+                "content": reviewed_memory_text(h.content, h.topic, current_profile),
                 "chunk_type": h.chunk_type,
                 "topic": h.topic,
                 "session_id": h.session_id,
@@ -423,6 +426,7 @@ async def search_memory(
             }
             for h in hits
         ]
+        results = [result for result in results if result["content"] is not None]
         results.sort(key=lambda x: x["score"], reverse=True)
         return results[:top_k]
 

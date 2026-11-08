@@ -17,20 +17,6 @@ def _resolver_for(addresses):
     return resolver
 
 
-def test_effective_config_masks_provider_keys(monkeypatch):
-    monkeypatch.setattr(ai_config, "_cache", {})
-    monkeypatch.setattr(ai_config.settings, "api_key", "llm-live-secret")
-    monkeypatch.setattr(ai_config.settings, "embedding_api_key", "embedding-live-secret")
-    monkeypatch.setattr(ai_config.settings, "reranker_api_key", "rerank-live-secret")
-
-    result = ai_config.get_all_effective()
-
-    assert result["llm"]["api_key"] == {"value": ai_config.SECRET_MASK, "source": "env"}
-    assert result["embedding"]["api_key"]["value"] == ai_config.SECRET_MASK
-    assert result["reranker"]["api_key"]["value"] == ai_config.SECRET_MASK
-    assert "live-secret" not in repr(result)
-
-
 def test_channel_reads_are_redacted_and_do_not_mutate_cache(monkeypatch):
     raw = {
         "id": "llm-1",
@@ -45,6 +31,36 @@ def test_channel_reads_are_redacted_and_do_not_mutate_cache(monkeypatch):
     assert result[0]["keys"] == [ai_config.SECRET_MASK, ai_config.SECRET_MASK]
     assert result[0]["api_key"] == ai_config.SECRET_MASK
     assert raw["keys"][0] == "first-live-secret"
+
+
+def test_legacy_env_channels_use_same_secret_redaction(monkeypatch):
+    monkeypatch.setattr(ai_config, "_cache", {})
+    monkeypatch.setattr(ai_config.settings, "api_key", "llm-live-secret")
+    monkeypatch.setattr(ai_config.settings, "embedding_api_key", "embedding-live-secret")
+    monkeypatch.setattr(ai_config.settings, "reranker_api_key", "rerank-live-secret")
+    monkeypatch.setattr(ai_config.settings, "api_base", "https://provider.invalid/v1")
+    monkeypatch.setattr(ai_config.settings, "model", "test-model")
+    monkeypatch.setattr(ai_config.settings, "embedding_backend", "api")
+    monkeypatch.setattr(ai_config.settings, "reranker_api_base", "https://provider.invalid/v1")
+    for builder in (ai_config._env_llm_channel, ai_config._env_embedding_channel, ai_config._env_reranker_channel):
+        public = ai_config.redact_channel(builder())
+        assert public["keys"] == [ai_config.SECRET_MASK]
+        assert "live-secret" not in repr(public)
+
+
+def test_only_active_channel_routes_are_exposed_and_owner_protected():
+    from backend.routers.settings_router import router
+    from backend.auth import require_owner
+    routes = {(method, route.path): route for route in router.routes for method in route.methods}
+    for method, path in [("GET", "/api/settings/ai"), ("PUT", "/api/settings/ai"),
+                         ("PUT", "/api/settings/ai/channels"),
+                         ("POST", "/api/settings/ai/test/llm"),
+                         ("POST", "/api/settings/ai/test/embedding")]:
+        assert (method, path) not in routes
+    for method, path in [("GET", "/api/settings/ai/channels"),
+                         ("PUT", "/api/settings/ai/channels/{section}"),
+                         ("POST", "/api/settings/ai/channels/test")]:
+        assert any(dep.call is require_owner for dep in routes[method, path].dependant.dependencies)
 
 
 def test_channel_reads_redact_url_userinfo_without_mutating_cache(monkeypatch):
@@ -109,33 +125,6 @@ def test_masked_channel_save_preserves_url_credentials(monkeypatch, tmp_path):
     assert stored["api_base"] == old["api_base"]
     assert stored["proxy"] == old["proxy"]
     assert stored["keys"] == old["keys"]
-
-
-def test_flat_save_preserves_redacted_api_base_credentials(monkeypatch, tmp_path):
-    monkeypatch.setattr(ai_config, "AI_CONFIG_PATH", tmp_path / "ai_config.json")
-    old_url = "https://user:base-secret@provider.example/v1"
-    monkeypatch.setattr(ai_config, "_cache", {"llm": {"api_base": old_url}})
-    monkeypatch.setattr(ai_config, "_reload_channel_manager", lambda: None)
-
-    displayed = ai_config.redact_channel({"api_base": old_url})["api_base"]
-    ai_config.save_ai_config({"llm": {"api_base": displayed}})
-
-    assert ai_config._cache["llm"]["api_base"] == old_url
-    assert "base-secret" not in repr(ai_config.get_all_effective())
-
-
-def test_flat_save_accepts_explicit_api_base_replacement(monkeypatch, tmp_path):
-    monkeypatch.setattr(ai_config, "AI_CONFIG_PATH", tmp_path / "ai_config.json")
-    monkeypatch.setattr(
-        ai_config,
-        "_cache",
-        {"llm": {"api_base": "https://old.example/v1"}},
-    )
-    monkeypatch.setattr(ai_config, "_reload_channel_manager", lambda: None)
-
-    ai_config.save_ai_config({"llm": {"api_base": "https://new.example/v1"}})
-
-    assert ai_config._cache["llm"]["api_base"] == "https://new.example/v1"
 
 
 def test_public_https_api_base_is_accepted_without_network_dns():

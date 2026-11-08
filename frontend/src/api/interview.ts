@@ -1,4 +1,6 @@
 import { API_BASE, authFetch, iterSSEFrames, readApiError } from "./client";
+import { dispatchGenerationEvent, type GenerationCallbacks, type GenerationResult, type QuestionQuality } from "../types/generation";
+export type { PipelineStageEvent, RAGRetrievalMetrics } from "../types/generation";
 import { fetchSSE, withSSETimeout, SSETerminalError, type SSECallbacks } from "./sse";
 import type {
   Question,
@@ -49,80 +51,59 @@ export async function uploadResume(file: File): Promise<any> {
   return res.json();
 }
 
-export async function startInterview(mode: string, topic: string | null = null, callbacks?: SSECallbacks): Promise<InterviewStartResponse> {
+export async function startInterview(mode: string, topic: string | null = null, callbacks?: SSECallbacks, actionId?: string): Promise<InterviewStartResponse> {
   return fetchSSE<InterviewStartResponse>(`${API_BASE}/interview/start`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mode, topic }),
+    body: JSON.stringify({ mode, topic, request_key: crypto.randomUUID(), action_id: actionId }),
   }, callbacks);
 }
 
-interface StreamCallbacks {
-  onQuestion?: (data: Question) => void;
-  onQuestionUpdate?: (data: Question) => void;
-  onDone?: (event: any) => void;
+interface StreamCallbacks extends GenerationCallbacks {
+  onDone?: (event: GenerationResult) => void;
   onError?: (message: string) => void;
-  onStage?: (event: PipelineStageEvent) => void;
 }
 
-export interface RAGRetrievalMetrics {
-  relevance: number;
-  coverage: number;
-  diversity: number;
-  chunk_details: { score: number; source: string }[];
-}
-
-export interface PipelineStageEvent {
-  stage: string;
-  label?: string;
-  status: "start" | "ok" | "error";
-  ts: number;
-  duration_ms?: number;
-  detail?: string;
-  rag_metrics?: RAGRetrievalMetrics;
-}
-
-export async function startInterviewStream(mode: string, topic: string | null, { onQuestion, onQuestionUpdate, onDone, onError, onStage }: StreamCallbacks, externalSignal?: AbortSignal): Promise<void> {
+export async function startInterviewStream(mode: string, topic: string | null, callbacks: StreamCallbacks, externalSignal?: AbortSignal, questionCount = 10): Promise<void> {
+  const { onDone, onError } = callbacks;
   await withSSETimeout(async (signal) => {
     const res = await authFetch(`${API_BASE}/interview/start-stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode, topic }),
+      body: JSON.stringify({ mode, topic, request_key: crypto.randomUUID(), question_count: questionCount }),
       signal,
     });
     if (!res.ok) throw new Error(await res.text());
 
-    let sawComplete = false;
+    let result: GenerationResult | null = null;
+    let quality: QuestionQuality | undefined;
     let sawDone = false;
-    let doneEvent: any = null;
     let errorMessage: string | null = null;
     for await (const event of iterSSEFrames(res)) {
-      if (event.type === "question" && onQuestion) onQuestion(event.data);
-      else if (event.type === "question_update" && onQuestionUpdate) onQuestionUpdate(event.data);
-      else if (event.type === "complete") sawComplete = true;
+      dispatchGenerationEvent(event, callbacks);
+      if (event.type === "quality") quality = event.data;
+      else if (event.type === "complete") result = event.data;
       else if (event.type === "done") {
         sawDone = true;
-        doneEvent = event;
         if (event.terminal === "error" && !errorMessage) errorMessage = "出题失败，请稍后重试";
       }
       else if (event.type === "error") {
         errorMessage = event.message || "出题失败，请稍后重试";
         if (onError) onError(errorMessage);
       }
-      else if (event.type === "pipeline_stage" && onStage) onStage(event as PipelineStageEvent);
     }
 
     if (errorMessage) {
       const error = new SSETerminalError(errorMessage, "error");
       // Home already surfaced the callback error; mark it so its catch block
       // does not show the same toast a second time.
-      (error as Error & { handled?: boolean }).handled = true;
+      (error as Error & { handled?: boolean }).handled = !!onError;
       throw error;
     }
-    if (!sawDone || !sawComplete) {
+    if (!sawDone || !result?.session_id) {
       throw new SSETerminalError("出题连接提前关闭，未收到完成事件，请重试");
     }
-    if (onDone) onDone(doneEvent);
+    onDone?.({ ...result, quality: result.quality ?? quality });
   }, undefined, externalSignal);
 }
 
@@ -138,7 +119,7 @@ export async function startJobPrep(payload: any, callbacks?: SSECallbacks, signa
   return fetchSSE(`${API_BASE}/job-prep/start`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, request_key: crypto.randomUUID() }),
   }, callbacks, signal);
 }
 

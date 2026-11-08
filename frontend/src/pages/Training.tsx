@@ -3,7 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { FileText, ArrowRight, Target, Zap, BriefcaseBusiness, CheckCircle2, Brain, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 import TopicCard from "../components/TopicCard";
-import { getTopics, startInterview, startInterviewStream, getResumeStatus, uploadResume } from "../api/interview";
+import { getTopics, getProfile, getDueReviews, startInterview, startInterviewStream, getResumeStatus, uploadResume } from "../api/interview";
 import { cn } from "@/lib/utils";
 import { formatQuestionLabel } from "@/lib/question";
 import { Button } from "@/components/ui/button";
@@ -11,7 +11,9 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { PipelineTimeline, applyStageEvent, type PipelineStages } from "@/components/PipelineTimeline";
 import { RAGMetricsPanel } from "@/components/RAGMetricsPanel";
-import type { Question, TopicInfo } from "../types/api";
+import type { Question, TopicInfo, Profile, DueReview } from "../types/api";
+import { mergeQuestion, type QuestionQuality } from "../types/generation";
+import { QuestionQualityNotice } from "../components/QuestionQualityNotice";
 
 interface ModeCard {
   mode: string;
@@ -57,6 +59,9 @@ export default function Training() {
   const [searchParams] = useSearchParams();
   const [mode, setMode] = useState<string | null>(() => searchParams.get("mode") || "topic_drill");
   const [topics, setTopics] = useState<Record<string, TopicInfo>>({});
+  const [questionCount, setQuestionCount] = useState(10);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [dueReviews, setDueReviews] = useState<DueReview[]>([]);
   const [selectedTopic, setSelectedTopic] = useState<string | null>(() => searchParams.get("topic"));
   const [loading, setLoading] = useState(false);
   const [startProgress, setStartProgress] = useState("");
@@ -67,11 +72,13 @@ export default function Training() {
   const [streamingQuestions, setStreamingQuestions] = useState<Question[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [pipelineStages, setPipelineStages] = useState<PipelineStages>({});
+  const [runId, setRunId] = useState<string | null>(null);
   const [readyToStart, setReadyToStart] = useState<{
     session_id: string;
     mode: string;
     topic: string;
     questions: Question[];
+    quality?: QuestionQuality;
   } | null>(null);
   const streamedQuestionsRef = useRef<Question[]>([]);
   const pipelineStagesRef = useRef<PipelineStages>({});
@@ -110,6 +117,11 @@ export default function Training() {
     }).catch((error: Error) => {
       if (active) setLoadError(error.message);
     }).finally(() => { if (active) setPageLoading(false); });
+    Promise.allSettled([getProfile(), getDueReviews()]).then(([profileResult, dueResult]) => {
+      if (!active) return;
+      if (profileResult.status === "fulfilled") setProfile(profileResult.value);
+      if (dueResult.status === "fulfilled") setDueReviews(Array.isArray(dueResult.value) ? dueResult.value : []);
+    });
     return () => { active = false; };
   }, []);
 
@@ -150,18 +162,26 @@ export default function Training() {
       const isCurrent = () => streamGenRef.current === gen;
       try {
         await startInterviewStream(mode, selectedTopic, {
+          onRun: id => { if (isCurrent()) setRunId(id); },
+          onSnapshot: snapshot => {
+            if (!isCurrent()) return;
+            streamedQuestionsRef.current = snapshot.questions || [];
+            setStreamingQuestions(streamedQuestionsRef.current);
+            const stages = Object.values(snapshot.stages || {}).reduce(applyStageEvent, {} as PipelineStages);
+            pipelineStagesRef.current = stages;
+            setPipelineStages(stages);
+          },
           onQuestion: (q: Question) => {
             if (!isCurrent()) return;
-            streamedQuestionsRef.current = [...streamedQuestionsRef.current, q];
-            setStreamingQuestions((prev) => [...prev, q]);
+            streamedQuestionsRef.current = mergeQuestion(streamedQuestionsRef.current, q);
+            setStreamingQuestions((prev) => mergeQuestion(prev, q));
           },
           onQuestionUpdate: (q: Question) => {
             if (!isCurrent()) return;
             // Validator repair / difficulty calibration replaces by id rather
             // than appends. Without this branch the user would see duplicate
             // cards (one repaired, one original).
-            const updateById = (list: Question[]) =>
-              list.map((existing) => (existing.id === q.id ? { ...existing, ...q } : existing));
+            const updateById = (list: Question[]) => mergeQuestion(list, q);
             streamedQuestionsRef.current = updateById(streamedQuestionsRef.current);
             setStreamingQuestions((prev) => updateById(prev));
           },
@@ -195,7 +215,8 @@ export default function Training() {
               session_id: event.session_id,
               mode: event.mode,
               topic: event.topic,
-              questions: streamedQuestionsRef.current,
+              questions: event.questions ?? streamedQuestionsRef.current,
+              quality: event.quality,
             });
           },
           onError: (msg: string) => {
@@ -205,7 +226,7 @@ export default function Training() {
             setReadyToStart(null);
             toast.error("出题失败: " + msg);
           },
-        }, controller.signal);
+        }, controller.signal, questionCount);
       } catch (err: any) {
         // A superseded / aborted stream is not a user-facing failure.
         if (!isCurrent()) return;
@@ -257,6 +278,7 @@ export default function Training() {
         </div>
         {pageLoading && <p role="status" className="text-sm text-dim py-6">正在加载训练资料...</p>}
         {loadError && <div role="alert" className="workspace-error w-full mb-4"><AlertCircle size={16} />{loadError}</div>}
+        {runId && !readyToStart && <div className="w-full max-w-[700px] mb-4 text-xs text-dim flex items-center justify-between gap-3"><span>训练已登记，离开页面后仍会继续准备。</span><Button size="sm" variant="outline" onClick={() => navigate("/workspace")}>去工作台查看结果</Button></div>}
       {/* Resume upload */}
       {mode === "resume" && (
         <div className="w-full max-w-[700px] mb-8 animate-fade-in">
@@ -304,6 +326,10 @@ export default function Training() {
             <Zap size={18} className="text-green" />
             <span className="text-lg font-semibold">选择训练领域</span>
           </div>
+          <div className="flex flex-wrap gap-2 mb-4" role="group" aria-label="训练时长">
+            {[5, 10, 15].map(count => <Button key={count} size="sm" variant={questionCount === count ? "default" : "outline"} aria-pressed={questionCount === count} disabled={isStreaming}
+              onClick={() => { resetStreaming(); setQuestionCount(count); }}>{count === 5 ? "短自测" : count === 10 ? "标准训练" : "深入练习"} · {count} 题 / 约 {count * 3} 分钟</Button>)}
+          </div>
           <div className="grid grid-cols-1 md:grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-3 mb-8 stagger-children">
             {Object.entries(topics).map(([key, info]) => (
               <TopicCard
@@ -312,6 +338,9 @@ export default function Training() {
                 name={info.name || key}
                 icon={info.icon}
                 selected={selectedTopic === key}
+                mastery={profile?.topic_mastery?.[key]?.score}
+                lastAssessed={profile?.topic_mastery?.[key]?.last_assessed}
+                dueCount={dueReviews.filter(item => item.topic === key).length}
                 onClick={() => {
                   if (selectedTopic !== key) resetStreaming();
                   setSelectedTopic(key);
@@ -333,7 +362,7 @@ export default function Training() {
                 <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse [animation-delay:0.4s]" />
               </div>
               <span className="text-sm font-medium">
-                AI 正在出题... ({streamingQuestions.length}/10)
+                AI 正在出题... ({streamingQuestions.length}/{questionCount})
               </span>
             </div>
 
@@ -345,7 +374,7 @@ export default function Training() {
             {streamingQuestions.length > 0 && (
               <>
                 <div className="sig-progress">
-                  <div className="sig-progress-fill" style={{ width: `${(streamingQuestions.length / 10) * 100}%` }} />
+                  <div className="sig-progress-fill" style={{ width: `${Math.min(100, streamingQuestions.length / questionCount * 100)}%` }} />
                 </div>
                 <div className="flex flex-col gap-1.5">
                   {streamingQuestions.map((q) => (
@@ -365,6 +394,7 @@ export default function Training() {
       {readyToStart && (
         <Card className="w-full max-w-[700px] mb-6 animate-fade-in">
           <CardContent className="p-4 md:p-5 space-y-3">
+            <QuestionQualityNotice quality={readyToStart.quality} />
             <div className="flex items-center gap-2">
               <CheckCircle2 size={18} style={{ color: "var(--sig-success)" }} />
               <span className="text-sm font-medium">
@@ -413,6 +443,7 @@ export default function Training() {
                     mode: payload.mode,
                     topic: payload.topic,
                     questions: payload.questions,
+                    quality: payload.quality,
                   },
                 });
               }}
@@ -433,7 +464,7 @@ export default function Training() {
             disabled={!canStart || loading || pageLoading || !!loadError}
             onClick={handleStart}
           >
-            {isStreaming ? `出题中 (${streamingQuestions.length}/10)...` : loading ? (startProgress || "正在初始化面试...") : mode === "job_prep" ? "进入 JD 备面" : mode === "knowledge_training" ? "进入知识训练" : "开始面试"}
+            {isStreaming ? `出题中 (${streamingQuestions.length}/${questionCount})...` : loading ? (startProgress || "正在初始化面试...") : mode === "job_prep" ? "进入 JD 备面" : mode === "knowledge_training" ? "进入知识训练" : "开始面试"}
           </Button>
         </div>
       )}

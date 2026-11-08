@@ -186,6 +186,13 @@ def test_summary_groups_by_stage(ledger):
     assert by_stage["evaluate"]["calls"] == 1
 
 
+def test_latency_is_explicitly_an_average_not_a_median(ledger):
+    for latency in (10, 10, 1000):
+        store.record_usage(stage="generate", latency_ms=latency)
+    row = store.summary()["by_stage"][0]
+    assert row["avg_latency_ms"] == 340.0
+
+
 def test_unset_stage_is_labelled_not_dropped(ledger):
     store.record_usage(input_tokens=10)
     stages = [row["stage"] for row in store.summary()["by_stage"]]

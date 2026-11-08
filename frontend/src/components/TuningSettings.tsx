@@ -25,8 +25,6 @@ export default function TuningSettings() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [maxOutput, setMaxOutput] = useState<number | undefined>(32768);
-  const [defaultWindow, setDefaultWindow] = useState<number | undefined>(200000);
   const [preset, setPreset] = useState<string>("balanced");
   const [retrieval, setRetrieval] = useState<NumMap>({});
   const [presets, setPresets] = useState<Record<string, Record<string, number>>>({});
@@ -35,8 +33,6 @@ export default function TuningSettings() {
     try {
       const data = await getTuning();
       const v = data.values || {};
-      setMaxOutput(v.max_output_tokens ?? 32768);
-      setDefaultWindow(v.default_context_window ?? 200000);
       const r = v.retrieval || {};
       const { preset: p, ...nums } = r;
       setPreset(p || "balanced");
@@ -64,8 +60,6 @@ export default function TuningSettings() {
     setSaving(true);
     try {
       await saveTuning({
-        max_output_tokens: maxOutput,
-        default_context_window: defaultWindow,
         retrieval: { preset, ...retrieval },
       });
       toast.success("调参已保存，下次请求即生效");
@@ -83,20 +77,6 @@ export default function TuningSettings() {
 
   return (
     <div className="space-y-5">
-      {/* 模型输出 / 全局默认（兜底） */}
-      <div className="grid grid-cols-2 gap-3">
-        <div>
-          <Label className="text-xs">输出上限 max_tokens（兜底）</Label>
-          <Input type="number" min={256} step={1024} value={maxOutput ?? ""} onChange={(e) => setMaxOutput(parseInt(e.target.value) || undefined)} className="h-8 text-sm" />
-          <p className="text-[10px] text-dim mt-1">渠道未设 Max Tokens 时兜底；推理模型含思考 token，建议 ≥32k</p>
-        </div>
-        <div>
-          <Label className="text-xs">默认上下文窗口（兜底）</Label>
-          <Input type="number" min={1000} step={1000} value={defaultWindow ?? ""} onChange={(e) => setDefaultWindow(parseInt(e.target.value) || undefined)} className="h-8 text-sm" />
-          <p className="text-[10px] text-dim mt-1">渠道未设 Context Window 时兜底的输入窗口</p>
-        </div>
-      </div>
-
       {/* 检索档位 */}
       <div>
         <Label className="text-xs">检索档位</Label>

@@ -11,6 +11,8 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { safeStorageGet, safeStorageRemove, safeStorageSet, scrollToElement } from "@/lib/utils";
 import type { Question, ChatMessage } from "../types/api";
+import { QuestionQualityNotice } from "../components/QuestionQualityNotice";
+import { useLearningActivity } from "../hooks/useLearningActivity";
 
 interface HintState {
   stage: "none" | "hint" | "full";
@@ -126,6 +128,7 @@ export default function Interview() {
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [resumeRestoreWarning, setResumeRestoreWarning] = useState<string | null>(null);
   const [restoreAttempt, setRestoreAttempt] = useState(0);
+  useLearningActivity(sessionId, "training", !restoring && !finished && !submitting && !reviewing && !sending && !hintLoading);
   const autoEvalDoneRef = useRef(false);
   // True while a chat send is in flight — the background reconcile must not
   // clobber the optimistic message list with a pre-send transcript snapshot.
@@ -914,6 +917,9 @@ export default function Interview() {
         </div>
 
         <div className="sig-workspace-scroll flex-1 overflow-y-auto px-3 py-4 md:px-6 md:py-8 flex flex-col items-center gap-4 md:gap-5">
+          <div className="w-full max-w-[720px]">
+            <QuestionQualityNotice quality={restoredMeta?.meta?.question_quality ?? effectiveInit.quality ?? effectiveInit.meta?.question_quality} />
+          </div>
           {/* Eval failure banner — answers are preserved; one-click retry. */}
           {evalError && !submitting && (
             <div className="w-full max-w-[720px] rounded-xl bg-red/8 border border-red/20 px-4 py-3.5 flex flex-col gap-2 animate-fade-in">

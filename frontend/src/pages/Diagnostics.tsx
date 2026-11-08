@@ -521,8 +521,8 @@ export default function Diagnostics() {
       ) : (
         <>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
-            <Stat label="调用次数" value={(usage.calls ?? 0).toLocaleString()}
-                  hint="一行 = 一次计费调用" />
+            <Stat label="用量账本记录" value={(usage.calls ?? 0).toLocaleString()}
+                  hint="并非全部请求；失败及无用量调用见执行记录" />
             <Stat label="输入 token" value={(usage.tokens?.input ?? 0).toLocaleString()}
                   hint={`输出 ${(usage.tokens?.output ?? 0).toLocaleString()}`} />
             <Stat
@@ -555,7 +555,7 @@ export default function Diagnostics() {
                     <span className="text-dim tabular-nums shrink-0">
                       {row.calls} 次 · 入 {row.input_tokens.toLocaleString()} · 出 {row.output_tokens.toLocaleString()}
                       {row.cache_read_tokens > 0 && ` · 缓存 ${row.cache_read_tokens.toLocaleString()}`}
-                      {row.p50_latency_ms != null && ` · ${row.p50_latency_ms}ms`}
+                      {row.avg_latency_ms != null && ` · 平均 ${row.avg_latency_ms}ms`}
                     </span>
                   </div>
                 ))}
@@ -571,6 +571,22 @@ export default function Diagnostics() {
       )}
 
       {/* ── 存储 ── */}
+      {summary?.llm_attempts && !summary.llm_attempts.error && <section className="mb-8" aria-label="模型执行记录">
+        <h2 className="font-bold text-sm mb-3">模型执行记录</h2>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
+          <Stat label="逻辑调用 / 尝试" value={`${summary.llm_attempts.calls ?? 0} / ${summary.llm_attempts.attempts ?? 0}`} hint="重试仍归属于同一调用" />
+          <Stat label="失败 / 未结束" value={`${summary.llm_attempts.failed ?? 0} / ${summary.llm_attempts.unfinished ?? 0}`} hint="未结束可能正在运行或曾中断" />
+          <Stat label="延迟 p50 / p95" value={summary.llm_attempts.p50_ms == null ? "暂无样本" : `${Math.round(summary.llm_attempts.p50_ms)} / ${Math.round(summary.llm_attempts.p95_ms)} ms`} hint="有完成耗时的尝试；nearest rank 分位数" />
+          <Stat label="用量可观测" value={`${summary.llm_attempts.usage_reported ?? 0} / ${summary.llm_attempts.attempts ?? 0}`} hint="未上报保持未知，不视为零费用" />
+        </div>
+        <div className="sig-card p-3 space-y-2 text-xs overflow-x-auto">
+          {(summary.llm_attempts.recent ?? []).map((attempt: any) => <details key={attempt.attempt_id}>
+            <summary className="cursor-pointer flex flex-wrap gap-2"><span>{attempt.stage || "未标记阶段"}</span><span>{attempt.model || attempt.channel}</span><span className="text-dim">{attempt.status} · {attempt.latency_ms == null ? "尚未结束" : `${Math.round(attempt.latency_ms)} ms`}</span></summary>
+            <dl className="mt-2 space-y-1 text-dim break-all"><div>任务：{attempt.run_id}</div><div>会话：{attempt.session_id || "未关联"}</div><div>调用：{attempt.call_id} · 第 {attempt.attempt_number} 次尝试</div><div>诊断号：{attempt.request_id || "后台调用"}</div><div>排队：{attempt.queue_ms == null ? "未知" : `${Math.round(attempt.queue_ms)} ms`} · 首次输出：{attempt.first_output_ms == null ? "无输出" : `${Math.round(attempt.first_output_ms)} ms`}</div></dl>
+            <p className="mt-2 text-dim break-all">版本指纹 · 提示词代码 {attempt.prompt_version || "未知"} · 产物结构 {attempt.schema_version || "未知"} · 检索策略 {attempt.retrieval_version || "未知"} · 渠道策略 {attempt.channel_policy_version || "未知"}</p>
+          </details>)}
+        </div>
+      </section>}
       <div className="flex items-center gap-2 mb-3">
         <Database size={15} />
         <h2 className="font-bold text-sm">存储与维护</h2>

@@ -22,7 +22,7 @@ class TargetInput(BaseModel):
     position: str = Field(min_length=1, max_length=200)
     jd_text: str = Field(min_length=50, max_length=200_000)
     interview_date: date | None = None
-    daily_minutes: int = Field(default=30, ge=30, le=180)
+    daily_minutes: int = Field(default=30, ge=15, le=180)
     use_resume: bool = True
     preview: dict | None = None
     version: int | None = Field(default=None, ge=1)
@@ -59,7 +59,7 @@ class ArchiveInput(BaseModel):
 
 class PlanInput(BaseModel):
     day: date
-    minutes: int = Field(default=30, ge=30, le=180)
+    minutes: int = Field(default=30, ge=15, le=180)
     target_id: str | None = Field(default=None, max_length=64)
     target_version: int | None = Field(default=None, ge=1)
 
@@ -170,6 +170,12 @@ async def start_task(task_id: str, user_id: str = Depends(get_current_user)):
         return {"session_id": task["session_id"], "status": task["status"]}
     if task["kind"] == "topic_drill" and task["topic"] not in await asyncio.to_thread(load_topics, user_id):
         raise HTTPException(409, "训练领域已移除，请跳过此任务。")
+    from backend.training_runs import current_claim
+    if current_claim() is None:
+        from backend.routers.training_runs import durable_response
+        return await durable_response(user_id, "workspace", {"task_id": task_id}, f"workspace:{task_id}")
+    if task["kind"] == "jd_prep" and not task.get("target"):
+        raise HTTPException(409, "任务缺少岗位快照，请重新安排")
     try:
         token = await asyncio.to_thread(store.claim_task, user_id, task_id)
     except store.WorkspaceConflict as exc:
@@ -180,7 +186,7 @@ async def start_task(task_id: str, user_id: str = Depends(get_current_user)):
             meta = {**store.target_meta(task.get("target")), "training_task_id": task_id}
             if task["kind"] == "topic_drill":
                 from backend.graphs.drill_pipeline import DrillPipeline
-                pipeline = DrillPipeline(task["topic"], user_id, task_claim=(task_id, token), session_meta=meta)
+                pipeline = DrillPipeline(task["topic"], user_id, task_claim=(task_id, token), session_meta=meta, question_count=task.get("question_count", 10))
                 async for event in pipeline.run():
                     yield event
             else:

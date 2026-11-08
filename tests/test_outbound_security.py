@@ -1,6 +1,6 @@
 import pytest
 
-from backend.ai_config import SECRET_MASK, get_all_effective, redact_channel
+from backend.ai_config import SECRET_MASK, redact_channel
 from backend.utils.outbound import OutboundTargetError, validate_api_base, validate_probe_targets
 
 
@@ -36,17 +36,3 @@ def test_redact_channel_does_not_mutate_or_leak_key():
     assert original["keys"] == ["super-secret"]
     assert "super-secret" not in repr(redacted)
     assert "another-secret" not in repr(redacted)
-
-
-def test_effective_secret_values_are_masked(monkeypatch):
-    import backend.ai_config as ai_config
-
-    monkeypatch.setattr(ai_config, "get_effective", lambda _section, key: {
-        "api_key": "provider-secret",
-        "embedding_api_key": "embedding-secret",
-    }.get(key, "value"))
-    monkeypatch.setattr(ai_config, "_detect_source", lambda *_args: "env")
-
-    result = get_all_effective()
-    assert result["llm"]["api_key"]["value"] == SECRET_MASK
-    assert result["embedding"]["api_key"]["value"] == SECRET_MASK

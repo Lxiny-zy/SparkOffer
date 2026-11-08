@@ -1,5 +1,34 @@
 # Personalization-Regression Eval Harness
 
+## Controlled upgrade experiments (2026-11-08)
+
+Two new commands write experiment plans by default; no model or embedding
+request is made unless `--execute` is explicitly supplied. Fixtures contain
+synthetic examples, not user training records.
+
+```bash
+python -m backend.eval.controlled_generation backend/eval/fixtures/context_ablation.example.json --output backend/eval/reports/context-plan.json
+python -m backend.eval.hybrid_experiment backend/eval/fixtures/hybrid.example.json --output backend/eval/reports/hybrid-plan.json
+```
+
+Context ablation holds knowledge, question count, difficulty instructions and
+repair/calibration policy constant, randomizes the order within each repeat,
+and changes only profile/memory prompt blocks. A live run requires an explicit
+`--channel ID --execute`; it freezes that channel and does not switch models.
+Results include final validated questions, latency, nullable reported usage,
+fixture/prompt hashes and Git identity. This measures prompt-context effects,
+not the entire adaptive pipeline or learning improvement. Blind human review
+and repeated trials are still required before claiming a benefit.
+
+The retrieval experiment compares exact dense similarity, BM25 and RRF on the
+same frozen chunks and query relevance labels. Configured reranking is reported
+as a separate variant only when actually applied. `--execute` consumes embedding
+and possibly reranker quota. It records embedding identity, configuration
+stability, vector bytes and timings; those timings exclude production vector
+store/network costs. The example's three queries test the harness only and are
+not a retrieval-quality baseline. Production hybrid retrieval remains unchanged
+until a representative real comparison justifies enabling it.
+
 Goal: prove (or disprove) that the personalized drill-question pipeline beats
 naive baselines on objective metrics. This is the "ruler" that future
 optimization phases (RAG re-rank, slot strategy, anchor calibration) will be

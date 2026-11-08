@@ -33,6 +33,8 @@ export type PipelineStages = Record<string, PipelineStageState>;
 
 interface PipelineTimelineProps {
   stages: PipelineStages;
+  /** A saved snapshot can lack events; never portray absent stages as waiting. */
+  historical?: boolean;
   /** When true, totals and bottleneck highlight are computed across all done stages. */
   totalHighlight?: boolean;
 }
@@ -44,7 +46,7 @@ interface PipelineTimelineProps {
  * - The slowest finished stage is highlighted as the bottleneck so the user
  *   can spot where to optimize next.
  */
-export function PipelineTimeline({ stages, totalHighlight = true }: PipelineTimelineProps) {
+export function PipelineTimeline({ stages, totalHighlight = true, historical = false }: PipelineTimelineProps) {
   const { totalMs, slowestStage } = useMemo(() => {
     let total = 0;
     let slowest: StageKey | null = null;
@@ -65,7 +67,7 @@ export function PipelineTimeline({ stages, totalHighlight = true }: PipelineTime
   return (
     <div className="rounded-md border border-border/60 bg-muted/30 p-3 space-y-2">
       <div className="flex items-center justify-between text-xs">
-        <span className="font-medium text-muted-fg">出题流水线 · 阶段耗时</span>
+        <span className="font-medium text-muted-fg">{historical ? "已记录阶段 · 耗时" : "出题流水线 · 阶段耗时"}</span>
         {totalHighlight && totalMs > 0 && (
           <Badge variant="outline" className="font-mono">
             总计 {formatMs(totalMs)}
@@ -76,14 +78,16 @@ export function PipelineTimeline({ stages, totalHighlight = true }: PipelineTime
       <ol className="space-y-1.5">
         {STAGE_ORDER.map((key) => {
           const state = stages[key];
+          if (historical && !state) return null;
           const isBottleneck =
-            slowestStage === key && state?.status === "ok" && totalMs > 0 && (state.duration_ms ?? 0) > totalMs * 0.4;
+            !historical && slowestStage === key && state?.status === "ok" && totalMs > 0 && (state.duration_ms ?? 0) > totalMs * 0.4;
           return (
             <StageRow
               key={key}
               label={STAGE_LABELS[key]}
               state={state ?? { status: "pending" }}
               bottleneck={isBottleneck}
+              historical={historical}
             />
           );
         })}
@@ -96,9 +100,10 @@ interface StageRowProps {
   label: string;
   state: PipelineStageState;
   bottleneck: boolean;
+  historical: boolean;
 }
 
-function StageRow({ label, state, bottleneck }: StageRowProps) {
+function StageRow({ label, state, bottleneck, historical }: StageRowProps) {
   const isError = state.status === "error";
   const isRunning = state.status === "running";
   const isOk = state.status === "ok";
@@ -114,7 +119,7 @@ function StageRow({ label, state, bottleneck }: StageRowProps) {
     >
       <span className="shrink-0">
         {isPending && <Circle size={14} className="text-muted-fg/60" />}
-        {isRunning && <Loader2 size={14} className="text-primary animate-spin" />}
+        {isRunning && (historical ? <Circle size={14} className="text-muted-fg" /> : <Loader2 size={14} className="text-primary animate-spin" />)}
         {isOk && <CheckCircle2 size={14} className="text-green" />}
         {isError && <XCircle size={14} className="text-red" />}
       </span>
@@ -152,7 +157,7 @@ function StageRow({ label, state, bottleneck }: StageRowProps) {
         </span>
       )}
       {isRunning && !state.duration_ms && (
-        <span className="shrink-0 font-mono text-[11px] tabular-nums text-primary/80">运行中…</span>
+        <span className="shrink-0 font-mono text-[11px] tabular-nums text-primary/80">{historical ? "未记录完成" : "运行中…"}</span>
       )}
       {isPending && (
         <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-fg/60">等待中</span>

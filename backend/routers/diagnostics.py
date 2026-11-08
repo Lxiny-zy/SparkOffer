@@ -197,7 +197,7 @@ def diagnostics_summary(_owner: str = Depends(require_owner)):
     single broken subsystem still lets the page render the rest."""
     from backend.embedding_tasks import get_task_queue
     from backend.redis_cache import get_cache
-    from backend.storage import llm_usage_store, maintenance, rebuild_queue
+    from backend.storage import llm_usage_store, llm_attempts, maintenance, rebuild_queue
 
     sections: dict = {}
 
@@ -235,9 +235,31 @@ def diagnostics_summary(_owner: str = Depends(require_owner)):
     _collect("index_cache", _index_cache)
     _collect("vector_store", _qdrant_state)
     _collect("llm_usage", lambda: llm_usage_store.summary(window_hours=24))
+    _collect("llm_attempts", lambda: llm_attempts.summary(window_hours=24))
+    def runtime_status():
+        from backend.ai_runtime import admission, embedding_admission
+        from backend.training_runs import _tasks
+        with admission.lock:
+            status = {"active_model_calls": admission.active, "queued_model_calls": admission.waiters,
+                    "model_limit": settings.llm_concurrency, "channel_limit": settings.llm_channel_concurrency,
+                    "user_limit": settings.llm_user_concurrency, "training_tasks": len(_tasks)}
+        with embedding_admission.lock:
+            status["embedding"] = {"active": embedding_admission.active, "background_active": embedding_admission.background_active,
+                                   "queued": embedding_admission.waiters, "limit": settings.embedding_concurrency,
+                                   "channel_limit": settings.embedding_channel_concurrency,
+                                   "background_limit": min(settings.embedding_background_concurrency, max(1, settings.embedding_concurrency - 1))}
+        return status
+    _collect("ai_runtime", runtime_status)
     _collect("rebuilds", rebuild_queue.stats)
     _collect("errors", lambda: get_error_store().stats())
     return sections
+
+
+@router.get("/llm-attempts")
+def model_attempts(run_id: str | None = Query(default=None, max_length=64),
+                   limit: int = Query(default=30, ge=1, le=100), _owner: str = Depends(require_owner)):
+    from backend.storage.llm_attempts import recent
+    return {"items": recent(run_id, limit)}
 
 
 @router.get("/errors")

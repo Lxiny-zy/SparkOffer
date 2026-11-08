@@ -23,6 +23,9 @@ class BlockingInitialGraph:
 
 
 def test_resume_initialization_finishes_after_client_disconnect(monkeypatch):
+    # Exercise the inner initialization lifecycle; durable observer disconnect
+    # and restart reconciliation are covered in test_training_runs.py.
+    monkeypatch.setattr("backend.training_runs.current_claim", lambda: ("inner", "user-1", "token"))
     graph = BlockingInitialGraph()
     calls = []
     committed = threading.Event()

@@ -1,5 +1,9 @@
 """JD 定向备面服务."""
-import hashlib
+import asyncio
+from backend.retrieval_identity import jd_identity, retrieval_identity
+from backend.artifacts import JobPreview, EvaluationResult, QuestionArtifact, validate_questions
+from backend.artifact_validation import validate_or_repair
+from pydantic import TypeAdapter
 import json
 import logging
 import re
@@ -8,13 +12,11 @@ from collections.abc import AsyncGenerator
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from backend.config import settings
-from backend.graphs.topic_drill import _parse_json_response
 from backend.indexer import retrieve_resume_chunks, load_topics
 from backend.graphs.rag_retrieval import retrieve_for_job_prep
 from backend.llm_provider import get_langchain_llm
 from backend.memory import get_profile_summary
 from backend.utils.sse_helpers import iter_llm_stream, chunk_text
-from backend.utils.stream_parser import extract_complete_objects
 from backend.utils.safe_logging import log_content_failure
 from backend.redis_cache import get_cache
 from backend.prompts.job_prep import (
@@ -26,11 +28,8 @@ from backend.prompts.job_prep import (
 logger = logging.getLogger("uvicorn")
 
 
-_JD_KNOWLEDGE_TTL = 600  # seconds; a prep flow (preview→questions→eval) is short
-# Must equal the `jd_excerpt` truncation used when a preview/session is persisted
-# (see _normalize_preview and routers/job_prep.py). The eval step only ever sees
-# that excerpt, so keying the knowledge cache on this shared prefix is what makes
-# preview / question-gen / eval hit the SAME cache entry.
+_JD_KNOWLEDGE_TTL = 600  # preview and generation reuse; evaluation owns a snapshot
+# Query budget only. Cache identity uses the FULL JD, never this excerpt.
 _JD_QUERY_CHARS = 1500
 
 
@@ -75,17 +74,10 @@ def _match_jd_topics(jd_text: str, user_id: str) -> list[str]:
 
 
 def _jd_cache_key(jd_text: str, user_id: str) -> str:
-    """Cache key for a prep flow's knowledge context.
-
-    Digests the SAME prefix the eval step can supply. preview / question-gen see
-    the full JD while the eval step only has ``preview["jd_excerpt"]`` (truncated
-    to 1500 chars when the session was created), so digesting the raw text made
-    the eval step miss the cache every single time and re-run the whole
-    multi-topic retrieval. Keying on the shared prefix makes all three steps agree.
-    """
-    prefix = jd_text.strip()[:_JD_QUERY_CHARS]
-    digest = hashlib.sha256(prefix.encode("utf-8", errors="ignore")).hexdigest()[:16]
-    return f"jdknow:{user_id}:{digest}"
+    """Full JD identity plus knowledge/config revision for newly generated work."""
+    topics = _match_jd_topics(jd_text, user_id)[:5]
+    revision = retrieval_identity(user_id, topics)
+    return f"jdknow:v2:{user_id}:{jd_identity(jd_text)}:{revision}"
 
 
 def save_jd_rag_metrics(
@@ -199,9 +191,8 @@ async def _get_knowledge_for_jd(
 ) -> str:
     """Retrieve knowledge base context for a JD via the shared RAG pipeline.
 
-    Cached by (user, jd-prefix) for the duration of a prep flow: the preview,
-    question and eval steps all call this for the same JD, so without the cache
-    the multi-topic retrieval would run 2–3× per session.
+    Cached by user, full JD and knowledge/retrieval revision. New evaluations
+    use the generation snapshot; legacy sessions retrieve their own excerpt.
 
     Retrieval itself now goes through ``retrieve_for_job_prep`` — the same
     fan-out → RRF fusion → semantic dedup → rerank path the topic drill uses.
@@ -218,8 +209,8 @@ async def _get_knowledge_for_jd(
             return ""
 
         cache = get_cache()
-        ck = _jd_cache_key(jd_text, user_id)
-        cached = cache.get_json(ck)
+        ck = await asyncio.to_thread(_jd_cache_key, jd_text, user_id)
+        cached = await asyncio.to_thread(cache.get_json, ck)
         if cached is not None:
             # Entries hold {"context", "metrics"}; a bare string is a pre-upgrade
             # entry still inside its 10-minute TTL.
@@ -259,22 +250,17 @@ async def _get_knowledge_for_jd(
                 "chunk_count": stats.final_chunks,
             })
         if chunks:
-            # Token-budget knowledge (~40% of the input window) instead of the old
-            # per-chunk [:500] + total [:3000] two-stage char starvation. Cached below
-            # and shared by the preview / question-gen / eval prompts.
-            from backend.context_assembler import ContextBudget, Section, resolve_input_budget
-            kb_budget = max(1000, int(resolve_input_budget() * 0.4))
-            result = ContextBudget(kb_budget).pack(
-                [Section("kb", "\n\n---\n\n".join(chunks), priority=1, min_tokens=200)]
-            ).get("kb")
+            result = "\n\n---\n\n".join(chunks)
         else:
             result = ""
-        cache.set_json(ck, {
+        payload = {
             "context": result,
             "metrics": stats.rag_metrics,
             "chunk_count": stats.final_chunks,
             "topics": matched[:5],
-        }, _JD_KNOWLEDGE_TTL)
+        }
+        if chunks and ck == await asyncio.to_thread(_jd_cache_key, jd_text, user_id):
+            await asyncio.to_thread(cache.set_json, ck, payload, _JD_KNOWLEDGE_TTL)
         return result
     except Exception as e:
         log_content_failure(logger, "Knowledge retrieval for JD prep failed", exc=e, level=logging.WARNING)
@@ -310,12 +296,7 @@ def _get_resume_context(user_id: str, use_resume: bool) -> tuple[str, bool]:
         logger.warning("Resume index returned no chunks for user=%s", user_id)
         return "简历内容为空或未能解析（可能是扫描件 PDF），本次按无简历联动处理", False
 
-    # Token-budget the resume context (~30% of the input window) instead of [:5000].
-    from backend.context_assembler import ContextBudget, Section, resolve_input_budget
-    fit = ContextBudget(max(1000, int(resolve_input_budget() * 0.3))).pack(
-        [Section("resume", "\n\n---\n\n".join(resume_context), priority=1, min_tokens=200)]
-    ).get("resume")
-    return fit, True
+    return "\n\n---\n\n".join(resume_context), True
 
 
 def _normalize_preview(
@@ -344,6 +325,8 @@ def _normalize_preview(
         "prep_priorities": data.get("prep_priorities") or [],
         "question_blueprint": data.get("question_blueprint") or [],
         "jd_excerpt": jd_text.strip()[:1500],
+        "jd_text": jd_text.strip(),
+        "jd_identity": jd_identity(jd_text),
     }
     return preview
 
@@ -364,7 +347,7 @@ async def stream_generate_job_prep_preview(
     prompt = JOB_PREP_PREVIEW_PROMPT.format(
         company=(company or "未提供").strip(),
         position=(position or "未提供").strip(),
-        jd_text=jd_text.strip()[:6000],
+        jd_text=jd_text.strip(),
         user_profile=get_profile_summary(user_id),
         resume_context=resume_context,
         knowledge_context=knowledge_ctx or "（暂无知识库数据）",
@@ -394,9 +377,9 @@ async def stream_generate_job_prep_preview(
         return
 
     try:
-        parsed = _parse_json_response(raw)
-        if not isinstance(parsed, dict):
-            raise ValueError(f"Expected dict, got {type(parsed)}")
+        artifact = await validate_or_repair(raw, lambda value: JobPreview.model_validate(value).model_dump(),
+                                            JobPreview.model_json_schema(), llm=get_langchain_llm(), context=lc_messages)
+        parsed = artifact.value
     except Exception as exc:
         log_content_failure(logger, "JD prep preview failed", exc=exc, content=raw)
         yield ("sse", sse_event({"type": "error", "message": "JD 分析失败，LLM 返回格式异常。请重试。"}))
@@ -406,6 +389,7 @@ async def stream_generate_job_prep_preview(
         parsed, company=company, position=position,
         jd_text=jd_text, resume_used=resume_used,
     )
+    preview["artifact_validation"] = {"repaired": artifact.repaired, "schema": "artifacts-v1"}
     yield ("result", preview)
 
 
@@ -421,11 +405,18 @@ async def stream_generate_job_prep_questions(
 
     resume_context, _ = _get_resume_context(user_id, use_resume)
     knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id, metrics_out=metrics_out)
+    # Server-owned snapshot: never trust a browser-supplied knowledge snapshot.
+    # Persist the exact generation context so evaluation survives cache expiry,
+    # edits and restarts without silently judging against new references.
+    preview["jd_identity"] = jd_identity(jd_text)
+    preview["jd_text"] = jd_text.strip()
+    preview["_knowledge_snapshot"] = {"version": 1, "jd_identity": jd_identity(jd_text), "context": knowledge_ctx}
+
     prompt = JOB_PREP_QUESTION_GEN_PROMPT.format(
-        preview_json=json.dumps(preview, ensure_ascii=False, indent=2)[:5000],
+        preview_json=json.dumps({key: value for key, value in preview.items() if not key.startswith("_")}, ensure_ascii=False, indent=2),
         company=preview.get("company") or "未提供",
         position=preview.get("position") or "未提供",
-        jd_text=jd_text.strip()[:5000],
+        jd_text=jd_text.strip(),
         user_profile=get_profile_summary(user_id),
         resume_context=resume_context,
         knowledge_context=knowledge_ctx or "（暂无知识库数据）",
@@ -453,41 +444,18 @@ async def stream_generate_job_prep_questions(
         }))
         return
 
+    def validate_batch(value):
+        if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+            raise ValueError("Questions must be an array of objects")
+        return validate_questions([{**item, "id": index + 1} for index, item in enumerate(value)], minimum=4, maximum=8)
     try:
-        questions = _parse_json_response(raw)
-        if not isinstance(questions, list):
-            raise ValueError(f"Expected list, got {type(questions)}")
+        artifact = await validate_or_repair(raw, validate_batch, TypeAdapter(list[QuestionArtifact]).json_schema(),
+                                            llm=get_langchain_llm(), context=lc_messages)
+        normalized = artifact.value
+        preview["question_artifact_validation"] = {"repaired": artifact.repaired, "schema": "artifacts-v1"}
     except Exception as exc:
-        # Truncated mid-array by max_tokens → salvage the complete question
-        # objects rather than discarding a nearly-complete generation.
-        salvaged, _ = extract_complete_objects(raw)
-        if salvaged:
-            log_content_failure(
-                logger, "JD prep question JSON parse failed; salvaged objects",
-                exc=exc, content=raw, level=logging.WARNING, salvaged=len(salvaged),
-            )
-            questions = salvaged
-        else:
-            log_content_failure(logger, "JD prep question generation failed", exc=exc, content=raw)
-            yield ("sse", sse_event({"type": "error", "message": "JD 备面出题失败，LLM 返回格式异常。请重试。"}))
-            return
-
-    normalized = []
-    for i, q in enumerate(questions[:8], start=1):
-        if not isinstance(q, dict):
-            continue
-        normalized.append({
-            # Force integer id — don't trust LLM-provided ids (it emits strings
-            # like "Q2", which break the frontend's per-question persistence).
-            "id": i,
-            "question": q.get("question", "").strip(),
-            "difficulty": int(q.get("difficulty", 3) or 3),
-            "focus_area": q.get("focus_area", "").strip(),
-            "category": q.get("category", "").strip(),
-            "intent": q.get("intent", "").strip(),
-        })
-    if len(normalized) < 4:
-        yield ("sse", sse_event({"type": "error", "message": "JD 备面出题失败，生成的问题数量不足。请重试。"}))
+        log_content_failure(logger, "JD question artifact validation failed", exc=exc)
+        yield ("sse", sse_event({"type": "error", "message": "JD 题组未通过完整性检查，请重试。"}))
         return
     yield ("result", normalized)
 
@@ -511,12 +479,18 @@ async def stream_evaluate_job_prep_answers(
             f"**回答**: {answer_map[qid]}"
         )
 
-    jd_text = preview.get("jd_excerpt", "")
-    knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id) if jd_text else ""
+    jd_text = preview.get("jd_text") or preview.get("jd_excerpt", "")
+    snapshot = preview.get("_knowledge_snapshot")
+    if isinstance(snapshot, dict) and snapshot.get("version") == 1 and snapshot.get("jd_identity") == preview.get("jd_identity"):
+        knowledge_ctx = snapshot.get("context", "")
+    else:
+        # Legacy sessions have only an excerpt and no frozen evidence; retrieve
+        # under that excerpt's own identity rather than sharing a full-JD cache.
+        knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id) if jd_text else ""
     prompt = JOB_PREP_EVAL_PROMPT.format(
         company=preview.get("company") or "未提供",
         position=preview.get("position") or "未提供",
-        preview_json=json.dumps(preview, ensure_ascii=False, indent=2)[:5000],
+        preview_json=json.dumps({key: value for key, value in preview.items() if not key.startswith("_")}, ensure_ascii=False, indent=2),
         qa_pairs="\n\n".join(qa_lines) or "候选人未作答",
         knowledge_context=knowledge_ctx or "（暂无知识库数据）",
     )
@@ -563,9 +537,10 @@ async def stream_evaluate_job_prep_answers(
         return
 
     try:
-        result = _parse_json_response(accumulated)
-        if not isinstance(result, dict):
-            raise ValueError(f"Expected dict, got {type(result)}")
+        artifact = await validate_or_repair(accumulated, lambda value: EvaluationResult.model_validate(value).model_dump(),
+                                            EvaluationResult.model_json_schema(), llm=llm, context=lc_messages)
+        result = artifact.value
+        result["artifact_validation"] = {"repaired": artifact.repaired, "schema": "artifacts-v1"}
     except Exception as e:
         log_content_failure(logger, "JD prep evaluation parse failed", exc=e, content=accumulated)
         result = {"scores": _fallback_scores(), "overall": _fallback_overall()}

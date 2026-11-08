@@ -14,6 +14,8 @@ import DimensionTrendChart from "@/components/charts/DimensionTrendChart";
 import LearningHeatmap from "@/components/charts/LearningHeatmap";
 import KnowledgeTreemap from "@/components/charts/KnowledgeTreemap";
 import type { Profile as ProfileType } from "../types/api";
+import { WeakPointEvidence } from "../components/WeakPointEvidence";
+import LearningProgress from "../components/LearningProgress";
 
 interface CollapsibleListProps {
   items: any[];
@@ -101,7 +103,8 @@ export default function Profile() {
   }
 
   const stats = profile!.stats ?? ({} as NonNullable<typeof profile.stats>);
-  const weakActive = (profile!.weak_points || []).filter((w) => !w.improved);
+  const weakActive = (profile!.weak_points || []).filter((w) => !w.improved && w.review_status !== "disputed");
+  const weakDisputed = (profile!.weak_points || []).filter((w) => w.review_status === "disputed");
   const weakImproved = (profile!.weak_points || []).filter((w) => w.improved);
 
   return (
@@ -138,6 +141,7 @@ export default function Profile() {
         {stats.total_answers || 0} 次回答分析{stats.total_sessions ? ` | ${stats.total_sessions} 次完整面试` : ""} | 上次更新: {profile!.updated_at?.slice(0, 16)}
       </div>
 
+      <LearningProgress />
       <div className="mb-7 animate-fade-in-up">
         <div className="flex items-center gap-2 text-base font-semibold mb-3">
           <TrendingUp size={18} className="text-primary" />
@@ -309,6 +313,7 @@ export default function Profile() {
                         {w.topic && <Badge variant="default">{profile!.topic_names?.[w.topic] ?? w.topic}</Badge>}
                         <span>出现 {w.times_seen} 次</span>
                       </div>
+                      <WeakPointEvidence point={w} onChanged={loadProfile} />
                     </div>
                     {w.topic && (
                       <Link to={`/knowledge-training?topic=${encodeURIComponent(w.topic)}`}>
@@ -338,6 +343,9 @@ export default function Profile() {
         </div>
       )}
 
+      {weakDisputed.length > 0 && <section className="mb-7"><h2 className="text-base font-semibold mb-3">已标记不准确 · {weakDisputed.length}</h2>
+        {weakDisputed.map(point => <Card key={point.id} className="mb-3"><CardContent className="p-4"><p className="text-sm">{point.point}</p><WeakPointEvidence point={point} onChanged={loadProfile} /></CardContent></Card>)}
+      </section>}
       {weakImproved.length > 0 && (
         <div className="mb-7 animate-fade-in-up [animation-delay:0.25s]">
           <div className="flex items-center gap-2 text-base font-semibold mb-3">

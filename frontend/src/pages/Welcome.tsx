@@ -8,7 +8,7 @@ import "./welcome.css";
 
 const MODES = [
   { to: "/training?mode=resume", label: "模拟面试", desc: "围绕你的简历，五个阶段层层追问", Icon: FileText },
-  { to: "/training?mode=topic_drill", label: "专项训练", desc: "单一领域十道题，快速定位薄弱点", Icon: Target },
+  { to: "/training?mode=topic_drill", label: "专项训练", desc: "按可用时间选择题量，定位薄弱点", Icon: Target },
   { to: "/job-prep", label: "岗位备战", desc: "按目标岗位的 JD 定向出题", Icon: BriefcaseBusiness },
   { to: "/knowledge-training", label: "知识复习", desc: "按遗忘曲线安排，到期内容回炉", Icon: BookOpen },
 ];

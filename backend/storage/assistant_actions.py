@@ -34,11 +34,21 @@ def record_result(action_id: str, user_id: str, succeeded: bool, session_id: str
             raise LookupError("Action not found")
         status = "succeeded" if succeeded else "failed"
         session_id = session_id if succeeded else None
+        run = conn.execute("SELECT session_id,status FROM ai_runs WHERE user_id=? AND request_key=?", (user_id, f"action:{action_id}")).fetchone()
+        if run is not None and not succeeded:
+            # Observer disconnection is not execution failure. Preserve the
+            # pending receipt so the detached worker can confirm success later.
+            if run["status"] == "succeeded":
+                succeeded, status, session_id = True, "succeeded", run["session_id"]
+            else:
+                return {"status": "pending", "session_id": run["session_id"], "message": "训练结果尚未确认，请在工作台查看准备记录。", "reused": False}
         if row["status"] != "pending":
             if row["status"] != status or row["session_id"] != session_id:
                 raise ValueError("Action already has a different result")
             return {"status": status, "session_id": session_id, "reused": True}
         if succeeded:
+            if run is not None and (run["status"] != "succeeded" or run["session_id"] != session_id):
+                raise ValueError("Session is not the completed result of this action")
             session = conn.execute(
                 "SELECT * FROM sessions WHERE session_id=? AND user_id=? "
                 "AND julianday(created_at) >= julianday(?)",

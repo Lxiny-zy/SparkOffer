@@ -97,6 +97,9 @@ def init_all_tables():
             conn.execute(f"ALTER TABLE sessions ADD COLUMN {col} TEXT DEFAULT {default}")
 
     # ── favorites ──
+    from backend.storage.learning_activity import ensure_tables as ensure_learning_tables
+    ensure_learning_tables()
+
     conn.execute("""
         CREATE TABLE IF NOT EXISTS favorites (
             id TEXT PRIMARY KEY,
@@ -433,6 +436,25 @@ def init_all_tables():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage(created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_request ON llm_usage(request_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_stage ON llm_usage(stage, created_at DESC)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS llm_attempts (
+            attempt_id TEXT PRIMARY KEY, call_id TEXT NOT NULL, run_id TEXT NOT NULL,
+            request_id TEXT, user_id TEXT, session_id TEXT, route TEXT, stage TEXT,
+            channel TEXT, model TEXT, call_kind TEXT, attempt_number INTEGER,
+            status TEXT NOT NULL DEFAULT 'running', error_type TEXT,
+            queue_ms REAL, first_output_ms REAL, latency_ms REAL,
+            input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+            reasoning_tokens INTEGER,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            finished_at TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_attempts_run ON llm_attempts(run_id, created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_attempts_created ON llm_attempts(created_at)")
+    attempt_columns = {row[1] for row in conn.execute("PRAGMA table_info(llm_attempts)")}
+    for column in ("prompt_version", "schema_version", "retrieval_version", "channel_policy_version"):
+        if column not in attempt_columns:
+            conn.execute(f"ALTER TABLE llm_attempts ADD COLUMN {column} TEXT")
 
     # ── rag_eval_runs ──
     # 离线 RAGAS 基准评测结果（每次评测一行）。与 rag_metrics（线上免费健康度仪表，
@@ -667,5 +689,7 @@ def init_all_tables():
 
     from backend.storage.workspace import ensure_tables as ensure_workspace_tables
     ensure_workspace_tables()
+    from backend.storage.ai_runs import ensure_tables as ensure_run_tables
+    ensure_run_tables()
 
     logger.info("All database tables and indexes initialized.")

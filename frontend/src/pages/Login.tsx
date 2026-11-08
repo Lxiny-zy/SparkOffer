@@ -63,7 +63,7 @@ export default function Login() {
       const data = await res.json();
       login(data.token, data.user);
       const returnTo = (location.state as { returnTo?: unknown } | null)?.returnTo;
-      navigate(typeof returnTo === "string" && returnTo.startsWith("/") ? returnTo : "/", { replace: true, state: null });
+      navigate(typeof returnTo === "string" && returnTo.startsWith("/") && !returnTo.startsWith("//") ? returnTo : isRegister ? "/" : "/workspace", { replace: true, state: null });
     } catch (err: any) {
       setError(err.message);
     } finally {

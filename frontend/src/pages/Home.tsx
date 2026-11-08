@@ -6,6 +6,10 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { CatCompanion } from "@/components/CatAvatar";
 import { createPlan, getWorkspace, localDay, setCurrentTarget, startTask, updateTask, type TrainingTask, type WorkspaceData, type WorkspaceSession } from "../api/workspace";
+import { PipelineTimeline, applyStageEvent, type PipelineStages } from "../components/PipelineTimeline";
+import { QuestionQualityNotice } from "../components/QuestionQualityNotice";
+import type { GenerationResult } from "../types/generation";
+import TrainingRunsPanel from "../components/TrainingRunsPanel";
 
 const ScoreTrendChart = lazy(() => import("../components/charts/ScoreTrendChart"));
 const statusLabels = { planned: "待训练", generating: "生成中", in_progress: "进行中", completed: "已完成", skipped: "已跳过" };
@@ -19,15 +23,17 @@ export default function Home() {
   const [minutes, setMinutes] = useState(30);
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState("");
+  const [stages, setStages] = useState<PipelineStages>({});
+  const [readyTask, setReadyTask] = useState<{ id: string; result: GenerationResult } | null>(null);
   const loadAbort = useRef<AbortController | null>(null);
   const taskAbort = useRef<AbortController | null>(null);
   const mounted = useRef(false);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (quiet = false) => {
     loadAbort.current?.abort();
     const controller = new AbortController();
     loadAbort.current = controller;
-    setLoading(true);
+    if (!quiet) setLoading(true);
     try {
       const next = await getWorkspace(day, controller.signal);
       if (controller.signal.aborted) return;
@@ -52,6 +58,17 @@ export default function Home() {
     };
   }, []);
   useEffect(() => { void refresh(); }, [refresh]);
+  const hasGeneratingTask = data?.plan?.tasks.some(task => task.status === "generating") ?? false;
+  useEffect(() => {
+    if (!hasGeneratingTask || busy) return;
+    const timer = window.setInterval(() => { void refresh(true); }, 5000);
+    return () => clearInterval(timer);
+  }, [hasGeneratingTask, busy, refresh]);
+  useEffect(() => {
+    const onFocus = () => { if (!busy) void refresh(true); };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [busy, refresh]);
 
   const act = async (id: string, action: () => Promise<unknown>) => {
     if (busy) return;
@@ -75,12 +92,25 @@ export default function Home() {
     const controller = new AbortController();
     taskAbort.current = controller;
     setBusy(task.id);
+    setStages({});
+    setReadyTask(null);
     setProgress("正在准备训练...");
     try {
       const result = await startTask(task.id, {
         onProgress: (message) => { if (!controller.signal.aborted) setProgress(message); },
+        onSnapshot: snapshot => {
+          if (!controller.signal.aborted) setStages(Object.values(snapshot.stages || {}).reduce(applyStageEvent, {}));
+        },
+        onStage: event => {
+          if (controller.signal.aborted) return;
+          setStages(previous => applyStageEvent(previous, event));
+          if (event.status === "start") setProgress(event.label || "正在准备训练...");
+        },
       }, controller.signal);
-      if (!controller.signal.aborted) navigate(`/${result.status === "completed" ? "review" : "interview"}/${result.session_id}`);
+      if (!controller.signal.aborted) {
+        setReadyTask({ id: task.id, result });
+        await refresh(true);
+      }
     } catch (err) {
       if (!controller.signal.aborted) {
         toast.error(err instanceof Error ? err.message : "训练生成失败");
@@ -106,7 +136,7 @@ export default function Home() {
   const remainingMinutes = taskList.filter((task) => !["completed", "skipped"].includes(task.status))
     .reduce((sum, task) => sum + task.estimated_minutes, 0);
   const completionPercent = scheduled ? Math.round(completed / scheduled * 100) : 0;
-  const weakPoints = (data?.profile.weak_points ?? []).filter((point) => !point.improved);
+  const weakPoints = (data?.profile.weak_points ?? []).filter((point) => !point.improved && point.review_status !== "disputed");
   const average = data?.profile.stats?.avg_score;
   const averageScore = average != null && String(average).trim() !== "" && Number.isFinite(Number(average))
     ? Number(average).toFixed(1) : null;
@@ -148,7 +178,7 @@ export default function Home() {
                 <div><strong>{data.plan ? completed : "--"}{scheduled > 0 && <small> / {scheduled}</small>}</strong><span>{allDone ? "全部完成" : data.plan ? "今日完成" : "待安排"}</span></div>
               </div>
               <div className="workspace-daily-action">
-                {!data.plan && canPlan ? <label className="workspace-budget"><Clock3 size={14} /><span>今日投入</span><select value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} disabled={!!busy || loading} aria-label="今日时间预算">{Array.from(new Set([30, 60, 90, 120, 180, minutes])).sort((a, b) => a - b).map((value) => <option key={value} value={value}>{value} 分钟</option>)}</select></label>
+                {!data.plan && canPlan ? <label className="workspace-budget"><Clock3 size={14} /><span>今日投入</span><select value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} disabled={!!busy || loading} aria-label="今日时间预算">{Array.from(new Set([15, 30, 45, 60, 90, 120, 180, minutes])).sort((a, b) => a - b).map((value) => <option key={value} value={value}>{value} 分钟</option>)}</select></label>
                   : <p className="workspace-daily-note">{allDone ? <CheckCheck size={15} /> : <Clock3 size={15} />}{allDone ? "本日备战已收尾" : nextTask ? `剩余预计 ${remainingMinutes} 分钟` : data.plan ? "按自己的节奏训练" : "尚未设置训练目标"}</p>}
                 {!data.plan ? canPlan ? <Button className="workspace-primary-action" disabled={!!busy || loading} onClick={() => void act("plan", () => createPlan(day, minutes, target ?? null))}>{busy === "plan" ? <Loader2 size={16} className="animate-spin" /> : <Plus size={16} />}{busy === "plan" ? "正在安排任务" : "安排今日任务"}</Button>
                   : <Button className="workspace-primary-action" asChild><Link to="/job-prep?new=1"><Plus size={16} />添加目标岗位</Link></Button>
@@ -180,17 +210,22 @@ export default function Home() {
 
           <div className="workspace-layout">
             <section className="workspace-tasks" aria-labelledby="today-tasks">
+              <TrainingRunsPanel />
               <div className="workspace-section-heading"><h2 id="today-tasks">今日任务</h2><span className="text-xs text-dim">{data.plan ? `${completed} / ${scheduled} 已完成` : "待安排"}</span></div>
               {data.plan ? <>
                 <div className="workspace-task-list">
                   {taskList.map((task, index) => <article key={task.id} className={`workspace-task workspace-task-${task.status}`}>
                     <span className="workspace-task-index">{task.status === "completed" ? <Check size={18} /> : String(index + 1).padStart(2, "0")}</span>
                     <div className="min-w-0 flex-1">
-                      <div className="workspace-task-meta"><span>{statusLabels[task.status]}</span><span><Clock3 size={12} />预计 {task.estimated_minutes} 分钟</span>{task.avg_score != null && <span>{task.avg_score}/10</span>}</div>
+                      <div className="workspace-task-meta"><span>{statusLabels[task.status]}</span><span><Clock3 size={12} />预计 {task.estimated_minutes} 分钟</span>{task.question_count && <span>{task.question_count} 题</span>}{task.avg_score != null && <span>{task.avg_score}/10</span>}</div>
                       <h3>{task.title}</h3><p>{task.reason}</p>
                       {busy === task.id && <p role="status" className="workspace-task-progress"><Loader2 size={13} className="animate-spin" />{progress || "正在更新..."}</p>}
+                      {busy === task.id && Object.keys(stages).length > 0 && <details className="mt-3 text-xs text-dim"><summary className="cursor-pointer">查看准备进度</summary><div className="mt-2"><PipelineTimeline stages={stages} totalHighlight={false} /></div></details>}
+                      {task.status === "generating" && busy !== task.id && <p role="status">正在另一处准备训练，状态会自动更新。</p>}
+                      {readyTask?.id === task.id && <div className="mt-3 space-y-3"><p role="status">训练已准备好，可以开始作答。</p><QuestionQualityNotice quality={readyTask.result.quality} />
+                        <Button size="sm" disabled={!!busy} onClick={() => navigate(`/interview/${readyTask.result.session_id}`)}><Play size={14} />进入本次训练</Button></div>}
                       <div className="workspace-task-actions">
-                        {task.status !== "skipped" && <Button size="sm" variant="outline" disabled={!!busy || loading || task.status === "generating"} onClick={() => void openTask(task)}>
+                        {task.status !== "skipped" && readyTask?.id !== task.id && <Button size="sm" variant="outline" disabled={!!busy || loading || task.status === "generating"} onClick={() => void openTask(task)}>
                           {task.status === "completed" ? <FileText size={14} /> : <Play size={14} />}{task.status === "completed" ? "查看复盘" : task.status === "in_progress" ? "继续训练" : task.status === "generating" ? "生成中" : "开始训练"}
                         </Button>}
                         {(task.status === "planned" || task.status === "skipped") && <Button size="icon" variant="ghost" aria-label={`${task.status === "skipped" ? "恢复" : "跳过"}${task.title}`} title={task.status === "skipped" ? "恢复任务" : "跳过任务"} disabled={!!busy} onClick={() => void act(task.id, () => updateTask(task.id, task.status === "skipped" ? "planned" : "skipped"))}>{task.status === "skipped" ? <RotateCcw size={15} /> : <SkipForward size={15} />}</Button>}

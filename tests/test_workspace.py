@@ -135,6 +135,19 @@ def test_recommendations_prioritize_due_and_obey_budget():
     assert recommend_tasks({}, {}, None, date(2026, 9, 5), 30) == []
 
 
+@pytest.mark.parametrize("minutes,count", [(15, 5), (30, 10), (90, 15)])
+def test_training_budget_changes_actual_question_spec(minutes, count):
+    tasks = recommend_tasks({"python": {"name": "Python"}}, {}, None, date(2026, 11, 8), minutes)
+    assert tasks[0]["question_count"] == count
+    assert tasks[0]["estimated_minutes"] == count * 3
+
+
+def test_large_budget_is_not_capped_at_ninety_minutes():
+    topics = {f"topic{i}": {"name": f"Topic {i}"} for i in range(5)}
+    tasks = recommend_tasks(topics, {}, None, date(2026, 11, 8), 180)
+    assert sum(task["estimated_minutes"] for task in tasks) == 180
+
+
 @pytest.fixture
 def client(isolated_db, monkeypatch):
     monkeypatch.setattr(api, "load_topics", lambda _uid: {"python": {"name": "Python"}})

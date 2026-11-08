@@ -13,7 +13,6 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { getChannels, saveChannelSection, testChannel } from "@/api/settings";
 import type { ChannelHealth } from "@/types/channels";
-import { REASONING_EFFORT_HINT } from "@/lib/badge-presets";
 
 type ChannelData = Record<string, any>;
 
@@ -23,7 +22,7 @@ interface ChannelManagerProps {
 }
 
 const SECTION_DEFAULTS: Record<string, () => ChannelData> = {
-  llm: () => ({ id: "", name: "", api_base: "", keys: [""], model: "", temperature: 0.7, reasoning_effort: "", max_tokens: 32768, context_window: 0, timeout: 0, tier: "large", priority: 1, enabled: true, proxy: "" }),
+  llm: () => ({ id: "", name: "", api_base: "", keys: [""], model: "", temperature: null, reasoning_effort: "", max_output_tokens: 128000, context_window: 1000000, priority: 1, enabled: true, proxy: "" }),
   embedding: () => ({ id: "", name: "", backend: "api", api_base: "", keys: [""], api_model: "", local_model: "", local_path: "", priority: 1, enabled: true, proxy: "" }),
   reranker: () => ({ id: "", name: "", api_base: "", keys: [""], api_model: "", priority: 1, enabled: true, proxy: "" }),
 };
@@ -63,6 +62,7 @@ function HealthDot({ health }: { health?: ChannelHealth }) {
 
 export default function ChannelManager({ section, onDirty }: ChannelManagerProps) {
   const [channels, setChannels] = useState<ChannelData[]>([]);
+  const modelDefaults = useRef<ChannelData>({ context_window: 1000000, max_output_tokens: 128000 });
   const [healthMap, setHealthMap] = useState<Record<string, ChannelHealth>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [testing, setTesting] = useState<Record<string, "loading" | "ok" | "error" | null>>({});
@@ -82,6 +82,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
       const data = await getChannels();
       if (requestGeneration !== loadGenerationRef.current) return;
       const sec = data[section] || {};
+      if (section === "llm" && sec.defaults) modelDefaults.current = sec.defaults;
       const loadedChannels = Array.isArray(sec.channels) ? sec.channels : [];
       setChannels(loadedChannels.map((ch: ChannelData, index: number) => ({
         ...ch,
@@ -119,7 +120,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
   };
 
   const addChannel = () => {
-    const ch = SECTION_DEFAULTS[section]();
+    const ch = { ...SECTION_DEFAULTS[section](), ...(section === "llm" ? modelDefaults.current : {}) };
     const localId = typeof crypto !== "undefined" && crypto.randomUUID
       ? `new-${crypto.randomUUID()}`
       : `new-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -203,9 +204,12 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
           .map((k: string) => k.trim())
           .filter(Boolean);
         cleaned.priority = index + 1;
+        if (section === "llm") {
+          if (cleaned.temperature === "") cleaned.temperature = null;
+        }
         if (cleaned.temperature !== "" && cleaned.temperature != null) {
           const temperature = Number(cleaned.temperature);
-          cleaned.temperature = Number.isFinite(temperature) ? temperature : 0.7;
+          cleaned.temperature = Number.isFinite(temperature) ? temperature : null;
         }
         return cleaned;
       });
@@ -243,6 +247,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
 
   return (
     <fieldset disabled={saving} className="space-y-3 min-w-0">
+      {section === "llm" && <p className="text-xs text-dim">所有训练使用同一模型配置。按顺序选择主模型与可兼容的备用渠道；完整内容在发送前检查容量，不按任务预先截短。</p>}
       {channels.length === 0 && (
         <div className="text-center py-6 text-dim text-sm">
           No channels configured. Add one to get started.
@@ -408,82 +413,41 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                       <Input id={fieldId("model")} name={fieldId("model")} value={ch.model || ""} onChange={(e) => updateChannel(idx, { model: e.target.value })} placeholder="gpt-4o" className="h-8 text-sm" />
                     </div>
                   )}
-                  {section === "llm" && (
-                    <div>
-                      <Label htmlFor={fieldId("temperature")} className="text-xs">Temperature</Label>
-                      <Input id={fieldId("temperature")} name={fieldId("temperature")} type="number" min={0} max={2} step={0.1} value={ch.temperature ?? 0.7} onChange={(e) => updateChannel(idx, { temperature: e.target.value === "" ? "" : Number(e.target.value) })} className="h-8 text-sm" />
-                    </div>
-                  )}
                 </div>
 
-                {section === "llm" && (
+                {section === "llm" && <>
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <Label htmlFor={fieldId("max-tokens")} className="text-xs">Max Tokens</Label>
-                      <Input id={fieldId("max-tokens")} name={fieldId("max-tokens")} type="number" min={256} step={256} value={ch.max_tokens ?? 32768} onChange={(e) => updateChannel(idx, { max_tokens: parseInt(e.target.value) || 32768 })} className="h-8 text-sm" />
-                      <p className="text-[10px] text-dim mt-1">单次回复上限（非上下文窗口）；推理模型含思考 token，建议 ≥8192</p>
+                      <Label htmlFor={fieldId("context-window")} className="text-xs">上下文容量（tokens）</Label>
+                      <Input id={fieldId("context-window")} type="number" min={1} step={1000} value={ch.context_window ?? modelDefaults.current.context_window} onChange={event => updateChannel(idx, { context_window: Number(event.target.value) })} className="h-8 text-sm" />
                     </div>
                     <div>
-                      <Label htmlFor={fieldId("context-window")} className="text-xs">Context Window</Label>
-                      <Input id={fieldId("context-window")} name={fieldId("context-window")} type="number" min={0} step={1000} value={ch.context_window ?? 0} placeholder="0 = 用全局默认" onChange={(e) => updateChannel(idx, { context_window: parseInt(e.target.value) || 0 })} className="h-8 text-sm" />
-                      <p className="text-[10px] text-dim mt-1">输入上下文窗口（token）；0 = 用全局默认。决定出题等的 token 预算</p>
-                    </div>
-                    <div>
-                      <Label htmlFor={fieldId("timeout")} className="text-xs">Timeout (秒)</Label>
-                      <Input id={fieldId("timeout")} name={fieldId("timeout")} type="number" min={0} step={10} value={ch.timeout ?? 0} placeholder="默认 240" onChange={(e) => updateChannel(idx, { timeout: parseInt(e.target.value) || 0 })} className="h-8 text-sm" />
-                      <p className="text-[10px] text-dim mt-1">读取超时；0 = 默认 240s</p>
+                      <Label htmlFor={fieldId("max-output")} className="text-xs">最大输出（tokens）</Label>
+                      <Input id={fieldId("max-output")} type="number" min={1} step={1000} value={ch.max_output_tokens ?? modelDefaults.current.max_output_tokens} onChange={event => updateChannel(idx, { max_output_tokens: Number(event.target.value) })} className="h-8 text-sm" />
                     </div>
                   </div>
-                )}
-
-                {section === "llm" && (
-                  <div>
-                    <Label htmlFor={fieldId("reasoning-effort")} className="text-xs flex items-center gap-1.5">
-                      Reasoning Effort
-                      <span className="text-dim font-normal">(thinking 模型生效)</span>
-                      {ch.reasoning_effort && REASONING_EFFORT_HINT[ch.reasoning_effort] && (
-                        <Badge variant="outline" className={cn("ml-auto text-[10px] font-mono", REASONING_EFFORT_HINT[ch.reasoning_effort].tone)}>
-                          {REASONING_EFFORT_HINT[ch.reasoning_effort].latency}
-                        </Badge>
-                      )}
-                    </Label>
-                    <select
-                      id={fieldId("reasoning-effort")}
-                      name={fieldId("reasoning-effort")}
-                      value={ch.reasoning_effort || ""}
-                      onChange={(e) => updateChannel(idx, { reasoning_effort: e.target.value })}
-                      className="flex h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 ring-offset-[color:var(--sig-bg)] transition-colors hover:border-primary/40"
-                    >
-                      <option value="">Off — 不发送 reasoning_effort 字段</option>
-                      <option value="minimal">Minimal — 极轻思考</option>
-                      <option value="low">Low — 浅度思考</option>
-                      <option value="medium">Medium — 中度思考</option>
-                      <option value="high">High — 深度思考</option>
-                      <option value="xhigh">XHigh — 极深思考</option>
-                    </select>
-                    <p className="text-[10px] text-dim mt-1">仅对支持 reasoning 的上游模型生效（如 gpt-5 / o-series / DeepSeek-R1）</p>
-                  </div>
-                )}
-
-                {section === "llm" && (
-                  <div>
-                    <Label htmlFor={fieldId("tier")} className="text-xs flex items-center gap-1.5">
-                      Tier
-                      <span className="text-dim font-normal">(出题/评估分层路由)</span>
-                    </Label>
-                    <select
-                      id={fieldId("tier")}
-                      name={fieldId("tier")}
-                      value={ch.tier || "large"}
-                      onChange={(e) => updateChannel(idx, { tier: e.target.value })}
-                      className="flex h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 ring-offset-[color:var(--sig-bg)] transition-colors hover:border-primary/40"
-                    >
-                      <option value="large">Large — 主模型 (出题 / 整体评估)</option>
-                      <option value="small">Small — 便宜小模型 (per-question 并发评分)</option>
-                    </select>
-                    <p className="text-[10px] text-dim mt-1">标记为 small 的渠道仅用于并发 per-question 评估；未配置 small 时评估自动 fallback 到 large。</p>
-                  </div>
-                )}
+                  <p className="text-[11px] text-dim">新模型默认 1M / 128K，按供应商实际能力填写。最大输出是容量上限，不是每次必须生成的长度。</p>
+                  <Button type="button" variant="outline" size="sm" onClick={() => updateChannel(idx, { context_window: modelDefaults.current.context_window, max_output_tokens: modelDefaults.current.max_output_tokens })}>采用 1M / 128K 能力配置</Button>
+                  <details className="space-y-3">
+                    <summary className="cursor-pointer text-xs text-dim">供应商可选参数与能力</summary>
+                    <div className="grid grid-cols-2 gap-3 mt-3">
+                      <div>
+                        <Label htmlFor={fieldId("temperature")} className="text-xs">Temperature（可留空）</Label>
+                        <Input id={fieldId("temperature")} type="number" min={0} max={2} step={0.1} value={ch.temperature ?? ""} placeholder="供应商默认" onChange={event => updateChannel(idx, { temperature: event.target.value === "" ? null : Number(event.target.value) })} className="h-8 text-sm" />
+                      </div>
+                      <div>
+                        <Label htmlFor={fieldId("reasoning-effort")} className="text-xs">Reasoning effort（可留空）</Label>
+                        <Input id={fieldId("reasoning-effort")} value={ch.reasoning_effort || ""} placeholder="供应商支持的值" onChange={event => updateChannel(idx, { reasoning_effort: event.target.value })} className="h-8 text-sm" />
+                      </div>
+                    </div>
+                    <p className="text-[10px] text-dim mt-1">留空不发送额外参数；按供应商文档填写，不对任务强制指定思考档位。</p>
+                    <fieldset className="mt-3 space-y-2">
+                      <legend className="text-xs">渠道能力（由管理员确认）</legend>
+                      <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={ch.capabilities != null} onChange={event => updateChannel(idx, { capabilities: event.target.checked ? ["text"] : null })} />按已确认能力筛选</label>
+                      {ch.capabilities != null && <div className="flex flex-wrap gap-3">{[["tools", "工具调用"], ["vision", "图片输入"], ["json_schema", "结构化输出"]].map(([value, label]) => <label key={value} className="flex items-center gap-1 text-xs"><input type="checkbox" checked={ch.capabilities.includes(value)} onChange={event => updateChannel(idx, { capabilities: event.target.checked ? [...ch.capabilities, value] : ch.capabilities.filter((item: string) => item !== value) })} />{label}</label>)}</div>}
+                    </fieldset>
+                  </details>
+                </>}
 
                 <div className="flex items-center justify-between pt-2 border-t border-border/50">
                   <Button

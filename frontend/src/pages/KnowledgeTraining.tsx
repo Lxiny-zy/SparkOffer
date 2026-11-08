@@ -118,6 +118,8 @@ export default function KnowledgeTraining() {
   const [error, setError] = useState("");
   // 新卡生成 vs 到期复习 (SM-2 driven).
   const [studyMode, setStudyMode] = useState<StudyMode>("new");
+  const [presentation, setPresentation] = useState<"learn" | "test">("test");
+  const [revealedHints, setRevealedHints] = useState<Record<string, boolean>>({});
 
   const topicKeys = Object.keys(availability);
   const selectedInfo = selected ? availability[selected] : null;
@@ -165,6 +167,7 @@ export default function KnowledgeTraining() {
   // session (survives refresh / nav away, avoiding a wasted LLM regeneration).
   useEffect(() => {
     setRevealedAnswers({});
+    setRevealedHints({});
     setError("");
     setCurrentIndex(0);
     if (studyMode === "new") {
@@ -552,6 +555,12 @@ export default function KnowledgeTraining() {
           ) : (
             <Card interactive={false}>
               <CardContent className="p-4 md:p-6">
+                <div role="group" aria-label="卡片学习方式" className="mb-4 flex gap-2">
+                  <Button size="sm" variant={presentation === "test" ? "default" : "outline"} aria-pressed={presentation === "test"}
+                    onClick={() => { setPresentation("test"); setRevealedAnswers({}); setRevealedHints({}); }}>先自测</Button>
+                  <Button size="sm" variant={presentation === "learn" ? "default" : "outline"} aria-pressed={presentation === "learn"}
+                    onClick={() => setPresentation("learn")}>先学习</Button>
+                </div>
                 <div className="mb-5 flex flex-col gap-3 border-b border-border pb-4 md:flex-row md:items-start md:justify-between">
                   <div className="min-w-0">
                     <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -578,6 +587,14 @@ export default function KnowledgeTraining() {
                 </div>
 
                 <div className="space-y-5">
+                  <section className="rounded-md border border-primary/35 bg-primary/5 p-3">
+                    <div className="mb-1.5 flex items-center gap-2 text-sm font-semibold"><HelpCircle size={15} className="text-primary" />自测问题</div>
+                    <CardMarkdown className="text-text">{currentCard.question}</CardMarkdown>
+                    {presentation === "test" && <Button variant="outline" size="sm" className="mt-3" aria-expanded={!!revealedHints[currentCard.id]}
+                      onClick={() => setRevealedHints(previous => ({ ...previous, [currentCard.id]: !previous[currentCard.id] }))}>
+                      {revealedHints[currentCard.id] ? "收起知识提示" : "展开知识提示"}</Button>}
+                  </section>
+                  {(presentation === "learn" || revealedHints[currentCard.id] || revealedAnswers[currentCard.id]) && <>
                   {currentCard.mnemonic && (
                     <section className="flex items-start gap-2 rounded-md border border-primary/35 bg-primary/10 px-3 py-2.5">
                       <Lightbulb size={15} className="mt-0.5 shrink-0 text-primary" />
@@ -602,18 +619,12 @@ export default function KnowledgeTraining() {
                     <CardMarkdown>{currentCard.example}</CardMarkdown>
                   </section>
 
-                  <section className="rounded-md border border-primary/35 bg-primary/5 p-3">
-                    <div className="mb-1.5 flex items-center gap-2 text-sm font-semibold">
-                      <HelpCircle size={15} className="text-primary" />
-                      自测问题
-                    </div>
-                    <CardMarkdown className="text-text">{currentCard.question}</CardMarkdown>
-                  </section>
+                  </>}
 
                   <section className="rounded-md border border-border/70 p-3">
                     <div className="mb-3 flex items-center justify-between gap-2">
                       <div className="text-sm font-semibold">参考答案</div>
-                      <Button variant="outline" size="sm" onClick={revealCurrent}>
+                      <Button variant="outline" size="sm" onClick={revealCurrent} aria-expanded={!!revealedAnswers[currentCard.id]}>
                         {revealedAnswers[currentCard.id] ? <EyeOff /> : <Eye />}
                         {revealedAnswers[currentCard.id] ? "隐藏答案" : "查看答案"}
                       </Button>
@@ -638,6 +649,7 @@ export default function KnowledgeTraining() {
                     </Button>
                   </div>
                   <div className="flex flex-wrap gap-2">
+                    <span className="text-xs text-dim w-full">本次熟悉度为自评，用于安排知识卡复习</span>
                     <Button variant={familiarity[currentCard.id] === "known" ? "default" : "outline"} size="sm" onClick={() => setCardFamiliarity("known")} disabled={reviewingCardId === currentCard.id}>
                       <CheckCircle2 /> 已掌握
                     </Button>

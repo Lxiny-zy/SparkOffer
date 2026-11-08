@@ -165,7 +165,7 @@ def summary(window_hours: int = 24) -> dict:
                 "input_tokens": int(row["input_tokens"] or 0),
                 "output_tokens": int(row["output_tokens"] or 0),
                 "cache_read_tokens": int(row["cache_read_tokens"] or 0),
-                "p50_latency_ms": row["p50_latency_ms"],
+                "avg_latency_ms": row["avg_latency_ms"],
             }
             for row in conn.execute(
                 """
@@ -174,7 +174,7 @@ def summary(window_hours: int = 24) -> dict:
                        COALESCE(SUM(input_tokens), 0)      AS input_tokens,
                        COALESCE(SUM(output_tokens), 0)     AS output_tokens,
                        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-                       ROUND(AVG(latency_ms), 1)           AS p50_latency_ms
+                       ROUND(AVG(latency_ms), 1)           AS avg_latency_ms
                 FROM llm_usage
                 WHERE julianday(created_at) >= julianday('now', ?)
                 GROUP BY stage

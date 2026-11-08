@@ -1,0 +1,12 @@
+{
+  "chunks": [
+    { "id": "taskgroup", "text": "asyncio.TaskGroup was added in Python 3.11. It waits for child tasks and cancels siblings on failures." },
+    { "id": "idempotency", "text": "幂等键用于识别重复操作；超时后客户端可以查询同一任务的结果，避免重复创建。" },
+    { "id": "transaction", "text": "数据库事务将多个写入原子提交；旧租约执行者应通过提交围栏拒绝写入。" }
+  ],
+  "queries": [
+    { "id": "api-version", "query": "asyncio.TaskGroup Python 3.11", "relevant_ids": ["taskgroup"] },
+    { "id": "retry", "query": "幂等键避免重复创建", "relevant_ids": ["idempotency"] },
+    { "id": "fencing", "query": "旧租约执行者事务写入", "relevant_ids": ["transaction"] }
+  ]
+}

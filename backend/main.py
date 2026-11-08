@@ -20,7 +20,7 @@ from backend.routers import (
     auth, settings_router, resume, interview,
     profile, knowledge, job_prep, algorithm, favorites,
     assistant, graph_router, qa_arena, rag_eval, debug,
-    knowledge_training, diagnostics, workspace,
+    knowledge_training, diagnostics, workspace, training_runs,
 )
 
 logger = logging.getLogger("uvicorn")
@@ -77,6 +77,8 @@ async def lifespan(app: FastAPI):
     # Start background embedding task queue
     from backend.embedding_tasks import get_task_queue
     await get_task_queue().start()
+    from backend.training_runs import recover as recover_training_runs
+    await recover_training_runs()
 
     # Recover rebuild work that an earlier process never finished. The queue is
     # in-process, so without this a deploy/OOM/reboot mid-rebuild leaves the topic
@@ -110,6 +112,8 @@ async def lifespan(app: FastAPI):
     logger.info("Startup complete.")
 
     yield
+    from backend.training_runs import stop as stop_training_runs
+    await stop_training_runs()
 
     # Graceful shutdown: cancel warmup if still running, then stop the task queue
     maintenance_task = getattr(app.state, "maintenance_task", None)
@@ -355,3 +359,4 @@ app.include_router(qa_arena.router)
 app.include_router(rag_eval.router)
 app.include_router(debug.router)
 app.include_router(diagnostics.router)
+app.include_router(training_runs.router)

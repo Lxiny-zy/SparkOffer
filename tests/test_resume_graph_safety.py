@@ -13,7 +13,7 @@ class _StaticLLM:
 
 
 def test_resume_opening_rejects_empty_model_content(monkeypatch):
-    monkeypatch.setattr(resume_interview, "query_resume", lambda *args: "resume")
+    monkeypatch.setattr(resume_interview, "retrieve_resume_chunks", lambda *args, **kwargs: ["resume"])
     monkeypatch.setattr(
         resume_interview, "_retrieve_all_topic_knowledge", lambda *args: "knowledge",
     )
@@ -24,6 +24,22 @@ def test_resume_opening_rejects_empty_model_content(monkeypatch):
 
     with pytest.raises(RuntimeError, match="empty opening"):
         resume_interview._make_init_interview("u1")({})
+
+
+def test_resume_opening_uses_raw_evidence_and_only_one_model_call(monkeypatch):
+    monkeypatch.setattr(resume_interview, "retrieve_resume_chunks", lambda *args, **kw: ["Original project evidence", "Original education evidence"])
+    monkeypatch.setattr(resume_interview, "_retrieve_all_topic_knowledge", lambda *args: "knowledge")
+    monkeypatch.setattr(resume_interview, "get_profile_summary", lambda *args: "profile")
+    seen = []
+    class Model:
+        def invoke(self, messages):
+            seen.append(messages)
+            return AIMessage(content="Welcome")
+    monkeypatch.setattr(resume_interview, "get_langchain_llm", Model)
+    result = resume_interview._make_init_interview("u1")({})
+    assert len(seen) == 1
+    assert "Original project evidence" in result["system_prompt"]
+    assert "Original education evidence" in result["system_prompt"]
 
 
 def test_resume_turn_rejects_empty_model_content(monkeypatch):

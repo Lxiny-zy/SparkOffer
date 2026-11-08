@@ -5,11 +5,11 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
 from backend.models import (
-    AIConfigUpdate, TestLLMRequest, TestEmbeddingRequest,
-    ChannelsConfig, LLMChannelConfig, EmbeddingChannelConfig, RerankerChannelConfig,
+    LLMChannelConfig, EmbeddingChannelConfig, RerankerChannelConfig,
     TestChannelRequest, TuningConfig,
 )
 from backend.auth import require_owner
+from backend.model_limits import ModelLimits
 from backend.routers.auth import client_ip
 from backend.storage.audit import log_event
 from backend.utils.outbound import (
@@ -97,80 +97,6 @@ def _redact_probe_error(exc: Exception, *secrets: object) -> str:
     return text[:1000]
 
 
-@router.get("/settings/ai")
-def get_ai_settings(user_id: str = Depends(require_owner)):
-    from backend.ai_config import get_all_effective
-    return get_all_effective()
-
-
-@router.put("/settings/ai")
-def update_ai_settings(req: AIConfigUpdate, request: Request, user_id: str = Depends(require_owner)):
-    from backend.ai_config import save_ai_config
-    from backend.llm_provider import invalidate_singletons
-
-    config = req.model_dump(exclude_none=True)
-    # Preserve valid falsy values such as temperature=0.
-    config = {k: v for k, v in config.items() if v != ""}
-    save_ai_config(config)
-    invalidate_singletons()
-    log_event("ai_config_updated", user_id=user_id, ip=client_ip(request),
-              detail={"sections": list(config.keys())})
-    return {"ok": True}
-
-
-@router.post("/settings/ai/test/llm")
-async def test_llm_connection(req: TestLLMRequest, user_id: str = Depends(require_owner)):
-    network_error = _validate_test_network(req.api_base)
-    if network_error:
-        return {"ok": False, "error": network_error}
-    try:
-        from langchain_openai import ChatOpenAI
-        from backend.llm_provider import _resolve_reasoning_effort
-        effort = _resolve_reasoning_effort(req.reasoning_effort)
-        extra_body = {"reasoning_effort": effort} if effort else None
-        async with _probe_client() as http_client:
-            llm = ChatOpenAI(
-                model=req.model,
-                api_key=req.api_key,
-                base_url=req.api_base,
-                temperature=req.temperature,
-                http_async_client=http_client,
-                default_headers={"User-Agent": "curl/7.88.1"},
-                max_tokens=20,
-                extra_body=extra_body,
-            )
-            resp = await llm.ainvoke("Say hello in one word.")
-        return {"ok": True, "message": resp.content[:100]}
-    except Exception as e:
-        return {"ok": False, "error": _redact_probe_error(e, req.api_key)}
-
-
-@router.post("/settings/ai/test/embedding")
-async def test_embedding_connection(req: TestEmbeddingRequest, user_id: str = Depends(require_owner)):
-    if req.backend.strip().lower() == "api" and req.api_base.strip():
-        network_error = _validate_test_network(req.api_base)
-        if network_error:
-            return {"ok": False, "error": network_error}
-    try:
-        if req.backend == "api":
-            from llama_index.embeddings.openai import OpenAIEmbedding
-            async with _probe_client() as http_client:
-                kwargs = {
-                    "model_name": req.api_model,
-                    "api_key": req.api_key,
-                    "async_http_client": http_client,
-                }
-                if req.api_base:
-                    kwargs["api_base"] = req.api_base
-                embed = OpenAIEmbedding(**kwargs)
-                result = await embed.aget_text_embedding("hello")
-            return {"ok": True, "dimensions": len(result)}
-        else:
-            return {"ok": False, "error": "Local embedding test is not supported via API. Requires server-side model files."}
-    except Exception as e:
-        return {"ok": False, "error": _redact_probe_error(e, req.api_key)}
-
-
 # ── Multi-Channel Endpoints ──
 
 @router.get("/settings/ai/channels")
@@ -179,7 +105,7 @@ def get_channels_config(user_id: str = Depends(require_owner)):
     from backend.channel_manager import get_health
 
     return {
-        "llm": {"channels": get_channels("llm"), "health": get_health("llm")},
+        "llm": {"channels": get_channels("llm"), "health": get_health("llm"), "defaults": LLMChannelConfig().model_dump()},
         "embedding": {"channels": get_channels("embedding"), "health": get_health("embedding")},
         "reranker": {"channels": get_channels("reranker"), "health": get_health("reranker")},
     }
@@ -272,29 +198,6 @@ def _validate_channel_section(section: str, channels: list[dict]):
     return parsed
 
 
-@router.put("/settings/ai/channels")
-def update_channels_config(req: ChannelsConfig, request: Request, user_id: str = Depends(require_owner)):
-    from backend.ai_config import save_channels
-    from backend.llm_provider import invalidate_singletons
-
-    parsed = {
-        section: _validate_channel_section(
-            section,
-            [channel.model_dump() for channel in getattr(req, section)],
-        )
-        for section in _CHANNEL_SECTION_MODELS
-    }
-    config = {
-        section: [channel.model_dump() for channel in channels]
-        for section, channels in parsed.items()
-    }
-    save_channels(config)
-    invalidate_singletons()
-    log_event("channels_updated", user_id=user_id, ip=client_ip(request),
-              detail={s: [c.get("name", "?") for c in config[s]] for s in config})
-    return {"ok": True}
-
-
 @router.put("/settings/ai/channels/{section}")
 def update_channel_section(section: str, request: Request,
                            channels: list[dict] = Body(...),
@@ -303,8 +206,7 @@ def update_channel_section(section: str, request: Request,
 
     The settings page renders LLM / embedding / reranker as independent managers.
     Saving a full stale snapshot from any one manager can roll back another
-    section. This endpoint keeps the old full-save API for compatibility while
-    giving each manager an atomic per-section write path.
+    section. Each manager uses this atomic per-section write path.
     """
     from backend.ai_config import save_channels
     from backend.llm_provider import invalidate_singletons
@@ -350,10 +252,11 @@ async def test_channel(req: TestChannelRequest, user_id: str = Depends(require_o
                     model=ch.get("model", ""),
                     api_key=test_api_key,
                     base_url=api_base,
-                    temperature=float(ch.get("temperature", 0.7)),
+                    **({"temperature": float(ch["temperature"])} if ch.get("temperature") is not None else {}),
                     http_async_client=http_client,
                     default_headers={"User-Agent": "curl/7.88.1"},
-                    max_tokens=20,
+                    max_tokens=ModelLimits.from_channel(ch).max_output_tokens,
+                    max_retries=0,
                     extra_body=extra_body,
                 )
                 resp = await llm.ainvoke("Say hello in one word.")
@@ -431,7 +334,7 @@ def get_channels_health(user_id: str = Depends(require_owner)):
     }
 
 
-# ── Runtime tuning (context budget + retrieval) ──
+# ── Runtime tuning (retrieval) ──
 
 @router.get("/settings/tuning")
 def get_tuning_settings(user_id: str = Depends(require_owner)):
@@ -442,9 +345,7 @@ def get_tuning_settings(user_id: str = Depends(require_owner)):
 
 @router.put("/settings/tuning")
 def update_tuning_settings(req: TuningConfig, request: Request, user_id: str = Depends(require_owner)):
-    """Persist tuning overlay. Read at call time everywhere, so this hot-applies;
-    invalidate_singletons() additionally refreshes the cached LlamaIndex LLM whose
-    max_tokens is built at construction time."""
+    """Persist retrieval tuning; model limits live only in channel settings."""
     from backend.ai_config import save_tuning
     from backend.llm_provider import invalidate_singletons
 

@@ -6,7 +6,8 @@ ENV APP_GIT_SHA=${APP_GIT_SHA}
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY constraints.runtime.txt .
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.runtime.txt
 
 COPY backend/ backend/
 COPY scripts/ scripts/

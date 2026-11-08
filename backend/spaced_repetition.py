@@ -8,6 +8,7 @@
 from datetime import date, timedelta
 from contextlib import contextmanager
 
+from backend.memory_evidence import active_weak_point
 from backend import memory as _memory
 from backend.memory import (
     _get_applied_operation,
@@ -87,7 +88,7 @@ def get_due_reviews(user_id: str, topic: str = None) -> list[dict]:
     due = []
 
     for wp in profile.get("weak_points", []):
-        if wp.get("improved"):
+        if not active_weak_point(wp):
             continue
         if topic and wp.get("topic") != topic:
             continue
@@ -103,7 +104,8 @@ def get_due_reviews(user_id: str, topic: str = None) -> list[dict]:
 
 def update_weak_point_sr(topic: str, point_text: str, score: float, user_id: str,
                           difficulty: int = 3,
-                          operation_id: str | None = None):
+                          operation_id: str | None = None,
+                          question_evidence: dict | None = None):
     """Update spaced repetition state + per-WP mastery for matching weak points.
 
     Per-WP mastery uses EWMA so it tracks recent performance rather than
@@ -139,7 +141,7 @@ def update_weak_point_sr(topic: str, point_text: str, score: float, user_id: str
             raise ProfileTransactionAbort
         matched = 0
         for wp in profile.get("weak_points", []):
-            if wp.get("improved"):
+            if not active_weak_point(wp):
                 continue
             if topic and wp.get("topic") != topic:
                 continue
@@ -169,6 +171,15 @@ def update_weak_point_sr(topic: str, point_text: str, score: float, user_id: str
             else:
                 wp["mastery"] = round(0.7 * float(prev_mastery) + 0.3 * contribution)
             wp["attempts"] = int(wp.get("attempts", 0)) + 1
+            if question_evidence and operation_id and operation_id.startswith("session-sync:"):
+                from datetime import timezone
+                wp.setdefault("evidence", []).append({
+                    "operation_id": operation_id, "source": "training", "mode": "topic_drill",
+                    "session_id": operation_id.split(":", 2)[1],
+                    "observed_at": datetime.now(timezone.utc).isoformat(), "point": wp["point"],
+                    "rule_version": "sr-ewma-v1", "match_method": "substring",
+                    "questions": [question_evidence],
+                })
 
             if wp["sr"].get("consecutive_high", 0) >= 3:
                 wp["improved"] = True
@@ -203,7 +214,7 @@ def init_sr_for_existing_points(user_id: str):
         topic_mastery = profile.get("topic_mastery", {})
 
         for wp in profile.get("weak_points", []):
-            if wp.get("improved"):
+            if not active_weak_point(wp):
                 continue
             if "sr" not in wp:
                 wp["sr"] = {

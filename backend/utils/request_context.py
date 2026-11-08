@@ -32,6 +32,8 @@ _REQUEST_ID: contextvars.ContextVar[str] = contextvars.ContextVar("sparkoffer_re
 _USER_ID: contextvars.ContextVar[str] = contextvars.ContextVar("sparkoffer_ctx_user", default="")
 _ROUTE: contextvars.ContextVar[str] = contextvars.ContextVar("sparkoffer_ctx_route", default="")
 _STAGE: contextvars.ContextVar[str] = contextvars.ContextVar("sparkoffer_ctx_stage", default="")
+_RUN_ID: contextvars.ContextVar[str] = contextvars.ContextVar("sparkoffer_ctx_run", default="")
+_SESSION_ID: contextvars.ContextVar[str] = contextvars.ContextVar("sparkoffer_ctx_session", default="")
 
 # An inbound X-Request-Id is attacker-controllable and ends up in log lines and
 # JSON bodies, so it is never trusted verbatim: cap the length and allow only
@@ -74,6 +76,18 @@ def get_stage() -> str:
     return _STAGE.get()
 
 
+def get_run_id() -> str:
+    return _RUN_ID.get()
+
+
+def get_session_id() -> str:
+    return _SESSION_ID.get()
+
+
+def set_session_id(session_id: str):
+    _SESSION_ID.set(session_id)
+
+
 def set_user_id(user_id: str) -> None:
     """Attach the authenticated user to the current context.
 
@@ -108,6 +122,8 @@ def bind(
     user_id: str | None = None,
     route: str | None = None,
     stage: str | None = None,
+    run_id: str | None = None,
+    session_id: str | None = None,
 ) -> list[tuple[contextvars.ContextVar, object]]:
     """Bind context values and return reset tokens for :func:`unbind`."""
     tokens: list[tuple[contextvars.ContextVar, object]] = []
@@ -116,6 +132,8 @@ def bind(
         (_USER_ID, user_id),
         (_ROUTE, route),
         (_STAGE, stage),
+        (_RUN_ID, run_id),
+        (_SESSION_ID, session_id),
     ):
         if value is not None:
             tokens.append((var, var.set(value)))
@@ -143,6 +161,8 @@ def snapshot() -> dict:
         ("user_id", _USER_ID),
         ("route", _ROUTE),
         ("stage", _STAGE),
+        ("run_id", _RUN_ID),
+        ("session_id", _SESSION_ID),
     ):
         value = var.get()
         if value:

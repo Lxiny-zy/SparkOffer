@@ -751,10 +751,8 @@ def test_drill_persistence_failure_never_emits_complete(
         lambda *args, **kwargs: released.append(kwargs["claim_token"]) or True,
     )
 
-    from backend.graphs import decoupled_eval
     from backend.storage import rag_metrics_store
 
-    monkeypatch.setattr(decoupled_eval, "has_small_tier", lambda: False)
     monkeypatch.setattr(rag_metrics_store, "save_rag_metrics", lambda *args, **kwargs: True)
 
     async def fake_evaluate(*args, **kwargs):
@@ -1093,6 +1091,8 @@ def test_resume_chat_does_not_mutate_evaluating_or_completed_session(
 
 
 def test_resume_review_failure_reuses_persisted_profile_step(monkeypatch):
+    monkeypatch.setattr(interview, "get_live", lambda *args: None)
+    monkeypatch.setattr(interview, "session_sync_targets", lambda *args, **kwargs: [])
     messages = [
         AIMessage(content="question"),
         HumanMessage(content="answer"),
@@ -1230,6 +1230,7 @@ def test_resume_review_failure_reuses_persisted_profile_step(monkeypatch):
 
 
 def test_resume_knowledge_retry_keeps_live_state_until_sync_completes(monkeypatch):
+    monkeypatch.setattr(interview, "get_live", lambda *args: None)
     messages = [AIMessage(content="question"), HumanMessage(content="answer")]
 
     class State:

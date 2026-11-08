@@ -1,6 +1,7 @@
 import { API_BASE, authFetch, readApiError } from "./client";
 import { fetchSSE, type SSECallbacks } from "./sse";
 import type { Profile, TopicInfo } from "../types/api";
+import type { GenerationResult } from "../types/generation";
 
 export interface JobPreview {
   role_summary?: string;
@@ -49,6 +50,8 @@ export interface TrainingTask {
   kind: "topic_drill" | "jd_prep";
   topic: string | null;
   estimated_minutes: number;
+  question_count?: number;
+  training_format?: "quick" | "standard" | "deep";
   target_version: number | null;
   status: "planned" | "generating" | "in_progress" | "completed" | "skipped";
   session_id: string | null;
@@ -102,7 +105,7 @@ export const setCurrentTarget = (target_id: string | null) => request("/job-targ
 export const archiveTarget = (id: string, archived: boolean) => request<JobTarget>(`/job-targets/${encodeURIComponent(id)}/archive`, "PATCH", { archived });
 export const createPlan = (day: string, minutes: number, target: JobTarget | null) => request<TrainingPlan>("/workspace/plan", "POST", { day, minutes, target_id: target?.id ?? null, target_version: target?.version ?? null });
 export const updateTask = (id: string, status: "planned" | "skipped") => request<TrainingTask>(`/workspace/tasks/${encodeURIComponent(id)}`, "PATCH", { status });
-export const startTask = (id: string, callbacks?: SSECallbacks, signal?: AbortSignal) => fetchSSE<{ session_id: string; status?: string }>(`${API_BASE}/workspace/tasks/${encodeURIComponent(id)}/start`, { method: "POST" }, callbacks, signal);
+export const startTask = (id: string, callbacks?: SSECallbacks, signal?: AbortSignal) => fetchSSE<GenerationResult>(`${API_BASE}/workspace/tasks/${encodeURIComponent(id)}/start`, { method: "POST" }, callbacks, signal);
 
 export function localDay() {
   const now = new Date();

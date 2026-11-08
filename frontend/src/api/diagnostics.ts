@@ -66,7 +66,7 @@ export interface LlmUsageSummary {
     input_tokens: number;
     output_tokens: number;
     cache_read_tokens: number;
-    p50_latency_ms: number | null;
+    avg_latency_ms: number | null;
   }[];
 }
 

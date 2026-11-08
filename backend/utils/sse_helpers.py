@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 import time
+from backend.ai_runtime import AIDeadlineExceeded, task_remaining
+from backend.context_assembler import ContextBudgetExceeded
 from collections.abc import AsyncGenerator, Awaitable
 from typing import Any, Callable
 
@@ -98,7 +100,20 @@ async def _normalized_sse_stream(generator: AsyncGenerator[str, None]):
     pending_error: str | None = None
     pending_done: str | None = None
     try:
-        async for line in generator:
+        iterator = generator.__aiter__()
+        while True:
+            try:
+                remaining = task_remaining()
+                if remaining is not None and remaining <= 0:
+                    raise AIDeadlineExceeded("本次处理已超时，已保存的进度可在训练记录中查看")
+                # Preserve the consumer task/context across resumes: stage binding
+                # and session cleanup must not run in a fresh wait_for task.
+                async with asyncio.timeout(remaining):
+                    line = await iterator.__anext__()
+            except StopAsyncIteration:
+                break
+            except TimeoutError as exc:
+                raise AIDeadlineExceeded("本次处理已超时，已保存的进度可在训练记录中查看") from exc
             if not isinstance(line, str) or not line.startswith("data: "):
                 yield line
                 continue
@@ -154,7 +169,10 @@ async def _normalized_sse_stream(generator: AsyncGenerator[str, None]):
         pending_complete = None
         pending_done = None
         saw_done = False
+        if isinstance(exc, (AIDeadlineExceeded, ContextBudgetExceeded)):
+            pending_error = sse_error(str(exc))
     finally:
+        await generator.aclose()
         if not saw_done and not cancelled:
             if stream_failed:
                 saw_error = True

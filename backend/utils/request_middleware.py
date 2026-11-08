@@ -29,6 +29,8 @@ from starlette.datastructures import MutableHeaders
 
 from backend.utils import request_context
 from backend.utils.error_store import get_error_store
+from backend.ai_runtime import bind_deadline, reset_deadline
+from backend.config import settings
 
 logger = logging.getLogger("uvicorn")
 
@@ -67,7 +69,9 @@ class RequestContextMiddleware:
 
         tokens = request_context.bind(
             request_id=request_id, route=path, user_id="", stage="",
+            run_id=request_context.new_request_id(), session_id="",
         )
+        deadline_token = bind_deadline(settings.ai_task_timeout_seconds)
         started = time.perf_counter()
         state = {"status": None, "response_started": False}
 
@@ -125,6 +129,7 @@ class RequestContextMiddleware:
                     },
                 )
             request_context.unbind(tokens)
+            reset_deadline(deadline_token)
 
     @staticmethod
     async def _send_error(send, request_id: str) -> None:

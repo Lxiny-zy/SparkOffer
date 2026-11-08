@@ -117,7 +117,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   const signature = JSON.stringify(payload);
   const previewStale = !!preview && previewSignature !== signature;
   const busy = previewing || starting || saving;
-  const canSave = payload.jd_text.length >= 50 && !!position.trim() && dailyMinutes >= 30 && dailyMinutes <= 180 && !busy && savedTarget?.status !== "archived";
+  const canSave = payload.jd_text.length >= 50 && !!position.trim() && dailyMinutes >= 15 && dailyMinutes <= 180 && !busy && savedTarget?.status !== "archived";
   const canPreview = canSave && !loadingResume && (!useResume || !!resumeFile);
   const canStart = canPreview && !!preview && !previewStale;
 
@@ -229,7 +229,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5"><Label htmlFor="target-date" className="text-xs">面试日期（可选）</Label><Input id="target-date" type="date" value={interviewDate} onChange={(event) => setInterviewDate(event.target.value)} /></div>
-              <div className="space-y-1.5"><Label htmlFor="target-budget" className="text-xs">每日预算（分钟）</Label><Input id="target-budget" type="number" min={30} max={180} step={15} value={dailyMinutes} onChange={(event) => setDailyMinutes(Number(event.target.value))} /></div>
+              <div className="space-y-1.5"><Label htmlFor="target-budget" className="text-xs">每日预算（分钟）</Label><Input id="target-budget" type="number" min={15} max={180} step={15} value={dailyMinutes} onChange={(event) => setDailyMinutes(Number(event.target.value))} /></div>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="target-jd" className="text-xs">岗位 JD</Label>

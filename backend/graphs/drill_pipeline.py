@@ -35,20 +35,23 @@ from backend.graphs.validators import (
 )
 from backend.indexer import topic_index_exists
 from backend.llm_provider import get_langchain_llm
-from backend.context_assembler import ContextBudget, Section, resolve_input_budget, count_tokens
+from backend.config import settings
 from backend.ai_config import get_retrieval_setting
 from backend.live_store import drill_sessions, save_live
 from backend.memory import get_profile_summary_for_drill, get_topic_context_for_drill, _load_profile
 from backend.prompts.interviewer import (
-    DRILL_QUESTION_GEN_PROMPT, DRILL_REPAIR_PROMPT, COLD_START_DRILL_PROMPT,
+    DRILL_REPAIR_PROMPT,
 )
 from backend.prompts.strategies import allocate_slots, render_strategy_block, difficulty_range_for_plan
 from backend.redis_cache import get_cache
 from backend.spaced_repetition import get_due_reviews, init_sr_for_existing_points
 from backend.storage.sessions import create_session, new_session_id
-from backend.utils.request_context import set_stage
+from backend.utils.request_context import set_stage, set_session_id
 from backend.utils.sse_helpers import sse_event, iter_llm_stream, stream_awaitable_sse
 from backend.utils.stream_parser import extract_complete_objects
+from backend.artifacts import QuestionBatch, validate_questions
+from backend.artifact_validation import validate_or_repair
+from backend.memory_evidence import active_weak_point
 
 logger = logging.getLogger("uvicorn")
 
@@ -59,7 +62,6 @@ STAGE_NAMES = ["prepare", "retrieve", "generate", "validate", "finalize"]
 
 PIPELINE_HEARTBEAT_SECONDS = 5.0
 VALIDATION_TIMEOUT_SECONDS = 180.0
-REPAIR_TIMEOUT_SECONDS = 300.0
 
 # Frontend-facing display labels — keep in sync with PipelineTimeline.tsx
 STAGE_LABELS = {
@@ -96,18 +98,22 @@ class DrillPipeline:
     """
 
     def __init__(self, topic: str, user_id: str, mode: str = "topic_drill", *,
-                 task_claim: tuple[str, str] | None = None, session_meta: dict | None = None):
+                 task_claim: tuple[str, str] | None = None, session_meta: dict | None = None, question_count: int = 10):
         self.topic = topic
         self.user_id = user_id
         self.mode = mode
         self.task_claim = task_claim
         self.session_meta = session_meta
+        if question_count not in {5, 10, 15}:
+            raise ValueError("Unsupported training size")
+        self.question_count = question_count
         # Mutable state accumulated across stages.
         self.ctx: dict = {}
         self.questions: list[dict] = []
-        self.session_id: str = ""
+        self.session_id: str = new_session_id()
 
     async def run(self) -> AsyncGenerator[str, None]:
+        set_session_id(self.session_id)
         for stage in STAGE_NAMES:
             t0 = time.perf_counter()
             # Bind the stage onto the request context so every log line, captured
@@ -264,9 +270,9 @@ class DrillPipeline:
             profile = _load_profile(self.user_id)
             active_wp_dicts = [
                 wp for wp in profile.get("weak_points", [])
-                if not wp.get("improved") and wp.get("topic") == self.topic
+                if active_weak_point(wp) and wp.get("topic") == self.topic
             ]
-            plan = allocate_slots(active_wp_dicts, due_points=set(due_points))
+            plan = allocate_slots(active_wp_dicts, due_points=set(due_points), total_slots=self.question_count)
 
         self.ctx = {
             "topic_name": topic_name,
@@ -293,7 +299,7 @@ class DrillPipeline:
         # tuple. Saves the entire RAG hop on repeat training sessions with the
         # same active weak_points (common during a single sitting).
         cache = get_cache()
-        cache_key = self._knowledge_cache_key(all_weak)
+        cache_key = await asyncio.to_thread(self._knowledge_cache_key, all_weak)
         cached_payload = await asyncio.to_thread(cache.get_json, cache_key)
         if cached_payload and isinstance(cached_payload, dict):
             self.ctx["knowledge_ctx"] = cached_payload.get("knowledge_ctx", "")
@@ -331,10 +337,8 @@ class DrillPipeline:
             logger.warning("Phase 3 RAG failed (%s); falling back to empty context", exc)
             chunks, stats = [], None
 
-        # No char ceiling here — the real bound is the token budget applied in
-        # _stage_generate (ContextBudget), so the model's actual input window
-        # governs how much knowledge survives. Chunks are already bounded
-        # (final_top_n × per-chunk token cap), so the joined string can't blow up.
+        # Preserve all retrieved evidence. The provider validates the complete
+        # request against the selected model; no per-field truncation here.
         knowledge_ctx = "\n\n---\n\n".join(chunks)
         self.ctx["knowledge_ctx"] = knowledge_ctx
         self.ctx["knowledge_chunks"] = len(chunks)
@@ -352,7 +356,7 @@ class DrillPipeline:
         # non-empty results: a transient RAG timeout/failure degraded to empty
         # chunks above, and caching that would poison every same-key drill for
         # the next hour ("缓存命中 · 0 片段").
-        if chunks:
+        if chunks and cache_key == await asyncio.to_thread(self._knowledge_cache_key, all_weak):
             await asyncio.to_thread(cache.set_json, cache_key, {
                 "knowledge_ctx": knowledge_ctx,
                 "chunks": len(chunks),
@@ -389,8 +393,10 @@ class DrillPipeline:
 
     def _knowledge_cache_key(self, weak_points: list[str]) -> str:
         import hashlib
+        from backend.retrieval_identity import retrieval_identity
         wps_sig = "|".join(sorted(weak_points[:5]))
-        digest = hashlib.sha256(f"{self.topic}|{self.user_id}|{wps_sig}".encode("utf-8")).hexdigest()[:16]
+        revision = retrieval_identity(self.user_id, [self.topic])
+        digest = hashlib.sha256(f"{self.topic}|{self.user_id}|{wps_sig}|{revision}".encode("utf-8")).hexdigest()[:24]
         return f"drill:knowledge_ctx:{digest}"
 
     def _fallback_query(self, topic_name: str) -> str:
@@ -481,9 +487,9 @@ class DrillPipeline:
         if has_pool(self.topic):
             recent = drill_ctx.get("recent_questions", [])
             seed_questions = draft_from_seed_pool(
-                self.topic, all_weak, n=6, avoid_recent=recent,
+                self.topic, all_weak, n=min(6, self.question_count - 2), avoid_recent=recent,
             )
-        n_from_llm = max(2, 10 - len(seed_questions))
+        n_from_llm = max(2, self.question_count - len(seed_questions))
         self.ctx["seed_count"] = len(seed_questions)
 
         # Phase 7c: emit seed questions up-front so the user sees instant
@@ -497,7 +503,7 @@ class DrillPipeline:
                 yield sse_event({"type": "question", "data": q})
 
         past_insights_text = "\n".join(
-            f"- {ins[:200]}" for ins in drill_ctx.get("past_insights", [])
+            f"- {ins}" for ins in drill_ctx.get("past_insights", [])
         ) or "暂无历史数据"
         high_freq = _load_high_freq(self.topic, self.user_id)
 
@@ -523,7 +529,7 @@ class DrillPipeline:
         if seed_questions:
             seed_hint = (
                 f"\n\n**重要**：已经有 {len(seed_questions)} 道种子题被加入了本批，"
-                f"你只需要再补 **{n_from_llm}** 道题（不是 10 道）。"
+                f"你只需要再补 **{n_from_llm}** 道题（整批目标 {self.question_count} 道）。"
                 "请避开以下种子题已经覆盖的角度：\n"
                 + "\n".join(f"- {q['question'][:80]}" for q in seed_questions)
             )
@@ -534,103 +540,88 @@ class DrillPipeline:
         recent_text = "\n".join(f"- {q}" for q in drill_ctx["recent_questions"][-10:]) or "暂无"
         knowledge_text = self.ctx.get("knowledge_ctx", "")
 
-        # #4 ContextAssembler: replace the old knowledge_ctx[:5000] hard cut with a
-        # token budget. Measure the template's fixed cost (small fields filled, the
-        # big variable fields blank), then hand the remainder to
-        # knowledge / recent / high_freq / insights by priority — knowledge carries
-        # the most value (p3) but the cheaper recent-question list (p2) wins ties on
-        # a tight budget because it guards against repeats. high_freq (the topic's
-        # whole question-bank file) used to be spliced into the fixed prompt
-        # uncapped, bypassing the budget and starving everything else; it now packs
-        # as a Section like the rest.
-        fixed_prompt = DRILL_QUESTION_GEN_PROMPT.format(
-            topic_name=topic_name, knowledge_context="",
-            rag_quality_hint=self._rag_quality_hint(), user_profile=profile_summary,
-            mastery_info=drill_ctx["mastery_info"], weak_points=weak_points_text,
-            high_freq_questions="", recent_questions="", past_insights="",
-            question_strategy=question_strategy, diff_min=diff_min, diff_max=diff_max,
-        )
-        ctx_budget = max(1000, resolve_input_budget() - count_tokens(fixed_prompt))
-        packed = ContextBudget(ctx_budget).pack([
-            Section("recent", recent_text, priority=2),
-            Section("knowledge", knowledge_text, priority=3, min_tokens=200),
-            Section("high_freq", high_freq, priority=4, min_tokens=200),
-            Section("insights", past_insights_text, priority=5, min_tokens=100),
-        ])
-        self.ctx["context_report"] = packed.report
-
-        prompt = DRILL_QUESTION_GEN_PROMPT.format(
+        from backend.prompts.interviewer import sized_drill_prompt
+        template = sized_drill_prompt(self.question_count)
+        prompt = template.format(
             topic_name=topic_name,
-            knowledge_context=packed.get("knowledge"),
+            knowledge_context=knowledge_text,
             rag_quality_hint=self._rag_quality_hint(),
             user_profile=profile_summary,
             mastery_info=drill_ctx["mastery_info"],
             weak_points=weak_points_text,
-            high_freq_questions=packed.get("high_freq") or "暂无",
-            recent_questions=packed.get("recent") or "暂无",
-            past_insights=packed.get("insights") or "暂无历史数据",
+            high_freq_questions=high_freq or "暂无",
+            recent_questions=recent_text or "暂无",
+            past_insights=past_insights_text or "暂无历史数据",
             question_strategy=question_strategy,
             diff_min=diff_min,
             diff_max=diff_max,
         )
 
-        llm = get_langchain_llm()
-        accumulated = ""
-        emitted_count = 0
-        # Seed-question ids occupy 1..len(seed_questions); LLM questions
-        # continue from len(seed_questions)+1.
-        seed_offset = len(seed_questions)
-
-        async for kind, delta in iter_llm_stream(llm, [
+        async for event in self._stream_questions([
             SystemMessage(content="你是专项训练出题引擎。只返回 JSON 数组，不要其他内容。"),
             HumanMessage(content=prompt),
-        ]):
+        ], seed_questions, n_from_llm):
+            yield event
+
+    async def _stream_questions(self, messages, seeds, count):
+        """Preview only valid rows; reconcile the validated final batch by stable ID."""
+        import json
+        llm = get_langchain_llm()
+        accumulated = ""
+        seen = 0
+        emitted = {}
+        offset = len(seeds)
+
+        def normalize(value):
+            if isinstance(value, dict):
+                value = next((value[key] for key in ("questions", "data", "items")
+                              if isinstance(value.get(key), list)), value)
+            if not isinstance(value, list) or any(not isinstance(q, dict) for q in value):
+                raise ValueError("Questions must be a list of objects")
+            return validate_questions([{**q, "id": offset + i + 1} for i, q in enumerate(value[:count])], maximum=count)
+
+        async for kind, delta in iter_llm_stream(llm, messages):
             if kind in ("idle", "reasoning"):
-                # Keep the SSE stream alive during the model's thinking phase — no question
-                # objects emit then, so a bare loop would sit byte-silent → proxy timeout.
                 yield sse_event({"type": "ping"})
                 continue
-            accumulated += delta  # kind == "token"
-
+            accumulated += delta
             objects, _ = extract_complete_objects(accumulated)
-            while emitted_count < len(objects) and emitted_count < n_from_llm:
-                q = objects[emitted_count]
-                # Force IDs so seeds + LLM questions form a contiguous 1..10 list.
-                q["id"] = seed_offset + emitted_count + 1
-                emitted_count += 1
-                yield sse_event({"type": "question", "data": q})
+            while seen < min(len(objects), count):
+                candidate = {**objects[seen], "id": offset + seen + 1}
+                seen += 1
+                try:
+                    question = validate_questions([candidate])[0]
+                except (ValueError, TypeError):
+                    continue
+                emitted[question["id"]] = question
+                yield sse_event({"type": "question", "data": question})
 
-        # Fallback: nothing emitted incrementally — try a final non-stream parse.
-        if emitted_count == 0:
-            try:
-                parsed = _parse_json_response(accumulated)
-                # LLMs often wrap the array: {"questions": [...]}. Unwrap instead
-                # of falling through — that path would silently end with
-                # self.questions = seeds only (possibly zero) and report success.
-                if isinstance(parsed, dict):
-                    for key in ("questions", "data", "items"):
-                        if isinstance(parsed.get(key), list):
-                            parsed = parsed[key]
-                            break
-                if isinstance(parsed, list) and parsed:
-                    fixed: list[dict] = []
-                    for i, q in enumerate(parsed[:n_from_llm]):
-                        q["id"] = seed_offset + i + 1
-                        yield sse_event({"type": "question", "data": q})
-                        fixed.append(q)
-                    self.questions = seed_questions + fixed
-                    return
-            except Exception:
-                pass  # fall through to the explicit failure below
-            if not seed_questions:
-                raise RuntimeError("出题失败，LLM 返回格式异常")
-
-        all_objects, _ = extract_complete_objects(accumulated)
-        llm_questions: list[dict] = []
-        for i, q in enumerate(all_objects[:n_from_llm]):
-            q["id"] = seed_offset + i + 1
-            llm_questions.append(q)
-        self.questions = (seed_questions + llm_questions)[:10]
+        # Retain the established partial-result policy for a truncated array.
+        # Complete objects must still pass the same schema; a short batch is
+        # explicitly degraded during finalization, never padded with new facts.
+        raw = accumulated
+        try:
+            _parse_json_response(raw)
+        except (ValueError, TypeError):
+            objects, _ = extract_complete_objects(raw)
+            if objects:
+                raw = json.dumps(objects, ensure_ascii=False)
+        artifact = await validate_or_repair(raw, normalize,
+            {"type": "array", "maxItems": count, "items": QuestionBatch.model_json_schema()["$defs"]["QuestionArtifact"],
+             "description": "保留现有题目顺序与内容，不新增题目。"}, llm=llm)
+        self.ctx["format_repaired"] = artifact.repaired
+        if artifact.repaired:
+            self.ctx["repair_used"] = True
+            self.ctx["repair_outcome"] = "format repaired"
+        final = artifact.value
+        # A correction cannot silently remove a card already shown to the user.
+        if not set(emitted).issubset({q["id"] for q in final}):
+            raise ValueError("Correction dropped an emitted question")
+        self.questions = seeds + final
+        for question in final:
+            previous = emitted.get(question["id"])
+            if previous != question:
+                yield sse_event({"type": "question_update" if previous else "question", "data": question})
 
     @staticmethod
     def _strategy_for_mastery(mastery_score: float) -> tuple[int, int, str]:
@@ -655,57 +646,19 @@ class DrillPipeline:
         """Phase 7b: shorter diagnostic prompt for never-trained users."""
         topic_name = self.ctx["topic_name"]
         knowledge_raw = self.ctx.get("knowledge_ctx", "")
-        # Cold start keeps knowledge deliberately lighter than the personalized path
-        # (a diagnostic prompt needs less), but window-derived via ContextBudget rather
-        # than a fixed char cut — half the remaining input budget after the template.
-        fixed_cold = COLD_START_DRILL_PROMPT.format(
-            topic_name=topic_name, knowledge_context="",
-            rag_quality_hint=self._rag_quality_hint(),
-        )
-        cold_budget = max(1000, (resolve_input_budget() - count_tokens(fixed_cold)) // 2)
-        cold_packed = ContextBudget(cold_budget).pack([
-            Section("knowledge", knowledge_raw, priority=1, min_tokens=100),
-        ])
-        prompt = COLD_START_DRILL_PROMPT.format(
+        from backend.prompts.interviewer import sized_drill_prompt
+        template = sized_drill_prompt(self.question_count, cold=True)
+        prompt = template.format(
             topic_name=topic_name,
-            knowledge_context=cold_packed.get("knowledge"),
+            knowledge_context=cold_knowledge_text,
             rag_quality_hint=self._rag_quality_hint(),
         )
 
-        from langchain_core.messages import HumanMessage as _Hum, SystemMessage as _Sys
-
-        llm = get_langchain_llm()
-        accumulated = ""
-        emitted_count = 0
-        async for kind, delta in iter_llm_stream(llm, [
-            _Sys(content="你是初次诊断的出题引擎，只返回 JSON 数组。"),
-            _Hum(content=prompt),
-        ]):
-            if kind in ("idle", "reasoning"):
-                yield sse_event({"type": "ping"})
-                continue
-            accumulated += delta  # kind == "token"
-            objects, _ = extract_complete_objects(accumulated)
-            while emitted_count < len(objects):
-                q = objects[emitted_count]
-                # Force a contiguous integer id — never trust the LLM-provided
-                # id (it emits strings like "Q2", which break persistence).
-                q["id"] = emitted_count + 1
-                emitted_count += 1
-                yield sse_event({"type": "question", "data": q})
-
-        all_objects, _ = extract_complete_objects(accumulated)
-        if not all_objects:
-            try:
-                parsed = _parse_json_response(accumulated)
-                if isinstance(parsed, list):
-                    all_objects = parsed
-            except Exception as exc:
-                raise RuntimeError(f"冷启动出题失败: {exc}")
-
-        for i, q in enumerate(all_objects):
-            q["id"] = i + 1
-        self.questions = all_objects[:10]
+        async for event in self._stream_questions([
+            SystemMessage(content="你是初次诊断的出题引擎，只返回 JSON 数组。"),
+            HumanMessage(content=prompt),
+        ], [], self.question_count):
+            yield event
 
     # ── Stage 4: validate ──
 
@@ -716,8 +669,11 @@ class DrillPipeline:
         still fails, we log warning and let the (possibly imperfect) batch
         through — the eval harness (Phase 6) will catch persistent regressions.
         """
-        if not self.questions:
-            return
+        validated = validate_questions(self.questions, maximum=self.question_count)
+        for previous, current in zip(self.questions, validated):
+            if previous != current:
+                yield sse_event({"type": "question_update", "data": current})
+        self.questions = validated
 
         # Cold start has no weak_points and no slot plan — the validators would
         # flag every question as "doesn't cover any WP" and trigger a useless
@@ -777,12 +733,16 @@ class DrillPipeline:
             "reasons": list(reasons.values()),
         })
 
+        if self.ctx.get("repair_used"):
+            self.ctx["repair_outcome"] = "format repaired; semantic repair budget exhausted"
+            return
+        self.ctx["repair_used"] = True
         try:
             repaired = None
             async for kind, value in stream_awaitable_sse(
                 self._repair_partial(bad_ids, reasons),
                 heartbeat_interval=PIPELINE_HEARTBEAT_SECONDS,
-                timeout=REPAIR_TIMEOUT_SECONDS,
+                timeout=settings.ai_task_timeout_seconds,
             ):
                 if kind == "sse":
                     yield value
@@ -843,12 +803,12 @@ class DrillPipeline:
             original = next((q for q in self.questions if q.get("id") == qid), None)
             if original:
                 bad_lines.append(
-                    f"- 题号 #{qid}（原题：{original.get('question', '')[:120]} | 原难度 {original.get('difficulty', '?')})\n"
+                    f"- 题号 #{qid}（原题：{original.get('question', '')} | 原难度 {original.get('difficulty', '?')})\n"
                     f"  反馈：{reasons.get(qid, '需修复')}"
                 )
 
         original_q_text = "\n".join(
-            f"#{q.get('id')} [难度 {q.get('difficulty', '?')}/5] {q.get('question', '')[:150]}"
+            f"#{q.get('id')} [难度 {q.get('difficulty', '?')}/5] {q.get('question', '')}"
             for q in self.questions
         )
 
@@ -879,11 +839,12 @@ class DrillPipeline:
         for i, q in enumerate(parsed):
             if i < len(bad_ids):
                 q["id"] = bad_ids[i]
-        return parsed
+        return validate_questions(parsed, minimum=len(bad_ids), maximum=len(bad_ids))
 
     # ── Stage 5: finalize ──
 
     async def _stage_finalize(self) -> AsyncGenerator[str, None]:
+        self.questions = validate_questions(self.questions, maximum=self.question_count)
         # Phase 5B: calibrate LLM-self-reported difficulty by k-NN against
         # difficulty anchors. Best-effort — no-op when anchors aren't loaded.
         # calibrate_difficulties does sync embeddings; offload to a thread so
@@ -937,11 +898,15 @@ class DrillPipeline:
                 }
             except TimeoutError:
                 quality = {"status": "degraded", "reason": "validation_timeout"}
+        self.questions = validate_questions(self.questions, maximum=self.question_count)
+        if len(self.questions) != self.question_count:
+            quality = {**quality, "status": "degraded", "reason": "question_count_mismatch",
+                       "requested": self.question_count, "actual": len(self.questions)}
         self.ctx["final_validation"] = quality
         yield sse_event({"type": "quality", "data": quality})
-
-        self.session_id = new_session_id()
-        final_meta = {**(self.session_meta or {}), "question_quality": quality}
+        final_meta = {**(self.session_meta or {}), "question_quality": quality,
+                      "artifact_validation": {"repaired": bool(self.ctx.get("format_repaired")), "schema": "artifacts-v1"},
+                      "training_spec": {"question_count": self.question_count, "estimated_minutes": self.question_count * 3}}
         create_session(
             self.session_id, self.mode, self.topic,
             questions=self.questions, user_id=self.user_id,

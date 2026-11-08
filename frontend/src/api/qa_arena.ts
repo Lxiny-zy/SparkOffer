@@ -168,12 +168,10 @@ export async function* regenerateQAChat(sessionId: string, signal?: AbortSignal)
 export async function generateQASummary(
   sessionId: string,
   onProgress?: (msg: string) => void,
-  effort?: string,
   signal?: AbortSignal,
 ): Promise<QASummaryResult> {
-  const qs = effort ? `?effort=${encodeURIComponent(effort)}` : "";
   return withSSETimeout(async (innerSignal) => {
-    const res = await authFetch(`${API_BASE}/qa-arena/sessions/${sessionId}/summary${qs}`, {
+    const res = await authFetch(`${API_BASE}/qa-arena/sessions/${sessionId}/summary`, {
       method: "POST",
       headers: authHeaders(),
       signal: innerSignal,

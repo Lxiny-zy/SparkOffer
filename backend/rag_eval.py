@@ -303,7 +303,7 @@ async def synthesize_golden_set(
         content = node.get_content() or ""
         meta = node.metadata if hasattr(node, "metadata") else {}
         prompt = GOLDEN_SYNTH_PROMPT.format(
-            chunk=content[:3000], json_discipline=JSON_OUTPUT_DISCIPLINE,
+            chunk=content, json_discipline=JSON_OUTPUT_DISCIPLINE,
         )
         data = await _json_call(llm, prompt, sem)
         if not data:
@@ -427,7 +427,7 @@ async def _precision_llm(
     async def _judge(c) -> float | None:
         prompt = CONTEXT_PRECISION_PROMPT.format(
             question=gold.question, reference_answer=gold.reference_answer,
-            context=(c.content or "")[:2000], json_discipline=JSON_OUTPUT_DISCIPLINE,
+            context=(c.content or ""), json_discipline=JSON_OUTPUT_DISCIPLINE,
         )
         data = await _json_call(llm, prompt, sem)
         if not data or not isinstance(data.get("relevant"), bool):
@@ -443,7 +443,7 @@ async def _precision_llm(
 async def _recall_llm(gold: GoldItem, context_text: str, sem: asyncio.Semaphore) -> float | None:
     llm = get_langchain_llm()
     prompt = CONTEXT_RECALL_PROMPT.format(
-        reference_answer=gold.reference_answer, context=context_text[:6000],
+        reference_answer=gold.reference_answer, context=context_text,
         json_discipline=JSON_OUTPUT_DISCIPLINE,
     )
     data = await _json_call(llm, prompt, sem)
@@ -466,7 +466,7 @@ async def _generate_answer(
     question: str, context_text: str, sem: asyncio.Semaphore,
 ) -> str | None:
     llm = get_langchain_llm()
-    prompt = CANDIDATE_ANSWER_PROMPT.format(question=question, context=context_text[:6000])
+    prompt = CANDIDATE_ANSWER_PROMPT.format(question=question, context=context_text)
     async with sem:
         try:
             resp = await llm.ainvoke([HumanMessage(content=prompt)])
@@ -484,7 +484,7 @@ async def _faithfulness_llm(
         return None
     llm = get_langchain_llm()
     prompt = FAITHFULNESS_PROMPT.format(
-        answer=answer, context=context_text[:6000], json_discipline=JSON_OUTPUT_DISCIPLINE,
+        answer=answer, context=context_text, json_discipline=JSON_OUTPUT_DISCIPLINE,
     )
     data = await _json_call(llm, prompt, sem)
     if not data:

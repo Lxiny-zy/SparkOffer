@@ -8,9 +8,13 @@ from urllib.parse import urlparse, urlunparse, quote
 
 import httpx
 from langchain_openai import ChatOpenAI
-from llama_index.llms.openai_like import OpenAILike
 
-from backend.ai_config import get_effective, get_config_version, get_tuning
+from backend.ai_config import get_effective, get_config_version
+from backend.ai_runtime import CallBudget, AIDeadlineExceeded, AIQueueFull, admission
+from backend.context_assembler import ContextBudgetExceeded, validate_request
+from backend.llm_trace import attempt_trace
+from backend.config import settings
+from backend.model_limits import ModelLimits
 
 logger = logging.getLogger("uvicorn")
 
@@ -22,11 +26,6 @@ _embedding_config_version = -1
 _embedding_index_config_version = -1
 
 _CUSTOM_HEADERS = {"User-Agent": "curl/7.88.1"}
-# read=360s is intentionally ABOVE nginx's proxy_read_timeout (300s) so a long reasoning
-# phase is bounded by ONE layer (nginx), not raced between httpx and nginx. The app-level
-# 30s idle ping refreshes nginx's timer; it does NOT refresh httpx's read timer (that
-# tracks the upstream socket), hence the generous read budget here.
-_LLM_TIMEOUT = httpx.Timeout(connect=15.0, read=360.0, write=30.0, pool=30.0)
 _EMBED_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)  # 与 vector_memory._EMBED_TIMEOUT_SECONDS 对齐
 
 # Embedding throughput knobs (used by full-KB rebuilds; query embeds send 1 text so
@@ -64,29 +63,11 @@ _MAX_SAME_CHANNEL_ATTEMPTS = 2          # 1 original + 1 retry
 _SAME_CHANNEL_BACKOFF_SECONDS = 1.5
 
 
-def _default_max_output() -> int:
-    """Fallback LLM output cap (max_tokens) when a channel declares none.
-
-    Reads the runtime ``tuning.max_output_tokens`` at call time, so a settings
-    save hot-applies. Replaces the old hard-coded ``16384`` that was duplicated
-    across every LLM builder — a reasoning model's max_tokens budget covers
-    thinking + visible output, so the default is raised (32k) and centrally tunable.
-    """
-    return get_tuning("max_output_tokens")
-
-# 上游可接受的 reasoning_effort 档位。当某 provider 新增档位（如 OpenAI gpt-5.x 的
-# "xhigh"）时在此集合补一项即可；集合外的取值会被 _resolve_reasoning_effort 丢成 None。
-_REASONING_EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
-
-
 def _resolve_reasoning_effort(value) -> str | None:
-    """Normalize reasoning_effort. Returns one of {minimal,low,medium,high} or None to skip."""
-    if not value:
+    """Provider option is operator-owned; do not hard-code model-era enums."""
+    if value is None or not str(value).strip() or str(value).strip().lower() == "off":
         return None
-    v = str(value).strip().lower()
-    if v in ("", "none", "off"):
-        return None
-    return v if v in _REASONING_EFFORTS else None
+    return str(value).strip()
 
 
 def _normalize_proxy_url(proxy: str) -> str:
@@ -109,7 +90,7 @@ _http_client_cache: dict[tuple, tuple[httpx.Client, httpx.AsyncClient]] = {}
 _http_client_cache_lock = threading.Lock()
 
 
-def _build_http_clients(proxy: str = "", *, timeout: httpx.Timeout | None = _LLM_TIMEOUT):
+def _build_http_clients(proxy: str = "", *, timeout: httpx.Timeout | None = None):
     """Return a cached (sync_client, async_client) pair keyed by (proxy, timeout).
 
     httpx clients are designed to be long-lived and connection-pooled. Building a
@@ -140,13 +121,8 @@ def _build_http_clients(proxy: str = "", *, timeout: httpx.Timeout | None = _LLM
 
 
 def _channel_timeout(channel: dict) -> httpx.Timeout:
-    """Per-channel read timeout. ``channel['timeout']`` (seconds) overrides the
-    read leg only; 0/absent falls back to the global ``_LLM_TIMEOUT``. The
-    connect/write/pool legs keep the global values."""
-    t = channel.get("timeout")
-    if not t:
-        return _LLM_TIMEOUT
-    return httpx.Timeout(connect=15.0, read=float(t), write=30.0, pool=30.0)
+    """Transport timeout follows the shared call deadline, not another override."""
+    return httpx.Timeout(settings.ai_task_timeout_seconds, connect=15.0)
 
 
 # Status codes that indicate a deterministic config/request error — failing over
@@ -333,21 +309,52 @@ def _release_unreported_probe(section: str, channel: dict) -> None:
 class ResilientChatModel:
     """Drop-in replacement for ChatOpenAI with multi-channel auto-failover."""
 
-    def __init__(self, tier: str | None = None, effort_override: str | None = None):
+    def __init__(self):
         self._bind_args: tuple = ()
         self._bind_kwargs: dict = {}
-        self._tier = tier
-        # Per-call reasoning_effort override. Takes precedence over the channel's own
-        # setting, letting one code path (e.g. summary generation) use a lower effort
-        # without touching the global/chat config.
-        self._effort_override = effort_override
-
     def bind_tools(self, tools, **kwargs):
         """Return a new ResilientChatModel that binds tools on each underlying LLM."""
-        bound = ResilientChatModel(tier=self._tier, effort_override=self._effort_override)
+        bound = ResilientChatModel()
         bound._bind_args = (tools,)
         bound._bind_kwargs = kwargs
         return bound
+
+    def _select_channel(self, tried: set[str]) -> dict | None:
+        from backend.channel_manager import has_channels, get_next_channel
+        if has_channels("llm"):
+            skipped = set(tried)
+            required = {"text"} | ({"tools"} if self._bind_args else set())
+            while channel := get_next_channel("llm", skipped):
+                capabilities = channel.get("capabilities")
+                if capabilities is None or required.issubset(set(capabilities)):
+                    return channel
+                _release_unreported_probe("llm", channel)
+                skipped.add(channel["id"])
+            return None
+        if "legacy" in tried:
+            return None
+        return {
+            "id": "legacy", "name": "legacy", "model": get_effective("llm", "model"),
+            "api_base": get_effective("llm", "api_base"), "api_key": get_effective("llm", "api_key"),
+            "temperature": _resolve_temperature(get_effective("llm", "temperature")),
+            **ModelLimits().as_dict(), "reasoning_effort": get_effective("llm", "reasoning_effort"),
+        }
+
+    def _select_for_request(self, tried, messages, output_tokens=None):
+        excluded = set(tried)
+        rejected = None
+        while channel := self._select_channel(excluded):
+            try:
+                self._validate_capabilities(messages, channel)
+                validate_request(messages, channel, tools=self._bind_args[0] if self._bind_args else (), output_tokens=output_tokens)
+                return channel
+            except ContextBudgetExceeded as exc:
+                rejected = exc
+                _release_unreported_probe("llm", channel)
+                excluded.add(channel["id"])
+        if rejected:
+            raise rejected
+        return None
 
     def _make_and_bind(self, channel: dict) -> ChatOpenAI:
         llm = self._make_llm(channel)
@@ -355,16 +362,27 @@ class ResilientChatModel:
             return llm.bind_tools(*self._bind_args, **self._bind_kwargs)
         return llm
 
+    def _validate_capabilities(self, messages, channel):
+        capabilities = channel.get("capabilities")
+        if capabilities is None:
+            return  # Older operator configurations retain their previous behavior.
+        for message in messages:
+            content = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
+            if isinstance(content, list) and any(isinstance(block, dict) and block.get("type") in {"image_url", "input_image"} for block in content):
+                if "vision" not in capabilities:
+                    raise ContextBudgetExceeded("此渠道未启用图片能力，请配置支持图片的渠道后再试")
+
     def _make_llm(self, channel: dict) -> ChatOpenAI:
         sync_c, async_c = _build_http_clients(channel.get("proxy", ""), timeout=_channel_timeout(channel))
-        effort = _resolve_reasoning_effort(self._effort_override or channel.get("reasoning_effort"))
+        effort = _resolve_reasoning_effort(channel.get("reasoning_effort"))
         extra_body = {"reasoning_effort": effort} if effort else None
         return ChatOpenAI(
             model=channel.get("model", ""),
             api_key=channel.get("api_key", ""),
             base_url=channel.get("api_base", ""),
-            temperature=float(channel.get("temperature", 0.7)),
-            max_tokens=int(channel.get("max_tokens") or _default_max_output()),
+            **({"temperature": float(channel["temperature"])} if channel.get("temperature") is not None else {}),
+            max_tokens=ModelLimits.from_channel(channel).max_output_tokens,
+            max_retries=0,  # This wrapper alone owns retry/failover attempts.
             http_client=sync_c,
             http_async_client=async_c,
             default_headers=_CUSTOM_HEADERS,
@@ -372,21 +390,31 @@ class ResilientChatModel:
         )
 
     def invoke(self, messages, **kwargs):
-        from backend.channel_manager import get_channel, get_next_channel, report_error, report_success
+        from backend.channel_manager import report_error, report_success
+        budget = CallBudget.start()
         tried: set[str] = set()
-        channel = get_channel("llm", tier=self._tier)
+        channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         while channel:
             probe_token = channel.get("_probe_token")
             for attempt in range(_MAX_SAME_CHANNEL_ATTEMPTS):
                 try:
+                    budget.attempt()
                     started = time.perf_counter()
-                    result = self._make_and_bind(channel).invoke(messages, **kwargs)
+                    with attempt_trace(budget, channel, "invoke") as trace:
+                        def execute():
+                            trace.admitted()
+                            return self._make_and_bind(channel).invoke(messages, **kwargs)
+                        result = admission.run_sync(channel["id"], budget, execute)
+                        trace.absorb(result)
                     if probe_token is None:
                         report_success("llm", channel["id"])
                     else:
                         report_success("llm", channel["id"], probe_token)
                     _record_usage(result, channel, "invoke", started)
                     return result
+                except (AIDeadlineExceeded, AIQueueFull, ContextBudgetExceeded):
+                    _release_unreported_probe("llm", channel)
+                    raise
                 except Exception as e:
                     _reraise_if_fatal(e, channel)
                     if attempt + 1 < _MAX_SAME_CHANNEL_ATTEMPTS and _is_transient_error(e):
@@ -395,7 +423,11 @@ class ResilientChatModel:
                             channel["name"], attempt + 1, _MAX_SAME_CHANNEL_ATTEMPTS,
                             _redact_channel_error(e, channel),
                         )
-                        time.sleep(_SAME_CHANNEL_BACKOFF_SECONDS)
+                        try:
+                            budget.backoff_sync(_SAME_CHANNEL_BACKOFF_SECONDS)
+                        except AIDeadlineExceeded:
+                            _release_unreported_probe("llm", channel)
+                            raise
                         continue
                     logger.warning(
                         "LLM channel '%s' invoke failed: %s",
@@ -407,25 +439,37 @@ class ResilientChatModel:
                         report_error("llm", channel["id"], probe_token)
                     tried.add(channel["id"])
                     break
-            channel = get_next_channel("llm", tried, tier=self._tier)
+            channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         raise RuntimeError("All LLM channels exhausted")
 
     async def ainvoke(self, messages, **kwargs):
-        from backend.channel_manager import get_channel, get_next_channel, report_error, report_success
+        from backend.channel_manager import report_error, report_success
+        budget = CallBudget.start()
         tried: set[str] = set()
-        channel = get_channel("llm", tier=self._tier)
+        channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         while channel:
             probe_token = channel.get("_probe_token")
             for attempt in range(_MAX_SAME_CHANNEL_ATTEMPTS):
                 try:
+                    budget.attempt()
                     started = time.perf_counter()
-                    result = await self._make_and_bind(channel).ainvoke(messages, **kwargs)
+                    with attempt_trace(budget, channel, "ainvoke") as trace:
+                        admitted_user = await admission.acquire(channel["id"], budget)
+                        try:
+                            trace.admitted()
+                            result = await budget.wait(self._make_and_bind(channel).ainvoke(messages, **kwargs))
+                            trace.absorb(result)
+                        finally:
+                            admission.release(channel["id"], admitted_user)
                     if probe_token is None:
                         report_success("llm", channel["id"])
                     else:
                         report_success("llm", channel["id"], probe_token)
                     _record_usage(result, channel, "ainvoke", started)
                     return result
+                except (AIDeadlineExceeded, AIQueueFull, ContextBudgetExceeded, asyncio.CancelledError):
+                    _release_unreported_probe("llm", channel)
+                    raise
                 except Exception as e:
                     _reraise_if_fatal(e, channel)
                     if attempt + 1 < _MAX_SAME_CHANNEL_ATTEMPTS and _is_transient_error(e):
@@ -434,7 +478,11 @@ class ResilientChatModel:
                             channel["name"], attempt + 1, _MAX_SAME_CHANNEL_ATTEMPTS,
                             _redact_channel_error(e, channel),
                         )
-                        await asyncio.sleep(_SAME_CHANNEL_BACKOFF_SECONDS)
+                        try:
+                            await budget.backoff(_SAME_CHANNEL_BACKOFF_SECONDS)
+                        except (AIDeadlineExceeded, asyncio.CancelledError):
+                            _release_unreported_probe("llm", channel)
+                            raise
                         continue
                     logger.warning(
                         "LLM channel '%s' ainvoke failed: %s",
@@ -446,160 +494,78 @@ class ResilientChatModel:
                         report_error("llm", channel["id"], probe_token)
                     tried.add(channel["id"])
                     break
-            channel = get_next_channel("llm", tried, tier=self._tier)
+            channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         raise RuntimeError("All LLM channels exhausted")
 
     async def astream(self, messages, **kwargs):
-        from backend.channel_manager import get_channel, get_next_channel, report_error, report_success
+        from backend.channel_manager import report_error, report_success
+        budget = CallBudget.start()
         tried: set[str] = set()
-        channel = get_channel("llm", tier=self._tier)
+        channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         while channel:
             probe_token = channel.get("_probe_token")
-            # Phase 1 — fetch the first chunk. Safe to fail over: nothing has been
-            # yielded to the client yet.
+            committed = False
             started = time.perf_counter()
             try:
-                llm = self._make_and_bind(channel)
-                aiter = llm.astream(messages, **kwargs).__aiter__()
-                first_chunk = await aiter.__anext__()
-            except StopAsyncIteration:
-                # Empty stream — treat as a successful (empty) response.
+                budget.attempt()
+                with attempt_trace(budget, channel, "astream") as trace:
+                    admitted_user = await admission.acquire(channel["id"], budget)
+                    iterator = None
+                    try:
+                        trace.admitted()
+                        iterator = self._make_and_bind(channel).astream(messages, **kwargs).__aiter__()
+                        while True:
+                            try:
+                                chunk = await budget.wait(iterator.__anext__())
+                            except StopAsyncIteration:
+                                break
+                            trace.absorb(chunk)
+                            committed = True
+                            yield chunk
+                    finally:
+                        admission.release(channel["id"], admitted_user)
+                        if iterator is not None and hasattr(iterator, "aclose"):
+                            await iterator.aclose()
+                        if trace.usage:
+                            _record_usage_fields(trace.usage, channel, "astream", started)
                 if probe_token is None:
                     report_success("llm", channel["id"])
                 else:
                     report_success("llm", channel["id"], probe_token)
                 return
-            except Exception as e:
-                _reraise_if_fatal(e, channel)
-                logger.warning(
-                    "LLM channel '%s' astream failed before first chunk: %s",
-                    channel["name"], _redact_channel_error(e, channel),
-                )
+            except (AIDeadlineExceeded, AIQueueFull, ContextBudgetExceeded, asyncio.CancelledError, GeneratorExit):
+                _release_unreported_probe("llm", channel)
+                raise
+            except Exception as exc:
+                _reraise_if_fatal(exc, channel)
                 if probe_token is None:
                     report_error("llm", channel["id"])
                 else:
                     report_error("llm", channel["id"], probe_token)
+                if committed:
+                    # Never append a second model's answer to already emitted text.
+                    raise
+                logger.warning("LLM channel '%s' failed before first chunk: %s", channel["name"], _redact_channel_error(exc, channel))
                 tried.add(channel["id"])
-                channel = get_next_channel("llm", tried, tier=self._tier)
-                continue
-            # Phase 2 — stream is committed. Once the first chunk is out we must NOT
-            # fail over: replaying the prompt on another channel would concatenate a
-            # fresh full answer onto the partial one already sent. Let any mid-stream
-            # error propagate to the caller instead.
-            if probe_token is None:
-                report_success("llm", channel["id"])
-            else:
-                report_success("llm", channel["id"], probe_token)
-            # Usage rides on a chunk (usually the last) only when the gateway was
-            # asked for it via stream_options.include_usage. We accumulate whatever
-            # shows up instead of requesting it: some OpenAI-compatible gateways
-            # reject the unknown stream_options field outright, and breaking a live
-            # interview stream to collect telemetry is the wrong trade. When nothing
-            # reports, the row is simply absent from the ledger rather than logged
-            # as zero tokens.
-            usage_seen: dict = {}
-
-            def _absorb(chunk: object) -> None:
-                # Guarded per chunk: this runs inside the committed-stream loop, so
-                # an unexpected chunk shape must never abort a response already being
-                # delivered to the user.
-                try:
-                    found = _extract_usage(chunk)
-                except Exception:
-                    return
-                for key, val in found.items():
-                    if val is not None:
-                        usage_seen[key] = val
-
-            yield first_chunk
-            _absorb(first_chunk)
-            try:
-                async for chunk in aiter:
-                    _absorb(chunk)
-                    yield chunk
-            finally:
-                if usage_seen:
-                    _record_usage_fields(usage_seen, channel, "astream", started)
-            return
+                channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         raise RuntimeError("All LLM channels exhausted")
 
 
 # ── Public API (unchanged signatures) ──
 
-def get_langchain_llm(tier: str | None = None, reasoning_effort: str | None = None):
-    """LangChain ChatModel for LangGraph nodes. Uses multi-channel if configured.
-
-    Args:
-        tier: "small" | "large" | None. When set, only channels tagged with the matching
-              tier are used. Falls back to any-tier with a warning if the requested tier
-              has no available channels (handled inside channel_manager).
-        reasoning_effort: per-call override for the model's reasoning effort. Overrides the
-              channel/global setting for this LLM only — e.g. summary generation can request
-              "low" without lowering the chat path's effort. None/"" keeps the configured value.
-    """
-    from backend.channel_manager import has_channels
-    if has_channels("llm"):
-        return ResilientChatModel(tier=tier, effort_override=reasoning_effort or None)
-    sync_c, async_c = _build_http_clients()
-    effort = _resolve_reasoning_effort(reasoning_effort or get_effective("llm", "reasoning_effort"))
-    extra_body = {"reasoning_effort": effort} if effort else None
-    if tier is not None:
-        logger.warning(
-            "get_langchain_llm(tier=%s) requested but no channel pool configured; "
-            "using single-channel legacy config.", tier,
-        )
-    return ChatOpenAI(
-        model=get_effective("llm", "model"),
-        api_key=get_effective("llm", "api_key"),
-        base_url=get_effective("llm", "api_base"),
-        temperature=_resolve_temperature(get_effective("llm", "temperature")),
-        max_tokens=_default_max_output(),
-        http_client=sync_c,
-        http_async_client=async_c,
-        default_headers=_CUSTOM_HEADERS,
-        extra_body=extra_body,
-    )
+def get_langchain_llm():
+    """Primary then compatible backups; model settings are the only defaults."""
+    return ResilientChatModel()
 
 
 def get_llama_llm():
-    """LlamaIndex LLM (singleton, auto-invalidates on config change)."""
+    """LlamaIndex shares the configured provider, retries and full request guard."""
     global _llama_llm_instance, _llama_config_version
-    ver = get_config_version()
-    if _llama_llm_instance is None or _llama_config_version != ver:
-        from backend.channel_manager import get_channel, has_channels
-        if has_channels("llm"):
-            ch = get_channel("llm")
-            if ch:
-                _release_unreported_probe("llm", ch)
-                add_kw: dict = {"extra_headers": _CUSTOM_HEADERS}
-                effort = _resolve_reasoning_effort(ch.get("reasoning_effort"))
-                if effort:
-                    add_kw["extra_body"] = {"reasoning_effort": effort}
-                _llama_llm_instance = OpenAILike(
-                    model=ch["model"], api_key=ch["api_key"], api_base=ch["api_base"],
-                    temperature=float(ch.get("temperature", 0.7)),
-                    max_tokens=int(ch.get("max_tokens") or _default_max_output()),
-                    timeout=float(ch.get("timeout")) if ch.get("timeout") else 240.0,
-                    is_chat_model=True,
-                    additional_kwargs=add_kw,
-                )
-                _llama_config_version = ver
-                return _llama_llm_instance
-        add_kw: dict = {"extra_headers": _CUSTOM_HEADERS}
-        effort = _resolve_reasoning_effort(get_effective("llm", "reasoning_effort"))
-        if effort:
-            add_kw["extra_body"] = {"reasoning_effort": effort}
-        _llama_llm_instance = OpenAILike(
-            model=get_effective("llm", "model"),
-            api_key=get_effective("llm", "api_key"),
-            api_base=get_effective("llm", "api_base"),
-            temperature=_resolve_temperature(get_effective("llm", "temperature")),
-            max_tokens=_default_max_output(),
-            timeout=240.0,
-            is_chat_model=True,
-            additional_kwargs=add_kw,
-        )
-        _llama_config_version = ver
+    version = get_config_version()
+    if _llama_llm_instance is None or _llama_config_version != version:
+        from backend.llama_runtime import SharedLlamaLLM
+        _llama_llm_instance = SharedLlamaLLM()
+        _llama_config_version = version
     return _llama_llm_instance
 
 
@@ -611,7 +577,8 @@ def get_embedding():
     global _embedding_instance, _embedding_config_version
     ver = get_config_version()
     if _embedding_instance is None or _embedding_config_version != ver:
-        _embedding_instance = _create_embedding(for_index=False)
+        from backend.embedding_runtime import bounded_embedding
+        _embedding_instance = bounded_embedding(_create_embedding(for_index=False))
         _embedding_config_version = ver
     return _embedding_instance
 
@@ -627,7 +594,8 @@ def get_embedding_for_index():
     global _embedding_index_instance, _embedding_index_config_version
     ver = get_config_version()
     if _embedding_index_instance is None or _embedding_index_config_version != ver:
-        _embedding_index_instance = _create_embedding(for_index=True)
+        from backend.embedding_runtime import bounded_embedding
+        _embedding_index_instance = bounded_embedding(_create_embedding(for_index=True), for_index=True)
         _embedding_index_config_version = ver
     return _embedding_index_instance
 

@@ -1,11 +1,14 @@
-import { useState, useRef, useEffect, useCallback, KeyboardEvent } from "react";
+import { lazy, Suspense, useState, useRef, useEffect, useCallback, KeyboardEvent } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
-import { Markdown } from "./ChatBubble";
 import { X, Send, Trash2 } from "lucide-react";
 import { streamAssistantChat, fetchAssistantHistory, clearAssistantHistory, fetchWelcomeMessage, reportAssistantAction } from "../api/assistant";
 import { startInterview } from "../api/interview";
 import { cn, safeStorageGet, safeStorageSet } from "@/lib/utils";
 import CatAvatar from "./CatAvatar";
+import { AssistantExecutionCard, type AssistantActionState } from "./AssistantExecutionCard";
+import type { AssistantToolStatus, AssistantTurnStatus } from "../api/assistant";
+
+const Markdown = lazy(() => import("./ChatBubble").then(module => ({ default: module.Markdown })));
 
 interface Message {
   role: "user" | "assistant";
@@ -62,6 +65,10 @@ export default function FloatingAssistant() {
   // Set while a tool action (e.g. start_interview) runs after the reply stream
   // ends — interview init takes 10–30s and used to give zero feedback.
   const [actionProgress, setActionProgress] = useState<string | null>(null);
+  const [tools, setTools] = useState<AssistantToolStatus[]>([]);
+  const [turnStatus, setTurnStatus] = useState<AssistantTurnStatus | "running" | null>(null);
+  const [actionState, setActionState] = useState<AssistantActionState | null>(null);
+  const actionRunning = useRef(false);
   const [isHovered, setIsHovered] = useState(false);
   const [isIdle, setIsIdle] = useState(false);
   const [historyLoaded, setHistoryLoaded] = useState(false);
@@ -274,6 +281,9 @@ export default function FloatingAssistant() {
     try {
       await clearAssistantHistory();
       setMessages([]);
+      setTools([]);
+      setTurnStatus(null);
+      setActionState(null);
     } catch (err) {
       console.warn("Failed to clear history:", err);
     }
@@ -284,38 +294,42 @@ export default function FloatingAssistant() {
       navigate(action.path!);
       setIsOpen(false);
     } else if (action.action === "start_interview") {
+      if (actionRunning.current) return;
+      actionRunning.current = true;
+      setActionState({ status: "running" });
       setActionProgress("正在为你准备面试...");
       let createdSessionId: string | undefined;
+      let receiptPending = false;
       try {
         const data = await startInterview(action.mode, action.topic, {
           onProgress: (msg) => {
             if (mountedRef.current) setActionProgress(msg || "正在为你准备面试...");
           },
-        });
+        }, action.action_id);
         createdSessionId = data.session_id;
         if (action.action_id) {
           try {
             await reportAssistantAction(action.action_id, true, data.session_id);
           } catch (receiptError) {
+            receiptPending = true;
             // Creation already succeeded. Do not run it again because a receipt
             // failed; the actual session remains available in history.
             console.warn("Assistant action receipt failed", receiptError);
           }
         }
         if (!mountedRef.current) return;
+        setActionState({ status: "succeeded", sessionId: data.session_id, receiptPending });
         navigate(`/interview/${data.session_id}`, { state: data });
         setIsOpen(false);
-      } catch (err: any) {
+      } catch {
         if (action.action_id && !createdSessionId) {
           try { await reportAssistantAction(action.action_id, false); }
           catch (receiptError) { console.warn("Assistant action receipt failed", receiptError); }
         }
         if (!mountedRef.current) return;
-        setMessages((prev) => [
-          ...prev,
-          { role: "assistant", content: `启动面试失败: ${err.message}` },
-        ]);
+        setActionState({ status: "unknown" });
       } finally {
+        actionRunning.current = false;
         if (mountedRef.current) setActionProgress(null);
       }
     }
@@ -323,7 +337,7 @@ export default function FloatingAssistant() {
 
   const handleSend = async () => {
     const text = input.trim();
-    if (!text || isStreamingRef.current) return;
+    if (!text || isStreamingRef.current || actionRunning.current) return;
 
     const userMsg: Message = { role: "user", content: text };
     const newMessages = [...messages, userMsg];
@@ -331,6 +345,9 @@ export default function FloatingAssistant() {
     setInput("");
     setIsStreaming(true);
     isStreamingRef.current = true;
+    setTools([]);
+    setTurnStatus("running");
+    setActionState(null);
 
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -362,13 +379,18 @@ export default function FloatingAssistant() {
             rafRef.current = requestAnimationFrame(flushUpdate);
           }
         } else if (event.type === "action") {
-          handleAction(event as any);
+          void handleAction(event);
+        } else if (event.type === "tool_status") {
+          setTools(previous => previous.some(tool => tool.call_id === event.call_id)
+            ? previous.map(tool => tool.call_id === event.call_id ? event : tool) : [...previous, event]);
         } else if (event.type === "done") {
-          break;
+          setTurnStatus(event.status);
         }
       }
     } catch (err: any) {
       if (!controller.signal.aborted) {
+        setTurnStatus(previous => previous === "running" ? "failed" : previous);
+        setTools(previous => previous.map(tool => tool.status === "running" ? { ...tool, status: "failed" } : tool));
         // Append the error to whatever streamed successfully — replacing would
         // wipe a half-useful answer the user may already be reading.
         if (!assistantContent.includes(err.message)) {
@@ -430,6 +452,7 @@ export default function FloatingAssistant() {
               {messages.length > 0 && (
                 <button
                   onClick={handleClearHistory}
+                  disabled={isStreaming || !!actionProgress}
                   className="w-8 h-8 rounded-md flex items-center justify-center text-muted-fg hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all active:scale-[0.93]"
                   aria-label="Clear conversation"
                   title="清空对话"
@@ -449,6 +472,9 @@ export default function FloatingAssistant() {
 
           {/* Messages */}
           <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+            <AssistantExecutionCard tools={tools} status={turnStatus} action={actionState} progress={actionProgress}
+              onOpenSession={id => { navigate(`/interview/${id}`); setIsOpen(false); }}
+              onOpenHistory={() => { navigate("/history"); setIsOpen(false); }} />
             {messages.length === 0 && (
               <div className="text-center py-6">
                 <CatAvatar size={64} className="mx-auto mb-3" mood="happy" />
@@ -487,7 +513,7 @@ export default function FloatingAssistant() {
                 >
                   {msg.role === "assistant" ? (
                     <div className="md-content">
-                      <Markdown>{msg.content || "..."}</Markdown>
+                      <Suspense fallback={<span className="whitespace-pre-wrap">{msg.content || "..."}</span>}><Markdown>{msg.content || "..."}</Markdown></Suspense>
                     </div>
                   ) : (
                     msg.content
@@ -542,7 +568,7 @@ export default function FloatingAssistant() {
               />
               <button
                 onClick={handleSend}
-                disabled={!input.trim() || isStreaming}
+                disabled={!input.trim() || isStreaming || !!actionProgress}
                 className="sig-btn sig-btn-accent w-10 h-10 p-0 shrink-0"
                 aria-label="Send message"
               >

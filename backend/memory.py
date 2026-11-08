@@ -23,6 +23,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 
 from backend.config import settings
 from backend.llm_provider import get_langchain_llm
+from backend.memory_evidence import ensure_identities, active_weak_point, snapshot_points as snapshot_evidence_points, record_observations
 from backend.utils.files import (
     atomic_write_text,
     exclusive_file_lock,
@@ -116,7 +117,9 @@ def _insights_dir(user_id: str) -> Path:
 def _load_profile_unlocked(user_id: str) -> dict:
     path = _profile_path(user_id)
     if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
+        profile = json.loads(path.read_text(encoding="utf-8"))
+        ensure_identities(profile, user_id)
+        return profile
     # deepcopy, not .copy(): a shallow copy shares DEFAULT_PROFILE's nested
     # lists/dicts (weak_points, strong_points, topic_mastery, ...). Mutating a
     # new user's profile would then leak into the global default and bleed
@@ -137,6 +140,7 @@ def _load_profile(user_id: str) -> dict:
 
 
 def _save_profile_unlocked(profile: dict, user_id: str):
+    ensure_identities(profile, user_id)
     path = _profile_path(user_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     profile["updated_at"] = datetime.now().isoformat()
@@ -663,7 +667,7 @@ def get_topic_context_for_drill(topic: str, user_id: str) -> dict:
     # Weak points for this topic
     topic_weak = [
         w["point"] for w in profile.get("weak_points", [])
-        if w.get("topic") == topic and not w.get("improved")
+        if w.get("topic") == topic and active_weak_point(w)
     ]
 
     # Recent questions from score_history for this topic
@@ -724,6 +728,7 @@ def update_profile_realtime(
 
     with profile_transaction(user_id) as profile:
         # Record score
+        before_points = snapshot_evidence_points(profile)
         if score_entry and score_entry.get("score") is not None:
             history = profile.setdefault("stats", {}).setdefault("score_history", [])
             history.append({
@@ -768,6 +773,7 @@ def update_profile_realtime(
                 })
 
         # Track that we have activity (for profile page display)
+        record_observations(profile, before_points, user_id, None, mode, now)
         profile.setdefault("stats", {}).setdefault("total_answers", 0)
         profile["stats"]["total_answers"] = profile["stats"].get("total_answers", 0) + 1
 
@@ -778,7 +784,7 @@ def get_profile_summary(user_id: str) -> str:
 
     parts = []
     if profile.get("weak_points"):
-        active_weak = [w for w in profile["weak_points"] if not w.get("improved")]
+        active_weak = [w for w in profile["weak_points"] if active_weak_point(w)]
         if active_weak:
             points = ", ".join(w["point"] for w in active_weak[:8])
             parts.append(f"已知薄弱点: {points}")
@@ -1159,6 +1165,7 @@ async def llm_update_profile(
     dimension_scores: dict | None = None,
     operation_id: str | None = None,
     operation_result: dict | None = None,
+    question_evidence: list | None = None,
 ) -> bool:
     """Mem0-style profile update: LLM decides ADD/UPDATE/NOOP for each fact."""
     from backend.prompts.interviewer import PROFILE_UPDATE_PROMPT
@@ -1258,19 +1265,21 @@ async def llm_update_profile(
         )
 
         llm = get_langchain_llm()
-        response = await llm.ainvoke([
+        messages = [
             SystemMessage(content="你是画像更新引擎。只返回 JSON。"),
             HumanMessage(content=prompt),
-        ])
+        ]
+        response = await llm.ainvoke(messages)
 
         try:
-            parsed = _parse_json_safe(response.content)
-            if isinstance(parsed, dict):
-                ops = parsed
-            else:
-                raise ValueError(f"Expected dict, got {type(parsed)}")
-        except (json.JSONDecodeError, ValueError, KeyError) as e:
-            logger.warning(f"Profile update LLM parse failed ({e}), falling back to deterministic")
+            from backend.artifact_validation import validate_or_repair
+            from backend.artifacts import MemoryOperations
+            artifact = await validate_or_repair(response.content,
+                lambda value: MemoryOperations.model_validate(value).model_dump(exclude_none=True),
+                MemoryOperations.model_json_schema(), llm=llm, context=messages)
+            ops = artifact.value
+        except Exception as e:
+            logger.warning("Profile operation format validation failed (%s), falling back to deterministic", type(e).__name__)
             resolved_fallback = await _resolve_new_weak_points(
                 snapshot, new_weak_points, topic, user_id,
             )
@@ -1282,10 +1291,12 @@ async def llm_update_profile(
         # and the marker write are protected by the same profile transaction.
         if _get_applied_operation(profile, operation_id) is not None:
             raise ProfileTransactionAbort
+        before_points = snapshot_evidence_points(profile)
         if ops is not None:
             _apply_memory_ops(profile, ops, topic, now, index_points=snapshot_points)
         elif resolved_fallback is not None:
             _apply_deterministic_update(profile, resolved_fallback, new_strong_points, topic, now)
+        record_observations(profile, before_points, user_id, operation_id, mode, now, question_evidence or ())
 
         # Snapshot current mastery for frontend comparison overlay
         current_mastery = profile.get("topic_mastery", {})
@@ -1378,25 +1389,13 @@ async def update_profile_after_interview(
             for s in scores
         )
 
-    # Window-derived budget for the two big extraction inputs (profile + transcript)
-    # instead of the old [:2000]-char profile / last-60-lines transcript cuts. The
-    # transcript is the primary extraction signal so it wins the budget; the prior
-    # profile is secondary.
-    from backend.context_assembler import ContextBudget, Section, resolve_input_budget, count_tokens
-    _fixed_extract = EXTRACT_PROMPT.format(
-        current_profile="", mode=mode, topic=topic or "综合", transcript="", scores=score_text or "无",
-    )
     profile_context = copy.deepcopy(profile)
     profile_context.pop(_PROFILE_OPERATIONS_KEY, None)
-    _ex_packed = ContextBudget(max(1000, resolve_input_budget() - count_tokens(_fixed_extract))).pack([
-        Section("transcript", "\n".join(transcript_lines), priority=1, min_tokens=300),
-        Section("profile", json.dumps(profile_context, ensure_ascii=False), priority=2, min_tokens=200),
-    ])
     extract_msg = EXTRACT_PROMPT.format(
-        current_profile=_ex_packed.get("profile"),
+        current_profile=json.dumps(profile_context, ensure_ascii=False),
         mode=mode,
         topic=topic or "综合",
-        transcript=_ex_packed.get("transcript"),
+        transcript="\n".join(transcript_lines),
         scores=score_text or "无",
     )
 

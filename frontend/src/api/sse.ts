@@ -1,6 +1,7 @@
 import { authHeaders, handleStreamUnauthorized, iterSSEFrames, readApiError } from "./client";
+import { dispatchGenerationEvent, type GenerationCallbacks } from "../types/generation";
 
-export interface SSECallbacks {
+export interface SSECallbacks extends GenerationCallbacks {
   onProgress?: (message: string) => void;
   /** 真流式：后端以 stream_content 模式推送 content 事件时，每段增量回调一次。 */
   onContent?: (delta: string) => void;
@@ -158,6 +159,7 @@ export async function fetchSSE<T>(
     let errorMessage: string | null = null;
 
     for await (const event of iterSSEFrames(res)) {
+      dispatchGenerationEvent(event, callbacks);
       switch (event.type) {
         case "progress":
           callbacks?.onProgress?.(event.message);

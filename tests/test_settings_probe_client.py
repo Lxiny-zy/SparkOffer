@@ -63,20 +63,6 @@ def _assert_async_client(seen: dict, param: str):
     assert client.is_closed                 # …and closed afterwards
 
 
-def test_llm_probe_passes_async_client(capture_sdk_kwargs):
-    req = models.TestLLMRequest(api_base="https://api.example.com/v1", api_key="sk-x", model="m")
-    result = asyncio.run(settings_router.test_llm_connection(req, user_id="owner"))
-    assert result["ok"] is False
-    _assert_async_client(capture_sdk_kwargs, "http_async_client")
-
-
-def test_embedding_probe_passes_async_client(capture_sdk_kwargs):
-    req = models.TestEmbeddingRequest(backend="api", api_base="https://api.example.com/v1", api_key="sk-x", api_model="e")
-    result = asyncio.run(settings_router.test_embedding_connection(req, user_id="owner"))
-    assert result["ok"] is False
-    _assert_async_client(capture_sdk_kwargs, "async_http_client")
-
-
 @pytest.mark.parametrize("section,param", [("llm", "http_async_client"), ("embedding", "async_http_client")])
 def test_channel_probe_passes_async_client(capture_sdk_kwargs, section, param):
     req = models.TestChannelRequest(section=section, channel={

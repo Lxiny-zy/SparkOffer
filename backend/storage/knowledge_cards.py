@@ -22,6 +22,7 @@ def _row_to_dict(row) -> dict:
     d["tags"] = json.loads(d.get("tags") or "[]")
     d["source_refs"] = json.loads(d.get("source_refs") or "[]")
     d["sr_state"] = json.loads(d.get("sr_state") or "{}")
+    d["review_source"] = "self_report"
     return d
 
 

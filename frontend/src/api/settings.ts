@@ -1,41 +1,5 @@
 import { API_BASE, authFetch } from "./client";
 
-export async function getAIConfig(): Promise<any> {
-  const res = await authFetch(`${API_BASE}/settings/ai`);
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
-}
-
-export async function saveAIConfig(config: any): Promise<any> {
-  const res = await authFetch(`${API_BASE}/settings/ai`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(config),
-  });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
-}
-
-export async function testLLM(params: any): Promise<any> {
-  const res = await authFetch(`${API_BASE}/settings/ai/test/llm`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
-  });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
-}
-
-export async function testEmbedding(params: any): Promise<any> {
-  const res = await authFetch(`${API_BASE}/settings/ai/test/embedding`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
-  });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
-}
-
 export async function getMe(): Promise<any> {
   const res = await authFetch(`${API_BASE}/auth/me`);
   if (!res.ok) throw new Error(await res.text());
@@ -72,16 +36,6 @@ export async function getChannels(): Promise<any> {
   return res.json();
 }
 
-export async function saveChannels(config: any): Promise<any> {
-  const res = await authFetch(`${API_BASE}/settings/ai/channels`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(config),
-  });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
-}
-
 export async function saveChannelSection(section: string, channels: any[]): Promise<any> {
   const res = await authFetch(`${API_BASE}/settings/ai/channels/${section}`, {
     method: "PUT",
@@ -107,7 +61,7 @@ export async function getChannelsHealth(): Promise<any> {
   return res.json();
 }
 
-// ── Runtime tuning (context budget + retrieval) ──
+// ── Runtime tuning (retrieval) ──
 
 export async function getTuning(): Promise<any> {
   const res = await authFetch(`${API_BASE}/settings/tuning`);

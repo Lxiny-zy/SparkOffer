@@ -164,13 +164,13 @@ def regenerate(session_id: str, user_id: str = Depends(get_current_user)):
 
 
 @router.post("/sessions/{session_id}/summary")
-def summary(session_id: str, effort: str = "", user_id: str = Depends(get_current_user)):
+def summary(session_id: str, user_id: str = Depends(get_current_user)):
     if not store.get_session(session_id, user_id):
         raise HTTPException(404, "会话不存在")
 
     from backend.qa_arena import stream_generate_summary
     return streaming_response(
-        stream_generate_summary(session_id, user_id, reasoning_effort=effort or None),
+        stream_generate_summary(session_id, user_id),
     )
 
 

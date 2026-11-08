@@ -105,7 +105,6 @@ export default function QAArena() {
   const [streamStage, setStreamStage] = useState<string>("");
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [summaryProgress, setSummaryProgress] = useState("");
-  const [summaryEffort, setSummaryEffort] = useState("");
   const [summaryResult, setSummaryResult] = useState<QASummaryResult | null>(null);
   const [summarySessionId, setSummarySessionId] = useState<string | null>(null);
   const [showSummary, setShowSummary] = useState(false);
@@ -849,7 +848,6 @@ export default function QAArena() {
             && activeIdRef.current === sid
           ) setSummaryProgress(msg);
         },
-        summaryEffort,
         controller.signal,
       );
       if (
@@ -1056,21 +1054,6 @@ export default function QAArena() {
               >
                 <Eraser className="w-4 h-4" />
               </Button>
-              <select
-                className="h-8 shrink-0 rounded border bg-transparent px-2 text-xs transition-colors focus:outline-none focus:border-[color:var(--sig-accent)] hidden sm:inline-flex"
-                style={{ borderColor: "var(--sig-line-2)", color: "var(--sig-fg)" }}
-                value={summaryEffort}
-                onChange={(e) => setSummaryEffort(e.target.value)}
-                disabled={sessionLoading || isStreaming || isSummarizing}
-                title="知识卡片思考强度：低档更快，高档更精炼（简单对话用低档即可）"
-              >
-                {/* No inline color here — index.css styles .dark select option so the
-                    native dropdown stays readable in dark mode (inline #000 broke it). */}
-                <option value="">不思考·默认</option>
-                <option value="low">low·快</option>
-                <option value="medium">medium·均衡</option>
-                <option value="high">high·最精</option>
-              </select>
               <Button
                 variant="outline"
                 size="sm"

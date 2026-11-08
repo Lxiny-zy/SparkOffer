@@ -63,13 +63,3 @@ export function getHealthInfo(health: { healthy?: boolean; error_count?: number 
                             return { className: "bg-orange",  pulse: false, label: `${health.error_count} 次错误` };
   return                            { className: "bg-green",  pulse: false, label: "健康" };
 }
-
-// ── Reasoning effort → estimated latency hint ──
-export const REASONING_EFFORT_HINT: Record<string, { label: string; latency: string; tone: string }> = {
-  "":        { label: "Off",     latency: "默认速度",  tone: "text-dim" },
-  minimal:   { label: "Minimal", latency: "≈ +1s",    tone: "text-info" },
-  low:       { label: "Low",     latency: "≈ +5s",    tone: "text-info" },
-  medium:    { label: "Medium",  latency: "≈ +15s",   tone: "text-warning" },
-  high:      { label: "High",    latency: "≈ +30s",   tone: "text-orange" },
-  xhigh:     { label: "XHigh",   latency: "≈ +60s",   tone: "text-orange" },
-};

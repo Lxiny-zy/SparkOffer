@@ -13,7 +13,7 @@ from typing import Any
 from backend.config import settings
 
 
-METRIC_SEMANTICS_VERSION = 2
+METRIC_SEMANTICS_VERSION = 3  # full evidence replaces legacy character-capped judge inputs
 
 
 def sha256_json(value: Any) -> str:
@@ -106,7 +106,7 @@ def _provider_snapshot() -> dict[str, list[dict[str, Any]]]:
                 "order": order,
                 "id": str(channel.get("id") or ""),
                 "priority": int(channel.get("priority", 1)),
-                "tier": str(channel.get("tier") or ""),
+                "model_limits": {key: channel.get(key) for key in ("context_window", "max_output_tokens")} if section == "llm" else None,
                 "backend": str(channel.get("backend") or "api"),
                 "model": str(model),
                 "endpoint_hash": _endpoint_hash(channel.get("api_base")),
@@ -138,7 +138,7 @@ def _provider_snapshot() -> dict[str, list[dict[str, Any]]]:
                 "order": 0,
                 "id": "effective-single",
                 "priority": 1,
-                "tier": "",
+                "model_limits": None,
                 "backend": str(backend),
                 "model": str(model or ""),
                 "endpoint_hash": _endpoint_hash(api_base),

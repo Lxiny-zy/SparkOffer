@@ -45,6 +45,7 @@ logger = logging.getLogger("uvicorn")
 _RETENTION_TABLES: tuple[tuple[str, str, str], ...] = (
     ("rag_metrics", "created_at", "retention_days_rag_metrics"),
     ("llm_usage", "created_at", "retention_days_llm_usage"),
+    ("llm_attempts", "created_at", "retention_days_llm_usage"),
     ("audit_logs", "created_at", "retention_days_audit_logs"),
     ("qa_ingest_requests", "updated_at", "retention_days_idempotency"),
     ("rag_eval_start_requests", "updated_at", "retention_days_idempotency"),

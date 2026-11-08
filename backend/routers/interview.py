@@ -28,7 +28,7 @@ from backend.storage.sessions import (
     new_session_id, delete_session, mark_resume_session_initialized,
 )
 from backend.graphs.resume_interview import compile_resume_interview
-from backend.graphs.topic_drill import generate_drill_questions, stream_evaluate_drill_answers
+from backend.graphs.topic_drill import stream_evaluate_drill_answers
 from backend.graphs.job_prep import stream_evaluate_job_prep_answers
 from backend.graphs.review import stream_generate_review
 from backend.formatters import format_drill_review, format_job_prep_review
@@ -354,6 +354,7 @@ async def _apply_drill_side_effects(session_id: str, topic: str, questions: list
     steps = await asyncio.to_thread(session_sync_steps, session_id, user_id=user_id)
     if "sr" not in steps:
         from backend.spaced_repetition import update_weak_point_sr
+        from backend.memory_evidence import score_evidence
         applied_operations: set[str] = set()
         for index, score_row in enumerate(scores):
             weak_point = score_row.get("weak_point")
@@ -369,6 +370,7 @@ async def _apply_drill_side_effects(session_id: str, topic: str, questions: list
                     topic, weak_point, score, user_id,
                     difficulty=score_row.get("difficulty", 3),
                     operation_id=operation_id,
+                    question_evidence=next(iter(score_evidence(questions, [score_row], topic)), None),
                 )
         await _mark_sync_step(session_id, "sr", user_id, claim_token)
 
@@ -376,6 +378,7 @@ async def _apply_drill_side_effects(session_id: str, topic: str, questions: list
         await _update_drill_profile(
             topic, overall, scores, len(questions), user_id,
             operation_id=_sync_operation_id(session_id, "profile"),
+            questions=questions,
         )
         await _mark_sync_step(session_id, "profile", user_id, claim_token)
 
@@ -562,7 +565,7 @@ def _get_resume_graph(session_id: str, user_id: str) -> dict | None:
     # graph replays it. Recovery must not hinge on the 24h-expiring live row.
     meta = load_live_session(session_id, user_id, "resume")
     if meta and meta.get("initialization_status") == "pending":
-        return None
+        meta = None  # Reconcile stale live metadata against the durable row.
     if not meta:
         row = get_session(session_id, user_id=user_id)
         if not row or row.get("mode") != InterviewMode.RESUME.value:
@@ -616,6 +619,9 @@ def _initialize_resume_interview(
             if isinstance(msg, AIMessage):
                 ai_message = msg.content
                 break
+        from backend.ai_runtime import task_remaining, AIDeadlineExceeded
+        if task_remaining() == 0:
+            raise AIDeadlineExceeded("面试初始化超时，未提交过期结果")
         if not append_message(session_id, "assistant", ai_message, user_id=user_id):
             raise RuntimeError("Resume session disappeared during initialization")
         if not mark_resume_session_initialized(session_id, user_id=user_id):
@@ -628,17 +634,22 @@ def _initialize_resume_interview(
             "user_id": user_id,
         }
         graphs[session_id] = entry
-        save_live_session(session_id, "resume", user_id, {
-            "mode": mode,
-            "topic": topic,
-            "user_id": user_id,
-            "initialization_status": "ready",
-        })
+        try:
+            save_live_session(session_id, "resume", user_id, {
+                "mode": mode,
+                "topic": topic,
+                "user_id": user_id,
+                "initialization_status": "ready",
+            })
+        except Exception:
+            # The durable session/checkpoint already committed. A cache failure
+            # must not turn that success into checkpoint deletion.
+            logger.warning("Resume initialized but live cache update failed")
         return ai_message
     except Exception:
         graphs.pop(session_id, None)
         if session_created:
-            delete_session(session_id, user_id=user_id)
+            delete_session(session_id, user_id=user_id, initialization_failure=True)
         try:
             from backend.graphs.checkpointer import delete_thread_checkpoints
             delete_thread_checkpoints(session_id)
@@ -1124,34 +1135,40 @@ async def get_session_rag_metrics(
 
 @router.post("/interview/start")
 async def start_interview(req: StartInterviewRequest, user_id: str = Depends(get_current_user)):
+    from backend.training_runs import current_claim
+    if current_claim() is None:
+        if req.mode not in {InterviewMode.TOPIC_DRILL, InterviewMode.RESUME}:
+            raise HTTPException(400, "Unsupported training mode")
+        if req.mode == InterviewMode.TOPIC_DRILL and req.topic not in await asyncio.to_thread(load_topics, user_id):
+            raise HTTPException(400, "训练领域不存在")
+        from backend.routers.training_runs import durable_response
+        return await durable_response(user_id, "interview", req.model_dump(mode="json"), req.request_key, req.action_id)
     session_id = new_session_id()
+    from backend.utils.request_context import set_session_id
+    set_session_id(session_id)
 
     if req.mode == InterviewMode.TOPIC_DRILL:
         topics = await asyncio.to_thread(load_topics, user_id)
         if not req.topic or req.topic not in topics:
             raise HTTPException(400, f"Invalid topic. Available: {list(topics.keys())}")
-        try:
-            questions = await asyncio.to_thread(generate_drill_questions, req.topic, user_id)
-        except RuntimeError as e:
-            import logging as _log
-            _log.getLogger("uvicorn").error(
-                "Drill question generation failed (%s)", type(e).__name__,
-            )
-            raise HTTPException(503, "面试题生成服务暂时不可用，请稍后重试") from e
-        await asyncio.to_thread(
-            create_session, session_id, req.mode.value, req.topic,
-            questions=questions, user_id=user_id,
-        )
-        await asyncio.to_thread(
-            save_live, drill_sessions, session_id, "drill", user_id,
-            {"topic": req.topic, "questions": questions, "user_id": user_id},
-        )
-        return {
-            "session_id": session_id,
-            "mode": req.mode.value,
-            "topic": req.topic,
-            "questions": questions,
-        }
+        # Assistant and free training share validation, quality, and persistence.
+        # fetchSSE accepts this streaming response while JSON history restores
+        # still use the persisted session endpoint.
+        from backend.graphs.drill_pipeline import DrillPipeline
+        from backend.utils.sse_helpers import streaming_response, sse_event
+        pipeline = DrillPipeline(req.topic, user_id, question_count=req.question_count)
+
+        async def generate():
+            async for frame in pipeline.run():
+                if frame.startswith("data: "):
+                    event = json.loads(frame[6:])
+                    if event.get("type") == "complete":
+                        event["data"]["questions"] = pipeline.questions
+                        yield sse_event(event)
+                        continue
+                yield frame
+
+        return streaming_response(generate())
 
     if req.mode == InterviewMode.RESUME:
         from backend.utils.sse_helpers import stream_blocking_sse, streaming_response, sse_event
@@ -1207,18 +1224,14 @@ async def start_interview_stream(req: StartInterviewRequest, user_id: str = Depe
     topics = await asyncio.to_thread(load_topics, user_id)
     if not req.topic or req.topic not in topics:
         raise HTTPException(400, f"Invalid topic. Available: {list(topics.keys())}")
-
-    from backend.graphs.drill_pipeline import DrillPipeline
-    from backend.utils.sse_helpers import streaming_response
-
-    pipeline = DrillPipeline(topic=req.topic, user_id=user_id, mode=req.mode.value)
-    return streaming_response(
-        pipeline.run(),
-    )
+    from backend.routers.training_runs import durable_response
+    return await durable_response(user_id, "interview", req.model_dump(mode="json"), req.request_key, req.action_id)
 
 
 @router.post("/interview/chat")
 async def chat(req: ChatRequest, user_id: str = Depends(get_current_user)):
+    from backend.utils.request_context import set_session_id
+    set_session_id(req.session_id)
     entry = _get_resume_graph(req.session_id, user_id)
     if entry is None:
         raise HTTPException(404, "Session not found. It may have expired.")
@@ -1301,6 +1314,8 @@ async def regenerate_resume_reply(
     ``force=true``, a completed reply is regenerated from its pre-ask graph
     state and replaces the durable assistant message.
     """
+    from backend.utils.request_context import set_session_id
+    set_session_id(session_id)
     entry = _get_resume_graph(session_id, user_id)
     if entry is None:
         raise HTTPException(404, "Session not found. It may have expired.")
@@ -1470,6 +1485,8 @@ async def withdraw_resume_turn(
 @router.post("/interview/end/{session_id}")
 async def end_interview(session_id: str, body: EndDrillRequest = None,
                         user_id: str = Depends(get_current_user)):
+    from backend.utils.request_context import set_session_id
+    set_session_id(session_id)
     # Re-evaluation is allowed from any state (the 时光机 "重新评估" entry): a
     # prior attempt may have produced an empty / failed review, or none at all.
     # We always overwrite review/scores/overall, but skip the profile/SR/knowledge
@@ -1478,7 +1495,7 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
     #
     # "Already scored" must mean a previous eval actually counted toward those
     # side-effects — NOT merely that score rows exist. A failed eval still
-    # persists placeholder rows ({score: None, "评分失败…"}; see decoupled_eval),
+    # persists placeholder rows ({score: None, "评分失败…"}; batch evaluation fallback),
     # and skipped questions persist score=0; neither ever applied a side-effect.
     # Gate on ≥1 answered (non-skipped) question with a real numeric score, so
     # re-evaluating a previously-failed session correctly (re)applies profile /
@@ -1519,47 +1536,6 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
 
         async def _stream_drill():
             eval_result = {}
-
-            # Phase 5A: if a small-tier channel exists, use the decoupled
-            # evaluator (parallel per-Q scoring on cheap model + big-model
-            # summary). Otherwise fall back to the legacy big-batch stream.
-            from backend.graphs.decoupled_eval import has_small_tier, evaluate_decoupled
-
-            if has_small_tier():
-                yield sse_event({"type": "eval_progress", "message": "并发评分中…"})
-                try:
-                    # Stream per-question progress: evaluate_decoupled reports each
-                    # completed score via progress_cb → a queue we drain while the
-                    # eval task runs, emitting "评分 X/N 题".
-                    progress_q: asyncio.Queue = asyncio.Queue()
-                    eval_task = asyncio.create_task(
-                        evaluate_decoupled(
-                            topic, questions, answers, user_id,
-                            progress_cb=lambda d, t: progress_q.put_nowait((d, t)),
-                        )
-                    )
-                    while not eval_task.done():
-                        try:
-                            d, t = await asyncio.wait_for(progress_q.get(), timeout=0.5)
-                            yield sse_event({"type": "eval_progress", "message": f"并发评分中… {d}/{t} 题"})
-                        except asyncio.TimeoutError:
-                            continue
-                    while not progress_q.empty():
-                        d, t = progress_q.get_nowait()
-                        yield sse_event({"type": "eval_progress", "message": f"并发评分中… {d}/{t} 题"})
-                    eval_result = await eval_task
-                    yield sse_event({"type": "eval_result", "data": eval_result})
-                except Exception as exc:
-                    import logging as _log
-                    _log.getLogger("uvicorn").warning(
-                        "Concurrent drill evaluation failed (%s); falling back",
-                        type(exc).__name__,
-                    )
-                    yield sse_event({
-                        "type": "progress",
-                        "message": "并发评分失败，正在回退到批量评估",
-                    })
-                    eval_result = {}
 
             if not eval_result:
                 async for sse_line in stream_evaluate_drill_answers(topic, questions, answers, user_id):
@@ -2223,6 +2199,8 @@ async def sync_session_side_effects(session_id: str, user_id: str = Depends(get_
     Idempotent via meta.synced_at: a second call is a no-op, so EWMA / SR /
     high-freq counters are never double-counted.
     """
+    from backend.utils.request_context import set_session_id
+    set_session_id(session_id)
     session = await asyncio.to_thread(get_session, session_id, user_id=user_id)
     if not session:
         raise HTTPException(404, "Session not found.")
@@ -2345,6 +2323,8 @@ async def generate_reference_answer(
     body: ReferenceAnswerRequest,
     user_id: str = Depends(get_current_user),
 ):
+    from backend.utils.request_context import set_session_id
+    set_session_id(body.session_id or "")
     topic = body.topic
     question = body.question
     session_id = body.session_id
@@ -2476,7 +2456,7 @@ def _match_jd_to_topics(meta: dict, user_id: str) -> list[str]:
     if not topics:
         return []
     jd_text = (
-        str(meta.get("jd_excerpt", "")) + " " + str(meta.get("position", ""))
+        str(meta.get("jd_text") or meta.get("jd_excerpt", "")) + " " + str(meta.get("position", ""))
     )
     return _match_topics_in_text(jd_text, topics)[:3]
 
@@ -2485,7 +2465,8 @@ def _match_jd_to_topics(meta: dict, user_id: str) -> list[str]:
 
 async def _update_drill_profile(topic: str, overall: dict, scores: list,
                                 total_questions: int, user_id: str,
-                                operation_id: str | None = None):
+                                operation_id: str | None = None, questions: list | None = None):
+    from backend.memory_evidence import score_evidence
     valid = []
     for s in scores:
         if s.get("skipped"):
@@ -2515,6 +2496,7 @@ async def _update_drill_profile(topic: str, overall: dict, scores: list,
         answer_count=len(valid),
         session_weight=session_weight,
         operation_id=operation_id,
+        question_evidence=score_evidence(questions or [], scores, topic),
     )
 
 

@@ -1,6 +1,7 @@
 """Explainable daily recommendations built from existing training signals."""
 from collections import Counter
 from datetime import date
+from backend.memory_evidence import active_weak_point
 
 
 def recommend_tasks(topics: dict, profile: dict, target: dict | None, day: date, minutes: int):
@@ -8,7 +9,7 @@ def recommend_tasks(topics: dict, profile: dict, target: dict | None, day: date,
     weak = Counter()
     for point in profile.get("weak_points", []):
         topic = point.get("topic")
-        if point.get("improved") or topic not in topics:
+        if not active_weak_point(point) or topic not in topics:
             continue
         weak[topic] += 1
         if (point.get("sr") or {}).get("next_review", "2000-01-01") <= day.isoformat():
@@ -51,10 +52,15 @@ def recommend_tasks(topics: dict, profile: dict, target: dict | None, day: date,
     result = []
     total = 0
     for item in candidates:
-        if total + item["estimated_minutes"] > minutes:
+        remaining = minutes - total
+        if item["kind"] == "topic_drill":
+            count = 15 if minutes >= 90 and remaining >= 45 else 10 if remaining >= 30 else 5
+            item = {**item, "question_count": count, "estimated_minutes": count * 3,
+                    "training_format": "quick" if count == 5 else "deep" if count == 15 else "standard"}
+        if item["estimated_minutes"] > remaining:
             continue
         result.append(item)
         total += item["estimated_minutes"]
-        if len(result) == 3:
+        if len(result) == 6 or minutes - total < 15:
             break
     return result

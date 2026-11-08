@@ -359,7 +359,7 @@ export default function Settings() {
         </CardContent>
       </Card>
 
-      {/* 输出 & 检索调参 */}
+      {/* 检索设置 */}
       <Card>
         <CardHeader>
           <div className="flex items-center gap-3">
@@ -367,8 +367,8 @@ export default function Settings() {
               <SlidersHorizontal className="w-5 h-5 text-primary" />
             </div>
             <div>
-              <CardTitle className="text-base">输出 & 检索调参</CardTitle>
-              <CardDescription>输出上限 / 窗口兜底与 RAG 检索档位（保存即全局生效，留空回退默认）</CardDescription>
+              <CardTitle className="text-base">检索设置</CardTitle>
+              <CardDescription>RAG 检索档位；模型容量统一在 LLM 渠道中设置</CardDescription>
             </div>
           </div>
         </CardHeader>

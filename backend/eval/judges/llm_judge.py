@@ -15,12 +15,9 @@ import logging
 import re
 from statistics import median
 
-import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_openai import ChatOpenAI
 
 from backend.channel_manager import get_all_channels
-from backend.ai_config import get_tuning
 
 logger = logging.getLogger("uvicorn")
 
@@ -101,7 +98,7 @@ def _format_questions(questions: list[dict]) -> str:
         return "（空）"
     out = []
     for i, q in enumerate(questions[:10], 1):
-        text = str(q.get("question", "")).replace("\n", " ")[:200]
+        text = str(q.get("question", "")).replace("\n", " ")
         diff = q.get("difficulty", "?")
         out.append(f"{i}. [难度{diff}] {text}")
     return "\n".join(out)
@@ -144,20 +141,11 @@ async def _ask_channel(channel: dict, prompt: str) -> tuple[float | None, str]:
     Returns (score, reasoning). Either may be None / "" on failure.
     """
     try:
-        # Build a minimal client without going through ResilientChatModel so
-        # the channels don't share state (each must be queried independently).
-        llm = ChatOpenAI(
-            model=channel.get("model", ""),
-            api_key=channel.get("api_key", ""),
-            base_url=channel.get("api_base", ""),
-            temperature=0.0,
-            # Respect the channel's real output cap (or the tuning default); the old
-            # hard 300 starved reasoning models — thinking tokens alone exceed it, so
-            # the judge returned empty and every vote was discarded.
-            max_tokens=int(channel.get("max_tokens") or get_tuning("max_output_tokens")),
-            http_client=httpx.Client(timeout=httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=30.0)),
-            http_async_client=httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=30.0)),
-        )
+        from backend.llm_provider import ResilientChatModel
+        llm = ResilientChatModel()
+        # Freeze the chosen judge, retaining shared deadline/admission/trace.
+        frozen = {**channel, "id": channel.get("id") or "judge", "name": channel.get("name") or "judge"}
+        llm._select_channel = lambda tried: dict(frozen) if frozen["id"] not in tried else None
         response = await llm.ainvoke([
             SystemMessage(content="你是面试题质量评审。只返回 JSON。"),
             HumanMessage(content=prompt),

@@ -15,15 +15,11 @@ from pathlib import Path
 from backend.config import settings
 from backend.llm_provider import get_langchain_llm
 from backend.storage import qa_sessions as store
-from backend.context_assembler import resolve_input_budget, count_tokens, pack_messages
+from backend.context_assembler import ContextBudgetExceeded
 from backend.prompts.qa_arena import (
     QA_ARENA_SYSTEM,
     SUMMARY_SYSTEM,
     SUMMARY_USER_TEMPLATE,
-    MAP_PROMPT,
-    REDUCE_PROMPT,
-    COMPRESS_PROMPT,
-    INCREMENTAL_COMPRESS_PROMPT,
 )
 from backend.utils.sse_helpers import chunk_text as _chunk_text, chunk_reasoning as _chunk_reasoning, iter_chunks_with_idle
 
@@ -207,7 +203,7 @@ async def _build_memory_context(user_message: str, user_id: str) -> str:
         return ""
     lines = []
     for r in results:
-        lines.append(f"- [{r.get('topic', '未知')}] {r['content'][:200]}")
+        lines.append(f"- [{r.get('topic', '未知')}] {r['content']}")
     return (
         "\n\n## 相关历史知识（来自你之前的学习记录）\n\n"
         + "\n".join(lines)
@@ -215,40 +211,8 @@ async def _build_memory_context(user_message: str, user_id: str) -> str:
     )
 
 
-# Per-message caps when feeding the conversation to the summarizer.
-# User turns are short questions; AI turns carry the substance (tables/code/design),
-# so they get a much larger budget. With a large model context (≥256k) these are
-# raised to near-pass-through — a deep design answer used to get cut at 16k chars,
-# losing exactly the trade-offs/pitfalls section. They only act as a runaway safety now.
-QA_USER_CAP = 6000
-QA_ASSISTANT_CAP = 48000
-
-
-def _truncate_on_boundary(text: str, cap: int) -> str:
-    """Truncate to <= cap chars without cutting through a line (table row / code line).
-
-    Snaps back to the last newline before the cap so we never emit a half-row of a
-    Markdown table. Rarely fires given the generous caps above.
-    """
-    if len(text) <= cap:
-        return text
-    head = text[:cap]
-    nl = head.rfind("\n")
-    if nl > cap * 0.6:  # only snap back if it doesn't discard too much
-        head = head[:nl]
-    return head.rstrip() + "\n\n…(本段过长，已节选)"
-
-
-def _format_message(m: dict, user_cap: int = QA_USER_CAP, assistant_cap: int = QA_ASSISTANT_CAP) -> str:
-    role = "用户" if m["role"] == "user" else "AI"
-    cap = user_cap if m["role"] == "user" else assistant_cap
-    return f"[{role}] {_truncate_on_boundary(m['content'], cap)}"
-
-
-def _format_conversation(
-    messages: list[dict], user_cap: int = QA_USER_CAP, assistant_cap: int = QA_ASSISTANT_CAP
-) -> str:
-    return "\n\n".join(_format_message(m, user_cap, assistant_cap) for m in messages)
+def _format_conversation(messages: list[dict]) -> str:
+    return "\n\n".join("[{}] {}".format("用户" if m["role"] == "user" else "AI", m["content"]) for m in messages)
 
 
 def _sanitize_filename(name: str) -> str:
@@ -265,80 +229,7 @@ def _extract_topic(content: str) -> str:
     return "技术问答总结"
 
 
-COMPRESSION_THRESHOLD = 20
-KEEP_RECENT = 10
-SUMMARY_REGEN_INTERVAL = 10
 IDLE_HEARTBEAT_SECONDS = 30
-MAX_RESPONSE_STORE_LENGTH = 16000
-
-# TEMP DIAGNOSTIC: log the raw shape of the first few streamed chunks so we can see what
-# the gateway actually sends (does reasoning arrive? under which additional_kwargs key?).
-# Capped across the process; remove once the reasoning channel is understood.
-_DIAG_CHUNKS = {"n": 0, "limit": 12}
-
-
-
-
-async def _get_or_create_summary(
-    session_id: str, user_id: str, history: list[dict], total_count: int,
-    message_version: int,
-) -> tuple[str, int]:
-    """Return ``(rolling_summary, covered)`` where ``covered`` is how many of the
-    OLDEST messages are folded into the summary.
-
-    Incremental: reuses the cached summary and only folds in the turns added
-    since it was last built (prev_summary + new turns → updated summary), instead
-    of re-summarizing the whole history from scratch each time. Cost is O(new
-    turns); older context is preserved in compressed form rather than re-read. The
-    raw tail the caller still sends verbatim is ``history[covered:]``.
-    """
-    target_cover = total_count - KEEP_RECENT
-    if target_cover <= 0:
-        return "", 0
-
-    cached = store.get_context_summary(session_id, user_id)
-    prev_summary, covered = "", 0
-    if cached:
-        prev_summary, covered = cached
-        # Legacy rows stored len(history)-at-summary-time, not a cover count; if
-        # that exceeds the cover target the semantics don't line up — rebuild.
-        if covered > target_cover:
-            prev_summary, covered = "", 0
-        elif target_cover - covered < SUMMARY_REGEN_INTERVAL:
-            return prev_summary, covered  # fresh enough; reuse as-is
-
-    new_msgs = history[covered:target_cover]
-    if not new_msgs:
-        return prev_summary, covered
-
-    # Modest per-message caps keep the incremental call cheap (target ~300 chars).
-    conversation = _format_conversation(new_msgs, user_cap=800, assistant_cap=1500)
-    llm = get_langchain_llm()
-    try:
-        if prev_summary:
-            user_content = INCREMENTAL_COMPRESS_PROMPT.format(
-                prev_summary=prev_summary, conversation=conversation,
-            )
-        else:
-            user_content = COMPRESS_PROMPT.format(conversation=conversation)
-        resp = await llm.ainvoke([
-            {"role": "system", "content": "你是对话摘要助手。"},
-            {"role": "user", "content": user_content},
-        ])
-        summary = (resp.content or "").strip()[:600]
-    except Exception as e:
-        logger.warning("Context compression failed: %s", e)
-        # Keep the prior summary if we have one; else a raw excerpt of the new turns.
-        summary = prev_summary or conversation[:300]
-
-    store.save_context_summary(
-        session_id,
-        user_id,
-        summary,
-        target_cover,
-        expected_message_version=message_version,
-    )
-    return summary, target_cover
 
 
 def _sse(payload: dict) -> str:
@@ -372,51 +263,17 @@ async def _stream_chat_answer(
     memory_ctx = await _build_memory_context(prompt, user_id)
 
     # Keep QA_ARENA_SYSTEM as a STABLE prefix so the channel's automatic prompt-prefix
-    # cache can hit across turns. Dynamic content (retrieved memory, rolling summary)
+    # cache can hit across turns. Dynamic retrieved memory
     # must NOT be concatenated onto the system message — that would change the prefix
     # every turn and defeat caching. They go in as separate messages after the prefix.
     lc_messages: list[dict] = [{"role": "system", "content": QA_ARENA_SYSTEM}]
 
-    # Context compression for long conversations. The rolling summary is built
-    # incrementally; the raw tail we still send verbatim is everything AFTER the
-    # part the summary already covers (not a fixed last-N), so the middle is never
-    # lost between the summary and the recent window.
-    if len(history) > COMPRESSION_THRESHOLD:
-        summary, covered = await _get_or_create_summary(
-            session_id, user_id, history, len(history), message_version,
-        )
-        raw_tail = history[covered:]
-        summary_block = (
-            f"## 之前的对话摘要\n{summary}\n\n（以下是最近的对话记录）" if summary else ""
-        )
-    else:
-        summary_block = ""
-        raw_tail = history
-
-    # #4 token budgeting: the system prefix, rolling summary, retrieved memory and
-    # the user prompt are all bounded and kept whole; budget only the raw tail
-    # (the part that grows) so a very long recent window can't overflow the input
-    # window. pack_messages drops the OLDEST tail turns first, always keeping the
-    # latest two.
-    budget = resolve_input_budget()
-    reserved = (
-        count_tokens(QA_ARENA_SYSTEM) + count_tokens(prompt)
-        + count_tokens(summary_block) + count_tokens(memory_ctx)
-    )
-    hist_budget = max(1000, budget - reserved)
-    kept_tail, _tail_report = pack_messages(raw_tail, hist_budget, keep_last=2)
-
-    if summary_block:
-        lc_messages.append({"role": "system", "content": summary_block})
-    for m in kept_tail:
-        # Re-attach images for recent user turns so follow-ups ("what about the
-        # bottom-left of that diagram") still see them; old turns drop off with
-        # the context window. Assistant turns are always plain text.
-        if m["role"] == "user" and m.get("images"):
-            content = _user_content(m["content"], m.get("images"), session_id, user_id)
-        else:
-            content = m["content"]
-        lc_messages.append({"role": m["role"], "content": content})
+    # Preserve the whole conversation, including image-bearing user turns.
+    # The provider checks this complete request against a compatible model.
+    for message in history:
+        content = (_user_content(message["content"], message.get("images"), session_id, user_id)
+                   if message["role"] == "user" and message.get("images") else message["content"])
+        lc_messages.append({"role": message["role"], "content": content})
 
     if memory_ctx:
         lc_messages.append({"role": "system", "content": memory_ctx})
@@ -442,15 +299,6 @@ async def _stream_chat_answer(
                 # proxy from closing the idle connection; the read itself stays in flight.
                 yield _sse({"type": "ping"})
                 continue
-            if _DIAG_CHUNKS["n"] < _DIAG_CHUNKS["limit"]:
-                _DIAG_CHUNKS["n"] += 1
-                _c = getattr(chunk, "content", None)
-                logger.warning(
-                    "QA chunk diag #%d: content_type=%s content=%.60r akw_keys=%s meta_keys=%s",
-                    _DIAG_CHUNKS["n"], type(_c).__name__, _c,
-                    list(getattr(chunk, "additional_kwargs", {}) or {}),
-                    list(getattr(chunk, "response_metadata", {}) or {}),
-                )
             reasoning = _chunk_reasoning(chunk)
             if reasoning:
                 had_reasoning = True
@@ -462,6 +310,9 @@ async def _stream_chat_answer(
                     yield _sse({"type": "stage", "stage": "answering", "message": "正在作答…"})
                 content += token
                 yield _sse({"type": "token", "content": token})
+    except ContextBudgetExceeded as exc:
+        yield _sse({"type": "error", "message": str(exc)})
+        return
     except Exception as e:
         # astream can't fail over once the first chunk is out, so a mid-stream drop
         # propagates here. Whatever streamed before the drop is preserved below.
@@ -495,7 +346,7 @@ async def _stream_chat_answer(
         session_id,
         user_id,
         "assistant",
-        content[:MAX_RESPONSE_STORE_LENGTH],
+        content,
         expected_message_version=message_version,
     )
     if not persisted:
@@ -631,65 +482,10 @@ async def stream_qa_regenerate(
             yield event
 
 
-# With a large model context (≥256k) almost every real session fits in ONE pass —
-# both faster (a single streamed call, no sequential map-reduce) and higher quality
-# (full fidelity, no summary-of-summaries loss). Map-reduce is now a rare fallback for
-# extreme sessions; its chunks are large and mapped in parallel.
-SINGLE_PASS_BUDGET = 120000  # formatted-conversation chars that still go single-pass
-CHUNK_SIZE = 48000           # per-chunk size for the (rare) map phase
-MAP_CONCURRENCY = 4          # parallel map calls (bounded so a burst can't trip rate limits)
-
-
-def _chunk_conversation(messages: list[dict], chunk_size: int = CHUNK_SIZE) -> list[str]:
-    """Split the formatted conversation into chunks on message boundaries (never mid-message)."""
-    chunks: list[str] = []
-    current: list[str] = []
-    current_len = 0
-    for m in messages:
-        block = _format_message(m)
-        if current and current_len + len(block) > chunk_size:
-            chunks.append("\n\n".join(current))
-            current = []
-            current_len = 0
-        current.append(block)
-        current_len += len(block)
-    if current:
-        chunks.append("\n\n".join(current))
-    return chunks
-
-
-async def _map_chunk_to_notes(chunk: str, idx: int, total: int, reasoning_effort: str | None = None) -> str:
-    """Map phase: summarize one conversation chunk into structured note fragments.
-
-    On failure, keep a raw excerpt of the chunk rather than dropping it, so no part of
-    the session is silently lost.
-    """
-    llm = get_langchain_llm(reasoning_effort=reasoning_effort)
-    prompt = MAP_PROMPT.format(idx=idx, total=total, conversation=chunk)
-    try:
-        resp = await llm.ainvoke([
-            {"role": "system", "content": SUMMARY_SYSTEM},
-            {"role": "user", "content": prompt},
-        ])
-        text = (resp.content or "").strip()
-        if text:
-            return text
-    except Exception as e:
-        logger.warning("Map-phase summary failed for chunk %d/%d: %s", idx, total, e)
-    return f"（第 {idx} 段自动整理失败，保留原文节选）\n{chunk[:4000]}"
-
-
 async def stream_generate_summary(
-    session_id: str, user_id: str, reasoning_effort: str | None = None,
+    session_id: str, user_id: str,
 ) -> AsyncGenerator[str, None]:
-    """Stream SSE events for knowledge card generation.
-
-    reasoning_effort: per-call override (minimal/low/medium/high). Summary is an
-    extract-and-reorganize task, not deep reasoning, so a lower effort cuts latency
-    sharply with little quality loss. None/"" keeps the configured default.
-    """
-    # Full history — the map-reduce path below exists precisely so long sessions
-    # are summarized in full instead of being truncated.
+    """Summarize the full conversation using the shared model configuration."""
     message_version = store.get_message_version(session_id, user_id)
     if message_version is None:
         yield _sse({"type": "error", "message": "会话不存在"})
@@ -704,40 +500,11 @@ async def stream_generate_summary(
 
     conversation = _format_conversation(messages)
 
-    # Almost all sessions fit one pass (large model context) → a single streamed call,
-    # full fidelity. Only an extreme session falls back to map-reduce — and then the
-    # chunks are mapped in PARALLEL (bounded) and merged with a dedicated reduce prompt,
-    # so it's both faster and cleaner than the old sequential summary-of-summaries.
-    if len(conversation) > SINGLE_PASS_BUDGET:
-        chunks = _chunk_conversation(messages)
-        total = len(chunks)
-        yield f"data: {json.dumps({'type': 'progress', 'message': f'对话较长，正在并行整理 {total} 段...'}, ensure_ascii=False)}\n\n"
-
-        sem = asyncio.Semaphore(MAP_CONCURRENCY)
-
-        async def _map_one(idx: int, chunk: str):
-            async with sem:
-                return idx, await _map_chunk_to_notes(chunk, idx, total, reasoning_effort=reasoning_effort)
-
-        tasks = [asyncio.ensure_future(_map_one(i, c)) for i, c in enumerate(chunks, 1)]
-        results: dict[int, str] = {}
-        done = 0
-        # as_completed: emit progress as each chunk finishes (keeps the SSE alive and
-        # shows real progress) while they run concurrently; order restored via the index.
-        for fut in asyncio.as_completed(tasks):
-            idx, note = await fut
-            results[idx] = note
-            done += 1
-            yield f"data: {json.dumps({'type': 'progress', 'message': f'正在整理段落 {done}/{total}...'}, ensure_ascii=False)}\n\n"
-        notes = [results[i] for i in range(1, total + 1)]
-        yield f"data: {json.dumps({'type': 'progress', 'message': '正在汇总知识卡片...'}, ensure_ascii=False)}\n\n"
-        prompt_text = REDUCE_PROMPT.format(notes="\n\n---\n\n".join(notes), date=today)
-    else:
-        prompt_text = SUMMARY_USER_TEMPLATE.format(conversation=conversation, date=today)
+    prompt_text = SUMMARY_USER_TEMPLATE.format(conversation=conversation, date=today)
 
     content = ""
     try:
-        llm = get_langchain_llm(reasoning_effort=reasoning_effort)
+        llm = get_langchain_llm()
         aiter = llm.astream([
             {"role": "system", "content": SUMMARY_SYSTEM},
             {"role": "user", "content": prompt_text},
@@ -754,6 +521,9 @@ async def stream_generate_summary(
                 if chars_since_heartbeat >= 200:
                     yield f"data: {json.dumps({'type': 'progress', 'message': f'正在生成知识卡片... ({len(content)} 字)'}, ensure_ascii=False)}\n\n"
                     chars_since_heartbeat = 0
+    except ContextBudgetExceeded as exc:
+        yield _sse({"type": "error", "message": str(exc)})
+        return
     except Exception as e:
         logger.error("Summary generation failed: %s", e)
         yield f"data: {json.dumps({'type': 'error', 'message': '生成失败，请稍后重试'}, ensure_ascii=False)}\n\n"

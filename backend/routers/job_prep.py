@@ -41,7 +41,8 @@ async def job_prep_preview(req: JobPrepPreviewRequest, user_id: str = Depends(ge
 
 @router.post("/job-prep/start")
 async def job_prep_start(req: JobPrepStartRequest, user_id: str = Depends(get_current_user)):
-    return await build_job_prep_response(req, user_id)
+    from backend.routers.training_runs import durable_response
+    return await durable_response(user_id, "job_prep", req.model_dump(mode="json"), req.request_key)
 
 
 async def build_job_prep_response(req: JobPrepStartRequest, user_id: str, *,
@@ -71,6 +72,8 @@ async def build_job_prep_response(req: JobPrepStartRequest, user_id: str, *,
         # retrieval metrics are collected here and written after create_session
         # rather than inline (see graphs.job_prep.save_jd_rag_metrics).
         session_id = new_session_id()
+        from backend.utils.request_context import set_session_id
+        set_session_id(session_id)
         jd_rag_metrics: list[dict] = []
 
         if not preview:
@@ -125,6 +128,7 @@ async def build_job_prep_response(req: JobPrepStartRequest, user_id: str, *,
             "company": preview.get("company") or (req.company or "").strip(),
             "position": preview.get("position") or (req.position or "").strip() or "JD 备面",
             "jd_excerpt": jd_text[:1500],
+            "jd_text": jd_text,
             "use_resume": req.use_resume,
             "resume_used": bool(
                 (preview.get("resume_alignment") or {}).get("resume_used")

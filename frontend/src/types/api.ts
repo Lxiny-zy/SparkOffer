@@ -1,3 +1,5 @@
+import type { QuestionQuality } from "./generation";
+
 export interface Question {
   // Usually a number, but the LLM can emit string ids like "Q2" — never
   // Number() them (see Interview.tsx restore path).
@@ -33,10 +35,16 @@ export interface Overall {
 }
 
 export interface WeakPoint {
+  id?: string;
   point: string;
   topic?: string;
   times_seen?: number;
   improved?: boolean;
+  review_status?: "accepted" | "disputed";
+  user_note?: string;
+  sr?: { next_review?: string };
+  evidence?: { source: string; session_id?: string | null; observed_at: string; point?: string; rule_version?: string; match_method?: string;
+    questions?: { question_id: string | number; score: number; difficulty?: number; assessment?: string; weak_point?: string }[] }[];
 }
 
 export interface StrongPoint {
@@ -160,6 +168,7 @@ export interface InterviewStartResponse {
   mode: string;
   topic?: string;
   questions?: Question[];
+  quality?: QuestionQuality;
   message?: string;
   preview?: Record<string, any>;
   company?: string;

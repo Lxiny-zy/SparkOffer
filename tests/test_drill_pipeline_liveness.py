@@ -89,7 +89,7 @@ def test_repair_timeout_keeps_original_batch(monkeypatch):
 
     monkeypatch.setattr(drill_pipeline, "DEFAULT_VALIDATORS", [FailedValidator()])
     monkeypatch.setattr(drill_pipeline, "PIPELINE_HEARTBEAT_SECONDS", 0.005)
-    monkeypatch.setattr(drill_pipeline, "REPAIR_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(drill_pipeline.settings, "ai_task_timeout_seconds", 0.02)
     pipeline = _pipeline()
     original = list(pipeline.questions)
     monkeypatch.setattr(pipeline, "_repair_partial", stuck_repair)

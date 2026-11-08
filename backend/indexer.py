@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import weakref
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -1531,6 +1532,7 @@ def invalidate_topic_index(
     Prefer incremental_insert_to_index() for knowledge evolution. Full
     invalidation is intended for source deletion, renaming, or forced rebuilds.
     """
+    _touch_context_revision(topic, user_id)
     _invalidate_index(_topic_index_id(topic), user_id, strict=strict)
 
 
@@ -1547,8 +1549,33 @@ def evict_topic_cache(topic: str, user_id: str):
     scratch.  For a full wipe (explicit "rebuild all"), use
     ``invalidate_topic_index`` instead.
     """
+    _touch_context_revision(topic, user_id)
     with _index_cache_lock:
         _index_cache.pop((user_id, _topic_index_id(topic)), None)
+
+
+def _touch_context_revision(topic: str, user_id: str) -> None:
+    cache_dir = settings.user_index_cache_path(user_id) / _topic_index_id(topic)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(cache_dir / "_context_revision", uuid.uuid4().hex)
+
+
+def topic_context_revision(topic: str, user_id: str) -> str:
+    """O(1) metadata reads; no knowledge scan or embedding on a cache hit.
+
+    Source mutation changes the explicit marker; a published manifest or
+    fingerprint changes the identity again once the new index is ready.
+    """
+    cache_dir = settings.user_index_cache_path(user_id) / _topic_index_id(topic)
+    values = []
+    for name in ("_context_revision", "_file_hashes.json", "_embedding_fingerprint"):
+        path = cache_dir / name
+        try:
+            stat = path.stat()
+            values.append((name, stat.st_mtime_ns, stat.st_size, path.read_text(encoding="utf-8") if name == "_context_revision" else ""))
+        except FileNotFoundError:
+            values.append((name, None))
+    return hashlib.sha256(repr(values).encode()).hexdigest()[:24]
 
 
 def mark_topic_index_dirty(topic: str, user_id: str) -> None:
@@ -1560,6 +1587,7 @@ def mark_topic_index_dirty(topic: str, user_id: str) -> None:
     concurrent build that started before this mark.
     """
     global _index_dirty_generation
+    _touch_context_revision(topic, user_id)
 
     index_id = _topic_index_id(topic)
     cache_key = (user_id, index_id)
@@ -1612,6 +1640,7 @@ def incremental_insert_to_index(topic: str, user_id: str, new_text: str, source:
                 raise IndexSnapshotChanged(
                     f"Embedding configuration changed while caching insert: {topic}"
                 )
+            _touch_context_revision(topic, user_id)
         logger.info(f"Incremental insert to index: topic={topic}, user={user_id}, text_len={len(new_text)}")
     except Exception as e:
         # If incremental insert fails (e.g. no index exists yet), fall back to invalidation

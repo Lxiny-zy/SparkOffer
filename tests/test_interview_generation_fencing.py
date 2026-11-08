@@ -53,6 +53,8 @@ def _session_payload(mode: str, *, fresh: bool, valid: bool = True) -> dict:
 
 @pytest.mark.parametrize("mode", ["topic_drill", "jd_prep"])
 def test_manual_sync_uses_complete_post_claim_snapshot(monkeypatch, mode):
+    monkeypatch.setattr(interview, "_match_jd_to_topics", lambda *args: ["fresh-topic"])
+    monkeypatch.setattr(interview, "session_sync_targets", lambda *args, **kwargs: ["fresh-topic"])
     stale = _session_payload(mode, fresh=False)
     fresh = _session_payload(mode, fresh=True)
     completed = {"meta": {"synced_at": "2026-07-23T00:00:00"}}
@@ -303,10 +305,8 @@ def test_stale_evaluation_winner_token_never_completes_or_deletes_live(
         interview, "stream_evaluate_job_prep_answers", evaluation_stream,
     )
 
-    from backend.graphs import decoupled_eval
     from backend.storage import rag_metrics_store
 
-    monkeypatch.setattr(decoupled_eval, "has_small_tier", lambda: False)
     monkeypatch.setattr(
         rag_metrics_store, "save_rag_metrics", lambda *args, **kwargs: True,
     )

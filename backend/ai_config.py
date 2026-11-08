@@ -27,7 +27,6 @@ _config_version: int = 0
 # render one input per configured key.  The placeholder is never persisted as a
 # credential: save helpers restore the previous value when it is submitted.
 SECRET_MASK = "********"
-_SECRET_FIELDS = {"api_key", "keys", "token", "password", "secret"}
 
 
 def is_secret_mask(value: object) -> bool:
@@ -155,6 +154,7 @@ def _build_env_channels():
 
 
 def _env_llm_channel() -> dict | None:
+    from backend.model_limits import ModelLimits
     base = getattr(settings, "api_base", "")
     key = getattr(settings, "api_key", "")
     model = getattr(settings, "model", "")
@@ -164,6 +164,7 @@ def _env_llm_channel() -> dict | None:
         "id": "env-llm", "name": ".env", "api_base": base, "keys": [key],
         "model": model, "temperature": float(getattr(settings, "temperature", 0.7)),
         "priority": 1, "enabled": True,
+        **ModelLimits().as_dict(),
     }
 
 
@@ -193,13 +194,28 @@ def _env_reranker_channel() -> dict | None:
     }
 
 
+def normalize_llm_channel(channel: dict, legacy_tuning=None) -> dict:
+    """Read old settings without rewriting disk; explicit save uses v2 fields."""
+    from backend.model_limits import DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS
+    value = dict(channel)
+    old = legacy_tuning or {}
+    value["context_window"] = int(value.get("context_window") or old.get("default_context_window") or DEFAULT_CONTEXT_WINDOW)
+    value["max_output_tokens"] = int(value.get("max_output_tokens") or value.get("max_tokens") or old.get("max_output_tokens") or DEFAULT_MAX_OUTPUT_TOKENS)
+    for key in ("max_tokens", "tier", "timeout"):
+        value.pop(key, None)
+    return value
+
+
 def _reload_channel_manager():
     """Feed current channels from cache into channel_manager."""
     from backend.channel_manager import load_channels
     for section in ("llm", "embedding", "reranker"):
         sec = _cache.get(section)
         if isinstance(sec, dict) and "channels" in sec:
-            load_channels(section, sec["channels"])
+            channels = sec["channels"]
+            if section == "llm":
+                channels = [normalize_llm_channel(channel, _cache.get("tuning")) for channel in channels]
+            load_channels(section, channels)
     _build_env_channels()
 
 
@@ -218,40 +234,6 @@ def init_config():
         # Tighten an existing file created before this was enforced.
         _restrict_permissions(AI_CONFIG_PATH)
     _reload_channel_manager()
-
-
-def save_ai_config(config: dict):
-    """Merge incoming config into cache, write to disk, bump version."""
-    global _cache, _config_version
-    with _lock:
-        # Deep merge: only set keys that are explicitly provided
-        for section in ("llm", "embedding", "reranker"):
-            incoming = config.get(section)
-            if incoming is None:
-                continue
-            if section not in _cache:
-                _cache[section] = {}
-            for key, value in incoming.items():
-                # The settings UI sends SECRET_MASK for an unchanged key after
-                # GET responses were redacted.  Keep the stored credential in
-                # that case; an explicit empty value still removes it.
-                if key in _SECRET_FIELDS and is_secret_mask(value):
-                    continue
-                # Legacy flat settings responses redact credentials embedded in
-                # api_base URLs.  Preserve the persisted URL when a client
-                # sends that redacted representation back unchanged.
-                if key == "api_base":
-                    value = _restore_masked_url(value, _cache[section].get(key))
-                if value is None or value == "":
-                    _cache[section].pop(key, None)
-                else:
-                    _cache[section][key] = value
-            if not _cache[section]:
-                del _cache[section]
-
-        _write_and_bump()
-    _reload_channel_manager()
-    logger.info(f"AI config saved (version {_config_version})")
 
 
 def save_channels(channels_config: dict):
@@ -289,6 +271,8 @@ def save_channels(channels_config: dict):
                 for field in ("api_base", "proxy"):
                     if isinstance(old, dict):
                         ch[field] = _restore_masked_url(ch.get(field), old.get(field))
+                if section == "llm":
+                    ch = normalize_llm_channel(ch, _cache.get("tuning"))
                 normalized_channels.append(ch)
             channels = normalized_channels
             for ch in channels:
@@ -297,6 +281,12 @@ def save_channels(channels_config: dict):
             if section not in _cache:
                 _cache[section] = {}
             _cache[section]["channels"] = channels
+        if "llm" in channels_config:
+            # The explicit channel save completes migration. Keep credentials,
+            # retrieval settings and smaller declared capacities unchanged.
+            tuning = _cache.get("tuning") or {}
+            tuning.pop("max_output_tokens", None)
+            tuning.pop("default_context_window", None)
         _write_and_bump()
     _reload_channel_manager()
     logger.info(f"Channels config saved (version {_config_version})")
@@ -311,7 +301,8 @@ def get_channels(section: str) -> list[dict]:
     with _lock:
         sec = _cache.get(section)
         if isinstance(sec, dict):
-            return [redact_channel(ch) for ch in sec.get("channels", []) if isinstance(ch, dict)]
+            return [redact_channel(normalize_llm_channel(ch, _cache.get("tuning")) if section == "llm" else ch)
+                    for ch in sec.get("channels", []) if isinstance(ch, dict)]
     return []
 
 
@@ -366,59 +357,10 @@ def get_config_version() -> int:
     return _config_version
 
 
-def _detect_source(section: str, key: str) -> str:
-    """Determine where the effective value comes from."""
-    with _lock:
-        json_val = _cache.get(section, {}).get(key)
-    if json_val is not None and json_val != "":
-        return "json"
-    attr = _SETTINGS_KEY_MAP.get((section, key))
-    if attr:
-        env_val = getattr(settings, attr, "")
-        if env_val is not None and env_val != "":
-            return "env"
-    return "default"
-
-
-def get_all_effective() -> dict:
-    """Return full config with effective values and source markers."""
-    result = {}
-    for (section, key), _ in _SETTINGS_KEY_MAP.items():
-        if section not in result:
-            result[section] = {}
-        value = get_effective(section, key)
-        source = _detect_source(section, key)
-
-        if key in _SECRET_FIELDS:
-            display = mask_secret(value)
-        elif key == "api_base" and isinstance(value, str):
-            try:
-                from backend.utils.outbound import redact_url_credentials
-                display = redact_url_credentials(value)
-            except Exception:
-                display = "<redacted-url>"
-        elif isinstance(value, (int, float)):
-            display = value
-        else:
-            display = str(value) if value else ""
-
-        result[section][key] = {"value": display, "source": source}
-
-    return result
-
-
-def get_raw_value(section: str, key: str):
-    """Return the raw (unmasked) effective value. For internal use only."""
-    return get_effective(section, key)
-
-
-# ── Runtime tuning: context budget + retrieval knobs ─────────────────────────
-# Centralizes magic numbers that used to live as scattered module constants
-# (LLM output cap, fallback context window, the RAG retrieval knobs). Stored
-# under the "tuning" key of ai_config.json. The resolvers below apply defaults
-# AND clamp to a safe range, and are meant to be read at CALL TIME so a settings
-# save hot-applies on the next request (no restart). "Empty/missing → default"
-# is the rule everywhere: defaults are a floor, never the only source.
+# ── Runtime tuning: retrieval knobs ─────────────────────────
+# Retrieval settings remain separate from model capacity and runtime admission.
+# Legacy model tuning is read only when normalizing old channels, then removed
+# on explicit channel save. New configurations have no global model overlay.
 
 RETRIEVAL_PRESETS: dict[str, dict] = {
     "fast":     {"per_query_top_k": 3, "final_top_n": 6,  "embed_concurrency": 2,
@@ -447,39 +389,11 @@ _RETRIEVAL_INT_KEYS = {
     "end_to_end_timeout", "per_query_timeout", "reranker_read_timeout",
 }
 
-TUNING_DEFAULTS: dict = {
-    "max_output_tokens": 32768,        # output reserve / per-call max_tokens fallback
-    "default_context_window": 200000,  # used when a channel declares no context_window
-    "retrieval": dict(RETRIEVAL_PRESETS["balanced"]),
-}
-_TUNING_CLAMP: dict[str, tuple[int, int]] = {
-    "max_output_tokens": (256, 200000),
-    "default_context_window": (1000, 2_000_000),
-}
+TUNING_DEFAULTS: dict = {"retrieval": dict(RETRIEVAL_PRESETS["balanced"])}
 
 
 def _clamp(val, lo, hi):
     return max(lo, min(hi, val))
-
-
-def get_tuning(key: str, default=None):
-    """Resolve a scalar tuning value (``max_output_tokens`` / ``default_context_window``).
-
-    Reads the ai_config.json "tuning" overlay, falls back to ``TUNING_DEFAULTS``
-    (then ``default``), and clamps to a safe range. Read at call time.
-    """
-    with _lock:
-        raw = (_cache.get("tuning") or {}).get(key)
-    if raw is None or raw == "":
-        raw = TUNING_DEFAULTS.get(key, default)
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return TUNING_DEFAULTS.get(key, default)
-    if key in _TUNING_CLAMP:
-        lo, hi = _TUNING_CLAMP[key]
-        val = int(_clamp(val, lo, hi))
-    return val
 
 
 def get_retrieval_setting(key: str):
@@ -507,8 +421,6 @@ def get_tuning_config() -> dict:
     with _lock:
         retrieval_overlay = dict((_cache.get("tuning") or {}).get("retrieval") or {})
     values = {
-        "max_output_tokens": get_tuning("max_output_tokens"),
-        "default_context_window": get_tuning("default_context_window"),
         "retrieval": {
             "preset": retrieval_overlay.get("preset", "balanced"),
             **{k: get_retrieval_setting(k) for k in RETRIEVAL_PRESETS["balanced"]},
@@ -520,20 +432,13 @@ def get_tuning_config() -> dict:
 def save_tuning(cfg: dict):
     """Merge tuning overlay into cache, write to disk, bump version, reload.
 
-    Mirrors save_ai_config/save_channels: mutate under the lock, then reload the
+    Mirrors save_channels: mutate under the lock, then reload the
     channel manager OUTSIDE the lock. Empty/None values delete the key so it
     reverts to the default.
     """
     global _cache, _config_version
     with _lock:
         existing = dict(_cache.get("tuning") or {})
-        for key in ("max_output_tokens", "default_context_window"):
-            if key in cfg:
-                v = cfg[key]
-                if v is None or v == "":
-                    existing.pop(key, None)
-                else:
-                    existing[key] = int(v)
         if isinstance(cfg.get("retrieval"), dict):
             r_in = cfg["retrieval"]
             r_existing = dict(existing.get("retrieval") or {})

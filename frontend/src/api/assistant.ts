@@ -2,6 +2,21 @@ import { API_BASE, authHeaders, handleStreamUnauthorized, iterSSEFrames } from "
 import { SSETerminalError, withSSETimeoutGen } from "./sse";
 import type { ChatMessage } from "../types/api";
 
+export type AssistantTurnStatus = "completed" | "partial" | "failed" | "awaiting_action" | "budget_exhausted" | "timed_out";
+export interface AssistantToolStatus {
+  type: "tool_status";
+  tool: string;
+  call_id: string;
+  status: "running" | "completed" | "failed";
+  error?: string;
+  batch_duration_ms?: number;
+}
+export type AssistantEvent =
+  | { type: "token"; content: string }
+  | AssistantToolStatus
+  | { type: "action"; action: string; action_id?: string; path?: string; mode?: string; topic?: string }
+  | { type: "done"; terminal: "success" | "error"; status: AssistantTurnStatus };
+
 export async function reportAssistantAction(actionId: string, succeeded: boolean, sessionId?: string): Promise<void> {
   const res = await fetch(`${API_BASE}/assistant/actions/${encodeURIComponent(actionId)}/result`, {
     method: "POST",
@@ -49,7 +64,7 @@ export async function fetchWelcomeMessage(): Promise<string | null> {
  * Stream assistant chat via SSE.
  * Yields parsed events: { type: "token"|"action"|"done", ... }
  */
-export function streamAssistantChat(message: string, signal?: AbortSignal): AsyncGenerator<any> {
+export function streamAssistantChat(message: string, signal?: AbortSignal): AsyncGenerator<AssistantEvent> {
   return withSSETimeoutGen(async function* (innerSignal) {
     const res = await fetch(`${API_BASE}/assistant/chat`, {
       method: "POST",
@@ -59,7 +74,7 @@ export function streamAssistantChat(message: string, signal?: AbortSignal): Asyn
     });
 
     if (handleStreamUnauthorized(res)) {
-      return;
+      throw new Error("登录已过期，请重新登录");
     }
 
     if (!res.ok) {
@@ -67,6 +82,7 @@ export function streamAssistantChat(message: string, signal?: AbortSignal): Asyn
     }
 
     let sawDone = false;
+    let terminal: Extract<AssistantEvent, { type: "done" }> | null = null;
     let errorMessage: string | null = null;
     for await (const event of iterSSEFrames(res)) {
       if (event.type === "error") {
@@ -75,14 +91,17 @@ export function streamAssistantChat(message: string, signal?: AbortSignal): Asyn
       }
       if (event.type === "done") {
         sawDone = true;
+        terminal = event;
         if (event.terminal === "error" && !errorMessage) {
           errorMessage = event.status === "budget_exhausted" ? "本轮已达到处理上限，任务尚未全部完成。" : "本轮查询未成功，请稍后重试。";
         }
         // Validate stream completion before yielding a terminator to consumers.
         continue;
       }
-      yield event;
+      if (["token", "action", "tool_status"].includes(event.type)) yield event as AssistantEvent;
     }
+    // A business terminal is forwarded only after the complete transport was read.
+    if (terminal) yield terminal;
     if (errorMessage) throw new SSETerminalError(errorMessage, "error");
     if (!sawDone) {
       throw new SSETerminalError("连接提前关闭，未收到完成事件，请重试");

@@ -1,35 +1,71 @@
-"""Token-budgeted context assembly.
+"""Full-request capacity checks. Preserve content; never pre-truncate evidence.
 
-Centralizes the "how much of each variable-size piece fits in the model's input
-window" decision that drill / qa_arena / resume / assistant each used to make
-with ad-hoc char caps (``knowledge_ctx[:5000]``, ``load_history(limit=30)``, …).
-
-Each call site maps its pieces to prioritized :class:`Section` objects and calls
-:meth:`ContextBudget.pack`; the assembler returns the (possibly trimmed) pieces
-that fit plus a token report for observability. The call site still owns the
-final prompt/message shape — this module only owns "what fits, by priority".
-
-Token counting uses tiktoken (``cl100k_base``) when available — it's already a
-transitive dependency of langchain-openai — and falls back to a CJK-aware char
-heuristic otherwise. Counts are APPROXIMATE and used ONLY for budgeting
-decisions, never for billing.
+Token counts are approximate admission estimates, not measured provider usage.
+All model limits come from model_limits; unrelated channels do not share limits.
 """
 from __future__ import annotations
 
 import logging
 import json
-from dataclasses import dataclass, field
-from functools import lru_cache
 
 logger = logging.getLogger("uvicorn")
 
-# Subtracted from the resolved window so prompt-template overhead and tokenizer
-# drift never push the real request over the model's limit.
-_SAFETY_MARGIN = 2000
-
-
 class ContextBudgetExceeded(ValueError):
     """Required context cannot fit; callers must ask for shorter input."""
+
+
+def request_tokens(messages, tools=()) -> int:
+    """Estimate the complete serialized request, including tool calls and images.
+
+    Images reserve a configurable estimate; base64 bytes are not text tokens.
+    Compatible providers have different image policies. In particular, "low"
+    does not universally mean 85 tokens. Estimates are never reported as usage.
+    """
+    def content_tokens(content):
+        if isinstance(content, str):
+            return count_tokens(content)
+        if isinstance(content, list):
+            total = 0
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in {"image_url", "input_image"}:
+                    from backend.config import settings
+                    image = block.get("image_url", {})
+                    detail = (image.get("detail") if isinstance(image, dict) else None) or block.get("detail")
+                    total += settings.image_low_detail_token_estimate if detail == "low" else settings.image_input_token_estimate
+                else:
+                    total += count_tokens(json.dumps(block, ensure_ascii=False, default=str))
+            return total
+        return count_tokens(json.dumps(content, ensure_ascii=False, default=str))
+
+    total = 8
+    for message in messages:
+        if isinstance(message, dict):
+            content = message.get("content", "")
+            extra = {key: value for key, value in message.items() if key != "content"}
+        else:
+            content = getattr(message, "content", "")
+            extra = {"role": getattr(message, "type", ""), "tool_calls": getattr(message, "tool_calls", None),
+                     "tool_call_id": getattr(message, "tool_call_id", None), "additional": getattr(message, "additional_kwargs", {})}
+        total += content_tokens(content) + count_tokens(json.dumps(extra, ensure_ascii=False, default=str)) + 8
+    if tools:
+        total += count_tokens(json.dumps(tools, ensure_ascii=False, default=str)) + 32
+    return total
+
+
+def validate_request(messages, channel: dict, *, tools=(), output_tokens: int | None = None) -> dict:
+    """Final guard for every selected channel, including failover to smaller windows."""
+    from backend.model_limits import ModelLimits
+    limits = ModelLimits.from_channel(channel)
+    window = limits.context_window
+    reserve = limits.max_output_tokens if output_tokens is None else output_tokens
+    try:
+        budget = limits.input_budget(reserve)
+    except ValueError as exc:
+        raise ContextBudgetExceeded(str(exc)) from exc
+    used = request_tokens(messages, tools)
+    if used > budget:
+        raise ContextBudgetExceeded("完整请求超出模型上下文预算，请缩短输入或增加可用上下文窗口")
+    return {"budget": budget, "used": used, "output_reserved": reserve, "window": window}
 
 
 # ── Token counting ──
@@ -71,24 +107,13 @@ def _heuristic_tokens(text: str) -> int:
 
 
 def count_tokens(text: str) -> int:
-    """Approximate token count of ``text`` (tiktoken if available, else heuristic).
-
-    Cached: pack_messages / budget resolution re-count the SAME history strings
-    every turn, so a bounded LRU avoids re-tokenizing identical text. maxsize is
-    small on purpose — a handful of large knowledge/resume strings is a few MB,
-    not unbounded growth.
-    """
+    """Approximate admission count; don't retain megabyte prompts in an LRU."""
     if not text:
         return 0
-    return _count_tokens_cached(text)
-
-
-@lru_cache(maxsize=1024)
-def _count_tokens_cached(text: str) -> int:
-    enc = _get_encoder()
-    if enc is not None:
+    encoder = _get_encoder()
+    if encoder is not None:
         try:
-            return len(enc.encode(text))
+            return len(encoder.encode(text))
         except Exception:
             pass
     return _heuristic_tokens(text)
@@ -96,274 +121,27 @@ def _count_tokens_cached(text: str) -> int:
 
 # ── Budget resolution ──
 
-def _resolve_window() -> int:
-    """Smallest declared input window across enabled LLM channels.
-
-    Conservative on purpose: failover may land on any enabled channel, so we
-    budget for the tightest one. Falls back to the runtime
-    ``tuning.default_context_window`` when no channel declares an explicit
-    ``context_window``.
-    """
-    try:
-        from backend.channel_manager import get_all_channels
-        windows = [
-            int(ch["context_window"])
-            for ch in get_all_channels("llm")
-            if ch.get("enabled", True) and ch.get("context_window")
-        ]
-        if windows:
-            return min(windows)
-    except Exception as e:
-        logger.debug("context window resolution fell back to default: %s", e)
-    from backend.ai_config import get_tuning
-    return get_tuning("default_context_window")
-
-
-def _resolve_output_reserve() -> int:
-    """Largest configured output ``max_tokens`` across enabled LLM channels."""
-    try:
-        from backend.channel_manager import get_all_channels
-        reserves = [
-            int(ch["max_tokens"])
-            for ch in get_all_channels("llm")
-            if ch.get("enabled", True) and ch.get("max_tokens")
-        ]
-        if reserves:
-            return max(reserves)
-    except Exception:
-        pass
-    from backend.ai_config import get_tuning
-    return get_tuning("max_output_tokens")
-
-
 def resolve_input_budget(reserve_output: int | None = None) -> int:
-    """Token budget available for INPUT context = window − output reserve − margin."""
-    window = _resolve_window()
-    reserve = reserve_output if reserve_output is not None else _resolve_output_reserve()
-    available = window - reserve - _SAFETY_MARGIN
-    if available <= 0:
-        raise ContextBudgetExceeded("Model window leaves no room for input")
-    return available
+    """Capacity of the primary declared model, never unrelated channel extrema.
 
-
-# ── Section packing ──
-
-@dataclass
-class Section:
-    """One candidate piece of context.
-
-    priority : lower = more important; kept first among non-required sections.
-    required : never dropped or truncated; raise if it cannot fit.
-    min_tokens : if the remaining budget can't fit at least this many tokens of
-                 a truncatable section, drop it entirely instead of leaving a
-                 uselessly tiny fragment.
+    Full context is assembled once. Provider admission skips a smaller backup
+    that cannot accept it; it does not silently shorten the same request.
     """
-    name: str
-    content: str
-    priority: int = 100
-    required: bool = False
-    min_tokens: int = 0
-
-
-@dataclass
-class PackResult:
-    sections: dict[str, str]
-    report: dict = field(default_factory=dict)
-
-    def get(self, name: str, default: str = "") -> str:
-        return self.sections.get(name, default)
-
-
-def _truncate_on_boundary(text: str, max_tokens: int) -> str:
-    """Trim ``text`` to ≲ ``max_tokens``, snapping back to a line boundary.
-
-    Never cuts through a Markdown table row or code line. Mirrors the intent of
-    the old ``qa_arena._truncate_on_boundary`` but in token space.
-
-    Implementation: when tiktoken is available, encode ONCE, slice the token ids,
-    and decode back — O(n) single pass. The previous shrink-by-0.9 loop re-encoded
-    the (still large) head on every iteration, so a 300k-char section paid for
-    several full tokenizations; on big knowledge chunks that was seconds of pure
-    CPU. Falls back to a proportional char estimate when tiktoken is absent.
-    """
-    enc = _get_encoder()
-    if enc is not None:
-        try:
-            ids = enc.encode(text)
-            if len(ids) <= max_tokens:
-                return text
-            # Reserve headroom for the "…节选" suffix that _snap_back appends, so
-            # the final string still fits under max_tokens (budgeting is a hard cap).
-            head = enc.decode(ids[: max(1, max_tokens - _TRUNCATE_SUFFIX_TOKENS)])
-        except Exception:
-            head = None
-        if head is not None:
-            return truncate_tokens(_snap_back(head), max_tokens, suffix="")
-
-    # Heuristic fallback (no tiktoken): proportional estimate, then verify down.
-    total = count_tokens(text)
-    if total <= max_tokens:
-        return text
-    approx_chars = max(1, int(len(text) * max_tokens / max(1, total)))
-    head = text[:approx_chars]
-    while head and count_tokens(head) > max_tokens:
-        head = head[: max(1, int(len(head) * 0.9))]
-    return truncate_tokens(_snap_back(head), max_tokens, suffix="")
-
-
-def _snap_back(head: str) -> str:
-    """Snap a truncated head back to the last line boundary (if not too lossy)."""
-    nl = head.rfind("\n")
-    if nl > len(head) * 0.6:  # only snap back if it doesn't discard too much
-        head = head[:nl]
-    return head.rstrip() + _TRUNCATE_SUFFIX
-
-
-_TRUNCATE_SUFFIX = "\n\n…（已按上下文预算节选）"
-# Token headroom reserved for _TRUNCATE_SUFFIX so the truncated result stays ≤ cap.
-_TRUNCATE_SUFFIX_TOKENS = 16
-
-
-class ContextBudget:
-    """Greedy section packer under a fixed token budget.
-
-    Required sections are kept in full and counted first. Remaining sections are
-    added in ascending ``priority`` order; one that overflows is truncated to the
-    leftover budget (on a line boundary) or dropped if even ``min_tokens`` won't
-    fit. The returned :class:`PackResult` carries a per-section token report for
-    SSE/observability.
-    """
-
-    def __init__(self, budget_tokens: int):
-        self.budget = budget_tokens
-
-    def pack(self, sections: list[Section]) -> PackResult:
-        required = [s for s in sections if s.required]
-        optional = sorted((s for s in sections if not s.required), key=lambda s: s.priority)
-
-        used = 0
-        out: dict[str, str] = {}
-        report: dict = {"budget": self.budget, "used": 0, "by_section": {}, "dropped": [], "truncated": []}
-
-        for s in required:
-            t = count_tokens(s.content)
-            out[s.name] = s.content
-            used += t
-            report["by_section"][s.name] = t
-
-        if used > self.budget:
-            raise ContextBudgetExceeded("Required sections exceed the input budget")
-
-        for s in optional:
-            remaining = self.budget - used
-            t = count_tokens(s.content)
-            if t <= remaining:
-                out[s.name] = s.content
-                used += t
-                report["by_section"][s.name] = t
-            elif remaining > max(s.min_tokens, 50):
-                trimmed = _truncate_on_boundary(s.content, remaining)
-                tt = count_tokens(trimmed)
-                out[s.name] = trimmed
-                used += tt
-                report["by_section"][s.name] = tt
-                report["truncated"].append(s.name)
-            else:
-                out[s.name] = ""
-                report["dropped"].append(s.name)
-
-        report["used"] = used
-        return PackResult(sections=out, report=report)
-
-
-def pack_messages(
-    messages: list[dict], budget_tokens: int, keep_last: int = 2,
-) -> tuple[list[dict], dict]:
-    """Trim a chat ``messages`` list to fit ``budget_tokens``, dropping OLDEST first.
-
-    Keeps the most recent ``keep_last`` messages or raises if they cannot fit,
-    so a turn never silently loses its immediate context. Returns a report.
-    Per-message token cost includes a small role/framing overhead.
-    """
-    if not messages:
-        return [], {"budget": budget_tokens, "used": 0, "kept": 0, "dropped": 0}
-
-    def _msg_tokens(m: dict) -> int:
-        return count_tokens(m.get("content", "")) + 4  # role + framing overhead
-
-    keep_last = min(keep_last, len(messages))
-    tail = messages[len(messages) - keep_last:] if keep_last else []
-    head = messages[: len(messages) - keep_last]
-
-    used = sum(_msg_tokens(m) for m in tail)
-    if used > budget_tokens:
-        raise ContextBudgetExceeded("Recent messages exceed the input budget")
-    kept_head: list[dict] = []
-    # Walk the head newest→oldest, keeping what fits.
-    for m in reversed(head):
-        t = _msg_tokens(m)
-        if used + t > budget_tokens:
-            break
-        kept_head.append(m)
-        used += t
-    kept_head.reverse()
-
-    kept = kept_head + tail
-    report = {
-        "budget": budget_tokens,
-        "used": used,
-        "kept": len(kept),
-        "dropped": len(messages) - len(kept),
-    }
-    return kept, report
-
-
-def truncate_tokens(text: str, limit: int, *, suffix: str = "\n[工具结果已节选]") -> str:
-    """Bound a tool result, preserving an explicit truncation notice."""
-    if count_tokens(text) <= limit:
-        return text
-    if count_tokens(suffix) > limit:
-        return ""
-    lo, hi = 0, len(text)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if count_tokens(text[:mid] + suffix) <= limit:
-            lo = mid
-        else:
-            hi = mid - 1
-    return text[:lo] + suffix
+    from backend.channel_manager import get_all_channels
+    from backend.model_limits import ModelLimits
+    candidates = sorted((ch for ch in get_all_channels("llm") if ch.get("enabled", True)
+                         and (ch.get("capabilities") is None or "text" in ch["capabilities"])),
+                        key=lambda ch: ch.get("priority", 1))
+    limits = ModelLimits.from_channel(candidates[0] if candidates else {})
+    try:
+        return limits.input_budget(reserve_output)
+    except ValueError as exc:
+        raise ContextBudgetExceeded(str(exc)) from exc
 
 
 def pack_tool_messages(messages: list[dict], tools: list[dict], budget: int) -> tuple[list[dict], dict]:
-    """Budget every model turn without breaking a tool-call/result group.
-
-    Keep the system prompt and current user input intact. Evict older user
-    turns as complete groups, then shorten tool results from this turn. If the
-    required input still cannot fit, fail before making a provider request.
-    Counts include tool schemas and call arguments, with framing headroom.
-    """
-    packed = [dict(m) for m in messages]
-    schema_tokens = count_tokens(json.dumps(tools, ensure_ascii=False)) + 32 if tools else 0
-
-    def total() -> int:
-        return schema_tokens + sum(count_tokens(json.dumps(m, ensure_ascii=False)) + 8 for m in packed)
-
-    dropped = 0
-    trimmed = 0
-    while total() > budget:
-        users = [i for i, m in enumerate(packed) if m.get("role") == "user"]
-        if len(users) < 2:
-            break
-        start, end = users[0], users[1]
-        dropped += end - start
-        del packed[start:end]
-    for m in packed:
-        if m.get("role") == "tool" and total() > budget:
-            text = str(m.get("content", ""))
-            target = max(0, count_tokens(text) - (total() - budget) - 32)
-            m["content"] = truncate_tokens(text, target)
-            trimmed += 1
-    used = total()
+    """Keep tool-call/result groups and history intact; report true overflow."""
+    used = request_tokens(messages, tools)
     if used > budget:
-        raise ContextBudgetExceeded("Current question and tool definitions exceed the input budget")
-    return packed, {"budget": budget, "used": used, "dropped": dropped, "trimmed_tool_results": trimmed}
+        raise ContextBudgetExceeded("完整对话与工具结果超出模型容量，请新建会话或调整资料范围")
+    return list(messages), {"budget": budget, "used": used, "dropped": 0, "trimmed_tool_results": 0}

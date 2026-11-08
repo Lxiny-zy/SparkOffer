@@ -1,0 +1,271 @@
+"""Durable training execution identity and bounded event history."""
+import hashlib
+import json
+import logging
+import time
+import uuid
+
+from backend.storage.database import get_db
+
+
+class RunConflict(ValueError):
+    pass
+
+logger = logging.getLogger("uvicorn")
+EVENT_LIMIT = 500
+
+
+def _reduce_snapshot(snapshot, event):
+    """Public business state only; never collect model reasoning/token deltas."""
+    kind = event.get("type")
+    if kind in {"question", "question_update"} and isinstance(event.get("data"), dict):
+        incoming = event["data"]
+        questions = snapshot.setdefault("questions", [])
+        for index, question in enumerate(questions):
+            if str(question.get("id")) == str(incoming.get("id")):
+                questions[index] = {**question, **incoming}
+                break
+        else:
+            if len(questions) < 15:
+                questions.append(incoming)
+    elif kind == "pipeline_stage":
+        stages = snapshot.setdefault("stages", {})
+        key = str(event.get("stage", ""))
+        if key in stages or len(stages) < 32:
+            stages[key] = {**stages.get(key, {}), **event}
+    elif kind == "quality":
+        snapshot["quality"] = event.get("data")
+    return snapshot
+
+
+def _session_result(session, extra=None):
+    """Freeze the committed artifact, overriding any stale stream preview."""
+    meta = json.loads(session["meta"] or "{}")
+    result = {**(extra or {}), "session_id": session["session_id"],
+              "mode": session["mode"], "topic": session["topic"],
+              "questions": json.loads(session["questions"] or "[]"),
+              "meta": meta, "quality": meta.get("question_quality")}
+    artifact = {key: result[key] for key in ("mode", "topic", "questions", "quality")}
+    artifact["schema"] = "training-preparation-v1"
+    encoded = json.dumps(artifact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    result["artifact_digest"] = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    result["artifact_schema"] = artifact["schema"]
+    return result
+
+
+def _public_run(conn, row):
+    out = dict(row)
+    out["result"] = json.loads(out["result"]) if out["result"] else None
+    for key in ("payload", "payload_hash", "claim_token", "claim_until", "request_key", "snapshot", "attempt_start"):
+        out.pop(key, None)
+    if out["session_id"] and conn.execute(
+        "SELECT 1 FROM sessions WHERE session_id=? AND user_id=?",
+        (out["session_id"], out["user_id"]),
+    ).fetchone() is None:
+        out.update(status="deleted", session_id=None, result=None, error="该训练记录已删除")
+    return out
+
+
+def ensure_tables():
+    conn = get_db()
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS ai_runs (
+            run_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, request_key TEXT NOT NULL,
+            kind TEXT NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued', claim_token TEXT, claim_until REAL,
+            session_id TEXT, result TEXT, error TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, request_key)
+        );
+        CREATE TABLE IF NOT EXISTS ai_run_events (
+            run_id TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(run_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_runs_user ON ai_runs(user_id, created_at DESC);
+    """)
+    conn.execute("BEGIN IMMEDIATE")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(ai_runs)")}
+    for name, definition in {"event_seq": "INTEGER NOT NULL DEFAULT 0",
+                             "attempt": "INTEGER NOT NULL DEFAULT 1",
+                             "attempt_start": "INTEGER NOT NULL DEFAULT 0",
+                             "snapshot": "TEXT NOT NULL DEFAULT '{}'"}.items():
+        if name not in columns:
+            conn.execute(f"ALTER TABLE ai_runs ADD COLUMN {name} {definition}")
+    if "snapshot" not in columns:
+        # Existing event logs remain readable after upgrading the schema.
+        for run in conn.execute("SELECT run_id FROM ai_runs").fetchall():
+            snapshot, seq = {}, 0
+            for event in conn.execute("SELECT seq,data FROM ai_run_events WHERE run_id=? ORDER BY seq", (run["run_id"],)):
+                snapshot = _reduce_snapshot(snapshot, json.loads(event["data"]))
+                seq = event["seq"]
+            conn.execute("UPDATE ai_runs SET event_seq=?,snapshot=? WHERE run_id=?", (seq, json.dumps(snapshot, ensure_ascii=False), run["run_id"]))
+    conn.commit()
+
+
+def get_run(run_id, user_id, *, private=False):
+    row = get_db().execute("SELECT * FROM ai_runs WHERE run_id=? AND user_id=?", (run_id, user_id)).fetchone()
+    if row is None:
+        return None
+    if private:
+        out = dict(row)
+        out["result"] = json.loads(out["result"]) if out["result"] else None
+        out["payload"] = json.loads(out["payload"])
+        return out
+    return _public_run(get_db(), row)
+
+
+def create_run(user_id, request_key, kind, payload):
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    digest = hashlib.sha256(encoded.encode()).hexdigest()
+    conn = get_db()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM ai_runs WHERE user_id=? AND request_key=?", (user_id, request_key)).fetchone()
+        if row:
+            if row["kind"] != kind or row["payload_hash"] != digest:
+                raise RunConflict("同一操作标识对应的参数已改变，请刷新后重新操作")
+            run_id = row["run_id"]
+        else:
+            # Bound durable admission, not just model-call concurrency.
+            queued = conn.execute("SELECT COUNT(*) FROM ai_runs WHERE user_id=? AND status IN ('queued','running')", (user_id,)).fetchone()[0]
+            if queued >= 3:
+                raise RunConflict("已有三项训练正在准备，请先等待已有任务完成")
+            if conn.execute("SELECT COUNT(*) FROM ai_runs WHERE status IN ('queued','running')").fetchone()[0] >= 32:
+                raise RunConflict("训练准备队列已满，请稍后重试")
+            run_id = uuid.uuid4().hex
+            conn.execute("INSERT INTO ai_runs(run_id,user_id,request_key,kind,payload,payload_hash) VALUES(?,?,?,?,?,?)", (run_id, user_id, request_key, kind, encoded, digest))
+    return get_run(run_id, user_id)
+
+
+def claim(run_id, user_id, duration):
+    token = uuid.uuid4().hex
+    conn = get_db()
+    with conn:
+        cursor = conn.execute("UPDATE ai_runs SET status='running',claim_token=?,claim_until=?,updated_at=CURRENT_TIMESTAMP WHERE run_id=? AND user_id=? AND status='queued'", (token, time.time() + duration, run_id, user_id))
+    return token if cursor.rowcount else None
+
+
+def link_session(conn, run_id, user_id, token, session_id):
+    cursor = conn.execute("UPDATE ai_runs SET session_id=?,updated_at=CURRENT_TIMESTAMP WHERE run_id=? AND user_id=? AND status='running' AND claim_token=? AND claim_until>? AND session_id IS NULL", (session_id, run_id, user_id, token, time.time()))
+    if not cursor.rowcount:
+        raise RunConflict("任务已被更新，本次生成不能保存")
+
+
+def append_event(run_id, user_id, token, event):
+    if event.get("type") not in {"question", "question_update", "pipeline_stage", "quality", "progress"}:
+        return
+    conn = get_db()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT event_seq,snapshot FROM ai_runs WHERE run_id=? AND user_id=? AND claim_token=? AND status='running' AND claim_until>?", (run_id, user_id, token, time.time())).fetchone()
+        if not row:
+            raise RunConflict("任务已过期")
+        seq = row["event_seq"] + 1
+        snapshot = _reduce_snapshot(json.loads(row["snapshot"]), event)
+        conn.execute("INSERT INTO ai_run_events(run_id,seq,data) VALUES(?,?,?)", (run_id, seq, json.dumps(event, ensure_ascii=False)))
+        conn.execute("UPDATE ai_runs SET event_seq=?,snapshot=? WHERE run_id=?", (seq, json.dumps(snapshot, ensure_ascii=False), run_id))
+        conn.execute("DELETE FROM ai_run_events WHERE run_id=? AND seq<=?", (run_id, seq - EVENT_LIMIT))
+
+
+def events(run_id, user_id, after=0):
+    replay = read_replay(run_id, user_id, after)
+    return replay["events"] if replay else []
+
+
+def read_replay(run_id, user_id, after=0):
+    """Read terminal state, cursor and events from one SQLite read snapshot.
+
+    A retry or evicted cursor requires replacing the preview with the snapshot.
+    The cursor is monotonic for the whole run, including explicit retries.
+    """
+    conn = get_db()
+    with conn:
+        conn.execute("BEGIN")
+        row = conn.execute("SELECT * FROM ai_runs WHERE run_id=? AND user_id=?", (run_id, user_id)).fetchone()
+        if row is None:
+            return None
+        run = _public_run(conn, row)
+        snapshot = json.loads(row["snapshot"])
+        rows = conn.execute("SELECT seq,data FROM ai_run_events WHERE run_id=? ORDER BY seq", (run_id,)).fetchall()
+        reset = after < row["attempt_start"] or after > row["event_seq"] or bool(rows and after < rows[0]["seq"] - 1)
+        history = [{**json.loads(event["data"]), "run_id": run_id, "event_seq": event["seq"]}
+                   for event in rows if event["seq"] > after]
+        if run["status"] == "deleted":
+            snapshot, history = {}, []
+        elif run["status"] == "succeeded" and run["result"]:
+            # Frozen at commit: later answering/editing does not rewrite replay.
+            result = run["result"]
+            snapshot.update(questions=result.get("questions", snapshot.get("questions", [])), quality=result.get("quality"))
+        return {"run": run, "cursor": row["event_seq"], "attempt": row["attempt"],
+                "reset": reset, "snapshot": snapshot, "events": history}
+
+
+def finish(run_id, user_id, token, result=None, error=None):
+    conn = get_db()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        owned = conn.execute("SELECT session_id FROM ai_runs WHERE run_id=? AND user_id=? AND claim_token=? AND status='running' AND claim_until>?", (run_id, user_id, token, time.time())).fetchone()
+        if owned is None:
+            return False
+        session_id = result.get("session_id") if result else None
+        if result:
+            session = conn.execute("SELECT * FROM sessions WHERE session_id=? AND user_id=?", (session_id, user_id)).fetchone()
+            if owned["session_id"] != session_id or session is None or (session["mode"] == "resume" and json.loads(session["meta"] or "{}").get("initialization_status") != "ready"):
+                raise RunConflict("任务结果未关联可用的训练会话")
+            result = _session_result(session, result)
+        cursor = conn.execute("UPDATE ai_runs SET status=?,result=?,error=?,session_id=COALESCE(session_id,?),claim_token=NULL,claim_until=NULL,updated_at=CURRENT_TIMESTAMP WHERE run_id=? AND user_id=? AND claim_token=? AND status='running'", ("succeeded" if result else "failed", json.dumps(result, ensure_ascii=False) if result else None, error, session_id, run_id, user_id, token))
+    return bool(cursor.rowcount)
+
+
+def recover():
+    """Single-worker startup: preserve committed results, don't replay side effects."""
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM ai_runs WHERE status='running' OR (status IN ('failed','interrupted') AND session_id IS NOT NULL)").fetchall()
+    with conn:
+        for row in rows:
+            session = conn.execute("SELECT * FROM sessions WHERE session_id=? AND user_id=?", (row["session_id"], row["user_id"])).fetchone()
+            meta = json.loads(session["meta"] or "{}") if session else {}
+            ready = session is not None and (session["mode"] != "resume" or meta.get("initialization_status") == "ready")
+            if ready:
+                result = _session_result(session)
+                conn.execute("UPDATE ai_runs SET status='succeeded',result=?,error=NULL,claim_token=NULL,claim_until=NULL WHERE run_id=?", (json.dumps(result, ensure_ascii=False), row["run_id"]))
+            else:
+                if session is not None:
+                    from backend.storage.sessions import discard_unready_resume
+                    discard_unready_resume(conn, row["session_id"], row["user_id"])
+                conn.execute("UPDATE ai_runs SET status='interrupted',error=?,claim_token=NULL,claim_until=NULL WHERE run_id=?", ("服务重启中断了本次准备，请查看训练记录后重新发起。", row["run_id"]))
+                if row["kind"] == "workspace":
+                    task_id = json.loads(row["payload"])["task_id"]
+                    conn.execute("UPDATE training_tasks SET claim_token=NULL,claim_until=NULL WHERE id=? AND user_id=? AND session_id IS NULL", (task_id, row["user_id"]))
+    # Reconcile a restart between session/run completion and action receipt.
+    from backend.storage.assistant_actions import record_result
+    for row in conn.execute("SELECT r.* FROM ai_runs r JOIN assistant_actions a ON r.request_key='action:'||a.action_id AND r.user_id=a.user_id WHERE r.status='succeeded' AND a.status='pending'").fetchall():
+        try:
+            record_result(row["request_key"][7:], row["user_id"], True, row["session_id"])
+        except (LookupError, ValueError):
+            logger.warning("Cannot reconcile action receipt for run %s", row["run_id"])
+    return [dict(row) for row in conn.execute("SELECT run_id,user_id FROM ai_runs WHERE status='queued'").fetchall()]
+
+
+def retry(run_id, user_id):
+    conn = get_db()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM ai_runs WHERE run_id=? AND user_id=?", (run_id, user_id)).fetchone()
+        if not row:
+            raise LookupError("训练任务不存在")
+        if row["status"] not in {"failed", "interrupted"}:
+            raise RunConflict("该任务尚未失败或已经完成，请查看现有状态")
+        if row["session_id"] and conn.execute("SELECT 1 FROM sessions WHERE session_id=? AND user_id=?", (row["session_id"], user_id)).fetchone():
+            # A timed-out synchronous initializer may still hold its execution
+            # slot. Only startup reconciliation knows the old worker is gone.
+            raise RunConflict("本次任务已有训练记录，请先查看该记录，不重复创建")
+        if conn.execute("SELECT COUNT(*) FROM ai_runs WHERE user_id=? AND status IN ('queued','running')", (user_id,)).fetchone()[0] >= 3:
+            raise RunConflict("已有三项训练正在准备，请稍后重试")
+        if conn.execute("SELECT COUNT(*) FROM ai_runs WHERE status IN ('queued','running')").fetchone()[0] >= 32:
+            raise RunConflict("训练准备队列已满，请稍后重试")
+        conn.execute("UPDATE ai_runs SET status='queued',session_id=NULL,result=NULL,error=NULL,claim_token=NULL,claim_until=NULL,attempt=attempt+1,attempt_start=event_seq+1,event_seq=event_seq+1,snapshot='{}',updated_at=CURRENT_TIMESTAMP WHERE run_id=?", (run_id,))
+        conn.execute("DELETE FROM ai_run_events WHERE run_id=?", (run_id,))
+    return get_run(run_id, user_id)

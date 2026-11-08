@@ -33,6 +33,22 @@ class Settings(BaseSettings):
     api_key: str = ""
     model: str = ""
     temperature: float = 0.7
+    # Shared across concurrent requests in the single-worker deployment.
+    ai_task_timeout_seconds: float = Field(default=600, ge=1, le=1800)
+    llm_max_attempts: int = Field(default=4, ge=1, le=12)
+    llm_concurrency: int = Field(default=8, ge=1, le=32)
+    llm_channel_concurrency: int = Field(default=4, ge=1, le=16)
+    llm_user_concurrency: int = Field(default=4, ge=1, le=16)
+    llm_max_waiters: int = Field(default=32, ge=0, le=256)
+    image_input_token_estimate: int = Field(default=6000, ge=85, le=100000)
+    image_low_detail_token_estimate: int = Field(default=6000, ge=85, le=100000)
+    embedding_concurrency: int = Field(default=2, ge=1, le=16)
+    embedding_channel_concurrency: int = Field(default=2, ge=1, le=16)
+    embedding_user_concurrency: int = Field(default=2, ge=1, le=16)
+    embedding_background_concurrency: int = Field(default=1, ge=1, le=8)
+    embedding_max_waiters: int = Field(default=32, ge=0, le=256)
+    embedding_call_timeout_seconds: float = Field(default=45, ge=1, le=300)
+    embedding_index_call_timeout_seconds: float = Field(default=180, ge=1, le=600)
 
     # Embedding — explicit backend + separate config for API/local modes
     embedding_backend: str = ""  # api | local; empty keeps legacy inference
@@ -83,12 +99,6 @@ class Settings(BaseSettings):
     # Interview settings
     max_questions_per_phase: int = 5
     max_drill_questions: int = 15
-
-    # Context budgeting (context_assembler.py) — fallback input window in tokens
-    # when no LLM channel declares an explicit `context_window`. Set to 200k:
-    # the channels in use are large-window models (≥258k), so the old 32k floor
-    # silently starved the drill context budget down to its 1000-token floor.
-    default_context_window: int = 200000
 
     # Redis (optional — empty string disables; falls back to in-memory LRU)
     redis_url: str = ""

@@ -1,17 +1,16 @@
-export type ReasoningEffort = "" | "minimal" | "low" | "medium" | "high" | "xhigh";
-export type ChannelTier = "small" | "large";
+export type ReasoningEffort = string;
 
 export interface LLMChannel {
+  capabilities?: ("text" | "tools" | "vision" | "json_schema")[] | null;
   id: string;
   name: string;
   api_base: string;
   keys: string[];
   model: string;
-  temperature: number;
+  temperature: number | null;
   reasoning_effort?: ReasoningEffort;
-  max_tokens?: number;
-  timeout?: number;
-  tier?: ChannelTier;
+  max_output_tokens: number;
+  context_window: number;
   priority: number;
   enabled: boolean;
   proxy?: string;
