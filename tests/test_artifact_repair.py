@@ -120,5 +120,3 @@ def test_active_batch_evaluator_repairs_once_and_keeps_full_answer(monkeypatch):
     result = events[-1]["data"]
     assert result["artifact_validation"]["repaired"] and len(model.calls) == 1
     assert result["scores"][0]["score"] == 8
-
-
