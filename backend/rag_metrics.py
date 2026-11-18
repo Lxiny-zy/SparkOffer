@@ -95,15 +95,15 @@ class RetrievalMetrics:
 
 @dataclass
 class GenerationMetrics:
-    faithfulness: float = 0.0
-    answer_relevance: float = 0.0
-    answer_correctness: float = 0.0
+    faithfulness: float | None = None
+    answer_relevance: float | None = None
+    answer_correctness: float | None = None
 
     def to_dict(self) -> dict:
         return {
-            "faithfulness": round(self.faithfulness, 4),
-            "answer_relevance": round(self.answer_relevance, 4),
-            "answer_correctness": round(self.answer_correctness, 4),
+            "faithfulness": round(self.faithfulness, 4) if self.faithfulness is not None else None,
+            "answer_relevance": round(self.answer_relevance, 4) if self.answer_relevance is not None else None,
+            "answer_correctness": round(self.answer_correctness, 4) if self.answer_correctness is not None else None,
         }
 
 
@@ -211,9 +211,9 @@ def extract_generation_metrics(per_question_scores: list[dict]) -> GenerationMet
     if not faithfulness_vals and not relevance_vals:
         return None
 
-    faith = float(np.mean(faithfulness_vals)) if faithfulness_vals else 0.0
-    relevance = float(np.mean(relevance_vals)) if relevance_vals else 0.0
-    correctness = faith * 0.4 + relevance * 0.6
+    faith = float(np.mean(faithfulness_vals)) if faithfulness_vals else None
+    relevance = float(np.mean(relevance_vals)) if relevance_vals else None
+    correctness = faith * 0.4 + relevance * 0.6 if faith is not None and relevance is not None else None
 
     return GenerationMetrics(
         faithfulness=faith,

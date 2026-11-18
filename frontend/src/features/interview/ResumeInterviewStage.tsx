@@ -1,0 +1,244 @@
+import React, { useEffect, useRef } from "react";
+import { Loader2, RefreshCw } from "lucide-react";
+import ChatBubble from "../../components/ChatBubble";
+import { scrollToElement } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import type { ChatMessage } from "../../types/api";
+
+export interface ResumeInterviewStageProps {
+  modeBadge: { text: string; variant: string };
+  topic?: string;
+  progress: string;
+  backgroundSyncing: boolean;
+  messages: ChatMessage[];
+  input: string;
+  sending: boolean;
+  sendProgress: string;
+  reviewing: boolean;
+  evalProgress: string;
+  finished: boolean;
+  withdrawing: boolean;
+  resumeRestoreWarning: string | null;
+  resumeSendError: string | null;
+  resumeEvalError: string | null;
+  onInputChange: (v: string) => void;
+  onSend: () => void;
+  onRegenerate: () => void;
+  onEditFailedAnswer: () => void;
+  onRetrySync: () => void;
+  onEndResume: () => void;
+  onRequestEndConfirm: () => void;
+}
+
+export function ResumeInterviewStage({
+  modeBadge,
+  topic,
+  progress,
+  backgroundSyncing,
+  messages,
+  input,
+  sending,
+  sendProgress,
+  reviewing,
+  evalProgress,
+  finished,
+  withdrawing,
+  resumeRestoreWarning,
+  resumeSendError,
+  resumeEvalError,
+  onInputChange,
+  onSend,
+  onRegenerate,
+  onEditFailedAnswer,
+  onRetrySync,
+  onEndResume,
+  onRequestEndConfirm,
+}: ResumeInterviewStageProps) {
+  const chatEndRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    scrollToElement(chatEndRef.current);
+  }, [messages, sending]);
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      onSend();
+    }
+  };
+
+  return (
+    <div className="sig-page sig-workspace flex-1 flex flex-col h-full">
+      <div
+        className="sig-workspace-header flex items-center justify-between px-4 py-3 md:px-6 border-b border-border/50"
+        style={{ background: "var(--sig-bg)" }}
+      >
+        <div className="flex items-center gap-2 md:gap-3 flex-wrap">
+          <Badge variant={modeBadge.variant as any}>{modeBadge.text}</Badge>
+          {topic && <span className="text-sm text-dim">{topic}</span>}
+          {progress && (
+            <span className="text-[13px] text-dim flex items-center gap-1.5">
+              <span className="text-border">|</span>
+              进度: {progress}
+            </span>
+          )}
+          {backgroundSyncing && (
+            <span className="text-[11px] text-dim flex items-center gap-1 whitespace-nowrap">
+              <Loader2 size={11} className="animate-spin" />
+              同步中
+            </span>
+          )}
+        </div>
+        <Button
+          variant="destructive"
+          size="sm"
+          onClick={() => (finished ? onEndResume() : onRequestEndConfirm())}
+          disabled={reviewing || sending || !!resumeSendError || !!resumeRestoreWarning}
+          title={
+            resumeSendError
+              ? "请先恢复或修改上一轮回答，再结束面试"
+              : resumeRestoreWarning
+                ? "请先重新同步会话，再结束面试"
+                : sending
+                  ? "面试官回复中，请稍候"
+                  : undefined
+          }
+        >
+          {reviewing ? evalProgress || "生成复盘中..." : finished ? "查看复盘" : "结束面试"}
+        </Button>
+      </div>
+
+      <div className="sig-workspace-scroll flex-1 overflow-y-auto px-4 py-6 md:px-6 md:py-8 flex flex-col gap-7 max-w-3xl w-full mx-auto">
+        {messages.map((msg, i) => (
+          <ChatBubble key={i} role={msg.role} content={msg.content} />
+        ))}
+
+        {resumeRestoreWarning && !sending && (
+          <div className="rounded-md bg-orange/8 border border-orange/25 px-4 py-3 flex flex-col gap-2 animate-fade-in">
+            <div className="text-sm font-medium leading-relaxed">{resumeRestoreWarning}</div>
+            <div className="text-[13px] text-dim">当前展示本地保留内容，可重新同步服务端会话。</div>
+            <div className="flex justify-end">
+              <Button variant="outline" size="sm" className="gap-1.5" onClick={onRetrySync}>
+                <RefreshCw size={14} />
+                重新同步
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {resumeSendError && !sending && (
+          <div className="rounded-md bg-red/8 border border-red/20 px-4 py-3 flex flex-col gap-2 animate-fade-in">
+            <div className="text-sm text-red font-medium leading-relaxed">面试官回复中断：{resumeSendError}</div>
+            <div className="text-[13px] text-dim">你的回答已保留，可重新生成回复，或撤回后修改这条回答。</div>
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-1.5"
+                onClick={onEditFailedAnswer}
+                disabled={withdrawing || sending}
+              >
+                {withdrawing ? <Loader2 size={14} className="animate-spin" /> : null}
+                修改回答
+              </Button>
+              <Button
+                variant="default"
+                size="sm"
+                className="gap-1.5"
+                onClick={onRegenerate}
+                disabled={withdrawing || sending}
+              >
+                <RefreshCw size={14} />
+                重新生成
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {resumeEvalError && !reviewing && (
+          <div className="rounded-md bg-red/8 border border-red/20 px-4 py-3 flex flex-col gap-2 animate-fade-in">
+            <div className="text-sm text-red font-medium leading-relaxed">复盘生成失败：{resumeEvalError}</div>
+            <div className="text-[13px] text-dim">面试记录已保存，可直接重试。</div>
+            <div className="flex justify-end">
+              <Button variant="default" size="sm" className="gap-1.5" onClick={onEndResume}>
+                <RefreshCw size={14} />
+                重新生成复盘
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {reviewing && (
+          <div className="flex flex-col items-center gap-3 px-4 py-6 text-dim text-sm animate-fade-in">
+            <div className="flex gap-2">
+              <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot" />
+              <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot [animation-delay:0.2s]" />
+              <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot [animation-delay:0.4s]" />
+            </div>
+            <span>正在生成面试复盘...</span>
+            <span className="text-[13px] opacity-60">{evalProgress || "AI 正在回顾整场面试并评估你的表现"}</span>
+          </div>
+        )}
+
+        {!resumeSendError &&
+          !resumeRestoreWarning &&
+          !sending &&
+          !reviewing &&
+          messages.length >= 2 &&
+          messages[messages.length - 2]?.role === "user" &&
+          messages[messages.length - 1]?.role === "assistant" && (
+            <div className="flex">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-dim h-7 px-2 text-xs gap-1"
+                onClick={onRegenerate}
+                title="重新生成上一条回复（无需重新输入回答）"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                重新生成
+              </Button>
+            </div>
+          )}
+
+        {sending && (
+          <div className="flex items-center gap-2 px-4 py-3 text-dim text-sm">
+            <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot" />
+            <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot [animation-delay:0.2s]" />
+            <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot [animation-delay:0.4s]" />
+            <span className="ml-1">{sendProgress || "面试官思考中..."}</span>
+          </div>
+        )}
+        <div ref={chatEndRef} />
+      </div>
+
+      <div
+        className="sig-workspace-composer px-3 pt-3 pb-4 md:px-6 md:pt-4 md:pb-6 flex justify-center safe-area-bottom border-t border-border/50"
+        style={{ background: "var(--sig-bg)" }}
+      >
+        <div className="relative w-full max-w-3xl">
+          <textarea
+            ref={textareaRef}
+            className="sig-textarea w-full min-h-[72px] md:min-h-[80px] max-h-[200px] md:max-h-[240px] text-[15px]"
+            value={input}
+            onChange={(e) => onInputChange(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={
+              finished
+                ? "面试已结束"
+                : resumeRestoreWarning
+                  ? "请先重新同步会话"
+                  : resumeSendError
+                    ? "请先恢复上一轮回复"
+                    : "输入你的回答... (Enter 发送)"
+            }
+            disabled={finished || sending || !!resumeSendError || !!resumeRestoreWarning}
+            rows={3}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -200,3 +200,25 @@ def test_migration_tool_preserves_source_credentials_and_rejects_overwrite(tmp_p
     with pytest.raises(FileExistsError):
         write_new(target, {})
     assert json.loads(target.read_text()) == converted
+
+
+@pytest.mark.parametrize("count", [5, 10, 15])
+def test_first_training_generates_requested_batch_with_complete_evidence(monkeypatch, count):
+    from backend.graphs import drill_pipeline
+    pipeline = drill_pipeline.DrillPipeline("python", "first-time-user", question_count=count)
+    evidence = "完整冷启动知识参考 " * 2000 + "END-COLD-REFERENCE"
+    pipeline.ctx = {"is_cold_start": True, "topic_name": "Python", "knowledge_ctx": evidence, "knowledge_chunks": 3}
+    output = json.dumps([{"question": f"Question {i}", "difficulty": 2} for i in range(count)])
+    monkeypatch.setattr(drill_pipeline, "get_langchain_llm", lambda: object())
+    async def stream(_model, messages):
+        assert evidence in messages[-1].content
+        assert f"{count} 道" in messages[-1].content
+        for start in range(0, len(output), 31):
+            yield "token", output[start:start + 31]
+    monkeypatch.setattr(drill_pipeline, "iter_llm_stream", stream)
+    async def run():
+        return [json.loads(frame[6:]) async for frame in pipeline._stage_generate()]
+    events = asyncio.run(run())
+    assert len(pipeline.questions) == count
+    assert [question["id"] for question in pipeline.questions] == list(range(1, count + 1))
+    assert [event["data"] for event in events if event["type"] == "question"] == pipeline.questions

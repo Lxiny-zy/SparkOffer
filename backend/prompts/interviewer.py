@@ -239,7 +239,7 @@ DRILL_BATCH_EVAL_PROMPT = """你是「{topic_name}」领域的资深工程师，
 """ + LANGUAGE_TERMINOLOGY + """
 
 """ + EVAL_FIELD_DISCIPLINE + """
-- `faithfulness_score`：0-10 整数，回答中的论断在参考知识中有依据→高分；编造虚构→低分。无参考知识时给 5
+- `faithfulness_score`：0-10 整数，回答中的论断在参考知识中有依据→高分；编造虚构→低分。无参考知识时返回 null（无法判断）
 - `answer_relevance_score`：0-10 整数，回答直接切题→高分；跑题答非所问→低分
 - `topic_mastery.notes`：用一句话描述该领域整体掌握程度，**带具体技术点而非泛评**
 

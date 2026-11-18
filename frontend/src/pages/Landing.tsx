@@ -392,14 +392,14 @@ export default function Landing() {
             </div>
             <h1 className="sig-display mt-6 text-[clamp(2.75rem,8.5vw,6.5rem)]">
               <span className="sig-linemask"><span style={{ animationDelay: "0.05s" }}>越练越懂你的</span></span>
-              <span className="sig-linemask"><span style={{ animationDelay: "0.18s" }}>AI 面试<span className="sig-shine">教练</span></span></span>
+              <span className="sig-linemask"><span style={{ animationDelay: "0.18s" }}>AI 面试<span className="sig-shine">教练</span><span className="sig-accent-c">.</span></span></span>
             </h1>
             <p className="sig-rise mt-8 max-w-xl text-[15px] md:text-base leading-relaxed text-[color:var(--sig-dim)]" style={{ animationDelay: "0.35s" }}>
               不是一次性问答，而是跨会话的训练闭环 —— 作答、评估、画像更新、复习调度自动完成。
               你练得越多，AI 越懂你；下一道题，永远来自你此刻真实的薄弱点。
             </p>
             <div className="sig-rise mt-10 flex flex-col sm:flex-row items-stretch sm:items-center gap-3" style={{ animationDelay: "0.45s" }}>
-              <button onClick={() => navigate("/login")} className="sig-cta btn-sheen justify-center">
+              <button data-magnetic onClick={() => navigate("/login")} className="sig-cta btn-sheen magnetic justify-center">
                 立即开始训练 <ArrowRight size={16} />
               </button>
               <button
@@ -413,7 +413,7 @@ export default function Landing() {
 
           {/* Spec sheet */}
           <div className="lg:col-span-4 sig-rise" style={{ animationDelay: "0.55s" }}>
-            <div className="sig-spec-panel">
+            <div data-spotlight className="sig-spec-panel spotlight">
             <div className="sig-kicker mb-4">规格 / SPEC</div>
             <div className="sig-hr" />
             {SPECS.map((s) => (
@@ -577,7 +577,7 @@ export default function Landing() {
           <span className="sig-accent-c">holder</span> 了吗？
         </h2>
         <div className="sig-reveal mt-12 flex justify-center" style={{ transitionDelay: "160ms" }}>
-          <button onClick={() => navigate("/login")} className="sig-cta btn-sheen">
+          <button data-magnetic onClick={() => navigate("/login")} className="sig-cta btn-sheen magnetic">
             免费开始 <ArrowRight size={16} />
           </button>
         </div>

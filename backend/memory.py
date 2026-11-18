@@ -1031,11 +1031,8 @@ def _apply_deterministic_update(profile: dict, resolved: list, new_strong: list,
 
     for sp in new_strong:
         sp_text = sp.get("point", sp) if isinstance(sp, dict) else str(sp)
-        for w in profile.get("weak_points", []):
-            if w.get("topic") == (sp.get("topic") if isinstance(sp, dict) else topic) and not w.get("improved"):
-                w["improved"] = True
-                w["improved_at"] = now
-                break
+        # A strength in the same topic is not evidence that an arbitrary weak
+        # point improved. Graduation remains tied to its own SR observations.
         existing = {s["point"] for s in profile.get("strong_points", [])}
         if sp_text not in existing:
             profile.setdefault("strong_points", []).append({

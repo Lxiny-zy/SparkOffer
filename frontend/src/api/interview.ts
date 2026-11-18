@@ -3,7 +3,6 @@ import { dispatchGenerationEvent, type GenerationCallbacks, type GenerationResul
 export type { PipelineStageEvent, RAGRetrievalMetrics } from "../types/generation";
 import { fetchSSE, withSSETimeout, SSETerminalError, type SSECallbacks } from "./sse";
 import type {
-  Question,
   InterviewStartResponse,
   EndInterviewResponse,
   Profile,
@@ -64,13 +63,13 @@ interface StreamCallbacks extends GenerationCallbacks {
   onError?: (message: string) => void;
 }
 
-export async function startInterviewStream(mode: string, topic: string | null, callbacks: StreamCallbacks, externalSignal?: AbortSignal, questionCount = 10): Promise<void> {
+export async function startInterviewStream(mode: string, topic: string | null, callbacks: StreamCallbacks, externalSignal?: AbortSignal, questionCount = 10, target?: { weak_point_id: string }): Promise<void> {
   const { onDone, onError } = callbacks;
   await withSSETimeout(async (signal) => {
     const res = await authFetch(`${API_BASE}/interview/start-stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode, topic, request_key: crypto.randomUUID(), question_count: questionCount }),
+      body: JSON.stringify({ mode, topic, request_key: crypto.randomUUID(), question_count: questionCount, ...target }),
       signal,
     });
     if (!res.ok) throw new Error(await res.text());
@@ -172,9 +171,9 @@ export async function withdrawResumeTurn(
 }
 
 export interface RAGEvalMetrics {
-  faithfulness: number;
-  answer_relevance: number;
-  answer_correctness: number;
+  faithfulness: number | null;
+  answer_relevance: number | null;
+  answer_correctness: number | null;
   per_question: { question_id: number; faithfulness: number; answer_relevance: number }[];
 }
 

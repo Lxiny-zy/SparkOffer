@@ -20,7 +20,7 @@ export function WeakPointEvidence({ point, onChanged }: { point: WeakPoint; onCh
         {entry.match_method === "substring" && <p className="text-dim">由薄弱点关键词匹配关联，可核对原题并纠错。</p>}
         {entry.session_id && <Link className="text-primary underline" to={`/review/${encodeURIComponent(entry.session_id)}`}>查看原始训练与评分</Link>}
       </li>)}</ul> : <p className="text-dim">这条历史反馈尚未关联具体训练依据，后续观察会在此记录。</p>}
-      {point.topic && <div className="flex gap-3"><Link className="text-primary underline" to={`/training?mode=topic_drill&topic=${encodeURIComponent(point.topic)}`}>练同类题</Link><Link className="text-primary underline" to={`/knowledge-training?topic=${encodeURIComponent(point.topic)}`}>复习知识卡</Link></div>}
+      {point.topic && <div className="flex gap-3"><Link className="text-primary underline" to={`/training?mode=topic_drill&topic=${encodeURIComponent(point.topic)}${point.id ? `&weak_point_id=${encodeURIComponent(point.id)}` : ""}`}>{point.id ? "针对这一项复练" : "练同类题"}</Link><Link className="text-primary underline" to={`/knowledge-training?topic=${encodeURIComponent(point.topic)}`}>复习知识卡</Link></div>}
       {point.id && <>
         <label className="block">你的说明<textarea aria-label="反馈纠错说明" className="sig-textarea w-full mt-1" maxLength={2000} value={note} onChange={event => setNote(event.target.value)} /></label>
         <p className="text-dim">标记不准确后暂停按此项推荐和复习，保留原始观察及分数。可随时恢复。</p>

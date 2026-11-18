@@ -11,6 +11,7 @@ const badgeVariants = cva(
         secondary: "",
         destructive: "sig-badge-danger",
         success: "sig-badge-success",
+        warning: "sig-badge-warning",
         outline: "",
         blue: "sig-badge-info",
       },

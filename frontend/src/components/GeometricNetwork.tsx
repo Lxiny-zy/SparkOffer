@@ -6,15 +6,23 @@ interface Node {
   y: number;
   vx: number;
   vy: number;
+  hub: boolean;
 }
 
-const MAX_NODES = 32;
-const LINK_DIST = 160;
-const NODE_RADIUS = 1.8;
-const SPEED = 0.22;
-const DENSITY = 38000; // px² per node
-const CURSOR_DIST = 200; // nodes within this of the cursor link up to it
+interface SignalPulse {
+  from: number;
+  to: number;
+  t: number;
+  speed: number;
+}
 
+/**
+ * Blueprint Memory Telemetry Network — nodes + distance-faded hairlines +
+ * cursor synaptic links + live signal pulses traveling across edges.
+ *
+ * Theme-aware (`--sig-accent`), pauses when off-screen or tab hidden,
+ * and renders a single crisp static frame under `prefers-reduced-motion`.
+ */
 export default function GeometricNetwork() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -25,25 +33,29 @@ export default function GeometricNetwork() {
     if (!ctx) return;
 
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const AREA_PER_NODE = 15500;
+    const LINK_DIST = 148;
+    const CURSOR_DIST = 185;
+    const SPEED = 0.24;
+
     let nodes: Node[] = [];
+    let pulses: SignalPulse[] = [];
     let raf = 0;
     let inViewport = true;
     let pageVisible = !document.hidden;
-    let colors = readColors();
-    // Cached canvas viewport rect — maps the shared pointer (clientX/Y) into
-    // canvas-local space. Refreshed on resize + ResizeObserver (sidebar collapse).
     let rect = canvas.getBoundingClientRect();
+    let colors = readColors();
 
     function readColors() {
+      const dark = document.documentElement.classList.contains("dark");
       const scope = canvas!.closest(".sig-root") || document.documentElement;
-      const root = getComputedStyle(scope);
-      const isDark = document.documentElement.classList.contains("dark");
-      const accent = toRgb(root.getPropertyValue("--sig-accent").trim()) || (isDark ? [139, 108, 255] : [109, 59, 255]);
+      const raw = getComputedStyle(scope).getPropertyValue("--sig-accent").trim();
+      const accent = toRgb(raw) ?? (dark ? [139, 108, 255] : [109, 59, 255]);
       return {
-        line: accent,
         node: accent,
-        lineOpacity: isDark ? 0.24 : 0.18,
-        nodeOpacity: isDark ? 0.72 : 0.52,
+        line: accent,
+        nodeOpacity: dark ? 0.55 : 0.42,
+        lineOpacity: dark ? 0.24 : 0.18,
       };
     }
 
@@ -54,28 +66,21 @@ export default function GeometricNetwork() {
       canvas!.width = Math.max(1, Math.floor(w * dpr));
       canvas!.height = Math.max(1, Math.floor(h * dpr));
       ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);
+      rect = canvas!.getBoundingClientRect();
 
-      const target = Math.min(MAX_NODES, Math.max(10, Math.round((w * h) / DENSITY)));
-      if (nodes.length === 0) {
-        nodes = Array.from({ length: target }, () => ({
+      const count = Math.min(82, Math.max(22, Math.round((w * h) / AREA_PER_NODE)));
+      nodes = Array.from({ length: count }, (_, idx) => {
+        const a = Math.random() * Math.PI * 2;
+        const s = SPEED * (0.5 + Math.random() * 0.85);
+        return {
           x: Math.random() * w,
           y: Math.random() * h,
-          vx: (Math.random() - 0.5) * SPEED,
-          vy: (Math.random() - 0.5) * SPEED,
-        }));
-      } else if (nodes.length < target) {
-        while (nodes.length < target) {
-          nodes.push({
-            x: Math.random() * w,
-            y: Math.random() * h,
-            vx: (Math.random() - 0.5) * SPEED,
-            vy: (Math.random() - 0.5) * SPEED,
-          });
-        }
-      } else if (nodes.length > target) {
-        nodes.length = target;
-      }
-      rect = canvas!.getBoundingClientRect();
+          vx: Math.cos(a) * s,
+          vy: Math.sin(a) * s,
+          hub: idx % 7 === 0,
+        };
+      });
+      pulses = [];
     }
 
     function stop() {
@@ -94,22 +99,26 @@ export default function GeometricNetwork() {
       raf = 0;
       const w = canvas!.clientWidth;
       const h = canvas!.clientHeight;
+      if (!w || !h) {
+        schedule();
+        return;
+      }
       ctx!.clearRect(0, 0, w, h);
 
       if (!reduced) {
         for (const n of nodes) {
           n.x += n.vx;
           n.y += n.vy;
-          if (n.x < 0) { n.x = 0; n.vx *= -1; }
-          else if (n.x > w) { n.x = w; n.vx *= -1; }
-          if (n.y < 0) { n.y = 0; n.vy *= -1; }
-          else if (n.y > h) { n.y = h; n.vy *= -1; }
+          if (n.x < 0 || n.x > w) n.vx = -n.vx;
+          if (n.y < 0 || n.y > h) n.vy = -n.vy;
         }
       }
 
-      // Links: opacity falls off with distance
-      ctx!.lineWidth = 1;
       const [lr, lg, lb] = colors.line;
+      const [nr, ng, nb] = colors.node;
+      ctx!.lineWidth = 1;
+
+      const candidateEdges: [number, number][] = [];
       for (let i = 0; i < nodes.length; i++) {
         for (let j = i + 1; j < nodes.length; j++) {
           const dx = nodes[i].x - nodes[j].x;
@@ -123,17 +132,55 @@ export default function GeometricNetwork() {
             ctx!.moveTo(nodes[i].x, nodes[i].y);
             ctx!.lineTo(nodes[j].x, nodes[j].y);
             ctx!.stroke();
+            if (d < LINK_DIST * 0.8) candidateEdges.push([i, j]);
           }
         }
       }
 
-      // Cursor reactivity — links reach toward the pointer when it's over the
-      // canvas. Brighter than ambient links so the network visibly "leans in".
-      // Purely visual (no velocity changes) → stable, no clumping.
-      if (!reduced && pointer.active) {
-        const cx = pointer.x - rect.left;
-        const cy = pointer.y - rect.top;
-        if (cx >= 0 && cx <= w && cy >= 0 && cy <= h) {
+      // Spawn & advance subtle telemetry signal pulses along active edges
+      if (!reduced && candidateEdges.length > 0 && pulses.length < 4 && Math.random() < 0.045) {
+        const [a, b] = candidateEdges[Math.floor(Math.random() * candidateEdges.length)];
+        const flip = Math.random() < 0.5;
+        pulses.push({
+          from: flip ? b : a,
+          to: flip ? a : b,
+          t: 0,
+          speed: 0.012 + Math.random() * 0.014,
+        });
+      }
+
+      if (!reduced && pulses.length > 0) {
+        const alive: SignalPulse[] = [];
+        for (const p of pulses) {
+          p.t += p.speed;
+          const u = nodes[p.from];
+          const v = nodes[p.to];
+          if (p.t < 1 && u && v) {
+            const dx = u.x - v.x;
+            const dy = u.y - v.y;
+            if (dx * dx + dy * dy < LINK_DIST * LINK_DIST * 1.15) {
+              const px = u.x + (v.x - u.x) * p.t;
+              const py = u.y + (v.y - u.y) * p.t;
+              const alpha = Math.sin(p.t * Math.PI) * 0.85;
+              ctx!.fillStyle = `rgba(${nr},${ng},${nb},${alpha})`;
+              ctx!.beginPath();
+              ctx!.arc(px, py, 2.2, 0, Math.PI * 2);
+              ctx!.fill();
+              alive.push(p);
+            }
+          }
+        }
+        pulses = alive;
+      }
+
+      // Cursor synaptic links + proximity brightening
+      let cx = -9999;
+      let cy = -9999;
+      const cursorInside = !reduced && pointer.active;
+      if (cursorInside) {
+        cx = pointer.x - rect.left;
+        cy = pointer.y - rect.top;
+        if (cx >= -40 && cx <= w + 40 && cy >= -40 && cy <= h + 40) {
           for (const n of nodes) {
             const dx = n.x - cx;
             const dy = n.y - cy;
@@ -141,7 +188,7 @@ export default function GeometricNetwork() {
             if (d2 < CURSOR_DIST * CURSOR_DIST) {
               const d = Math.sqrt(d2);
               const t = 1 - d / CURSOR_DIST;
-              ctx!.strokeStyle = `rgba(${lr},${lg},${lb},${t * colors.lineOpacity * 2})`;
+              ctx!.strokeStyle = `rgba(${lr},${lg},${lb},${t * colors.lineOpacity * 2.2})`;
               ctx!.beginPath();
               ctx!.moveTo(cx, cy);
               ctx!.lineTo(n.x, n.y);
@@ -151,13 +198,29 @@ export default function GeometricNetwork() {
         }
       }
 
-      // Nodes
-      const [nr, ng, nb] = colors.node;
-      ctx!.fillStyle = `rgba(${nr},${ng},${nb},${colors.nodeOpacity})`;
+      // Nodes (hubs get an outer blueprint ring)
       for (const n of nodes) {
+        let boost = 0;
+        if (cursorInside) {
+          const dx = n.x - cx;
+          const dy = n.y - cy;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < CURSOR_DIST * CURSOR_DIST) {
+            boost = (1 - Math.sqrt(d2) / CURSOR_DIST) * 0.45;
+          }
+        }
+        const alpha = Math.min(0.95, colors.nodeOpacity + boost);
+        ctx!.fillStyle = `rgba(${nr},${ng},${nb},${alpha})`;
         ctx!.beginPath();
-        ctx!.arc(n.x, n.y, NODE_RADIUS, 0, Math.PI * 2);
+        ctx!.arc(n.x, n.y, n.hub ? 2.4 : 1.7, 0, Math.PI * 2);
         ctx!.fill();
+
+        if (n.hub || boost > 0.22) {
+          ctx!.strokeStyle = `rgba(${nr},${ng},${nb},${alpha * 0.42})`;
+          ctx!.beginPath();
+          ctx!.arc(n.x, n.y, n.hub ? 5.5 : 4.2, 0, Math.PI * 2);
+          ctx!.stroke();
+        }
       }
 
       schedule();
@@ -166,9 +229,6 @@ export default function GeometricNetwork() {
     resize();
     draw();
 
-    // Debounce resize: dragging a window edge fires hundreds of events; we only
-    // need to re-measure once the user stops, otherwise we keep rebuilding the
-    // node array and dropping frames.
     let resizeTimer: number | null = null;
     const onResize = () => {
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
@@ -210,8 +270,6 @@ export default function GeometricNetwork() {
     }, { threshold: 0.01 });
     visibilityObserver.observe(canvas);
 
-    // Keep the cached rect fresh when the canvas changes size without a window
-    // resize event (e.g. the sidebar collapsing widens the main area).
     const ro = new ResizeObserver(() => {
       rect = canvas!.getBoundingClientRect();
       if (reduced) draw();

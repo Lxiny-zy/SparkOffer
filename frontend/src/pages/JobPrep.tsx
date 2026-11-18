@@ -269,7 +269,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
         </fieldset>
 
         {error && (
-          <div className="mb-4 px-4 py-3 rounded-md border text-sm animate-shake" style={{ borderColor: "color-mix(in srgb, var(--sig-danger) 35%, transparent)", background: "color-mix(in srgb, var(--sig-danger) 8%, transparent)", color: "var(--sig-danger)" }}>
+          <div className="mb-4 px-4 py-3 rounded-md border text-sm animate-fade-in" style={{ borderColor: "color-mix(in srgb, var(--sig-danger) 35%, transparent)", background: "color-mix(in srgb, var(--sig-danger) 8%, transparent)", color: "var(--sig-danger)" }}>
             {error}
           </div>
         )}

@@ -1,3 +1,4 @@
+import AssessmentExperiments from "../components/AssessmentExperiments";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
@@ -318,6 +319,7 @@ export default function Diagnostics() {
       </div>
       <div className="sig-hr my-5" />
 
+      <AssessmentExperiments />
       {/* ── 需要关注 ── */}
       {(failedRebuilds.length > 0 || needsOptimization.length > 0) && (
         <div className="mb-6 space-y-2">

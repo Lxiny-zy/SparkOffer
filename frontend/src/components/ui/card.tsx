@@ -2,19 +2,24 @@ import * as React from "react";
 import { cn } from "@/lib/utils";
 
 interface CardProps extends React.HTMLAttributes<HTMLDivElement> {
-  /** Cursor-following radial highlight on hover. On by default — set false to opt out. */
+  /** Dual-layer cursor spotlight (surface + 1px border edge). On by default — set false to opt out. */
   interactive?: boolean;
-  /** Lift + glow on hover. Off by default; enable for tile-like / clickable cards. */
+  /** Full sig hard-shadow lift on hover for clickable cards. */
   hoverLift?: boolean;
 }
 
 const Card = React.forwardRef<HTMLDivElement, CardProps>(
-  ({ className, interactive = false, hoverLift = false, ...props }, ref) => {
+  ({ className, interactive = true, hoverLift = false, ...props }, ref) => {
     return (
       <div
         ref={ref}
         data-spotlight={interactive ? "" : undefined}
-        className={cn("sig-card text-text transition-all duration-200 ease-[cubic-bezier(0.2,0,0,1)]", interactive && "spotlight", hoverLift && "sig-card-hover", className)}
+        className={cn(
+          "sig-card text-text transition-all duration-200 ease-[cubic-bezier(0.2,0,0,1)]",
+          interactive && "spotlight",
+          hoverLift && "sig-card-hover",
+          className
+        )}
         {...props}
       />
     );

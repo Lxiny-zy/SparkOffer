@@ -69,8 +69,7 @@ async def observe(run_id, user_id, after=0):
 
 @router.get("")
 def list_runs(user_id: str = Depends(get_current_user)):
-    rows = get_db().execute("SELECT run_id FROM ai_runs WHERE user_id=? ORDER BY created_at DESC, rowid DESC LIMIT 20", (user_id,)).fetchall()
-    return {"items": [ai_runs.get_run(row["run_id"], user_id) for row in rows]}
+    return {"items": ai_runs.list_summaries(user_id)}
 
 
 @router.get("/{run_id}")

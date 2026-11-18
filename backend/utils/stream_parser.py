@@ -3,6 +3,53 @@ import json
 import re
 
 
+class QuestionArrayStream:
+    """Scan each arriving character once, decoding only completed objects."""
+    def __init__(self):
+        self.started = False
+        self.finished = False
+        self.depth = 0
+        self.in_string = False
+        self.escape = False
+        self.buffer = []
+        self.scanned = 0
+
+    def feed(self, delta: str) -> list[dict]:
+        objects = []
+        for char in delta:
+            self.scanned += 1
+            if self.finished:
+                continue
+            if not self.started:
+                if char == "[": self.started = True
+                continue
+            if self.depth == 0:
+                if char == "]": self.finished = True
+                elif char == "{":
+                    self.depth = 1
+                    self.buffer = [char]
+                continue
+            self.buffer.append(char)
+            if self.escape:
+                self.escape = False
+            elif char == "\\" and self.in_string:
+                self.escape = True
+            elif char == '"':
+                self.in_string = not self.in_string
+            elif not self.in_string:
+                if char == "{": self.depth += 1
+                elif char == "}":
+                    self.depth -= 1
+                    if self.depth == 0:
+                        try:
+                            obj = json.loads("".join(self.buffer))
+                            if isinstance(obj, dict): objects.append(obj)
+                        except json.JSONDecodeError:
+                            pass  # The full artifact is validated after streaming.
+                        self.buffer = []
+        return objects
+
+
 def extract_complete_objects(partial_json: str) -> tuple[list[dict], str]:
     """Extract complete JSON objects from partial streaming output.
 

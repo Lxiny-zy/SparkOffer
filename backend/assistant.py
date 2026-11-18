@@ -319,7 +319,8 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             return {"data": "用户还没有训练记录，建议先进行一次面试训练。"}
         stats = profile.get("stats", {})
         mastery = profile.get("topic_mastery", {})
-        weak = profile.get("weak_points", [])[:5]
+        from backend.memory_evidence import active_weak_point
+        weak = [point for point in profile.get("weak_points", []) if active_weak_point(point)][:5]
         summary = f"总训练 {stats.get('total_sessions', 0)} 次，综合均分 {stats.get('avg_score', '-')}"
         if mastery:
             top = sorted(mastery.items(), key=lambda x: x[1].get("score", 0), reverse=True)[:3]
@@ -430,7 +431,8 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
                 score = data.get("score", 0)
                 level = data.get("level", "?")
                 lines.append(f"  · {topic_name}: {score}分 (L{level})")
-        weak = profile.get("weak_points", [])
+        from backend.memory_evidence import active_weak_point
+        weak = [point for point in profile.get("weak_points", []) if active_weak_point(point)]
         if weak:
             pts = [w.get("point", str(w)) if isinstance(w, dict) else str(w) for w in weak[:8]]
             lines.append(f"\n主要薄弱点: {', '.join(pts)}")
@@ -805,50 +807,61 @@ async def _stream_assistant_chat_unlocked(
                 "name": tc["name"], "arguments": json.dumps(tc["args"], ensure_ascii=False),
             }} for tc in tool_calls],
         })
+        from backend.storage import assistant_turns
+        from backend.utils.request_context import get_run_id
+        turn_id = get_run_id()
+        # Round-qualified IDs preserve separate attempts even when a provider
+        # reuses its call ID in a later round.
         for tc in tool_calls:
-            yield sse_event({"type": "tool_status", "tool": tc["name"], "call_id": tc["id"], "status": "running"})
-        started = time.monotonic()
+            tc["step_id"] = f"{round_idx + 1}:{tc['id']}"
+            assistant_turns.start_step(turn_id, user_id, tc["step_id"], tc["name"], tc["args"])
+            yield sse_event({"type": "tool_status", "tool": tc["name"], "call_id": tc["step_id"], "status": "running"})
         set_stage(f"assistant:tools:{round_idx + 1}")
-        # Side-effecting frontend actions are issued at most once per turn.
-        # Independent read tools still execute concurrently.
         action_lock = asyncio.Lock()
         async def run_tool(tc):
+            started = time.monotonic()
             if tc.get("name") not in {"start_interview", "navigate"}:
-                return await execute_checked(tc, user_id, TOOL_VALIDATORS, _execute_tool, semaphore)
-            async with action_lock:
-                if action_results:
-                    return tool_error("action_already_issued", "本轮已发送一个页面操作，请等待执行结果后再发起新操作。")
                 result = await execute_checked(tc, user_id, TOOL_VALIDATORS, _execute_tool, semaphore)
-                if result.get("ok"):
-                    action_results[tc["id"]] = result
-                return result
-        tool_task = asyncio.gather(*(run_tool(tc) for tc in tool_calls))
+            else:
+                async with action_lock:
+                    if action_results:
+                        result = tool_error("action_already_issued", "本轮已发送一个页面操作，请等待执行结果后再发起新操作。")
+                    else:
+                        result = await execute_checked(tc, user_id, TOOL_VALIDATORS, _execute_tool, semaphore)
+                        if result.get("ok"):
+                            action_results[tc["id"]] = result
+            duration = round((time.monotonic() - started) * 1000)
+            if not assistant_turns.complete_step(turn_id, user_id, tc["step_id"], result, duration):
+                raise LookupError("执行记录已清除")
+            return tc, result, duration
+        pending = {asyncio.create_task(run_tool(tc)) for tc in tool_calls}
+        ordered = {}
         try:
-            while not tool_task.done():
-                done, _ = await asyncio.wait({tool_task}, timeout=15)
+            while pending:
+                done, pending = await asyncio.wait(pending, timeout=15, return_when=asyncio.FIRST_COMPLETED)
                 if not done:
                     yield sse_event({"type": "ping"})
-            results = tool_task.result()
+                for task in done:
+                    tc, result, duration = task.result()
+                    ordered[tc["step_id"]] = result
+                    identity = json.dumps([tc["name"], tc["args"]], sort_keys=True, ensure_ascii=False)
+                    if result["ok"]:
+                        successful_tools += 1
+                        failures.discard(identity)
+                    else:
+                        failures.add(identity)
+                    yield sse_event({"type": "tool_status", "tool": tc["name"], "call_id": tc["step_id"],
+                                     "status": "completed" if result["ok"] else "failed", "error": result.get("error"), "duration_ms": duration})
+                    if result["ok"] and "action" in result:
+                        pending_actions = True
+                        yield sse_event({"type": "action", **result})
         finally:
-            if not tool_task.done():
-                tool_task.cancel()
-                await asyncio.gather(tool_task, return_exceptions=True)
-        for tc, result in zip(tool_calls, results):
-            identity = json.dumps([tc["name"], tc["args"]], sort_keys=True, ensure_ascii=False)
-            if result["ok"]:
-                successful_tools += 1
-                failures.discard(identity)
-            else:
-                failures.add(identity)
-            yield sse_event({
-                "type": "tool_status", "tool": tc["name"], "call_id": tc["id"],
-                "status": "completed" if result["ok"] else "failed",
-                "error": result.get("error"), "batch_duration_ms": round((time.monotonic() - started) * 1000),
-            })
-            if result["ok"] and "action" in result:
-                pending_actions = True
-                yield sse_event({"type": "action", **result})
-            lc_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(result, ensure_ascii=False)})
+            for task in pending: task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        # Model tool responses stay in the original call order; UI completion
+        # order is independent, so a slow sibling doesn't hide a finished tool.
+        for tc in tool_calls:
+            lc_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(ordered[tc["step_id"]], ensure_ascii=False)})
 
     status = "completed"
     if exhausted:
@@ -873,18 +886,39 @@ async def stream_assistant_chat(
     message: str, user_id: str
 ) -> AsyncGenerator[str, None]:
     """Serialize a complete assistant turn for one user's shared history."""
+    from backend.storage import assistant_turns
+    from backend.utils.request_context import get_run_id, set_run_id
+    previous_run = get_run_id()
+    turn_id = None
+    status = "interrupted"
     try:
         async with asyncio.timeout(settings.ai_task_timeout_seconds):
             async with _get_assistant_turn_lock(user_id):
+                turn_id = assistant_turns.create(user_id)
+                set_run_id(turn_id)
+                yield sse_event({"type": "turn", "turn_id": turn_id})
                 async for event in _stream_assistant_chat_unlocked(message, user_id):
+                    if event.startswith("data: "):
+                        parsed = json.loads(event[6:])
+                        if parsed.get("type") == "done":
+                            status = parsed.get("status", "completed")
                     yield event
     except ContextBudgetExceeded:
+        status = "budget_exhausted"
         yield sse_error("当前输入或上下文过长，请缩短问题或清空历史后重试。")
-        yield sse_done(terminal="error", status="budget_exhausted")
+        yield sse_done(terminal="error", status=status)
     except TimeoutError:
+        status = "timed_out"
         yield sse_error("本轮处理超时，尚未全部完成，请稍后重试。")
-        yield sse_done(terminal="error", status="timed_out")
+        yield sse_done(terminal="error", status=status)
+    except LookupError:
+        status = "interrupted"
+        yield sse_error("执行记录已清除，本轮已停止。")
+        yield sse_done(terminal="error", status="failed")
     finally:
+        if turn_id:
+            assistant_turns.finish(turn_id, user_id, status)
+        set_run_id(previous_run)
         set_stage("")
 
 

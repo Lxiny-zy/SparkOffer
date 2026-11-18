@@ -1,6 +1,5 @@
 import { useState, useEffect, useId, useSyncExternalStore, useRef, type PointerEvent } from "react";
 import { cn } from "@/lib/utils";
-import "./cat-avatar.css";
 
 const darkListeners = new Set<() => void>();
 let darkSnapshot = typeof document !== "undefined" && document.documentElement.classList.contains("dark");

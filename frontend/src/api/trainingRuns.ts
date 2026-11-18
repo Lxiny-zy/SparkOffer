@@ -10,6 +10,7 @@ export interface TrainingRun {
   error: string | null;
   created_at: string;
   attempt?: number;
+  reviewed?: boolean;
 }
 
 export interface TrainingReplay {

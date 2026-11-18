@@ -1,6 +1,5 @@
-﻿import { lazy, Suspense, ReactNode, useState, useEffect, useCallback } from "react";
+﻿import { lazy, Suspense, ReactNode, useState, useEffect, useCallback, useRef } from "react";
 import { BrowserRouter, Routes, Route, Navigate, useNavigate, useLocation } from "react-router-dom";
-import { useRef } from "react";
 import { Loader2, AlertTriangle, Cpu } from "lucide-react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Toaster } from "sonner";
@@ -8,14 +7,14 @@ import { AuthProvider, useAuth } from "./contexts/AuthContext";
 import { onSessionExpired, resetSessionExpired } from "./api/client";
 import Sidebar from "./components/Sidebar";
 import FloatingAssistant from "./components/FloatingAssistant";
-import ErrorBoundary from "./components/ErrorBoundary";
 import PointerFX from "./components/PointerFX";
-import Landing from "./pages/Landing";
-import Login from "./pages/Login";
-import Welcome from "./pages/Welcome";
+import ErrorBoundary from "./components/ErrorBoundary";
 import "./workspace.css";
 
-// Lazy-loaded pages — only fetched when the route is visited
+// Lazy-loaded pages — including public Landing / Login & signed-in Welcome
+const Landing = lazy(() => import("./pages/Landing"));
+const Login = lazy(() => import("./pages/Login"));
+const Welcome = lazy(() => import("./pages/Welcome"));
 const Home = lazy(() => import("./pages/Home"));
 const Interview = lazy(() => import("./pages/Interview"));
 const Training = lazy(() => import("./pages/Training"));
@@ -57,20 +56,29 @@ function ProtectedRoute({ children }: { children: ReactNode }) {
 function PublicHome() {
   const { token, loading } = useAuth();
   if (loading) return <AppBootScreen />;
-  if (token)
+  if (token) {
     return (
       <AppShell>
         <Welcome />
       </AppShell>
     );
-  return <Landing />;
+  }
+  return (
+    <Suspense fallback={<AppBootScreen />}>
+      <Landing />
+    </Suspense>
+  );
 }
 
 function AuthPage() {
   const { token, loading } = useAuth();
   if (loading) return <AppBootScreen />;
   if (token) return <Navigate to="/" replace />;
-  return <Login />;
+  return (
+    <Suspense fallback={<AppBootScreen />}>
+      <Login />
+    </Suspense>
+  );
 }
 
 function AppShell({ children }: { children: ReactNode }) {
@@ -97,13 +105,11 @@ function AppShell({ children }: { children: ReactNode }) {
       "/settings": "SYSTEM / SETTINGS",
       "/qa-arena": "TRAIN / Q&A ARENA",
       "/rag-dashboard": "SYSTEM / RAG QUALITY",
+      "/diagnostics": "SYSTEM / DIAGNOSTICS",
     };
     return labels[path] || "SYSTEM / WORKSPACE";
   })();
 
-  // Move the reading cursor to the new page after navigation. This gives
-  // keyboard and screen-reader users a deterministic starting point instead
-  // of leaving focus on the control that triggered the previous route.
   useEffect(() => {
     document.title = `${routeLabel} | SparkOffer`;
     const timer = window.setTimeout(() => {
@@ -113,8 +119,6 @@ function AppShell({ children }: { children: ReactNode }) {
   }, [location.key, routeLabel]);
 
   return (
-    // h-dvh (dynamic viewport height) tracks the mobile browser chrome expanding/
-    // collapsing — plain 100vh clips the composer on mobile when the URL bar shows.
     <div className="sig-root sig-app-shell flex flex-col md:flex-row h-dvh">
       <Sidebar />
       <a
@@ -139,24 +143,20 @@ function AppShell({ children }: { children: ReactNode }) {
             <span className="sig-system-route">{routeLabel}</span>
           </div>
         </div>
-        {/* Sticky wrapper (height 0) keeps the static blueprint grid glued to the
-            viewport while content scrolls — no parallax, no particle animation. */}
         <div className="hidden md:block sticky top-0 left-0 h-0 w-full z-0 pointer-events-none">
           <div className="absolute top-0 left-0 right-0 h-screen overflow-hidden">
             <div className="sig-grid absolute inset-0 opacity-70" />
           </div>
         </div>
         <div className="sig-app-content relative z-[1] flex-1 flex flex-col min-h-0">
-          {/* Route transition: keying the wrapper on location.key remounts the
-              page subtree each navigation, replaying the fade-in-up entrance.
-              Pure CSS (GPU transform/opacity), zero-dependency, and the global
-              reduced-motion media query flattens it for motion-averse users. */}
           <div key={location.key} className="sig-page-enter flex-1 flex flex-col min-h-0">
-            <Suspense fallback={
-              <div className="flex-1 flex items-center justify-center">
-                <Loader2 className="w-6 h-6 animate-spin" style={{ color: "var(--sig-accent)" }} />
-              </div>
-            }>
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center">
+                  <Loader2 className="w-6 h-6 animate-spin" style={{ color: "var(--sig-accent)" }} />
+                </div>
+              }
+            >
               {children}
             </Suspense>
           </div>
@@ -206,8 +206,6 @@ function AppRoutes() {
   );
 }
 
-// Tracks the .dark class on <html> (toggled by Sidebar) so sonner toasts follow
-// the active theme instead of always rendering light.
 function useIsDark() {
   const [dark, setDark] = useState(() => document.documentElement.classList.contains("dark"));
   useEffect(() => {
@@ -255,7 +253,7 @@ function SessionExpiredModal() {
           onPointerDownOutside={(event) => event.preventDefault()}
         >
           <div className="space-y-4">
-            <div className="w-12 h-12 rounded-full flex items-center justify-center mx-auto" style={{ background: "color-mix(in srgb, var(--sig-warning) 14%, transparent)" }}>
+            <div className="w-12 h-12 rounded-md flex items-center justify-center mx-auto" style={{ background: "color-mix(in srgb, var(--sig-warning) 14%, transparent)" }}>
               <AlertTriangle className="w-6 h-6" style={{ color: "var(--sig-warning)" }} aria-hidden="true" />
             </div>
             <Dialog.Title className="text-lg font-semibold">登录已过期</Dialog.Title>

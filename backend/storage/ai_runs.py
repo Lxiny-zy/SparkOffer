@@ -116,6 +116,24 @@ def get_run(run_id, user_id, *, private=False):
     return _public_run(get_db(), row)
 
 
+def list_summaries(user_id):
+    rows = get_db().execute("""SELECT r.run_id,r.kind,r.status,r.session_id,r.error,r.created_at,r.attempt,
+        s.session_id AS existing_session,s.topic,s.review IS NOT NULL AND s.review!='' AS reviewed,
+        json_extract(s.meta,'$.question_quality') AS quality
+        FROM ai_runs r LEFT JOIN sessions s ON s.session_id=r.session_id AND s.user_id=r.user_id
+        WHERE r.user_id=? ORDER BY r.created_at DESC,r.rowid DESC LIMIT 20""", (user_id,)).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        existing = item.pop("existing_session")
+        quality = item.pop("quality")
+        if item["session_id"] and not existing:
+            item.update(status="deleted", session_id=None)
+        item["result"] = {"session_id": item["session_id"], "quality": json.loads(quality) if quality else None} if existing else None
+        result.append(item)
+    return result
+
+
 def create_run(user_id, request_key, kind, payload):
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     digest = hashlib.sha256(encoded.encode()).hexdigest()

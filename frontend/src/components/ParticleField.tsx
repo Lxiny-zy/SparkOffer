@@ -13,8 +13,7 @@ interface Mote {
 
 /**
  * 漂浮微尘粒子场 —— 慢速上浮 + 指针视差 + 呼吸闪烁。
- * 纯氛围层：不拦截指针事件，仅借共享 pointer 单例做整体视差。
- * 主题切换时重读 --sig-accent；尊重 prefers-reduced-motion（静止一帧）。
+ * 纯氛围层：不拦截指针事件，借共享 pointer 单例做平滑深度视差。
  */
 export default function ParticleField({
   density = 26000,
@@ -96,6 +95,10 @@ export default function ParticleField({
       last = now;
       const w = canvas!.clientWidth;
       const h = canvas!.clientHeight;
+      if (!w || !h) {
+        schedule();
+        return;
+      }
       ctx!.clearRect(0, 0, w, h);
 
       let tx = 0;
@@ -104,8 +107,8 @@ export default function ParticleField({
         tx = (pointer.x / window.innerWidth - 0.5) * parallax;
         ty = (pointer.y / window.innerHeight - 0.5) * parallax;
       }
-      px += (tx - px) * 0.045;
-      py += (ty - py) * 0.045;
+      px += (tx - px) * 0.05;
+      py += (ty - py) * 0.05;
 
       const [cr, cg, cb] = accent;
       for (const m of motes) {
@@ -115,7 +118,7 @@ export default function ParticleField({
           if (m.ny < -0.05) Object.assign(m, spawn(false));
         }
         const tw = 0.5 + 0.5 * Math.sin(m.phase * Math.PI * 2);
-        const a = (0.28 + 0.72 * tw) * (0.3 + m.depth * 0.7);
+        const a = (0.26 + 0.7 * tw) * (0.3 + m.depth * 0.7);
         const x = m.nx * w + px * m.depth;
         const y = m.ny * h + py * m.depth;
         ctx!.fillStyle = `rgba(${cr},${cg},${cb},${a})`;
@@ -149,8 +152,13 @@ export default function ParticleField({
 
     const onVisibility = () => {
       pageVisible = !document.hidden;
-      if (pageVisible) { resize(); if (reduced) draw(0); else schedule(); }
-      else stop();
+      if (pageVisible) {
+        resize();
+        if (reduced) draw(0);
+        else schedule();
+      } else {
+        stop();
+      }
     };
     document.addEventListener("visibilitychange", onVisibility);
 
@@ -158,8 +166,13 @@ export default function ParticleField({
       const next = entries[0]?.isIntersecting ?? true;
       if (next === inViewport) return;
       inViewport = next;
-      if (inViewport) { resize(); if (reduced) draw(0); else schedule(); }
-      else stop();
+      if (inViewport) {
+        resize();
+        if (reduced) draw(0);
+        else schedule();
+      } else {
+        stop();
+      }
     }, { threshold: 0.01 });
     inViewObserver.observe(canvas);
 

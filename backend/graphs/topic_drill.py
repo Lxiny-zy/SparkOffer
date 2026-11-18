@@ -14,6 +14,7 @@ from backend.utils.sse_helpers import iter_llm_stream
 from backend.utils.safe_logging import log_content_failure
 from backend.artifacts import EvaluationResult
 from backend.artifact_validation import validate_or_repair
+from backend.assessment import finalize_assessment
 
 _logger = logging.getLogger("uvicorn")
 
@@ -86,8 +87,8 @@ async def stream_evaluate_drill_answers(
     """Stream SSE events while evaluating drill answers. Yields SSE lines."""
     topic_display = _get_topic_display(user_id)
     topic_name = topic_display.get(topic, topic)
-    answer_map = {a["question_id"]: a.get("answer", "") for a in answers if a.get("question_id")}
-    answered_questions = [q for q in questions if answer_map.get(q["id"])]
+    answer_map = {str(a["question_id"]): a.get("answer", "") for a in answers if a.get("question_id") is not None}
+    answered_questions = [q for q in questions if answer_map.get(str(q["id"]), "").strip()]
 
     yield f"data: {json.dumps({'type': 'eval_start', 'total': len(answered_questions)}, ensure_ascii=False)}\n\n"
 
@@ -111,9 +112,11 @@ async def stream_evaluate_drill_answers(
 
     qa_lines = []
     ref_lines = []
+    references = {}
     for q, refs in zip(answered_questions, per_q_refs):
         qid = q["id"]
-        answer = answer_map[qid]
+        answer = answer_map[str(qid)]
+        references[str(qid)] = refs
         qa_lines.append(f"### Q{qid} (难度 {q.get('difficulty', '?')}/5)\n**题目**: {q['question']}\n**回答**: {answer}")
         if refs:
             ref_lines.append(f"### Q{qid} 参考\n" + "\n".join(refs))
@@ -154,7 +157,7 @@ async def stream_evaluate_drill_answers(
     try:
         artifact = await validate_or_repair(accumulated, lambda value: EvaluationResult.model_validate(value).model_dump(),
                                             EvaluationResult.model_json_schema(), llm=llm, context=lc_messages)
-        result = {**artifact.value, "artifact_validation": {"repaired": artifact.repaired, "schema": "artifacts-v1"}}
+        result = {**finalize_assessment(artifact.value, questions, answers, references), "artifact_validation": {"repaired": artifact.repaired, "schema": "artifacts-v1"}}
     except Exception as e:
         log_content_failure(_logger, "Drill evaluation parse failed", exc=e, content=accumulated)
         # Empty visible content == the model spent its whole budget on reasoning

@@ -487,6 +487,8 @@ async def stream_evaluate_job_prep_answers(
         # Legacy sessions have only an excerpt and no frozen evidence; retrieve
         # under that excerpt's own identity rather than sharing a full-JD cache.
         knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id) if jd_text else ""
+    from backend.assessment import finalize_assessment
+    references = {str(q["id"]): knowledge_ctx for q in questions}
     prompt = JOB_PREP_EVAL_PROMPT.format(
         company=preview.get("company") or "未提供",
         position=preview.get("position") or "未提供",
@@ -539,7 +541,7 @@ async def stream_evaluate_job_prep_answers(
     try:
         artifact = await validate_or_repair(accumulated, lambda value: EvaluationResult.model_validate(value).model_dump(),
                                             EvaluationResult.model_json_schema(), llm=llm, context=lc_messages)
-        result = artifact.value
+        result = finalize_assessment(artifact.value, questions, answers, references)
         result["artifact_validation"] = {"repaired": artifact.repaired, "schema": "artifacts-v1"}
     except Exception as e:
         log_content_failure(logger, "JD prep evaluation parse failed", exc=e, content=accumulated)

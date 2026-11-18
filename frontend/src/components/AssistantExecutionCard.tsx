@@ -35,6 +35,7 @@ export function AssistantExecutionCard({ tools, status, action, progress, onOpen
         {tools.map(tool => <li key={tool.call_id} className="flex items-center gap-2 text-dim">
           {tool.status === "running" ? <Loader2 size={13} className="animate-spin shrink-0" /> : tool.status === "completed" ? <CheckCircle2 size={13} className="shrink-0 text-green" /> : <AlertTriangle size={13} className="shrink-0 text-orange" />}
           <span className="min-w-0 flex-1">{toolLabels[tool.tool] || "处理查询"}</span>
+          {tool.duration_ms != null && <span>{(tool.duration_ms / 1000).toFixed(1)}s</span>}
           <span>{tool.status === "running" ? "进行中" : tool.status === "completed" ? "已完成" : "未完成"}</span>
         </li>)}
       </ul>

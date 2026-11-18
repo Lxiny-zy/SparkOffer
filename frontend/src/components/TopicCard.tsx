@@ -21,12 +21,12 @@ export default function TopicCard({ topicKey, name, icon, onClick, selected, mas
       aria-label={`${selected ? "已选择" : "选择"}领域 ${name}`}
       style={selected ? { borderColor: "var(--sig-accent)", background: "color-mix(in srgb, var(--sig-accent) 8%, transparent)" } : undefined}
       className={cn(
-        "sig-card w-full flex items-center gap-3 px-5 py-4 cursor-pointer text-left active:scale-[0.97] relative overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+        "sig-card w-full flex items-center gap-3 px-5 py-4 cursor-pointer text-left active:scale-[0.98] relative overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
         selected ? "" : "sig-hover-lift spotlight"
       )}
       onClick={onClick}
     >
-      <div className={cn("w-10 h-10 flex items-center justify-center rounded-md transition-transform duration-300", selected && "scale-110")} style={{ background: "color-mix(in srgb, var(--sig-accent) 12%, transparent)", color: "var(--sig-accent)" }}>
+      <div className={cn("w-10 h-10 flex items-center justify-center rounded-md transition-transform duration-200", selected && "scale-105")} style={{ background: "color-mix(in srgb, var(--sig-accent) 12%, transparent)", color: "var(--sig-accent)" }}>
         {getTopicIcon(icon, 22)}
       </div>
       <div className="min-w-0">

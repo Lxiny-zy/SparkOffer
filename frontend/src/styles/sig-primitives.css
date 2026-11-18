@@ -1,0 +1,537 @@
+/* ═══════════════════════════════════════════════════════════
+   sig Primitives — Typography, Grid, Buttons, Cards, Inputs, Badges
+   ═══════════════════════════════════════════════════════════ */
+
+.sig-root {
+  background: var(--sig-bg);
+  color: var(--sig-fg);
+  font-family: "Inter", "Noto Sans SC", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-wrap: pretty;
+}
+
+.sig-root ::selection {
+  color: var(--sig-accent-fg);
+  background: var(--sig-accent);
+}
+
+.sig-root :is(h1, h2, h3) {
+  text-wrap: balance;
+}
+
+.sig-root :is(button, a, input, textarea, select):focus-visible {
+  outline: 2px solid var(--sig-accent);
+  outline-offset: 3px;
+}
+
+.sig-root a {
+  color: inherit;
+  text-decoration: none;
+}
+
+/* Blueprint grid — static, structural, edge-faded */
+.sig-grid {
+  background-image:
+    linear-gradient(to right, var(--sig-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--sig-line) 1px, transparent 1px);
+  background-size: 72px 72px;
+  -webkit-mask-image: radial-gradient(ellipse 110% 90% at 50% 0%, #000 45%, transparent 100%);
+  mask-image: radial-gradient(ellipse 110% 90% at 50% 0%, #000 45%, transparent 100%);
+}
+
+/* Monospace markers / kickers / numeric readouts */
+.sig-mono {
+  font-family: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
+}
+
+.sig-kicker {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.24em;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--sig-dim);
+}
+
+.sig-num {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+.sig-stat {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.01em;
+}
+
+/* Oversized tight editorial display */
+.sig-display {
+  font-family: "Inter", "Noto Sans SC", sans-serif;
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  line-height: 0.96;
+}
+
+.sig-accent-c {
+  color: var(--sig-accent);
+}
+
+.sig-stroke {
+  color: transparent;
+  -webkit-text-stroke: 1.2px var(--sig-fg);
+}
+
+/* Structural hairlines */
+.sig-hr {
+  height: 1px;
+  background: var(--sig-line);
+  border: none;
+  width: 100%;
+}
+
+.sig-vr {
+  width: 1px;
+  background: var(--sig-line);
+  align-self: stretch;
+}
+
+/* Sharp CTA & buttons — hard-shadow lift on hover, zero glow */
+.sig-cta {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  background: var(--sig-accent);
+  color: var(--sig-accent-fg);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 1rem 1.5rem;
+  border-radius: 4px;
+  border: 1px solid var(--sig-accent);
+  transition:
+    transform 0.22s var(--sig-ease-out),
+    box-shadow 0.22s var(--sig-ease-out),
+    background 0.18s ease,
+    border-color 0.18s ease;
+}
+.sig-cta:hover {
+  transform: translate(-2px, -2px);
+  box-shadow: var(--sig-hard-shadow);
+}
+.sig-cta:active {
+  transform: translate(0, 0);
+  box-shadow: none;
+}
+.sig-cta svg { transition: transform 0.2s ease; }
+.sig-cta:hover svg { transform: translateX(3px); }
+
+.sig-cta-ghost {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 1rem 1.25rem;
+  border-radius: 4px;
+  border: 1px solid var(--sig-line-2);
+  color: var(--sig-fg);
+  transition:
+    transform 0.22s var(--sig-ease-out),
+    border-color 0.18s ease,
+    background 0.18s ease;
+}
+.sig-cta-ghost:hover {
+  border-color: var(--sig-fg);
+  background: color-mix(in srgb, var(--sig-fg) 4%, transparent);
+}
+
+.sig-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  border-radius: 4px;
+  font-weight: 500;
+  font-size: 13.5px;
+  line-height: 1;
+  border: 1px solid var(--sig-line-2);
+  color: var(--sig-fg);
+  background: transparent;
+  padding: 0.55rem 0.95rem;
+  white-space: nowrap;
+  transition:
+    transform 0.22s var(--sig-ease-out),
+    box-shadow 0.22s var(--sig-ease-out),
+    border-color 0.18s ease,
+    background 0.18s ease,
+    color 0.18s ease,
+    opacity 0.16s ease;
+}
+.sig-btn:hover {
+  border-color: var(--sig-fg);
+  background: color-mix(in srgb, var(--sig-fg) 5%, transparent);
+}
+.sig-btn:active { transform: translateY(1px); }
+.sig-btn:disabled { opacity: 0.45; pointer-events: none; }
+.sig-btn svg { flex-shrink: 0; }
+
+.sig-btn-accent {
+  background: var(--sig-accent);
+  color: var(--sig-accent-fg);
+  border-color: var(--sig-accent);
+}
+.sig-btn-accent:hover {
+  background: var(--sig-accent);
+  border-color: var(--sig-accent);
+  transform: translate(-2px, -2px);
+  box-shadow: var(--sig-hard-shadow);
+}
+
+.sig-btn-danger {
+  color: var(--sig-danger);
+  border-color: color-mix(in srgb, var(--sig-danger) 45%, transparent);
+}
+.sig-btn-danger:hover {
+  border-color: var(--sig-danger);
+  background: color-mix(in srgb, var(--sig-danger) 8%, transparent);
+}
+
+.sig-btn-ghost {
+  border-color: transparent;
+  color: var(--sig-dim);
+}
+.sig-btn-ghost:hover {
+  border-color: transparent;
+  color: var(--sig-fg);
+  background: color-mix(in srgb, var(--sig-fg) 5%, transparent);
+}
+
+.sig-iconbtn {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--sig-line-2);
+  border-radius: 4px;
+  color: var(--sig-fg);
+  background: transparent;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+.sig-iconbtn:hover {
+  border-color: var(--sig-fg);
+  background: color-mix(in srgb, var(--sig-fg) 4%, transparent);
+}
+
+/* Cards & hover geometry */
+.sig-card {
+  border-radius: var(--sig-card-radius);
+  border: 1px solid var(--sig-line);
+  background: color-mix(in srgb, var(--sig-surface) 97%, var(--sig-fg));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--sig-fg) 4%, transparent);
+}
+
+.dark .sig-card {
+  background: color-mix(in srgb, var(--sig-surface) 96%, white);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+}
+
+.sig-card-hover {
+  transform-origin: center bottom;
+  transition:
+    transform 0.24s var(--sig-ease-out),
+    border-color 0.2s ease,
+    box-shadow 0.24s var(--sig-ease-out);
+}
+.sig-card-hover:hover {
+  transform: translate(-2px, -2px);
+  border-color: var(--sig-fg);
+  box-shadow: var(--sig-hard-shadow);
+}
+
+.sig-hover-lift {
+  transition:
+    transform 0.24s var(--sig-ease-out),
+    border-color 0.2s ease,
+    box-shadow 0.24s var(--sig-ease-out);
+}
+.sig-hover-lift:hover {
+  transform: translate(-2px, -2px);
+  border-color: var(--sig-line-2);
+  box-shadow: 3px 3px 0 color-mix(in srgb, var(--sig-fg) 82%, transparent);
+}
+
+/* Sharp inputs & form controls */
+.sig-field,
+.sig-input,
+.sig-textarea,
+.sig-root input:not([type="checkbox"]):not([type="radio"]),
+.sig-root textarea,
+.sig-root select {
+  border-radius: 4px;
+}
+
+.sig-field,
+.sig-input {
+  width: 100%;
+  background: transparent;
+  color: var(--sig-fg);
+  border: 1px solid var(--sig-line-2);
+  border-radius: 4px;
+  padding: 0.85rem 0.95rem;
+  font-size: 15px;
+  font-family: inherit;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+.sig-field::placeholder,
+.sig-input::placeholder { color: var(--sig-faint); }
+.sig-field:focus,
+.sig-input:focus {
+  outline: none;
+  border-color: var(--sig-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sig-accent) 18%, transparent);
+}
+
+.sig-textarea {
+  width: 100%;
+  background: transparent;
+  color: var(--sig-fg);
+  border: 1px solid var(--sig-line-2);
+  border-radius: 4px;
+  padding: 0.75rem 0.95rem;
+  font-size: 14px;
+  font-family: inherit;
+  line-height: 1.6;
+  resize: vertical;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+.sig-textarea::placeholder { color: var(--sig-faint); }
+.sig-textarea:focus {
+  outline: none;
+  border-color: var(--sig-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sig-accent) 18%, transparent);
+}
+
+/* Sharp badges */
+.sig-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  padding: 0.2rem 0.5rem;
+  border-radius: 3px;
+  border: 1px solid var(--sig-line-2);
+  color: var(--sig-dim);
+  background: transparent;
+}
+.sig-badge-accent  { color: var(--sig-accent);  border-color: color-mix(in srgb, var(--sig-accent) 40%, transparent);  background: color-mix(in srgb, var(--sig-accent) 9%, transparent); }
+.sig-badge-success { color: var(--sig-success); border-color: color-mix(in srgb, var(--sig-success) 42%, transparent); background: color-mix(in srgb, var(--sig-success) 10%, transparent); }
+.sig-badge-warning { color: var(--sig-warning); border-color: color-mix(in srgb, var(--sig-warning) 42%, transparent); background: color-mix(in srgb, var(--sig-warning) 10%, transparent); }
+.sig-badge-info    { color: var(--sig-info);    border-color: color-mix(in srgb, var(--sig-info) 42%, transparent);    background: color-mix(in srgb, var(--sig-info) 10%, transparent); }
+.sig-badge-danger  { color: var(--sig-danger);  border-color: color-mix(in srgb, var(--sig-danger) 42%, transparent);  background: color-mix(in srgb, var(--sig-danger) 10%, transparent); }
+
+/* Skeleton, Tooltip, Progress & Status Dot */
+.sig-skeleton {
+  background: color-mix(in srgb, var(--sig-fg) 8%, transparent);
+  border-radius: 4px;
+  animation: sig-skeleton-pulse 1.5s ease-in-out infinite;
+}
+@keyframes sig-skeleton-pulse { 0%, 100% { opacity: 0.5; } 50% { opacity: 1; } }
+
+.sig-tooltip {
+  background: var(--sig-fg);
+  color: var(--sig-bg);
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 0.35rem 0.6rem;
+}
+
+.sig-progress {
+  height: 6px;
+  width: 100%;
+  background: var(--sig-line);
+  border-radius: 0;
+  overflow: hidden;
+}
+.sig-progress-fill {
+  height: 100%;
+  background: var(--sig-accent);
+  transition: width 0.3s ease;
+}
+
+.sig-scrollbar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 60;
+  pointer-events: none;
+}
+.sig-scrollbar > span {
+  display: block;
+  height: 100%;
+  width: 100%;
+  background: var(--sig-accent);
+  transform-origin: 0 50%;
+  transform: scaleX(0);
+  transition: transform 0.1s linear;
+}
+
+.sig-scroll-list {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--sig-warning) 35%, transparent) transparent;
+  overscroll-behavior: contain;
+}
+.sig-scroll-list::-webkit-scrollbar { width: 6px; }
+.sig-scroll-list::-webkit-scrollbar-track { background: transparent; }
+.sig-scroll-list::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--sig-warning) 30%, transparent);
+  border-radius: 3px;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sig-success);
+}
+
+/* Nav link & capability index row */
+.sig-navlink {
+  position: relative;
+  color: var(--sig-dim);
+  transition: color 0.18s ease;
+}
+.sig-navlink:hover { color: var(--sig-fg); }
+.sig-navlink::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: -3px;
+  height: 1px;
+  width: 100%;
+  background: var(--sig-accent);
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 0.25s cubic-bezier(0.2, 0, 0, 1);
+}
+.sig-navlink:hover::after { transform: scaleX(1); }
+
+.sig-row {
+  position: relative;
+  transition: background 0.2s ease, padding-left 0.25s cubic-bezier(0.2, 0, 0, 1);
+}
+.sig-row::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--sig-accent);
+  transform: scaleY(0);
+  transform-origin: top;
+  transition: transform 0.25s cubic-bezier(0.2, 0, 0, 1);
+}
+.sig-row:hover {
+  background: color-mix(in srgb, var(--sig-fg) 3%, transparent);
+  padding-left: 1.25rem;
+}
+.sig-row:hover::before { transform: scaleY(1); }
+.sig-row:hover .sig-row-num { color: var(--sig-accent); }
+.sig-row-num { transition: color 0.2s ease; }
+
+/* Signature entrance animations */
+.sig-linemask { display: block; overflow: hidden; padding-bottom: 0.04em; }
+.sig-linemask > span {
+  display: block;
+  transform: translateY(110%);
+  animation: sig-line-up 0.82s var(--sig-ease-out) forwards;
+}
+@keyframes sig-line-up { to { transform: translateY(0); } }
+
+.sig-rise {
+  opacity: 0;
+  animation: sig-rise 0.55s var(--sig-ease-snap) forwards;
+}
+@keyframes sig-rise {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.sig-reveal {
+  opacity: 0;
+  transform: translateY(16px);
+  transition: opacity 0.6s var(--sig-ease-snap), transform 0.6s var(--sig-ease-snap);
+}
+.sig-reveal.sig-in { opacity: 1; transform: none; }
+
+.sig-ticker { display: flex; overflow: hidden; white-space: nowrap; }
+.sig-ticker-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5rem;
+  padding-right: 2.5rem;
+  animation: sig-marquee 38s linear infinite;
+}
+@keyframes sig-marquee { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+.sig-ticker:hover .sig-ticker-track { animation-play-state: paused; }
+
+.stagger-children > * {
+  animation: fade-in-up 0.36s var(--sig-ease-snap) backwards;
+}
+.stagger-children > *:nth-child(1) { animation-delay: 0.04s; }
+.stagger-children > *:nth-child(2) { animation-delay: 0.08s; }
+.stagger-children > *:nth-child(3) { animation-delay: 0.12s; }
+.stagger-children > *:nth-child(4) { animation-delay: 0.16s; }
+.stagger-children > *:nth-child(5) { animation-delay: 0.20s; }
+.stagger-children > *:nth-child(6) { animation-delay: 0.24s; }
+
+/* Mobile touch ergonomics */
+@media (max-width: 767px) {
+  .overflow-y-auto,
+  .overflow-x-auto {
+    -webkit-overflow-scrolling: touch;
+  }
+  body {
+    overscroll-behavior-y: contain;
+  }
+}
+
+/* Global reduced-motion respect */
+@media (prefers-reduced-motion: reduce) {
+  .sig-linemask > span,
+  .sig-rise,
+  .stagger-children > * {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+  .sig-reveal {
+    opacity: 1 !important;
+    transform: none !important;
+    transition: none !important;
+  }
+  .sig-ticker-track { animation: none !important; }
+  .sig-card-hover:hover,
+  .sig-hover-lift:hover,
+  .sig-btn-accent:hover,
+  .sig-cta:hover {
+    transform: none !important;
+  }
+}

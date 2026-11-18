@@ -163,11 +163,11 @@ export default function Home() {
 
         {error && <div className="workspace-error" role="alert"><AlertCircle size={17} /><span>{error}</span><Button variant="ghost" size="sm" onClick={() => void refresh()}>重试</Button></div>}
         {!data && loading ? <div className="space-y-6 py-4"><Skeleton className="h-20 w-full" /><Skeleton className="h-64 w-full" /></div> : data && <>
-          <section className="workspace-command" aria-labelledby="workspace-brand">
+          <section data-spotlight className="workspace-command spotlight" aria-labelledby="workspace-brand">
             <div className="workspace-identity">
               <div className="workspace-mascot"><CatCompanion size={112} mood={mascotMood} label="摸摸小鱼" /></div>
               <div className="workspace-brand-copy">
-                <h1 id="workspace-brand">Spark<span>Offer</span></h1>
+                <h1 id="workspace-brand">Spark<span className="sig-shine">Offer</span></h1>
                 <h2>{stateTitle}</h2>
                 <p>{stateDetail}</p>
               </div>
@@ -180,16 +180,16 @@ export default function Home() {
               <div className="workspace-daily-action">
                 {!data.plan && canPlan ? <label className="workspace-budget"><Clock3 size={14} /><span>今日投入</span><select value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} disabled={!!busy || loading} aria-label="今日时间预算">{Array.from(new Set([15, 30, 45, 60, 90, 120, 180, minutes])).sort((a, b) => a - b).map((value) => <option key={value} value={value}>{value} 分钟</option>)}</select></label>
                   : <p className="workspace-daily-note">{allDone ? <CheckCheck size={15} /> : <Clock3 size={15} />}{allDone ? "本日备战已收尾" : nextTask ? `剩余预计 ${remainingMinutes} 分钟` : data.plan ? "按自己的节奏训练" : "尚未设置训练目标"}</p>}
-                {!data.plan ? canPlan ? <Button className="workspace-primary-action" disabled={!!busy || loading} onClick={() => void act("plan", () => createPlan(day, minutes, target ?? null))}>{busy === "plan" ? <Loader2 size={16} className="animate-spin" /> : <Plus size={16} />}{busy === "plan" ? "正在安排任务" : "安排今日任务"}</Button>
-                  : <Button className="workspace-primary-action" asChild><Link to="/job-prep?new=1"><Plus size={16} />添加目标岗位</Link></Button>
-                  : nextTask ? <Button className="workspace-primary-action" disabled={!!busy || loading || nextTask.status === "generating"} onClick={() => void openTask(nextTask)}>{busy === nextTask.id || nextTask.status === "generating" ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}{nextTask.status === "generating" ? "训练准备中" : nextTask.status === "in_progress" ? "继续当前训练" : "开始今日训练"}</Button>
-                  : <Button className="workspace-primary-action" asChild><Link to={allDone ? "/history" : "/training"}>{allDone ? <FileText size={16} /> : <Play size={16} />}{allDone ? "查看训练记录" : "自由训练"}</Link></Button>}
+                {!data.plan ? canPlan ? <Button magnetic className="workspace-primary-action" disabled={!!busy || loading} onClick={() => void act("plan", () => createPlan(day, minutes, target ?? null))}>{busy === "plan" ? <Loader2 size={16} className="animate-spin" /> : <Plus size={16} />}{busy === "plan" ? "正在安排任务" : "安排今日任务"}</Button>
+                  : <Button magnetic className="workspace-primary-action" asChild><Link to="/job-prep?new=1"><Plus size={16} />添加目标岗位</Link></Button>
+                  : nextTask ? <Button magnetic className="workspace-primary-action" disabled={!!busy || loading || nextTask.status === "generating"} onClick={() => void openTask(nextTask)}>{busy === nextTask.id || nextTask.status === "generating" ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}{nextTask.status === "generating" ? "训练准备中" : nextTask.status === "in_progress" ? "继续当前训练" : "开始今日训练"}</Button>
+                  : <Button magnetic className="workspace-primary-action" asChild><Link to={allDone ? "/history" : "/training"}>{allDone ? <FileText size={16} /> : <Play size={16} />}{allDone ? "查看训练记录" : "自由训练"}</Link></Button>}
                 {busy && progress && <p className="workspace-action-status" role="status">{progress}</p>}
               </div>
             </div>
           </section>
 
-          <div className="workspace-target-bar">
+          <div data-spotlight className="workspace-target-bar spotlight">
             <BriefcaseBusiness size={20} className="text-[color:var(--sig-accent)] shrink-0" />
             <label className="workspace-target-select"><span>当前目标</span>
               <select aria-label="当前目标岗位" value={target?.id ?? ""} disabled={!!busy || loading}
@@ -203,9 +203,9 @@ export default function Home() {
           </div>
 
           <dl className="workspace-metric-strip" aria-label="累计训练概况">
-            <div><dt><CheckCheck size={17} />完成训练</dt><dd>{data.profile.stats?.total_sessions ?? 0}<small>次</small></dd><Link to="/history" aria-label="查看训练记录" title="查看训练记录"><ArrowRight size={17} /></Link></div>
-            <div><dt><ChartNoAxesCombined size={17} />训练平均得分</dt><dd>{averageScore ?? "待评估"}{averageScore !== null && <small>/ 10</small>}</dd><Link to="/profile" aria-label="查看得分与成长报告" title="查看得分与成长报告"><ArrowRight size={17} /></Link></div>
-            <div><dt><Flag size={17} />待补强</dt><dd>{weakPoints.length}<small>项</small></dd><Link to="/profile" aria-label="查看待补强项" title="查看待补强项"><ArrowRight size={17} /></Link></div>
+            <div data-spotlight className="spotlight"><dt><CheckCheck size={17} />完成训练</dt><dd>{data.profile.stats?.total_sessions ?? 0}<small>次</small></dd><Link to="/history" aria-label="查看训练记录" title="查看训练记录"><ArrowRight size={17} /></Link></div>
+            <div data-spotlight className="spotlight"><dt><ChartNoAxesCombined size={17} />训练平均得分</dt><dd>{averageScore ?? "待评估"}{averageScore !== null && <small>/ 10</small>}</dd><Link to="/profile" aria-label="查看得分与成长报告" title="查看得分与成长报告"><ArrowRight size={17} /></Link></div>
+            <div data-spotlight className="spotlight"><dt><Flag size={17} />待补强</dt><dd>{weakPoints.length}<small>项</small></dd><Link to="/profile" aria-label="查看待补强项" title="查看待补强项"><ArrowRight size={17} /></Link></div>
           </dl>
 
           <div className="workspace-layout">
@@ -214,7 +214,7 @@ export default function Home() {
               <div className="workspace-section-heading"><h2 id="today-tasks">今日任务</h2><span className="text-xs text-dim">{data.plan ? `${completed} / ${scheduled} 已完成` : "待安排"}</span></div>
               {data.plan ? <>
                 <div className="workspace-task-list">
-                  {taskList.map((task, index) => <article key={task.id} className={`workspace-task workspace-task-${task.status}`}>
+                  {taskList.map((task, index) => <article key={task.id} data-spotlight className={`workspace-task workspace-task-${task.status} spotlight`}>
                     <span className="workspace-task-index">{task.status === "completed" ? <Check size={18} /> : String(index + 1).padStart(2, "0")}</span>
                     <div className="min-w-0 flex-1">
                       <div className="workspace-task-meta"><span>{statusLabels[task.status]}</span><span><Clock3 size={12} />预计 {task.estimated_minutes} 分钟</span>{task.question_count && <span>{task.question_count} 题</span>}{task.avg_score != null && <span>{task.avg_score}/10</span>}</div>

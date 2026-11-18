@@ -79,6 +79,8 @@ async def lifespan(app: FastAPI):
     await get_task_queue().start()
     from backend.training_runs import recover as recover_training_runs
     await recover_training_runs()
+    from backend.storage.assistant_turns import recover as recover_assistant_turns
+    recover_assistant_turns()
 
     # Recover rebuild work that an earlier process never finished. The queue is
     # in-process, so without this a deploy/OOM/reboot mid-rebuild leaves the topic

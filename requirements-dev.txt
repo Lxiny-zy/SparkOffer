@@ -3,3 +3,4 @@
 # Run tests with:              python -m pytest tests/ -v
 pytest>=8.0.0
 pytest-asyncio>=0.24.0
+ruff>=0.9.0

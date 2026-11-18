@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { ArrowRight, ArrowUpRight, BookOpen, BriefcaseBusiness, CalendarDays, FileText, LayoutDashboard, Play, Target } from "lucide-react";
 import { CatCompanion } from "@/components/CatAvatar";
+import ParticleField from "@/components/ParticleField";
 import { useAuth } from "../contexts/AuthContext";
 import { getWorkspace, localDay, type WorkspaceData } from "../api/workspace";
 import "./welcome.css";
@@ -54,24 +55,26 @@ export default function Welcome() {
 
   return (
     <div className="sig-page welcome-page flex-1 min-h-0 overflow-y-auto">
-      <div className="welcome-glow" aria-hidden="true" />
+      <div className="welcome-glow" aria-hidden="true">
+        <ParticleField density={32000} max={44} parallax={12} />
+      </div>
       <div className="welcome-inner">
         <section className="welcome-hero" aria-labelledby="welcome-title">
           <div className="welcome-hero-copy">
             <p className="welcome-kicker"><CalendarDays size={13} aria-hidden="true" />{dateLabel}</p>
-            <h1 id="welcome-title">{greeting(now.getHours())}{name && <>，<span>{name}</span></>}</h1>
+            <h1 id="welcome-title">{greeting(now.getHours())}{name && <>，<span className="sig-shine">{name}</span></>}</h1>
             <p className="welcome-lede">每一次训练都会被记住。评估、画像、复习调度，一起把你推向下一场面试。</p>
             <div className="welcome-actions">
-              <Link to="/workspace" className="sig-cta btn-sheen"><LayoutDashboard size={16} aria-hidden="true" />进入备战工作台</Link>
+              <Link to="/workspace" data-magnetic className="sig-cta btn-sheen magnetic"><LayoutDashboard size={16} aria-hidden="true" />进入备战工作台</Link>
               {resume
                 ? <Link to={`/interview/${resume.session_id}`} className="welcome-ghost"><Play size={15} aria-hidden="true" />继续上次训练</Link>
                 : <Link to="/training" className="welcome-ghost"><Play size={15} aria-hidden="true" />自由训练</Link>}
             </div>
           </div>
-          <div className="welcome-mascot"><CatCompanion size={168} mood={allDone ? "happy" : "curious"} label="摸摸小鱼" /></div>
+          <div data-spotlight className="welcome-mascot spotlight"><CatCompanion size={168} mood={allDone ? "happy" : "curious"} label="摸摸小鱼" /></div>
         </section>
 
-        <Link to="/workspace" className="welcome-spotlight">
+        <Link to="/workspace" data-spotlight className="welcome-spotlight spotlight">
           <span className="welcome-spotlight-kicker">{spotlight.kicker}</span>
           <div className="welcome-spotlight-body">
             <h2>{spotlight.title}</h2>
@@ -87,7 +90,7 @@ export default function Welcome() {
         <section aria-labelledby="welcome-modes">
           <div className="welcome-section-head"><h2 id="welcome-modes">选择训练方式</h2><span>04 MODES</span></div>
           <div className="welcome-modes">
-            {MODES.map(({ to, label, desc, Icon }, index) => <Link key={to} to={to} className="welcome-mode">
+            {MODES.map(({ to, label, desc, Icon }, index) => <Link key={to} to={to} data-spotlight className="welcome-mode spotlight">
               <span className="welcome-mode-index">{String(index + 1).padStart(2, "0")}</span>
               <Icon size={22} strokeWidth={1.6} aria-hidden="true" />
               <h3>{label}</h3>

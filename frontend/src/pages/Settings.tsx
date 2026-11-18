@@ -188,8 +188,8 @@ function AccountSection() {
       <Card>
         <CardHeader>
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-secondary/20 flex items-center justify-center">
-              <User className="w-5 h-5 text-secondary" />
+            <div className="w-9 h-9 rounded-md bg-primary/10 flex items-center justify-center">
+              <User className="w-5 h-5 text-primary" />
             </div>
             <div>
               <CardTitle className="text-base">账户</CardTitle>
@@ -345,8 +345,8 @@ export default function Settings() {
       <Card>
         <CardHeader>
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-secondary/10 flex items-center justify-center">
-              <ListOrdered className="w-5 h-5 text-secondary" />
+            <div className="w-9 h-9 rounded-md bg-info/10 flex items-center justify-center">
+              <ListOrdered className="w-5 h-5 text-info" />
             </div>
             <div>
               <CardTitle className="text-base">Reranker 渠道</CardTitle>

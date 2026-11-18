@@ -2,25 +2,21 @@ import { useEffect, useRef } from "react";
 import { pointer } from "@/lib/pointer";
 
 /**
- * Global pointer-interaction layer. Mounted once at the app root; powers three
- * cursor effects across every route from a single rAF-throttled listener:
+ * Global Kinetic Blueprint pointer layer.
  *
- *  1. Ambient glow — a faint radial that softly trails the cursor (the rendered
- *     `.cursor-glow` div, driven by --cursor-x/--cursor-y on :root).
- *  2. Card spotlight — sets --mx/--my (in %) on the hovered `[data-spotlight]`
- *     element so its `.spotlight` highlight follows the cursor.
- *  3. Magnetic pull — nudges the hovered `[data-magnetic]` element toward the
- *     cursor (capped), resetting on leave.
+ * Powers three coordinated effects from a single passive listener + rAF loop:
+ *  1. Blueprint Telemetry Reticle (`.cursor-glow`) — spring-smoothed CAD crosshair
+ *     that tightens onto interactive controls and pulses on click.
+ *  2. Dual-Layer Card Spotlight (`[data-spotlight]`) — updates `--mx` / `--my`
+ *     so `.spotlight` illuminates both the card surface and its 1px border edge.
+ *  3. Magnetic Pull (`[data-magnetic]`) — subtly attracts CTAs toward the cursor.
  *
- * It also feeds the shared `pointer` singleton so canvas effects (GeometricNetwork)
- * can react without their own listeners.
- *
- * Skips entirely on coarse pointers (touch) and `prefers-reduced-motion` — the
- * glow div stays inert (opacity 0) and no listeners are attached.
+ * Disabled automatically on coarse pointers (touch/mobile) and `prefers-reduced-motion`.
  */
 
-const MAGNET_STRENGTH = 0.3; // fraction of cursor-offset applied as translation
-const MAGNET_MAX = 6; // px cap, kept small so it reads as a subtle pull
+const MAGNET_STRENGTH = 0.28;
+const MAGNET_MAX = 6;
+const LERP = 0.32;
 
 const clamp = (v: number, max: number) => Math.max(-max, Math.min(max, v));
 
@@ -32,25 +28,36 @@ export default function PointerFX() {
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (!fine || reduced) return;
 
-    const root = document.documentElement;
     const glow = glowRef.current;
-
     let rafId = 0;
-    let queued = false;
-    let x = 0;
-    let y = 0;
+    let running = false;
+    let x = -9999;
+    let y = -9999;
+    let rx = -9999;
+    let ry = -9999;
+    let initialized = false;
     let spotlightEl: HTMLElement | null = null;
     let magnetEl: HTMLElement | null = null;
 
-    const apply = () => {
-      queued = false;
+    const tick = () => {
+      if (!pointer.active) {
+        running = false;
+        return;
+      }
 
-      root.style.setProperty("--cursor-x", `${x}px`);
-      root.style.setProperty("--cursor-y", `${y}px`);
-      pointer.x = x;
-      pointer.y = y;
-      pointer.active = true;
-      if (glow) glow.classList.add("is-active");
+      if (!initialized) {
+        rx = x;
+        ry = y;
+        initialized = true;
+      } else {
+        rx += (x - rx) * LERP;
+        ry += (y - ry) * LERP;
+      }
+
+      if (glow) {
+        glow.style.setProperty("--cursor-x", `${rx.toFixed(1)}px`);
+        glow.style.setProperty("--cursor-y", `${ry.toFixed(1)}px`);
+      }
 
       if (spotlightEl) {
         const r = spotlightEl.getBoundingClientRect();
@@ -64,13 +71,29 @@ export default function PointerFX() {
         const r = magnetEl.getBoundingClientRect();
         const dx = clamp((x - (r.left + r.width / 2)) * MAGNET_STRENGTH, MAGNET_MAX);
         const dy = clamp((y - (r.top + r.height / 2)) * MAGNET_STRENGTH, MAGNET_MAX);
-        magnetEl.style.transform = `translate(${dx}px, ${dy}px)`;
+        magnetEl.style.transform = `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0)`;
+      }
+
+      if (Math.abs(x - rx) > 0.15 || Math.abs(y - ry) > 0.15) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        running = false;
+      }
+    };
+
+    const schedule = () => {
+      if (!running) {
+        running = true;
+        rafId = requestAnimationFrame(tick);
       }
     };
 
     const onMove = (e: PointerEvent) => {
       x = e.clientX;
       y = e.clientY;
+      pointer.x = x;
+      pointer.y = y;
+      pointer.active = true;
 
       const target = e.target as Element | null;
       spotlightEl = (target?.closest?.("[data-spotlight]") as HTMLElement) ?? null;
@@ -81,15 +104,32 @@ export default function PointerFX() {
         magnetEl = mg;
       }
 
-      if (!queued) {
-        queued = true;
-        rafId = requestAnimationFrame(apply);
+      if (glow) {
+        glow.classList.add("is-active");
+        const isInteractive = Boolean(
+          target?.closest?.("button, a, [role='button'], [role='tab'], input, select, textarea, [data-magnetic]")
+        );
+        glow.classList.toggle("is-interactive", isInteractive);
       }
+
+      schedule();
+    };
+
+    const onDown = (e: PointerEvent) => {
+      onMove(e);
+      glow?.classList.add("is-pressed");
+    };
+
+    const onUp = () => {
+      glow?.classList.remove("is-pressed");
     };
 
     const hide = () => {
       pointer.active = false;
-      if (glow) glow.classList.remove("is-active");
+      initialized = false;
+      if (glow) {
+        glow.classList.remove("is-active", "is-interactive", "is-pressed");
+      }
       if (magnetEl) {
         magnetEl.style.transform = "";
         magnetEl = null;
@@ -98,18 +138,18 @@ export default function PointerFX() {
     };
 
     window.addEventListener("pointermove", onMove, { passive: true });
-    window.addEventListener("pointerdown", onMove, { passive: true });
+    window.addEventListener("pointerdown", onDown, { passive: true });
+    window.addEventListener("pointerup", onUp, { passive: true });
     document.addEventListener("pointerleave", hide);
     window.addEventListener("blur", hide);
 
     return () => {
       cancelAnimationFrame(rafId);
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerdown", onMove);
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("pointerup", onUp);
       document.removeEventListener("pointerleave", hide);
       window.removeEventListener("blur", hide);
-      root.style.removeProperty("--cursor-x");
-      root.style.removeProperty("--cursor-y");
       pointer.active = false;
     };
   }, []);

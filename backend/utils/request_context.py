@@ -80,6 +80,10 @@ def get_run_id() -> str:
     return _RUN_ID.get()
 
 
+def set_run_id(run_id: str):
+    _RUN_ID.set(run_id or "")
+
+
 def get_session_id() -> str:
     return _SESSION_ID.get()
 

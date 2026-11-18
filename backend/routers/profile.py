@@ -320,6 +320,15 @@ def get_due_reviews_endpoint(topic: str = None, user_id: str = Depends(get_curre
     return _get_due(user_id, topic)
 
 
+@router.get("/interview/session/{session_id}/comparison")
+def practice_comparison(session_id: str, user_id: str = Depends(get_current_user)):
+    from backend.practice import comparison
+    try:
+        return comparison(session_id, user_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 @router.get("/profile/topic/{topic}/history")
 def get_topic_history(topic: str, user_id: str = Depends(get_current_user)):
     return list_sessions_by_topic(topic, user_id=user_id)

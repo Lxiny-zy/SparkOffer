@@ -6,13 +6,20 @@ from backend.storage.database import get_db
 
 
 def create_action(user_id: str, mode: str, topic: str | None) -> str:
-    action_id = uuid.uuid4().hex
+    from backend.utils.request_context import get_run_id
+    run_id = get_run_id()
+    turn_id = run_id if run_id.startswith("assistant-") else ""
+    action_id = uuid.uuid5(uuid.NAMESPACE_URL, f"assistant:{user_id}:{turn_id}").hex if turn_id else uuid.uuid4().hex
     conn = get_db()
-    conn.execute(
-        "INSERT INTO assistant_actions(action_id, user_id, mode, topic) VALUES (?, ?, ?, ?)",
-        (action_id, user_id, mode, topic),
-    )
-    conn.commit()
+    with conn:
+        if turn_id:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM assistant_turns WHERE turn_id=? AND user_id=? AND status='running'",(turn_id,user_id)).fetchone():
+                raise LookupError("助手执行已结束或清除")
+        existing=conn.execute("SELECT mode,topic FROM assistant_actions WHERE action_id=? AND user_id=?",(action_id,user_id)).fetchone()
+        if existing and (existing["mode"]!=mode or existing["topic"]!=topic):
+            raise ValueError("本轮已有不同训练动作")
+        conn.execute("INSERT OR IGNORE INTO assistant_actions(action_id, user_id, mode, topic) VALUES (?, ?, ?, ?)",(action_id,user_id,mode,topic))
     return action_id
 
 

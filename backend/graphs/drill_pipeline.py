@@ -48,7 +48,7 @@ from backend.spaced_repetition import get_due_reviews, init_sr_for_existing_poin
 from backend.storage.sessions import create_session, new_session_id
 from backend.utils.request_context import set_stage, set_session_id
 from backend.utils.sse_helpers import sse_event, iter_llm_stream, stream_awaitable_sse
-from backend.utils.stream_parser import extract_complete_objects
+from backend.utils.stream_parser import QuestionArrayStream
 from backend.artifacts import QuestionBatch, validate_questions
 from backend.artifact_validation import validate_or_repair
 from backend.memory_evidence import active_weak_point
@@ -252,6 +252,10 @@ class DrillPipeline:
         for dp in due_points:
             if dp not in all_weak:
                 all_weak.insert(0, dp)
+        target = (self.session_meta or {}).get("practice_target")
+        if target:
+            all_weak = [target["point"]]
+            due_points = [target["point"]]
 
         # Phase 7b: detect cold start so _stage_generate can use a shorter
         # diagnostic prompt and skip personalization injection.
@@ -272,6 +276,8 @@ class DrillPipeline:
                 wp for wp in profile.get("weak_points", [])
                 if active_weak_point(wp) and wp.get("topic") == self.topic
             ]
+            if target:
+                active_wp_dicts = [wp for wp in active_wp_dicts if wp.get("id") == target["weak_point_id"]]
             plan = allocate_slots(active_wp_dicts, due_points=set(due_points), total_slots=self.question_count)
 
         self.ctx = {
@@ -484,7 +490,7 @@ class DrillPipeline:
         # from it (matched against active weak_points) and only ask the LLM
         # for the remaining slots. Falls back to all-LLM when no pool exists.
         seed_questions: list[dict] = []
-        if has_pool(self.topic):
+        if not (self.session_meta or {}).get("practice_target") and has_pool(self.topic):
             recent = drill_ctx.get("recent_questions", [])
             seed_questions = draft_from_seed_pool(
                 self.topic, all_weak, n=min(6, self.question_count - 2), avoid_recent=recent,
@@ -556,6 +562,10 @@ class DrillPipeline:
             diff_min=diff_min,
             diff_max=diff_max,
         )
+        target = (self.session_meta or {}).get("practice_target")
+        if target:
+            from backend.prompts.practice import TARGETED_PRACTICE_PROMPT
+            prompt += TARGETED_PRACTICE_PROMPT.format(target=target["point"])
 
         async for event in self._stream_questions([
             SystemMessage(content="你是专项训练出题引擎。只返回 JSON 数组，不要其他内容。"),
@@ -571,6 +581,8 @@ class DrillPipeline:
         seen = 0
         emitted = {}
         offset = len(seeds)
+        parser = QuestionArrayStream()
+        objects = []
 
         def normalize(value):
             if isinstance(value, dict):
@@ -585,7 +597,7 @@ class DrillPipeline:
                 yield sse_event({"type": "ping"})
                 continue
             accumulated += delta
-            objects, _ = extract_complete_objects(accumulated)
+            objects.extend(parser.feed(delta))
             while seen < min(len(objects), count):
                 candidate = {**objects[seen], "id": offset + seen + 1}
                 seen += 1
@@ -603,7 +615,6 @@ class DrillPipeline:
         try:
             _parse_json_response(raw)
         except (ValueError, TypeError):
-            objects, _ = extract_complete_objects(raw)
             if objects:
                 raw = json.dumps(objects, ensure_ascii=False)
         artifact = await validate_or_repair(raw, normalize,
@@ -650,7 +661,7 @@ class DrillPipeline:
         template = sized_drill_prompt(self.question_count, cold=True)
         prompt = template.format(
             topic_name=topic_name,
-            knowledge_context=cold_knowledge_text,
+            knowledge_context=knowledge_raw,
             rag_quality_hint=self._rag_quality_hint(),
         )
 
@@ -775,7 +786,6 @@ class DrillPipeline:
         bad_ids: list[int] = []
         reasons: dict[int, str] = {}
         summaries: list[str] = []
-
         for validator in DEFAULT_VALIDATORS:
             try:
                 result: ValidationResult = validator.validate(self.questions, ctx)

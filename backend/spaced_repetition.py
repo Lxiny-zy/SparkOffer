@@ -105,7 +105,8 @@ def get_due_reviews(user_id: str, topic: str = None) -> list[dict]:
 def update_weak_point_sr(topic: str, point_text: str, score: float, user_id: str,
                           difficulty: int = 3,
                           operation_id: str | None = None,
-                          question_evidence: dict | None = None):
+                          question_evidence: dict | list[dict] | None = None,
+                          point_id: str | None = None):
     """Update spaced repetition state + per-WP mastery for matching weak points.
 
     Per-WP mastery uses EWMA so it tracks recent performance rather than
@@ -128,7 +129,7 @@ def update_weak_point_sr(topic: str, point_text: str, score: float, user_id: str
     contribution = (diff_clamped / 5.0) * (score_clamped / 10.0) * 100.0
 
     needle = (point_text or "").lower().strip()
-    if not needle:
+    if not needle and not point_id:
         return False
 
     # Whole read-modify-write inside the per-user lock: SR state must not be
@@ -148,7 +149,8 @@ def update_weak_point_sr(topic: str, point_text: str, score: float, user_id: str
             wp_text = (wp.get("point") or "").lower()
             if not wp_text:
                 continue
-            if not (needle in wp_text or wp_text in needle):
+            matches = wp.get("id") == point_id if point_id else (needle in wp_text or wp_text in needle)
+            if not matches:
                 continue
 
             prev_sr = wp.get("sr", {})
@@ -177,8 +179,8 @@ def update_weak_point_sr(topic: str, point_text: str, score: float, user_id: str
                     "operation_id": operation_id, "source": "training", "mode": "topic_drill",
                     "session_id": operation_id.split(":", 2)[1],
                     "observed_at": datetime.now(timezone.utc).isoformat(), "point": wp["point"],
-                    "rule_version": "sr-ewma-v1", "match_method": "substring",
-                    "questions": [question_evidence],
+                    "rule_version": "sr-ewma-v1", "match_method": "stable_id" if point_id else "substring",
+                    "questions": question_evidence if isinstance(question_evidence,list) else [question_evidence],
                 })
 
             if wp["sr"].get("consecutive_high", 0) >= 3:

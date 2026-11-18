@@ -1,0 +1,186 @@
+/* ═══════════════════════════════════════════════════════════
+   sig Markdown Rendering — Clean Editorial Hierarchy & Code Blocks
+   ═══════════════════════════════════════════════════════════ */
+
+.md-content {
+  contain: content;
+  word-break: break-word;
+}
+
+.md-content p { margin: 0 0 10px; }
+.md-content p:last-child { margin-bottom: 0; }
+
+.question-md p { font-weight: 600; color: var(--sig-fg); }
+.question-md p:first-child { margin-top: 0; }
+
+.md-content strong { color: var(--md-strong-color); font-weight: 700; }
+.md-content em { color: var(--md-em-color); font-style: italic; }
+
+/* Inline code */
+.md-content code {
+  background: var(--md-inline-code-bg);
+  color: var(--md-inline-code-color);
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 12.5px;
+  font-family: "JetBrains Mono", "Fira Code", "Cascadia Code", monospace;
+  border: 1px solid var(--md-inline-code-border);
+  font-weight: 500;
+}
+
+/* Fallback & highlighted fenced code blocks */
+.md-content pre {
+  background: var(--md-pre-bg);
+  border: 1px solid var(--md-pre-border);
+  border-left: 2px solid var(--md-pre-accent);
+  border-radius: 4px;
+  padding: 16px 18px;
+  margin: 12px 0;
+  overflow-x: auto;
+  position: relative;
+}
+
+.md-content pre code {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--md-pre-code-color);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.md-code-wrapper {
+  position: relative;
+  margin: 12px 0;
+}
+
+.md-code-toolbar {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  z-index: 10;
+}
+
+.md-code-lang {
+  font-size: 10px;
+  font-family: "JetBrains Mono", monospace;
+  color: var(--md-lang-color);
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: var(--md-lang-bg);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  user-select: none;
+  font-weight: 600;
+}
+
+.md-code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-family: "JetBrains Mono", monospace;
+  color: #C8C8D2;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 3px;
+  padding: 2px 7px;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.md-code-copy:hover {
+  color: #FFFFFF;
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.md-code-wrapper > div pre,
+.md-code-wrapper > pre {
+  padding-top: 32px !important;
+}
+
+/* Lists */
+.md-content ul,
+.md-content ol { margin: 8px 0; padding-left: 22px; }
+.md-content li { margin: 3px 0; line-height: 1.7; }
+.md-content ul > li::marker { color: var(--md-bullet-color); }
+.md-content ol > li::marker { color: var(--md-bullet-color); font-weight: 600; }
+
+/* Headings */
+.md-content h1,
+.md-content h2,
+.md-content h3,
+.md-content h4 {
+  margin: 18px 0 8px;
+  font-weight: 700;
+}
+.md-content h1 {
+  font-size: 20px;
+  color: var(--md-h1-color);
+  border-bottom: 1px solid var(--md-hr-color);
+  padding-bottom: 6px;
+  letter-spacing: -0.02em;
+}
+.md-content h2 {
+  font-size: 16.5px;
+  color: var(--md-h2-color);
+  border-bottom: 1px solid var(--md-h2-border);
+  padding-bottom: 4px;
+}
+.md-content h3 {
+  font-size: 15px;
+  color: var(--md-h3-color);
+  font-weight: 600;
+}
+.md-content h4 {
+  font-size: 13px;
+  color: var(--md-h4-color);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+/* Blockquote */
+.md-content blockquote {
+  border-left: 2px solid var(--md-blockquote-border);
+  padding: 8px 14px;
+  margin: 12px 0;
+  color: var(--md-blockquote-color);
+  background: var(--md-blockquote-bg);
+  border-radius: 0 4px 4px 0;
+}
+
+/* Divider */
+.md-content hr {
+  border: none;
+  border-top: 1px solid var(--md-hr-color);
+  margin: 16px 0;
+}
+
+/* Tables */
+.md-content table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 14px 0;
+  font-size: 13px;
+}
+.md-content th {
+  background: var(--md-table-head-bg);
+  padding: 8px 12px;
+  text-align: left;
+  font-weight: 600;
+  border: 1px solid var(--md-table-border);
+  color: var(--sig-fg);
+}
+.md-content td {
+  padding: 6px 12px;
+  border: 1px solid var(--md-table-border);
+}
+.md-content tr:nth-child(even) td {
+  background: var(--md-table-row-alt-bg);
+}
+.md-content .md-table-wrapper {
+  overflow-x: auto;
+  max-width: 100%;
+}

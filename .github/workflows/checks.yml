@@ -15,6 +15,7 @@ jobs:
           python-version: '3.11'
           cache: pip
       - run: pip install -r requirements.txt -r requirements-dev.txt -c constraints.runtime.txt
+      - run: python -m ruff check backend scripts --select F821
       - run: python -m pytest tests/ -q
         env:
           APP_ENV: development

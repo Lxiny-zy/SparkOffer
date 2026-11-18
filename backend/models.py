@@ -62,6 +62,13 @@ class StartInterviewRequest(BaseModel):
     request_key: str | None = Field(default=None, min_length=1, max_length=100)
     action_id: str | None = Field(default=None, min_length=1, max_length=64)
     question_count: Literal[5, 10, 15] = 10
+    weak_point_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def practice_mode(self):
+        if self.weak_point_id and self.mode != InterviewMode.TOPIC_DRILL:
+            raise ValueError("定向复练仅支持专项训练")
+        return self
 
 
 class JobPrepPreviewRequest(BaseModel):

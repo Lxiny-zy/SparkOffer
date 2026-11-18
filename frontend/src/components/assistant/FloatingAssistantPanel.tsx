@@ -1,0 +1,440 @@
+import { lazy, Suspense, useState, useRef, useEffect, useCallback, KeyboardEvent } from "react";
+import { useNavigate } from "react-router-dom";
+import { X, Send, Trash2 } from "lucide-react";
+import {
+  streamAssistantChat,
+  fetchAssistantHistory,
+  clearAssistantHistory,
+  fetchWelcomeMessage,
+  reportAssistantAction,
+  type AssistantToolStatus,
+  type AssistantTurnStatus,
+} from "../../api/assistant";
+import { startInterview } from "../../api/interview";
+import { cn } from "@/lib/utils";
+import CatAvatar from "../CatAvatar";
+import { AssistantExecutionCard, type AssistantActionState } from "../AssistantExecutionCard";
+import AssistantRunHistory from "../AssistantRunHistory";
+
+const Markdown = lazy(() => import("../ChatBubble").then((module) => ({ default: module.Markdown })));
+
+interface Message {
+  role: "user" | "assistant";
+  content: string;
+}
+
+interface AssistantAction {
+  action: string;
+  path?: string;
+  mode?: string;
+  topic?: string;
+  action_id?: string;
+  [key: string]: unknown;
+}
+
+export interface FloatingAssistantPanelProps {
+  isOpen: boolean;
+  isMobile: boolean;
+  onClose: () => void;
+}
+
+export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: FloatingAssistantPanelProps) {
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [input, setInput] = useState("");
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [actionProgress, setActionProgress] = useState<string | null>(null);
+  const [tools, setTools] = useState<AssistantToolStatus[]>([]);
+  const [turnId, setTurnId] = useState("");
+  const [turnStatus, setTurnStatus] = useState<AssistantTurnStatus | "running" | null>(null);
+  const [actionState, setActionState] = useState<AssistantActionState | null>(null);
+  const [isIdle, setIsIdle] = useState(false);
+
+  const actionRunning = useRef(false);
+  const historyLoadedRef = useRef(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const rafRef = useRef<number | null>(null);
+  const isStreamingRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(false);
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen || historyLoadedRef.current) return;
+    historyLoadedRef.current = true;
+    (async () => {
+      try {
+        const history = await fetchAssistantHistory();
+        if (!mountedRef.current) return;
+        if (history.length > 0) {
+          setMessages(history.map((m: { role: "user" | "assistant"; content: string }) => ({ role: m.role, content: m.content })));
+        } else {
+          const welcome = await fetchWelcomeMessage();
+          if (mountedRef.current && welcome) {
+            setMessages([{ role: "assistant", content: welcome }]);
+          }
+        }
+      } catch (err) {
+        console.warn("Failed to load assistant history:", err);
+      }
+    })();
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (isOpen && inputRef.current) inputRef.current.focus();
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !scrollRef.current || isStreamingRef.current) return;
+    scrollRef.current.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
+  }, [messages, isStreaming, actionProgress, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || isStreaming || messages.length === 0) return;
+    const timer = window.setTimeout(() => setIsIdle(true), 30000);
+    return () => {
+      window.clearTimeout(timer);
+      setIsIdle(false);
+    };
+  }, [isStreaming, messages.length, isOpen]);
+
+  const handleClearHistory = useCallback(async () => {
+    try {
+      await clearAssistantHistory();
+      setMessages([]);
+      setTools([]);
+      setTurnStatus(null);
+      setActionState(null);
+    } catch (err) {
+      console.warn("Failed to clear history:", err);
+    }
+  }, []);
+
+  const handleAction = useCallback(
+    async (action: AssistantAction) => {
+      if (action.action === "navigate" && typeof action.path === "string") {
+        navigate(action.path);
+        onClose();
+      } else if (action.action === "start_interview") {
+        if (actionRunning.current) return;
+        actionRunning.current = true;
+        setActionState({ status: "running" });
+        setActionProgress("正在为你准备面试...");
+        let createdSessionId: string | undefined;
+        let receiptPending = false;
+        try {
+          const data = await startInterview(
+            action.mode,
+            action.topic,
+            {
+              onProgress: (msg) => {
+                if (mountedRef.current) setActionProgress(msg || "正在为你准备面试...");
+              },
+            },
+            action.action_id
+          );
+          createdSessionId = data.session_id;
+          if (action.action_id) {
+            try {
+              await reportAssistantAction(action.action_id, true, data.session_id);
+            } catch (receiptError) {
+              receiptPending = true;
+              console.warn("Assistant action receipt failed", receiptError);
+            }
+          }
+          if (!mountedRef.current) return;
+          setActionState({ status: "succeeded", sessionId: data.session_id, receiptPending });
+          navigate(`/interview/${data.session_id}`, { state: data });
+          onClose();
+        } catch {
+          if (action.action_id && !createdSessionId) {
+            try {
+              await reportAssistantAction(action.action_id, false);
+            } catch (receiptError) {
+              console.warn("Assistant action receipt failed", receiptError);
+            }
+          }
+          if (!mountedRef.current) return;
+          setActionState({ status: "unknown" });
+        } finally {
+          actionRunning.current = false;
+          if (mountedRef.current) setActionProgress(null);
+        }
+      }
+    },
+    [navigate, onClose]
+  );
+
+  const handleSend = async () => {
+    const text = input.trim();
+    if (!text || isStreamingRef.current || actionRunning.current) return;
+
+    const userMsg: Message = { role: "user", content: text };
+    setMessages((prev) => [...prev, userMsg, { role: "assistant", content: "" }]);
+    setInput("");
+    setIsStreaming(true);
+    isStreamingRef.current = true;
+    setTools([]);
+    setTurnStatus("running");
+    setActionState(null);
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    let assistantContent = "";
+    let pendingUpdate = false;
+
+    const flushUpdate = () => {
+      rafRef.current = null;
+      pendingUpdate = false;
+      setMessages((prev) => {
+        const updated = [...prev];
+        updated[updated.length - 1] = { role: "assistant", content: assistantContent };
+        return updated;
+      });
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      }
+    };
+
+    try {
+      for await (const event of streamAssistantChat(text, controller.signal)) {
+        if (event.type === "turn") {
+          setTurnId(event.turn_id);
+        } else if (event.type === "token") {
+          assistantContent += event.content;
+          if (!pendingUpdate) {
+            pendingUpdate = true;
+            rafRef.current = requestAnimationFrame(flushUpdate);
+          }
+        } else if (event.type === "action") {
+          void handleAction(event);
+        } else if (event.type === "tool_status") {
+          setTools((previous) =>
+            previous.some((tool) => tool.call_id === event.call_id)
+              ? previous.map((tool) => (tool.call_id === event.call_id ? event : tool))
+              : [...previous, event]
+          );
+        } else if (event.type === "done") {
+          setTurnStatus(event.status);
+        }
+      }
+    } catch (err: unknown) {
+      if (!controller.signal.aborted) {
+        const message = err instanceof Error ? err.message : "请求失败";
+        setTurnStatus((previous) => (previous === "running" ? "failed" : previous));
+        setTools((previous) =>
+          previous.map((tool) => (tool.status === "running" ? { ...tool, status: "failed" } : tool))
+        );
+        if (!assistantContent.includes(message)) {
+          assistantContent = assistantContent
+            ? `${assistantContent}\n\n> ⚠️ 本轮未完成：${message}`
+            : `出错了: ${message}`;
+        }
+      }
+    } finally {
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      const isCurrent = abortRef.current === controller;
+      if (mountedRef.current && isCurrent) {
+        setMessages((prev) => {
+          const updated = [...prev];
+          updated[updated.length - 1] = { role: "assistant", content: assistantContent };
+          return updated;
+        });
+        isStreamingRef.current = false;
+        setIsStreaming(false);
+      }
+      if (abortRef.current === controller) abortRef.current = null;
+    }
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void handleSend();
+    }
+  };
+
+  if (!isOpen) return null;
+
+  const chatPanelClass = isMobile
+    ? "bottom-0 right-0 left-0 sm:left-auto w-full sm:w-[400px] sm:max-w-[calc(100vw-2rem)] h-[100dvh] sm:h-[600px] sm:max-h-[calc(100vh-4rem)] sm:bottom-6 sm:right-6 rounded-t-lg sm:rounded-lg"
+    : "bottom-6 right-6 w-[400px] max-w-[calc(100vw-2rem)] h-[600px] max-h-[calc(100vh-4rem)] rounded-lg";
+
+  return (
+    <div
+      className={cn(
+        "sig-root sig-card fixed z-50 flex flex-col overflow-hidden animate-fade-in shadow-[0_12px_48px_rgba(0,0,0,0.22)]",
+        chatPanelClass
+      )}
+    >
+      {/* Header */}
+      <div className="flex items-center justify-between px-4 py-3 border-b" style={{ borderColor: "var(--sig-line)" }}>
+        <div className="flex items-center gap-2.5">
+          <CatAvatar size={36} mood={isStreaming ? "thinking" : isIdle ? "sleepy" : "happy"} />
+          <div>
+            <div className="text-sm font-medium text-text">小鱼学姐</div>
+            <div className="text-[11px] text-muted-fg">你的面试陪练伙伴</div>
+          </div>
+        </div>
+        <div className="flex items-center gap-1">
+          {messages.length > 0 && (
+            <button
+              onClick={handleClearHistory}
+              disabled={isStreaming || !!actionProgress}
+              className="w-8 h-8 rounded-md flex items-center justify-center text-muted-fg hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all active:scale-[0.93]"
+              aria-label="Clear conversation"
+              title="清空对话"
+            >
+              <Trash2 size={14} />
+            </button>
+          )}
+          <button
+            onClick={onClose}
+            className="w-8 h-8 rounded-md flex items-center justify-center text-muted-fg hover:text-text hover:bg-secondary transition-all active:scale-[0.93]"
+            aria-label="Close assistant"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      </div>
+
+      {/* Messages */}
+      <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+        <AssistantRunHistory refreshKey={`${turnId}:${turnStatus}:${messages.length}`} />
+        <AssistantExecutionCard
+          tools={tools}
+          status={turnStatus}
+          action={actionState}
+          progress={actionProgress}
+          onOpenSession={(id) => {
+            navigate(`/interview/${id}`);
+            onClose();
+          }}
+          onOpenHistory={() => {
+            navigate("/history");
+            onClose();
+          }}
+        />
+        {messages.length === 0 && (
+          <div className="text-center py-6">
+            <CatAvatar size={64} className="mx-auto mb-3" mood="happy" />
+            <div className="text-sm font-medium text-text mb-1">嗨～我是小鱼</div>
+            <div className="text-[13px] text-muted-fg mb-4">有什么面试问题都可以问我呀</div>
+            <div className="flex flex-col gap-2">
+              {["帮我分析一下现在的水平", "有哪些知识点该复习了？", "帮我开始一场面试", "我的思维模式有什么特点？"].map((q) => (
+                <button
+                  key={q}
+                  onClick={() => setInput(q)}
+                  className="sig-btn justify-start text-left text-[13px]"
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {messages.map((msg, i) => {
+          if (msg.role === "assistant" && !msg.content && isStreaming && i === messages.length - 1) return null;
+          return (
+            <div key={i} className={cn("flex", msg.role === "user" ? "justify-end" : "justify-start")}>
+              {msg.role === "assistant" && (
+                <div className="w-6 h-6 shrink-0 mr-1.5 mt-1">
+                  <CatAvatar size={24} mood="static" />
+                </div>
+              )}
+              <div
+                className={cn(
+                  "max-w-[80%] px-4 py-2.5 text-sm leading-relaxed",
+                  msg.role === "user"
+                    ? "rounded-md bg-primary text-primary-foreground"
+                    : "rounded-md bg-secondary text-secondary-foreground"
+                )}
+              >
+                {msg.role === "assistant" ? (
+                  <div className="md-content">
+                    <Suspense fallback={<span className="whitespace-pre-wrap">{msg.content || "..."}</span>}>
+                      <Markdown>{msg.content || "..."}</Markdown>
+                    </Suspense>
+                  </div>
+                ) : (
+                  msg.content
+                )}
+              </div>
+            </div>
+          );
+        })}
+
+        {isStreaming && messages[messages.length - 1]?.role === "assistant" && !messages[messages.length - 1]?.content && (
+          <div className="flex items-center gap-1.5 px-2">
+            <div className="w-6 h-6 shrink-0">
+              <CatAvatar size={24} mood="static" />
+            </div>
+            <div className="flex gap-1.5">
+              <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot" />
+              <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot [animation-delay:0.2s]" />
+              <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot [animation-delay:0.4s]" />
+            </div>
+          </div>
+        )}
+
+        {actionProgress && (
+          <div className="flex items-center gap-2 px-2 animate-fade-in">
+            <div className="w-6 h-6 shrink-0">
+              <CatAvatar size={24} mood="static" />
+            </div>
+            <div className="flex items-center gap-2 rounded-md bg-secondary px-3 py-2 text-[13px] text-secondary-foreground">
+              <span className="flex gap-1">
+                <span className="w-1 h-1 rounded-full bg-primary animate-pulse-dot" />
+                <span className="w-1 h-1 rounded-full bg-primary animate-pulse-dot [animation-delay:0.2s]" />
+                <span className="w-1 h-1 rounded-full bg-primary animate-pulse-dot [animation-delay:0.4s]" />
+              </span>
+              {actionProgress}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Input */}
+      <div className="px-4 py-3 border-t" style={{ borderColor: "var(--sig-line)" }}>
+        <div className="flex items-end gap-2">
+          <textarea
+            ref={inputRef}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder="和小鱼聊聊吧～"
+            rows={1}
+            className="sig-textarea flex-1 max-h-[80px]"
+            aria-label="Assistant message"
+          />
+          <button
+            onClick={() => void handleSend()}
+            disabled={!input.trim() || isStreaming || !!actionProgress}
+            className="sig-btn sig-btn-accent w-10 h-10 p-0 shrink-0"
+            aria-label="Send message"
+          >
+            <Send size={16} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

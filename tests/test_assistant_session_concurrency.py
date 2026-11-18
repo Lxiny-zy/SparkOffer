@@ -104,8 +104,11 @@ def test_assistant_turns_for_one_user_are_serialized(monkeypatch):
         assert order == ["first-start"]
 
         release_first.set()
-        assert await first_task == ["first-event"]
-        assert await second_task == ["second-event"]
+        first_events, second_events = await first_task, await second_task
+        assert first_events[-1:] == ["first-event"]
+        assert second_events[-1:] == ["second-event"]
+        assert '"type": "turn"' in first_events[0]
+        assert first_events[0] != second_events[0]
 
     release_first = None
     asyncio.run(scenario())

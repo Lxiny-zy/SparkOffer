@@ -6,10 +6,14 @@ from backend.storage.database import get_db
 def save_message(user_id: str, role: str, content: str):
     """Save a complete chat message. Retention is an explicit user action."""
     conn = get_db()
-    conn.execute(
-        "INSERT INTO assistant_chats (user_id, role, content) VALUES (?, ?, ?)",
-        (user_id, role, content),
-    )
+    from backend.utils.request_context import get_run_id
+    turn_id = get_run_id()
+    with conn:
+        if turn_id.startswith("assistant-"):
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM assistant_turns WHERE turn_id=? AND user_id=? AND status='running'", (turn_id,user_id)).fetchone():
+                raise LookupError("助手记录已清除，迟到回复不能保存")
+        conn.execute("INSERT INTO assistant_chats (user_id, role, content) VALUES (?, ?, ?)", (user_id,role,content))
     # Commit the insert immediately so a later trim failure (e.g. a lock timeout)
     # can never roll back / discard the message we just saved.
     conn.commit()
@@ -29,5 +33,8 @@ def load_history(user_id: str, limit: int | None = 50) -> list[dict]:
 def clear_history(user_id: str):
     """Delete all chat history for a user."""
     conn = get_db()
-    conn.execute("DELETE FROM assistant_chats WHERE user_id = ?", (user_id,))
-    conn.commit()
+    from backend.storage.assistant_turns import clear
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        clear(conn, user_id)
+        conn.execute("DELETE FROM assistant_chats WHERE user_id = ?", (user_id,))

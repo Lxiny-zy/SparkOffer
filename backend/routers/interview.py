@@ -356,7 +356,23 @@ async def _apply_drill_side_effects(session_id: str, topic: str, questions: list
         from backend.spaced_repetition import update_weak_point_sr
         from backend.memory_evidence import score_evidence
         applied_operations: set[str] = set()
+        persisted = await asyncio.to_thread(get_session, session_id, user_id=user_id)
+        target = ((persisted or {}).get("meta") or {}).get("practice_target")
+        if target:
+            target_ids = {str(q["id"]) for q in questions}
+            relevant = [row for row in scores if str(row.get("question_id")) in target_ids and not row.get("skipped") and _numeric_score(row.get("score")) is not None]
+            if relevant:
+                # One observation per practice session, not one graduation
+                # increment for every question in the same batch.
+                average = sum(_numeric_score(row["score"]) for row in relevant) / len(relevant)
+                evidence_rows = score_evidence(questions, [{**row,"weak_point":target["point"]} for row in relevant], topic)
+                update_weak_point_sr(topic,target["point"],average,user_id,
+                    difficulty=round(sum(row.get("difficulty", 3) for row in relevant) / len(relevant)), point_id=target["weak_point_id"],
+                    operation_id=_sync_operation_id(session_id,"sr:target"),
+                    question_evidence=evidence_rows or None)
         for index, score_row in enumerate(scores):
+            if target:
+                continue
             weak_point = score_row.get("weak_point")
             score = _numeric_score(score_row.get("score"))
             if weak_point and score is not None:
@@ -1135,6 +1151,15 @@ async def get_session_rag_metrics(
 
 @router.post("/interview/start")
 async def start_interview(req: StartInterviewRequest, user_id: str = Depends(get_current_user)):
+    target = None
+    if req.weak_point_id:
+        from backend.practice import resolve_target
+        try:
+            target = await asyncio.to_thread(resolve_target, user_id, req.weak_point_id, req.topic)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
     from backend.training_runs import current_claim
     if current_claim() is None:
         if req.mode not in {InterviewMode.TOPIC_DRILL, InterviewMode.RESUME}:
@@ -1156,7 +1181,8 @@ async def start_interview(req: StartInterviewRequest, user_id: str = Depends(get
         # still use the persisted session endpoint.
         from backend.graphs.drill_pipeline import DrillPipeline
         from backend.utils.sse_helpers import streaming_response, sse_event
-        pipeline = DrillPipeline(req.topic, user_id, question_count=req.question_count)
+        pipeline = DrillPipeline(req.topic, user_id, question_count=req.question_count,
+                                 **({"session_meta": {"practice_target": target}} if target else {}))
 
         async def generate():
             async for frame in pipeline.run():
@@ -1225,6 +1251,14 @@ async def start_interview_stream(req: StartInterviewRequest, user_id: str = Depe
     if not req.topic or req.topic not in topics:
         raise HTTPException(400, f"Invalid topic. Available: {list(topics.keys())}")
     from backend.routers.training_runs import durable_response
+    if req.weak_point_id:
+        from backend.practice import resolve_target
+        try:
+            await asyncio.to_thread(resolve_target,user_id,req.weak_point_id,req.topic)
+        except LookupError as exc:
+            raise HTTPException(404,str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from exc
     return await durable_response(user_id, "interview", req.model_dump(mode="json"), req.request_key, req.action_id)
 
 
@@ -1550,6 +1584,8 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
 
             scores = _normalize_scores(eval_result.get("scores", []), questions)
             overall = _normalize_overall(eval_result.get("overall", {}))
+            from backend.assessment import reconcile_scores
+            scores, overall = reconcile_scores(scores, overall, questions, answers)
 
             # Clamp LLM-emitted RAG scores to 0-10 (or drop) before they feed
             # the metrics, per-question badges, and persisted detail — a model
@@ -1590,9 +1626,9 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                     yield sse_event({
                         "type": "rag_eval_metrics",
                         "data": {
-                            "faithfulness": round(gen_metrics.faithfulness * 100),
-                            "answer_relevance": round(gen_metrics.answer_relevance * 100),
-                            "answer_correctness": round(gen_metrics.answer_correctness * 100),
+                            "faithfulness": round(gen_metrics.faithfulness * 100) if gen_metrics.faithfulness is not None else None,
+                            "answer_relevance": round(gen_metrics.answer_relevance * 100) if gen_metrics.answer_relevance is not None else None,
+                            "answer_correctness": round(gen_metrics.answer_correctness * 100) if gen_metrics.answer_correctness is not None else None,
                             "per_question": [
                                 {
                                     "question_id": s.get("question_id"),
@@ -1771,6 +1807,8 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
 
             scores = _normalize_scores(eval_result.get("scores", []), questions)
             overall = _normalize_overall(eval_result.get("overall", {}))
+            from backend.assessment import reconcile_scores
+            scores, overall = reconcile_scores(scores, overall, questions, answers)
 
             # Shielded persistence — see _persist_drill. Survives a client disconnect.
             async def _persist_job_prep():

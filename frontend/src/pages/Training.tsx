@@ -226,7 +226,7 @@ export default function Training() {
             setReadyToStart(null);
             toast.error("出题失败: " + msg);
           },
-        }, controller.signal, questionCount);
+        }, controller.signal, questionCount, selectedTopic === searchParams.get("topic") && searchParams.get("weak_point_id") ? { weak_point_id: searchParams.get("weak_point_id")! } : undefined);
       } catch (err: any) {
         // A superseded / aborted stream is not a user-facing failure.
         if (!isCurrent()) return;
@@ -276,6 +276,7 @@ export default function Training() {
             </button>;
           })}
         </div>
+        {selectedTopic === searchParams.get("topic") && searchParams.get("weak_point_id") && <p className="w-full text-sm text-primary mb-4">定向复练：围绕所选重点练习，完成后可查看两次回答。</p>}
         {pageLoading && <p role="status" className="text-sm text-dim py-6">正在加载训练资料...</p>}
         {loadError && <div role="alert" className="workspace-error w-full mb-4"><AlertCircle size={16} />{loadError}</div>}
         {runId && !readyToStart && <div className="w-full max-w-[700px] mb-4 text-xs text-dim flex items-center justify-between gap-3"><span>训练已登记，离开页面后仍会继续准备。</span><Button size="sm" variant="outline" onClick={() => navigate("/workspace")}>去工作台查看结果</Button></div>}

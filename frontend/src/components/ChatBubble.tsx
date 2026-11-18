@@ -1,41 +1,9 @@
-import React from "react";
+import React, { lazy, Suspense, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { PrismLight as SyntaxHighlighter } from "react-syntax-highlighter";
-import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
+import { Check, Copy } from "lucide-react";
 
-// 按需注册语法高亮：只把面试场景高频的几种语言打进包，而非 Prism 全量入口的 200+ 种。
-// 这是构建模块数 / 内存峰值的最大单一来源。未注册的语言会安全降级为纯文本（不报错、仅无配色）。
-import python from "react-syntax-highlighter/dist/esm/languages/prism/python";
-import javascript from "react-syntax-highlighter/dist/esm/languages/prism/javascript";
-import typescript from "react-syntax-highlighter/dist/esm/languages/prism/typescript";
-import jsx from "react-syntax-highlighter/dist/esm/languages/prism/jsx";
-import tsx from "react-syntax-highlighter/dist/esm/languages/prism/tsx";
-import java from "react-syntax-highlighter/dist/esm/languages/prism/java";
-import go from "react-syntax-highlighter/dist/esm/languages/prism/go";
-import rust from "react-syntax-highlighter/dist/esm/languages/prism/rust";
-import cpp from "react-syntax-highlighter/dist/esm/languages/prism/cpp";
-import c from "react-syntax-highlighter/dist/esm/languages/prism/c";
-import csharp from "react-syntax-highlighter/dist/esm/languages/prism/csharp";
-import sql from "react-syntax-highlighter/dist/esm/languages/prism/sql";
-import bash from "react-syntax-highlighter/dist/esm/languages/prism/bash";
-import json from "react-syntax-highlighter/dist/esm/languages/prism/json";
-import yaml from "react-syntax-highlighter/dist/esm/languages/prism/yaml";
-import markdown from "react-syntax-highlighter/dist/esm/languages/prism/markdown";
-
-// 标准语言名 → 语法定义
-const SYNTAX: Record<string, any> = {
-  python, javascript, typescript, jsx, tsx, java, go, rust,
-  cpp, c, csharp, sql, bash, json, yaml, markdown,
-};
-// 常见 fenced-code 标记别名 → 标准名（LLM 输出里 ```py / ```sh / ```yml 很常见）
-const ALIASES: Record<string, string> = {
-  py: "python", js: "javascript", ts: "typescript",
-  sh: "bash", shell: "bash", zsh: "bash", console: "bash",
-  yml: "yaml", golang: "go", cs: "csharp", md: "markdown",
-};
-Object.entries(SYNTAX).forEach(([name, syntax]) => SyntaxHighlighter.registerLanguage(name, syntax));
-Object.entries(ALIASES).forEach(([alias, target]) => SyntaxHighlighter.registerLanguage(alias, SYNTAX[target]));
+const CodeHighlighter = lazy(() => import("./markdown/CodeHighlighter"));
 
 interface ChatBubbleProps {
   role: "user" | "assistant";
@@ -45,8 +13,45 @@ interface ChatBubbleProps {
 /** 从 className 里解析语言名，react-markdown 会注入 language-xxx */
 function getLang(className?: string): string {
   if (!className) return "";
-  const match = className.match(/language-(\w+)/);
+  const match = className.match(/language-([\w+-]+)/);
   return match ? match[1] : "";
+}
+
+function FencedCodeBlock({ lang, code }: { lang: string; code: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = () => {
+    navigator.clipboard?.writeText(code).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    }).catch(() => {});
+  };
+
+  return (
+    <div className="md-code-wrapper">
+      <div className="md-code-toolbar">
+        {lang && <span className="md-code-lang">{lang}</span>}
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="md-code-copy"
+          aria-label={copied ? "已复制代码" : "复制代码"}
+        >
+          {copied ? <Check size={11} /> : <Copy size={11} />}
+          <span>{copied ? "已复制" : "复制"}</span>
+        </button>
+      </div>
+      <Suspense
+        fallback={
+          <pre>
+            <code>{code}</code>
+          </pre>
+        }
+      >
+        <CodeHighlighter language={lang} code={code} />
+      </Suspense>
+    </div>
+  );
 }
 
 /** 统一传给 ReactMarkdown 的 remark 插件列表，启用 GFM（表格/删除线/任务列表等） */
@@ -61,39 +66,18 @@ export const markdownComponents: React.ComponentProps<typeof ReactMarkdown>["com
       </div>
     );
   },
-  // 代码块：在 pre 组件中直接用 SyntaxHighlighter 渲染
   pre({ children }) {
-    // 从 children 中提取 code 组件的 props
     const codeElement = children as React.ReactElement<{ className?: string; children?: React.ReactNode }>;
     const className = codeElement?.props?.className || "";
     const code = codeElement?.props?.children;
     const lang = getLang(className);
-    const codeString = String(code).replace(/\n$/, "");
-
-    return (
-      <div className="md-code-wrapper">
-        {lang && <span className="md-code-lang">{lang}</span>}
-        <SyntaxHighlighter
-          language={lang.toLowerCase() || "text"}
-          style={oneDark}
-          customStyle={{
-            margin: 0,
-            borderRadius: "6px",
-            fontSize: "13px",
-            padding: "16px 18px",
-          }}
-          showLineNumbers={false}
-        >
-          {codeString}
-        </SyntaxHighlighter>
-      </div>
-    );
+    const codeString = String(code ?? "").replace(/\n$/, "");
+    return <FencedCodeBlock lang={lang} code={codeString} />;
   },
-  // 行内代码保持原样
   code({ className, children, ...props }) {
     const lang = getLang(className);
     const isBlock = Boolean(lang || className?.includes("language-"));
-    if (isBlock) return null; // 代码块由 pre 组件处理
+    if (isBlock) return null;
     return (
       <code className={className} {...props}>
         {children}
@@ -104,8 +88,7 @@ export const markdownComponents: React.ComponentProps<typeof ReactMarkdown>["com
 
 /**
  * 统一 Markdown 渲染组件：固定带上 remarkPlugins（GFM）+ markdownComponents。
- * 各处一律用 <Markdown> 代替裸 <ReactMarkdown>，杜绝漏传 remarkPlugins 导致
- * 表格 / 删除线 / 任务列表等 GFM 语法退化成纯文本（历史上有 7 处渲染点因此失效）。
+ * 各处一律用 <Markdown> 代替裸 <ReactMarkdown>。
  */
 export function Markdown({ children }: { children?: string | null }) {
   return (
@@ -119,7 +102,7 @@ export default function ChatBubble({ role, content }: ChatBubbleProps) {
   if (role === "user") {
     return (
       <div className="flex justify-end animate-fade-in">
-        <div className="max-w-[70%] px-4 py-2.5 rounded-lg rounded-tr-sm bg-primary text-primary-foreground text-[15px] leading-[1.7] whitespace-pre-wrap">
+        <div className="max-w-[70%] px-4 py-2.5 rounded-md bg-primary text-primary-foreground text-[15px] leading-[1.7] whitespace-pre-wrap">
           {content}
         </div>
       </div>

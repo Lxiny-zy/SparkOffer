@@ -10,6 +10,89 @@ const profile = { topic_mastery: { agent: { score: 60, last_assessed: "2026-11-0
 const json = (route: Route, value: unknown) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(value) });
 const sse = (route: Route, events: unknown[]) => route.fulfill({ status: 200, contentType: "text/event-stream", body: events.map(event => "data: " + JSON.stringify(event) + "\n\n").join("") });
 
+test("复练只需所选重点，历史无引用且难度不同也能对照", async ({ page }, testInfo) => {
+  let payload: any;
+  const score = { question_id: 1, score: 6, assessment: "需要说明并发冲突", improvement: "补充唯一约束冲突后的返回策略" };
+  const target = { point: "并发幂等处理", baseline_session_id: "baseline" };
+  const errors = await mock(page, async (route, path) => {
+    if (path === "/api/interview/start-stream") { payload = route.request().postDataJSON(); await sse(route, [{ type: "complete", data: { ...result, questions: [question] } }, { type: "done", terminal: "success" }]); return true; }
+    if (path === "/api/interview/review/contract-session") { await json(route, { ...session, review: "复盘", scores: [score], overall: { avg_score: 6 }, answers: [{ question_id: 1, answer: "使用唯一约束" }], meta: { ...session.meta, practice_target: target } }); return true; }
+    if (path.endsWith("/comparison")) { await json(route, { target, note: "题目和难度可能不同，可以结合两次回答与点评查看变化。", baseline_available: true,
+      before: [{ question: { ...question, question: "上次的幂等问题", difficulty: 2 }, answer: "上次只说明缓存查重", score: { score: 4, assessment: "需要考虑并发请求" } }],
+      after: [{ question, answer: "使用唯一约束", score }] }); return true; }
+    return false;
+  });
+  await page.goto("/training?mode=topic_drill&topic=agent&weak_point_id=point-1");
+  await expect(page.getByText(/定向复练：/)).toBeVisible();
+  await page.getByRole("button", { name: "开始面试", exact: true }).click();
+  await expect(page.getByRole("button", { name: /开始答题/ })).toBeVisible();
+  expect(payload.weak_point_id).toBe("point-1"); expect(payload).not.toHaveProperty("observation_version");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/review/contract-session");
+  const comparison = page.getByRole("region", { name: "定向复练对照" });
+  await expect(comparison.getByText("本次复练：并发幂等处理")).toBeVisible();
+  await comparison.locator("summary").filter({ hasText: "上次的幂等问题" }).click();
+  await comparison.locator("summary").filter({ hasText: question.question }).click();
+  await expect(comparison.getByText("上次只说明缓存查重", { exact: true })).toBeVisible();
+  await expect(comparison.getByText("使用唯一约束", { exact: true })).toBeVisible();
+  await expect(comparison.getByText(/补充唯一约束冲突后的返回策略/)).toBeVisible();
+  await expect(comparison.getByText(/同规则|引用已核对|缺少.*评分/)).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("practice-simple-mobile.png"), fullPage: true });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("助手历史执行记录刷新后可查看，失败查询按当前资料重试", async ({ page }) => {
+  let retries = 0;
+  const turn = { turn_id: "assistant-history", status: "failed", created_at: "2026-11-08 10:00:00" };
+  await mock(page, async (route, path) => {
+    if (path === "/api/assistant/turns") { await json(route, { items: [turn] }); return true; }
+    if (path === "/api/assistant/turns/assistant-history") { await json(route, { ...turn, steps: [{ step_id: "1:call", tool: "check_profile", effect: "read", status: "failed", duration_ms: 100, argument_fields: [], result: { ok: false } }], attempts: [] }); return true; }
+    if (path.endsWith("/retry")) { retries++; await json(route, { turn_id: "assistant-new", status: "completed", steps: [{ step_id: "retry", tool: "check_profile", effect: "read", status: "completed", argument_fields: [], duration_ms: 5, result: { ok: true, data: "本次重新读取的画像" } }], attempts: [] }); return true; }
+    return false;
+  });
+  await page.goto("/training"); await page.reload();
+  await page.locator('button[title^="拖动我"],button[aria-label="Open assistant"]').click();
+  await page.getByText("已保存的助手执行记录", { exact: true }).click();
+  await page.getByRole("button", { name: /2026-11-08 10:00:00/ }).click();
+  await page.getByRole("button", { name: "按当前资料重新查询" }).click();
+  await page.getByText("查看当时的查询结果", { exact: true }).click();
+  await expect(page.getByText("本次重新读取的画像", { exact: true })).toBeVisible();
+  expect(retries).toBe(1);
+});
+
+test("没有活动任务时准备列表停止固定轮询", async ({ page }) => {
+  let reads = 0;
+  await mock(page, async (route, path) => {
+    if (path === "/api/workspace") { await json(route, { topics, profile, target: null, targets: [], recent_sessions: [], plan: null }); return true; }
+    if (path === "/api/training-runs") { reads++; await json(route, { items: [{ run_id: "finished", kind: "interview", status: "succeeded", session_id: result.session_id, result }] }); return true; }
+    return false;
+  });
+  await page.goto("/workspace");
+  await expect(page.getByRole("link", { name: "打开训练记录" })).toBeVisible();
+  const initial = reads;
+  await page.waitForTimeout(5500);
+  expect(reads).toBe(initial);
+});
+
+test("评测报告本地导入并区分计划与真实运行", async ({ page }) => {
+  await mock(page, async (route, path) => {
+    if (path === "/api/auth/me") { await json(route, { ...user, is_owner: true }); return true; }
+    if (path === "/api/diagnostics/summary") { await json(route, {}); return true; }
+    if (path === "/api/diagnostics/errors" || path === "/api/diagnostics/rebuilds") { await json(route, { items: [], stats: {} }); return true; }
+    return false;
+  });
+  await page.addInitScript(user => localStorage.setItem("user", JSON.stringify({ ...user, is_owner: true })), user);
+  await page.goto("/diagnostics");
+  const panel = page.getByRole("region", { name: "评分方案对照" });
+  const report = { schema: "assessment-benchmark-v2", case_ids: ["case-1"], annotation_status: "authored_examples_pending_human_review", live_execution: false, policy: "batch-feedback", split: "development", dataset_hash: "frozen-hash" };
+  await panel.locator('input[type="file"]').setInputFiles({ name: "plan.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(report)) });
+  await expect(panel.getByText(/仅执行计划/)).toBeVisible();
+  await expect(panel.getByText(/未形成同口径/)).toBeVisible();
+  await panel.locator('input[type="file"]').setInputFiles({ name: "bad.json", mimeType: "application/json", buffer: Buffer.from('{"schema":"unknown"}') });
+  await expect(panel.getByRole("alert")).toContainText("报告格式不正确");
+});
+
 test.afterEach(async ({ page }) => {
   // Route away while interception is active so final keepalive draft saves
   // finish before browser teardown removes its routes.
@@ -38,6 +121,7 @@ async function mock(page: Page, handler?: (route: Route, path: string) => Promis
   await page.context().route("**/*", async route => {
     const url = new URL(route.request().url());
     if (url.hostname !== "127.0.0.1") return route.abort();
+    if (url.pathname === "/version") return json(route, { git_sha: "browser-contract" });
     if (!url.pathname.startsWith("/api/")) return route.continue();
     if (await handler?.(route, url.pathname)) return;
     if (url.pathname === "/api/auth/me") return json(route, user);

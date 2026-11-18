@@ -1,0 +1,308 @@
+/* ═══════════════════════════════════════════════════════════
+   Kinetic Blueprint FX — Pointer Reticle, Dual-Layer Spotlight,
+   Magnetic Pull, Button Sheen, Aurora Atmosphere & Shimmer
+   ═══════════════════════════════════════════════════════════ */
+
+/* 1. Blueprint Telemetry Cursor Reticle (driven by PointerFX.tsx) */
+.cursor-glow {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--sig-accent) 52%, transparent);
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--sig-accent) 10%, transparent) 0%,
+    transparent 72%
+  );
+  pointer-events: none;
+  z-index: 60;
+  opacity: 0;
+  will-change: transform, opacity;
+  transform: translate3d(
+    calc(var(--cursor-x, -9999px) - 14px),
+    calc(var(--cursor-y, -9999px) - 14px),
+    0
+  ) scale(1);
+  transition:
+    opacity 0.25s ease,
+    border-color 0.2s ease,
+    width 0.2s var(--sig-ease-out),
+    height 0.2s var(--sig-ease-out);
+}
+
+.cursor-glow::before,
+.cursor-glow::after {
+  content: "";
+  position: absolute;
+  inset: 50% auto auto 50%;
+  background: color-mix(in srgb, var(--sig-accent) 58%, transparent);
+  transform: translate(-50%, -50%);
+  transition: width 0.2s var(--sig-ease-out), height 0.2s var(--sig-ease-out), background 0.2s ease;
+}
+
+.cursor-glow::before { width: 36px; height: 1px; }
+.cursor-glow::after { width: 1px; height: 36px; }
+
+.cursor-glow.is-active { opacity: 0.48; }
+
+.cursor-glow.is-interactive {
+  opacity: 0.78;
+  border-color: var(--sig-accent);
+  transform: translate3d(
+    calc(var(--cursor-x, -9999px) - 14px),
+    calc(var(--cursor-y, -9999px) - 14px),
+    0
+  ) scale(0.78);
+}
+
+.cursor-glow.is-interactive::before { width: 26px; background: var(--sig-accent); }
+.cursor-glow.is-interactive::after { height: 26px; background: var(--sig-accent); }
+
+.cursor-glow.is-pressed {
+  opacity: 0.95;
+  transform: translate3d(
+    calc(var(--cursor-x, -9999px) - 14px),
+    calc(var(--cursor-y, -9999px) - 14px),
+    0
+  ) scale(0.62);
+}
+
+/* 2. Dual-Layer Card Spotlight — surface radial glow + 1px cursor-lit border edge */
+.spotlight {
+  position: relative;
+  isolation: isolate;
+}
+
+.spotlight::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  z-index: -1;
+  background: radial-gradient(
+    circle 250px at var(--mx, 50%) var(--my, 50%),
+    color-mix(in srgb, var(--sig-accent) 13%, transparent),
+    transparent 65%
+  );
+  opacity: 0;
+  transition: opacity 0.3s ease;
+  pointer-events: none;
+}
+
+.spotlight::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  background: radial-gradient(
+    circle 170px at var(--mx, 50%) var(--my, 50%),
+    color-mix(in srgb, var(--sig-accent) 70%, transparent),
+    transparent 72%
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: 0;
+  transition: opacity 0.28s ease;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.spotlight:hover::after,
+.spotlight:hover::before {
+  opacity: 1;
+}
+
+/* 3. Magnetic button pull & specular sheen */
+.magnetic {
+  transition: transform 0.24s cubic-bezier(0.2, 0, 0, 1);
+  will-change: transform;
+}
+
+.btn-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.btn-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    110deg,
+    transparent 34%,
+    rgba(255, 255, 255, 0.2) 50%,
+    transparent 66%
+  );
+  transform: translateX(-125%);
+  transition: transform 0.62s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.btn-sheen:hover::after {
+  transform: translateX(125%);
+}
+
+/* 4. Public / Hero Aurora, Metallic Text Shimmer & Blueprint Telemetry Frame */
+.sig-aurora {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.sig-aurora::before,
+.sig-aurora::after {
+  content: "";
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(72px);
+  will-change: transform, opacity;
+}
+
+.sig-aurora::before {
+  width: 55vw;
+  height: 55vw;
+  left: -12vw;
+  top: -18vh;
+  background: radial-gradient(circle, color-mix(in srgb, var(--sig-accent) 34%, transparent), transparent 62%);
+  animation: sig-aurora-a 18s ease-in-out infinite alternate;
+}
+
+.sig-aurora::after {
+  width: 48vw;
+  height: 48vw;
+  right: -14vw;
+  top: 4vh;
+  background: radial-gradient(circle, color-mix(in srgb, var(--sig-accent) 26%, transparent), transparent 62%);
+  animation: sig-aurora-b 22s ease-in-out infinite alternate;
+}
+
+@keyframes sig-aurora-a {
+  from { transform: translate(0, 0) scale(1); opacity: 0.85; }
+  to   { transform: translate(7vw, 5vh) scale(1.18); opacity: 0.55; }
+}
+
+@keyframes sig-aurora-b {
+  from { transform: translate(0, 0) scale(1.1); opacity: 0.6; }
+  to   { transform: translate(-6vw, 7vh) scale(0.92); opacity: 0.9; }
+}
+
+.sig-shine {
+  background: linear-gradient(
+    100deg,
+    var(--sig-accent) 20%,
+    color-mix(in srgb, var(--sig-fg) 88%, var(--sig-accent)) 42%,
+    var(--sig-accent) 64%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+  animation: sig-shine-sweep 5.5s linear infinite;
+}
+
+@keyframes sig-shine-sweep {
+  from { background-position: 200% 0; }
+  to   { background-position: -20% 0; }
+}
+
+.sig-landing-field {
+  position: absolute;
+  top: 7%;
+  right: -6%;
+  width: 58%;
+  height: 82%;
+  border: 1px solid var(--sig-line);
+  overflow: hidden;
+  opacity: 0.82;
+  -webkit-mask-image: linear-gradient(to left, #000 58%, rgba(0, 0, 0, 0.55) 82%, transparent 100%);
+  mask-image: linear-gradient(to left, #000 58%, rgba(0, 0, 0, 0.55) 82%, transparent 100%);
+}
+
+.sig-landing-field::before,
+.sig-landing-field::after {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.sig-landing-field::before {
+  inset: 12px;
+  border-top: 1px solid var(--sig-line-2);
+  border-right: 1px solid var(--sig-line-2);
+}
+
+.sig-landing-field::after {
+  right: 12px;
+  bottom: 12px;
+  width: 42px;
+  height: 42px;
+  border-right: 1px solid var(--sig-accent);
+  border-bottom: 1px solid var(--sig-accent);
+}
+
+.sig-landing-field > span {
+  position: absolute;
+  right: 18px;
+  top: 18px;
+  z-index: 3;
+  font-size: 9px;
+  letter-spacing: 0.16em;
+  color: var(--sig-accent);
+  opacity: 0.85;
+}
+
+.sig-final {
+  position: relative;
+}
+
+.sig-final::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse 62% 46% at 50% 88%,
+    color-mix(in srgb, var(--sig-accent) 16%, transparent),
+    transparent 70%
+  );
+  filter: blur(8px);
+}
+
+/* Subtle top-right blueprint ambient glow inside workspace pages */
+.sig-page {
+  background-image: radial-gradient(
+    ellipse 52% 28% at 88% 0%,
+    color-mix(in srgb, var(--sig-accent) 7%, transparent),
+    transparent 70%
+  );
+  background-repeat: no-repeat;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cursor-glow,
+  .spotlight::before,
+  .spotlight::after,
+  .btn-sheen::after {
+    display: none !important;
+  }
+  .sig-aurora::before,
+  .sig-aurora::after {
+    animation: none !important;
+  }
+  .sig-shine {
+    animation: none !important;
+    background: none;
+    -webkit-text-fill-color: var(--sig-accent);
+    color: var(--sig-accent);
+  }
+}

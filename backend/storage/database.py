@@ -691,5 +691,7 @@ def init_all_tables():
     ensure_workspace_tables()
     from backend.storage.ai_runs import ensure_tables as ensure_run_tables
     ensure_run_tables()
+    from backend.storage.assistant_turns import ensure_tables as ensure_assistant_turn_tables
+    ensure_assistant_turn_tables()
 
     logger.info("All database tables and indexes initialized.")

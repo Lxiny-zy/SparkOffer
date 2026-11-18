@@ -1054,6 +1054,8 @@ def delete_session(session_id: str, *, user_id: str, initialization_failure=Fals
         # but remove duplicated content alongside the explicit session delete.
         conn.execute("DELETE FROM ai_run_events WHERE run_id IN (SELECT run_id FROM ai_runs WHERE session_id=? AND user_id=?)", (session_id, user_id))
         conn.execute("UPDATE ai_runs SET status='deleted',result=NULL,payload='{}',snapshot='{}',error='该训练记录已删除',updated_at=CURRENT_TIMESTAMP WHERE session_id=? AND user_id=?", (session_id, user_id))
+        from backend.storage.assistant_turns import redact_session
+        redact_session(conn,session_id,user_id)
         cursor = conn.execute(
             "DELETE FROM sessions WHERE session_id = ? AND user_id = ?",
             (session_id, user_id),

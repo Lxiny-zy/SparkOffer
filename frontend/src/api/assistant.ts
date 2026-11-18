@@ -9,9 +9,10 @@ export interface AssistantToolStatus {
   call_id: string;
   status: "running" | "completed" | "failed";
   error?: string;
-  batch_duration_ms?: number;
+  duration_ms?: number;
 }
 export type AssistantEvent =
+  | { type: "turn"; turn_id: string }
   | { type: "token"; content: string }
   | AssistantToolStatus
   | { type: "action"; action: string; action_id?: string; path?: string; mode?: string; topic?: string }
@@ -98,7 +99,7 @@ export function streamAssistantChat(message: string, signal?: AbortSignal): Asyn
         // Validate stream completion before yielding a terminator to consumers.
         continue;
       }
-      if (["token", "action", "tool_status"].includes(event.type)) yield event as AssistantEvent;
+      if (["token", "action", "tool_status", "turn"].includes(event.type)) yield event as AssistantEvent;
     }
     // A business terminal is forwarded only after the complete transport was read.
     if (terminal) yield terminal;
