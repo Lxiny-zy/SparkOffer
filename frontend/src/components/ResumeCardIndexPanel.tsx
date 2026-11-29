@@ -10,17 +10,19 @@ import {
   Sparkles,
   Target,
   Upload,
+  Wand2,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
-import type {
-  BindingMethod,
-  ResumeIndexAnchor,
-  ResumeIndexPoint,
-  ResumeIndexState,
-  ResumePointPriority,
+import {
+  MAX_SUPPLEMENT_POINTS,
+  type BindingMethod,
+  type ResumeIndexAnchor,
+  type ResumeIndexPoint,
+  type ResumeIndexState,
+  type ResumePointPriority,
 } from "../api/knowledgeTraining";
 
 export interface ResumeScope {
@@ -38,6 +40,8 @@ interface Props {
   onScopeChange: (scope: ResumeScope) => void;
   onUpload: (file: File) => void;
   onBuild: () => void;
+  /** AI-write knowledge for gap points; all gaps (by priority) when omitted. */
+  onSupplement: (pointIds?: string[]) => void;
 }
 
 const PRIORITY_LABEL: Record<ResumePointPriority, string> = { high: "必问", medium: "常问", low: "可能" };
@@ -54,8 +58,9 @@ const KIND_LABEL: Record<ResumeIndexAnchor["kind"], string> = {
 };
 const METHOD_LABEL: Record<BindingMethod, string> = {
   verified: "AI 校验绑定",
-  mixed: "部分 AI 校验",
+  mixed: "多种绑定方式",
   lexical: "仅关键词匹配",
+  ai_supplement: "AI 补写知识",
   none: "无绑定",
 };
 
@@ -65,43 +70,70 @@ function formatTime(value: string | null): string {
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleString();
 }
 
+function PriorityBadge({ priority }: { priority: ResumePointPriority }) {
+  return (
+    <Badge variant="outline" className={cn("shrink-0 text-[10px]", PRIORITY_CLASS[priority])}>
+      {PRIORITY_LABEL[priority]}
+    </Badge>
+  );
+}
+
+function GapRow({ point, busy, onSupplement }: { point: ResumeIndexPoint; busy: boolean; onSupplement: () => void }) {
+  return (
+    <div
+      className="w-full rounded-md border border-dashed border-orange/40 bg-orange/5 px-3 py-2 text-sm"
+      title="知识库中没有对应内容，可让 AI 补写一份知识笔记后出卡"
+    >
+      <div className="flex items-center gap-2">
+        <PriorityBadge priority={point.priority} />
+        <span className="min-w-0 flex-1 truncate">{point.name}</span>
+        <Badge variant="outline" className="shrink-0 border-orange/40 text-[10px] text-orange">知识库缺口</Badge>
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-7 shrink-0 px-2 text-xs"
+          disabled={busy}
+          onClick={onSupplement}
+          aria-label={`AI 补写：${point.name}`}
+        >
+          <Wand2 size={12} />
+          AI 补写
+        </Button>
+      </div>
+      {point.why && <div className="mt-1 line-clamp-2 text-xs leading-5 text-dim">{point.why}</div>}
+    </div>
+  );
+}
+
 function PointRow({ point, selected, onSelect }: { point: ResumeIndexPoint; selected: boolean; onSelect: () => void }) {
-  const gap = point.bindings.length === 0;
   const topics = Array.from(new Set(point.bindings.map((b) => b.topic_name)));
   return (
     <button
       type="button"
       onClick={onSelect}
-      disabled={gap}
       aria-pressed={selected}
-      title={gap ? "知识库中没有对应内容，补充后重建索引即可生成卡片" : point.why}
+      title={point.why}
       className={cn(
         "w-full rounded-md border px-3 py-2 text-left text-sm transition-colors",
         selected ? "border-primary bg-primary/10" : "border-border/70 bg-secondary/10 hover:bg-secondary/40",
-        gap && "cursor-not-allowed opacity-70 hover:bg-secondary/10",
       )}
     >
       <div className="flex items-center gap-2">
-        <Badge variant="outline" className={cn("shrink-0 text-[10px]", PRIORITY_CLASS[point.priority])}>
-          {PRIORITY_LABEL[point.priority]}
-        </Badge>
+        <PriorityBadge priority={point.priority} />
         <span className="min-w-0 flex-1 truncate">{point.name}</span>
-        {gap ? (
-          <Badge variant="outline" className="shrink-0 border-orange/40 text-[10px] text-orange">知识库缺口</Badge>
-        ) : (
-          <span className="shrink-0 font-mono text-[11px] text-dim">
-            {point.card_stats.known}/{point.card_stats.cards} 卡
-          </span>
-        )}
+        <span className="shrink-0 font-mono text-[11px] text-dim">
+          {point.card_stats.known}/{point.card_stats.cards} 卡
+        </span>
       </div>
       {point.why && <div className="mt-1 line-clamp-2 text-xs leading-5 text-dim">{point.why}</div>}
-      {!gap && (
-        <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-dim">
-          <BookOpen size={11} />
-          {topics.join(" · ")} · {point.bindings.length} 个章节
-          {point.binding_method === "lexical" && <span className="text-orange">（关键词匹配）</span>}
-        </div>
-      )}
+      <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-dim">
+        <BookOpen size={11} />
+        {topics.join(" · ")} · {point.bindings.length} 个章节
+        {point.binding_method === "lexical" && <span className="text-orange">（关键词匹配）</span>}
+        {point.binding_method === "ai_supplement" && (
+          <Badge variant="outline" className="ml-1 border-primary/40 text-[10px] text-primary">AI 补写</Badge>
+        )}
+      </div>
     </button>
   );
 }
@@ -116,6 +148,7 @@ export default function ResumeCardIndexPanel({
   onScopeChange,
   onUpload,
   onBuild,
+  onSupplement,
 }: Props) {
   const fileInput = useRef<HTMLInputElement>(null);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -123,6 +156,7 @@ export default function ResumeCardIndexPanel({
   const resume = state?.resume ?? null;
   const busy = building || uploading;
   const stale = state?.stale;
+  const gapCount = index?.stats.gap_points ?? 0;
 
   const pickFile = () => fileInput.current?.click();
 
@@ -178,14 +212,14 @@ export default function ResumeCardIndexPanel({
         {building && (
           <div className="flex items-center gap-2 rounded-md border border-primary/30 bg-primary/5 px-3 py-2 text-sm text-primary">
             <Loader2 size={14} className="animate-spin" />
-            <span>{buildProgress || "正在构建简历知识索引…"}</span>
+            <span>{buildProgress || "正在处理简历知识索引…"}</span>
           </div>
         )}
         {!building && state?.build.status === "failed" && state.build.error && (
           <div className="flex items-start gap-2 rounded-md border border-red/30 bg-red/10 px-3 py-2 text-sm text-red">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
-              最近一次构建失败：{state.build.error}
+              最近一次任务失败：{state.build.error}
               {index ? "（仍在使用上一次成功的索引）" : ""}
             </span>
           </div>
@@ -235,6 +269,28 @@ export default function ResumeCardIndexPanel({
                 </div>
               ))}
             </div>
+
+            {gapCount > 0 && (
+              <div className="flex flex-col gap-2 rounded-md border border-orange/30 bg-orange/5 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-xs leading-5 text-dim">
+                  {gapCount} 个知识点在知识库里没有对应内容。AI 补写的笔记会存入知识库「简历补充知识」模块并自动绑定出卡，
+                  可在知识库中查看和修改，建议核对。
+                </p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="shrink-0"
+                  disabled={busy}
+                  onClick={() => onSupplement()}
+                  title={gapCount > MAX_SUPPLEMENT_POINTS
+                    ? `单次最多补写 ${MAX_SUPPLEMENT_POINTS} 个，按优先级处理，剩余可再次补写`
+                    : undefined}
+                >
+                  <Wand2 />
+                  AI 补写缺口（{Math.min(gapCount, MAX_SUPPLEMENT_POINTS)}）
+                </Button>
+              </div>
+            )}
 
             {Object.keys(index.stats.topics).length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 text-xs text-dim">
@@ -310,14 +366,23 @@ export default function ResumeCardIndexPanel({
                     </div>
                     {!isCollapsed && (
                       <div className="space-y-1.5 border-t border-border/60 px-3 py-2">
-                        {anchor.points.map((point) => (
-                          <PointRow
-                            key={point.id}
-                            point={point}
-                            selected={scope.pointId === point.id}
-                            onSelect={() => onScopeChange({ anchorId: anchor.id, pointId: point.id })}
-                          />
-                        ))}
+                        {anchor.points.map((point) =>
+                          point.bindings.length === 0 ? (
+                            <GapRow
+                              key={point.id}
+                              point={point}
+                              busy={busy}
+                              onSupplement={() => onSupplement([point.id])}
+                            />
+                          ) : (
+                            <PointRow
+                              key={point.id}
+                              point={point}
+                              selected={scope.pointId === point.id}
+                              onSelect={() => onScopeChange({ anchorId: anchor.id, pointId: point.id })}
+                            />
+                          ),
+                        )}
                       </div>
                     )}
                   </section>

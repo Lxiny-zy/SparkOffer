@@ -75,7 +75,9 @@ test("聚合模式展示简历索引、标出缺口，并按所选知识点生�
   await expect(page.getByText("排行榜服务", { exact: true })).toBeVisible();
   await expect(page.getByText("知识库缺口", { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/知识库内容有变化/)).toBeVisible();
-  await expect(page.getByRole("button", { name: /Kafka 消费语义/ })).toBeDisabled();
+  // Gap rows are not selectable scopes; they offer an AI supplement action instead.
+  await expect(page.getByRole("button", { name: /^Kafka 消费语义/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "AI 补写：Kafka 消费语义" })).toBeEnabled();
   await expect(page.getByLabel("Knowledge topic")).toHaveCount(0);
 
   await page.getByRole("button", { name: /Redis ZSet 跳表/ }).click();
@@ -91,6 +93,56 @@ test("聚合模式展示简历索引、标出缺口，并按所选知识点生�
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: testInfo.outputPath("resume-index-mobile.png"), fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("缺口知识点可单独 AI 补写，完成后显示补写徽标并可出卡", async ({ page }) => {
+  let supplementBody: any;
+  let supplemented = false;
+  const filled = {
+    ...state,
+    stale: { resume_changed: false, knowledge_changed: false },
+    index: {
+      ...index,
+      binding_method: "mixed",
+      stats: { ...index.stats, bound_points: 2, gap_points: 0, topics: { ...index.stats.topics, resume_gaps: { name: "简历补充知识", points: 1 } } },
+      anchors: [{
+        ...index.anchors[0],
+        points: [
+          index.anchors[0].points[0],
+          {
+            ...index.anchors[0].points[1],
+            binding_method: "ai_supplement",
+            bindings: [{ topic: "resume_gaps", topic_name: "简历补充知识", filename: "p-kafka.md", header_path: "Kafka 消费语义 > 核心概念", score: 0 }],
+          },
+        ],
+      }],
+    },
+  };
+  const errors = await mock(page, async (route, path) => {
+    if (path === "/api/knowledge-training/resume-index") { await json(route, supplemented ? filled : state); return true; }
+    if (path === "/api/knowledge-training/resume-index/supplement") {
+      supplementBody = route.request().postDataJSON();
+      supplemented = true;
+      await sse(route, [
+        { type: "progress", message: "正在补写知识笔记…" },
+        { type: "complete", data: { written: ["p-kafka"], failed: [], stats: filled.index.stats } },
+        { type: "done", terminal: "success" },
+      ]);
+      return true;
+    }
+    return false;
+  });
+  await page.goto("/knowledge-training");
+  await page.getByRole("button", { name: /聚合/ }).click();
+  await expect(page.getByRole("button", { name: /AI 补写缺口（1）/ })).toBeVisible();
+
+  await page.getByRole("button", { name: "AI 补写：Kafka 消费语义" }).click();
+
+  await expect(page.getByText("AI 补写", { exact: true })).toBeVisible();
+  expect(supplementBody).toEqual({ point_ids: ["p-kafka"] });
+  await expect(page.getByRole("button", { name: /^.*Kafka 消费语义.*简历补充知识/ })).toBeEnabled();
+  await expect(page.getByRole("button", { name: /AI 补写缺口/ })).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 

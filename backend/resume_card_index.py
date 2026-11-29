@@ -45,16 +45,28 @@ from backend.knowledge_training import (
 from backend.prompts.knowledge_training import KNOWLEDGE_TRAINING_SYSTEM
 from backend.prompts.resume_card_index import (
     BINDING_VERIFY_SYSTEM,
+    GAP_KNOWLEDGE_SYSTEM,
     MAX_ANCHORS,
     MAX_POINTS_PER_ANCHOR,
     RESUME_ANALYSIS_SYSTEM,
     build_binding_verify_prompt,
+    build_gap_knowledge_prompt,
     build_resume_analysis_prompt,
     build_resume_card_prompt,
 )
 from backend.utils.stream_parser import extract_complete_objects
 
 logger = logging.getLogger("uvicorn")
+
+# Gap supplement: AI-written notes for uncovered points are stored as a normal,
+# user-visible topic, so cards stay grounded in an inspectable source and the
+# notes also feed scattered mode and interview RAG.
+SUPPLEMENT_TOPIC_KEY = "resume_gaps"
+SUPPLEMENT_TOPIC_NAME = "简历补充知识"
+SUPPLEMENT_TOPIC_ICON = "Zap"
+MAX_SUPPLEMENT_POINTS = 12
+MIN_NOTE_CHARS = 300
+_NOTE_RE = re.compile(r'<note\s+id="(p-[0-9a-f]{10})"\s*>(.*?)</note>', re.DOTALL)
 
 INDEX_VERSION = 1
 MAX_RESUME_CHARS = 40_000
@@ -489,15 +501,9 @@ def assemble_index(
     """Attach bindings to every point and compute coverage statistics."""
     verified = verified or {}
     anchors_out: list[dict[str, Any]] = []
-    topic_points: dict[str, set[str]] = {}
-    bound_keys: set[tuple[str, str, str]] = set()
-    methods: set[str] = set()
-    bound_points = 0
-    total_points = 0
     for anchor in analysis["anchors"]:
         points_out = []
         for point in anchor["points"]:
-            total_points += 1
             scores = dict(candidates.get(point["id"]) or [])
             if point["id"] in verified:
                 method = "verified"
@@ -511,48 +517,62 @@ def assemble_index(
             else:
                 method = "none"
                 chosen = []
-            bindings = []
-            for idx in chosen:
-                section = sections[idx]
-                bindings.append({
-                    "topic": section.topic,
-                    "topic_name": names.get(section.topic, section.topic),
-                    "filename": section.filename,
-                    "header_path": section.header_path,
+            bindings = [
+                {
+                    "topic": sections[idx].topic,
+                    "topic_name": names.get(sections[idx].topic, sections[idx].topic),
+                    "filename": sections[idx].filename,
+                    "header_path": sections[idx].header_path,
                     "score": scores.get(idx, 0.0),
-                })
-                topic_points.setdefault(section.topic, set()).add(point["id"])
-                bound_keys.add(section_key(section))
-            if bindings:
-                bound_points += 1
-                methods.add(method)
+                }
+                for idx in chosen
+            ]
             points_out.append({**point, "bindings": bindings, "binding_method": method if bindings else "none"})
         anchors_out.append({**anchor, "points": points_out})
 
-    if not methods:
-        binding_method = "none"
-    elif len(methods) == 1:
-        binding_method = methods.pop()
-    else:
-        binding_method = "mixed"
     return {
         "version": INDEX_VERSION,
         "resume": {"filename": resume.filename, "sha256": resume.sha256, "chars": len(resume.text)},
         "candidate_summary": analysis["candidate_summary"],
         "target_roles": analysis["target_roles"],
         "anchors": anchors_out,
-        "binding_method": binding_method,
+        "binding_method": overall_binding_method(anchors_out),
         "warnings": warnings,
-        "stats": {
-            "anchors": len(anchors_out),
-            "points": total_points,
-            "bound_points": bound_points,
-            "gap_points": total_points - bound_points,
-            "bound_sections": len(bound_keys),
-            "topics": {
-                key: {"name": names.get(key, key), "points": len(pids)}
-                for key, pids in sorted(topic_points.items(), key=lambda kv: -len(kv[1]))
-            },
+        "stats": index_stats(anchors_out, names),
+    }
+
+
+def overall_binding_method(anchors: list[dict[str, Any]]) -> str:
+    methods = {
+        p["binding_method"] for a in anchors for p in a["points"] if p.get("bindings")
+    }
+    if not methods:
+        return "none"
+    return methods.pop() if len(methods) == 1 else "mixed"
+
+
+def index_stats(anchors: list[dict[str, Any]], names: dict[str, str]) -> dict[str, Any]:
+    """Coverage statistics, recomputable after bindings change (e.g. gap supplement)."""
+    topic_points: dict[str, set[str]] = {}
+    bound_keys: set[tuple[str, str, str]] = set()
+    total = bound = 0
+    for anchor in anchors:
+        for point in anchor["points"]:
+            total += 1
+            if point.get("bindings"):
+                bound += 1
+            for b in point.get("bindings") or []:
+                topic_points.setdefault(b["topic"], set()).add(point["id"])
+                bound_keys.add(_binding_key(b))
+    return {
+        "anchors": len(anchors),
+        "points": total,
+        "bound_points": bound,
+        "gap_points": total - bound,
+        "bound_sections": len(bound_keys),
+        "topics": {
+            key: {"name": names.get(key, key), "points": len(pids)}
+            for key, pids in sorted(topic_points.items(), key=lambda kv: -len(kv[1]))
         },
     }
 
@@ -691,13 +711,14 @@ def resolve_batch_sections(
     return sections, owner
 
 
-def resume_link_for(pick: PointPick) -> dict[str, str]:
+def resume_link_for(pick: PointPick) -> dict[str, Any]:
     return {
         "anchor_id": pick.anchor["id"],
         "anchor_title": pick.anchor["title"],
         "point_id": pick.point["id"],
         "point_name": pick.point["name"],
         "priority": pick.point.get("priority", "medium"),
+        "ai_supplement": any(b.get("topic") == SUPPLEMENT_TOPIC_KEY for b in pick.bindings),
     }
 
 
@@ -771,3 +792,172 @@ def decorate_index(
             points.append({**point, "card_stats": stats})
         anchors.append({**anchor, "points": points})
     return {**index, "anchors": anchors, "card_totals": totals}
+
+
+# ── gap supplement (AI-written knowledge for uncovered points) ─────────────
+
+
+def select_gap_points(
+    index: dict[str, Any], point_ids: list[str] | None = None,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Uncovered points to supplement, highest priority first, capped."""
+    wanted = set(point_ids) if point_ids else None
+    gaps = [
+        (anchor, point) for anchor, point in iter_points(index)
+        if not point.get("bindings") and (wanted is None or point["id"] in wanted)
+    ]
+    gaps.sort(key=lambda ap: PRIORITY_RANK.get(ap[1].get("priority", "medium"), 1))
+    return gaps[:MAX_SUPPLEMENT_POINTS]
+
+
+def build_gap_messages(
+    index: dict[str, Any], gaps: list[tuple[dict[str, Any], dict[str, Any]]],
+) -> list[dict[str, str]]:
+    payload = [
+        {
+            "id": point["id"],
+            "name": point["name"],
+            "keywords": point.get("keywords", []),
+            "context": f"{anchor['title']}：{point.get('why', '')}".strip("："),
+        }
+        for anchor, point in gaps
+    ]
+    return [
+        {"role": "system", "content": GAP_KNOWLEDGE_SYSTEM},
+        {"role": "user", "content": build_gap_knowledge_prompt(
+            json.dumps(payload, ensure_ascii=False, indent=1),
+            index.get("candidate_summary", ""),
+        )},
+    ]
+
+
+def parse_gap_notes(raw: str, allowed_ids: set[str]) -> dict[str, str]:
+    """point_id → note body. Rejects unknown ids and notes too thin to train on."""
+    text = strip_reasoning_and_fences(raw)
+    notes: dict[str, str] = {}
+    for point_id, body in _NOTE_RE.findall(text):
+        body = body.strip()
+        # Drop a stray H1 — the writer adds its own title.
+        body = re.sub(r"\A#\s+[^\n]*\n+", "", body)
+        if point_id not in allowed_ids or point_id in notes:
+            continue
+        if len(re.sub(r"\s+", "", body)) < MIN_NOTE_CHARS or len(re.findall(r"(?m)^##\s+\S", body)) < 2:
+            continue
+        notes[point_id] = body
+    return notes
+
+
+def ensure_supplement_topic(user_id: str) -> Path:
+    """Create the 简历补充知识 topic on first use; return its directory."""
+    from backend.indexer import topics_transaction
+    from backend.utils.files import atomic_write_text
+
+    topic_dir = settings.user_knowledge_path(user_id) / SUPPLEMENT_TOPIC_KEY
+    with topics_transaction(user_id) as topics:
+        if SUPPLEMENT_TOPIC_KEY not in topics:
+            topic_dir.mkdir(parents=True, exist_ok=True)
+            readme = topic_dir / "README.md"
+            if not readme.exists():
+                atomic_write_text(
+                    readme,
+                    f"# {SUPPLEMENT_TOPIC_NAME}\n\n"
+                    "> 由「知识训练 · 简历聚合」为知识库缺口自动补写，每个文件对应一个简历追问知识点。"
+                    "内容由 AI 生成，建议核对后再使用；可以直接修改或删除。\n",
+                )
+            topics[SUPPLEMENT_TOPIC_KEY] = {
+                "name": SUPPLEMENT_TOPIC_NAME, "icon": SUPPLEMENT_TOPIC_ICON, "dir": SUPPLEMENT_TOPIC_KEY,
+            }
+        return settings.user_knowledge_path(user_id) / topics[SUPPLEMENT_TOPIC_KEY]["dir"]
+
+
+def write_gap_note(topic_dir: Path, anchor: dict[str, Any], point: dict[str, Any], body: str) -> str:
+    """Write one note atomically under a file lock; returns its filename.
+
+    The filename is the point id (a content hash), never model-chosen text, so
+    it cannot escape the topic directory.
+    """
+    from backend.utils.files import atomic_write_text, exclusive_file_lock, file_mutation_lock_path
+
+    filename = f"{point['id']}.md"
+    path = topic_dir / filename
+    content = (
+        f"# {point['name']}\n\n"
+        f"> AI 补写 · 关联简历「{anchor['title']}」。{point.get('why', '')}\n"
+        "> 内容由 AI 生成，尚未经你核对，可直接修改或删除。\n\n"
+        f"{body.strip()}\n"
+    )
+    with exclusive_file_lock(file_mutation_lock_path(path)):
+        atomic_write_text(path, content)
+    return filename
+
+
+async def supplement_gaps(
+    user_id: str,
+    index: dict[str, Any],
+    emit: Emit,
+    point_ids: list[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Write AI notes for gap points into the knowledge base and bind them.
+
+    Returns (updated index, report). One LLM call; points whose note is
+    missing or too thin stay gaps and are listed in ``report["failed"]``.
+    """
+    gaps = select_gap_points(index, point_ids)
+    if not gaps:
+        raise ResumeIndexError("没有需要补写的知识库缺口")
+    await emit(f"正在为 {len(gaps)} 个缺口知识点补写知识笔记…")
+    raw = await _llm_text(build_gap_messages(index, gaps), emit, "正在补写知识笔记")
+    notes = parse_gap_notes(raw, {point["id"] for _, point in gaps})
+    if not notes:
+        raise ResumeIndexError("AI 补写的内容未通过质量检查，请稍后重试")
+
+    topic_dir = await asyncio.to_thread(ensure_supplement_topic, user_id)
+    written: dict[str, str] = {}
+    for anchor, point in gaps:
+        if point["id"] in notes:
+            written[point["id"]] = await asyncio.to_thread(
+                write_gap_note, topic_dir, anchor, point, notes[point["id"]],
+            )
+    await emit(f"已写入知识库「{SUPPLEMENT_TOPIC_NAME}」{len(written)} 篇笔记，正在绑定…")
+
+    # Bind each point to the sections of ITS OWN note — the mapping is known,
+    # so no recall or verification guesswork is needed here.
+    sections = await asyncio.to_thread(collect_all_sections, user_id, [SUPPLEMENT_TOPIC_KEY])
+    by_file: dict[str, list[KnowledgeSection]] = {}
+    for section in sections:
+        by_file.setdefault(section.filename, []).append(section)
+    names = await asyncio.to_thread(topic_names, user_id)
+    bound: list[str] = []
+    anchors_out = []
+    for anchor in index.get("anchors") or []:
+        points_out = []
+        for point in anchor.get("points") or []:
+            filename = written.get(point["id"])
+            note_sections = by_file.get(filename or "", [])[:MAX_BINDINGS_PER_POINT]
+            if note_sections:
+                point = {
+                    **point,
+                    "binding_method": "ai_supplement",
+                    "bindings": [
+                        {
+                            "topic": s.topic,
+                            "topic_name": names.get(s.topic, SUPPLEMENT_TOPIC_NAME),
+                            "filename": s.filename,
+                            "header_path": s.header_path,
+                            "score": 0.0,
+                        }
+                        for s in note_sections
+                    ],
+                }
+                bound.append(point["id"])
+            points_out.append(point)
+        anchors_out.append({**anchor, "points": points_out})
+
+    updated = {
+        **{k: v for k, v in index.items() if k != "card_totals"},
+        "anchors": anchors_out,
+        "binding_method": overall_binding_method(anchors_out),
+        "stats": index_stats(anchors_out, names),
+    }
+    failed = [point["id"] for _, point in gaps if point["id"] not in bound]
+    return updated, {"written": bound, "failed": failed}

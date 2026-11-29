@@ -38,6 +38,7 @@ import {
   getResumeIndex,
   getSavedKnowledgeCards,
   reviewKnowledgeCard,
+  supplementResumeGaps,
   type Familiarity,
   type KnowledgeTrainingAvailabilityItem,
   type KnowledgeTrainingCard,
@@ -49,6 +50,7 @@ import {
 type StudyMode = "new" | "review" | "saved";
 /** 散落 = one user-picked topic; 聚合 = resume-anchored index across all topics. */
 type CardSource = "scatter" | "resume";
+type ResumeIndexJob = { kind: "build" } | { kind: "supplement"; pointIds?: string[] };
 
 const SOURCE_STORAGE_KEY = "knowledge-training:source";
 const RESUME_SESSION_KEY = "knowledge-training:session:__resume__";
@@ -195,20 +197,37 @@ export default function KnowledgeTraining() {
     }
   }, []);
 
-  // Follow a server-side build. Re-calling attaches to a running build, so this
-  // is also how a reloaded page resumes showing progress.
-  const runBuild = useCallback(async () => {
+  // Follow a server-side index job (build, or AI gap supplement). Both share one
+  // busy state because the backend runs at most one index job per user. The
+  // build endpoint attaches to whatever job is running, so it is also how a
+  // reloaded page resumes showing progress.
+  const runIndexJob = useCallback(async (job: ResumeIndexJob) => {
     if (buildAbort.current) return;
     const controller = new AbortController();
     buildAbort.current = controller;
     setBuilding(true);
-    setBuildProgress("正在启动简历分析…");
+    setBuildProgress(job.kind === "supplement" ? "正在启动知识缺口补写…" : "正在启动简历分析…");
     setError("");
     try {
-      await buildResumeIndex({ onProgress: setBuildProgress }, controller.signal);
-      if (!controller.signal.aborted) toast.success("简历知识索引已构建");
+      if (job.kind === "supplement") {
+        const result = await supplementResumeGaps(job.pointIds, { onProgress: setBuildProgress }, controller.signal);
+        if (!controller.signal.aborted) {
+          const written = result?.written.length ?? 0;
+          const failed = result?.failed.length ?? 0;
+          if (written > 0) {
+            toast.success(`已补写 ${written} 个知识点，可直接生成简历卡片${failed ? `（${failed} 个未成功，可重试）` : ""}`);
+          } else {
+            toast.error("本次没有成功补写的知识点，请稍后重试");
+          }
+        }
+      } else {
+        await buildResumeIndex({ onProgress: setBuildProgress }, controller.signal);
+        if (!controller.signal.aborted) toast.success("简历知识索引已构建");
+      }
     } catch (e: any) {
-      if (e?.name !== "AbortError") toast.error(e?.message || "简历索引构建失败");
+      if (e?.name !== "AbortError") {
+        toast.error(e?.message || (job.kind === "supplement" ? "知识缺口补写失败" : "简历索引构建失败"));
+      }
     } finally {
       if (buildAbort.current === controller) buildAbort.current = null;
       if (!controller.signal.aborted) {
@@ -220,7 +239,13 @@ export default function KnowledgeTraining() {
     }
   }, [loadAvailability, loadResumeIndex]);
 
-  // Stop observing (not the build itself) when leaving the page.
+  const runBuild = useCallback(() => runIndexJob({ kind: "build" }), [runIndexJob]);
+  const runSupplement = useCallback(
+    (pointIds?: string[]) => runIndexJob({ kind: "supplement", pointIds }),
+    [runIndexJob],
+  );
+
+  // Stop observing (not the job itself) when leaving the page.
   useEffect(() => () => buildAbort.current?.abort(), []);
 
   useEffect(() => {
@@ -231,6 +256,7 @@ export default function KnowledgeTraining() {
     }
     if (source !== "resume") return;
     loadResumeIndex().then((state) => {
+      // The build endpoint attaches to any running index job (build or supplement).
       if (state?.build.status === "building") runBuild();
     });
   }, [source, loadResumeIndex, runBuild]);
@@ -486,6 +512,7 @@ export default function KnowledgeTraining() {
       onScopeChange={setScope}
       onUpload={handleResumeUpload}
       onBuild={runBuild}
+      onSupplement={runSupplement}
     />
   );
 
@@ -807,6 +834,11 @@ export default function KnowledgeTraining() {
                         <span className="truncate">
                           简历 · {currentCard.resume_link.anchor_title} → {currentCard.resume_link.point_name}
                         </span>
+                        {currentCard.resume_link.ai_supplement && (
+                          <Badge variant="outline" className="shrink-0 border-orange/40 text-[10px] text-orange">
+                            AI 补写知识 · 建议核对
+                          </Badge>
+                        )}
                       </div>
                     )}
                     <div className="mt-2 flex items-center gap-1.5 text-xs text-dim">

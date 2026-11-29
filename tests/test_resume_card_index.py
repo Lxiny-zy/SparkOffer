@@ -342,6 +342,98 @@ def test_resume_cards_endpoint_generates_linked_cards(isolated_db, knowledge, mo
     assert client.get("/api/knowledge-training/cards/saved?origin=bogus").status_code == 400
 
 
+# ── gap supplement ─────────────────────────────────────────────────────────
+
+
+def _note(title: str) -> str:
+    return (
+        f"## 核心概念\n\n{_long(title + ' 的核心概念是消息投递语义，至少一次、至多一次与恰好一次的区别在于重试与去重')}\n\n"
+        f"## 原理与机制\n\n{_long(title + ' 依赖幂等生产者与事务协调器实现，消费端需要配合提交位点')}\n"
+    )
+
+
+def test_parse_gap_notes_rejects_unknown_ids_and_thin_notes():
+    raw = (
+        f'<note id="p-0123456789">\n# 多余标题\n{_note("Kafka")}</note>'
+        '<note id="p-aaaaaaaaaa">## 只有一节\n太短</note>'
+        f'<note id="p-ffffffffff">{_note("Ghost")}</note>'
+    )
+    notes = rci.parse_gap_notes(raw, {"p-0123456789", "p-aaaaaaaaaa"})
+    assert list(notes) == ["p-0123456789"]
+    assert not notes["p-0123456789"].startswith("#  多余") and "# 多余标题" not in notes["p-0123456789"]
+
+
+@pytest.fixture
+def real_topics(knowledge, monkeypatch):
+    """Use the real topics.json so a newly created supplement topic is visible."""
+    from backend import indexer
+
+    topics_path = knowledge / "data" / "users" / USER / "topics.json"
+    topics_path.write_text(json.dumps(TOPICS, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(kt, "load_topics", indexer.load_topics)
+    monkeypatch.setattr(rci, "load_topics", indexer.load_topics)
+    scheduled = []
+    import backend.embedding_tasks as embedding_tasks
+    monkeypatch.setattr(embedding_tasks, "schedule_index_rebuild",
+                        lambda topic, user_id, **kw: scheduled.append(topic) or "task")
+    return scheduled
+
+
+def test_supplement_writes_notes_binds_gaps_and_feeds_cards(isolated_db, real_topics, monkeypatch, knowledge):
+    monkeypatch.setattr(rci, "extract_resume_text", lambda uid: rci.ResumeSource("cv.pdf", "sha-1", "简历全文"))
+
+    def notes_for_gaps(messages):
+        payload = json.loads(messages[1]["content"].split("知识点列表：", 1)[1])
+        return "".join(f'<note id="{p["id"]}">{_note(p["name"])}</note>' for p in payload)
+
+    calls = _fake_llm(monkeypatch, [
+        lambda m: json.dumps(ANALYSIS, ensure_ascii=False), _verify_all, notes_for_gaps,
+    ])
+
+    async def run(start):
+        job = await start()
+        return [event async for event in job.follow()]
+
+    asyncio.run(run(lambda: resume_index_jobs.start_build(USER)))
+    assert index_store.get_index_row(USER)["index"]["stats"]["gap_points"] == 1
+
+    events = asyncio.run(run(lambda: resume_index_jobs.start_supplement(USER, None)))
+    complete = events[-1]
+    assert complete["type"] == "complete", events
+    assert calls[-1] == "正在补写知识笔记"
+    assert len(complete["data"]["written"]) == 1 and complete["data"]["failed"] == []
+    assert real_topics == [rci.SUPPLEMENT_TOPIC_KEY]
+
+    row = index_store.get_index_row(USER)
+    kafka = next(p for _, p in rci.iter_points(row["index"]) if p["name"] == "Kafka 消费语义")
+    assert kafka["binding_method"] == "ai_supplement"
+    assert {b["topic"] for b in kafka["bindings"]} == {rci.SUPPLEMENT_TOPIC_KEY}
+    assert row["index"]["stats"]["gap_points"] == 0
+    assert row["kb_signature"] == rci.knowledge_signature(USER)  # own writes don't read as stale
+    note_file = knowledge / "data" / "users" / USER / "knowledge" / rci.SUPPLEMENT_TOPIC_KEY / f"{kafka['id']}.md"
+    assert note_file.read_text(encoding="utf-8").startswith("# Kafka 消费语义")
+
+    # The supplemented point can now be carded, and the card is flagged as AI-sourced.
+    picks, _ = rci.plan_batch(row["index"], count=3, point_stats={}, covered=set(), point_id=kafka["id"], seed="s")
+    sections, owner = rci.resolve_batch_sections(USER, picks)
+    assert sections and all(s.topic == rci.SUPPLEMENT_TOPIC_KEY for s in sections)
+    assert rci.resume_link_for(picks[0])["ai_supplement"] is True
+
+
+def test_supplement_endpoint_rejects_when_no_gaps(isolated_db, knowledge):
+    index_store.mark_build_started(USER)
+    index_store.save_index(USER, index={"anchors": [{"id": "a", "title": "A", "points": [
+        {"id": "p-1", "name": "x", "priority": "high",
+         "bindings": [{"topic": "redis", "filename": "f", "header_path": "h"}]}]}]},
+        resume_sha256="s", resume_filename="cv.pdf", kb_signature="k")
+    app = FastAPI()
+    app.include_router(router_mod.router)
+    app.dependency_overrides[get_current_user] = lambda: USER
+    response = TestClient(app).post("/api/knowledge-training/resume-index/supplement", json={})
+    assert response.status_code == 400
+    assert "缺口" in response.json()["detail"]
+
+
 def test_resume_cards_without_index_fails_cleanly(isolated_db, knowledge):
     app = FastAPI()
     app.include_router(router_mod.router)

@@ -245,16 +245,44 @@ async def build_resume_index(user_id: str = Depends(get_current_user)):
         if await asyncio.to_thread(rci.find_resume_pdf, user_id) is None:
             raise HTTPException(400, "还没有上传简历，请先上传 PDF 简历")
     job = await resume_index_jobs.start_build(user_id)
+    return streaming_response(_follow_job(job, "已开始构建简历知识索引…"))
 
+
+def _follow_job(job, first_message: str):
     async def _gen():
-        yield sse_event({"type": "progress", "message": "已开始构建简历知识索引…"})
+        yield sse_event({"type": "progress", "message": first_message})
         async for event in job.follow():
             yield sse_event(event)
             if event.get("type") in {"complete", "error"}:
                 break
         yield sse_event({"type": "done"})
 
-    return streaming_response(_gen())
+    return _gen()
+
+
+class SupplementRequest(BaseModel):
+    point_ids: list[str] | None = Field(default=None, max_length=rci.MAX_POINTS)
+
+
+@router.post("/resume-index/supplement")
+async def supplement_resume_gaps(
+    body: SupplementRequest | None = None,
+    user_id: str = Depends(get_current_user),
+):
+    """AI-write notes for knowledge-base gaps into the 简历补充知识 topic and bind them.
+
+    Same detached-job semantics and SSE shape as ``/resume-index/build``; if
+    any job is already running for the user this attaches to it instead.
+    """
+    point_ids = body.point_ids if body else None
+    if resume_index_jobs.current_job(user_id) is None:
+        row = await asyncio.to_thread(index_store.get_index_row, user_id)
+        if not row or not row["index"]:
+            raise HTTPException(400, "还没有简历知识索引，请先构建索引")
+        if not rci.select_gap_points(row["index"], point_ids):
+            raise HTTPException(400, "没有需要补写的知识库缺口")
+    job = await resume_index_jobs.start_supplement(user_id, point_ids)
+    return streaming_response(_follow_job(job, "已开始补写知识库缺口…"))
 
 
 @router.post("/resume-cards")

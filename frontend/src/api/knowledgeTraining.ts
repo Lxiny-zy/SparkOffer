@@ -38,11 +38,18 @@ export interface ResumeLink {
   point_id: string;
   point_name: string;
   priority: ResumePointPriority;
+  /** True when the card's source is an AI-written note in the 简历补充知识 module. */
+  ai_supplement?: boolean;
 }
 
 export type CardOrigin = "resume";
 export type ResumePointPriority = "high" | "medium" | "low";
-export type BindingMethod = "verified" | "lexical" | "mixed" | "none";
+export type BindingMethod = "verified" | "lexical" | "ai_supplement" | "mixed" | "none";
+
+/** Knowledge module that holds AI-written notes for resume gap points. */
+export const RESUME_SUPPLEMENT_TOPIC = "resume_gaps";
+/** Backend cap on gap points handled by one supplement run. */
+export const MAX_SUPPLEMENT_POINTS = 12;
 
 export interface ResumeIndexBinding {
   topic: string;
@@ -225,24 +232,68 @@ export async function getResumeIndex(): Promise<ResumeIndexState> {
  * The build runs server-side; aborting this stream does not cancel it.
  */
 export async function buildResumeIndex(
-  callbacks?: { onProgress?: (message: string) => void },
+  callbacks?: ResumeIndexJobCallbacks,
   externalSignal?: AbortSignal,
 ): Promise<void> {
+  await followResumeIndexJob("/knowledge-training/resume-index/build", undefined, "简历索引构建失败", callbacks, externalSignal);
+}
+
+export interface ResumeSupplementResult {
+  written: string[];
+  failed: string[];
+  stats: ResumeIndexStats;
+}
+
+/**
+ * AI-write knowledge notes for gap points (all gaps when `pointIds` is omitted;
+ * the backend handles at most MAX_SUPPLEMENT_POINTS per run, by priority).
+ * Runs server-side like a build; aborting this stream does not cancel it.
+ */
+export async function supplementResumeGaps(
+  pointIds?: string[],
+  callbacks?: ResumeIndexJobCallbacks,
+  externalSignal?: AbortSignal,
+): Promise<ResumeSupplementResult | null> {
+  const body = pointIds && pointIds.length > 0 ? { point_ids: pointIds } : {};
+  return followResumeIndexJob<ResumeSupplementResult>(
+    "/knowledge-training/resume-index/supplement", body, "知识缺口补写失败", callbacks, externalSignal,
+  );
+}
+
+interface ResumeIndexJobCallbacks {
+  onProgress?: (message: string) => void;
+}
+
+/** Start (or attach to) a server-side resume index job and follow its SSE progress. */
+async function followResumeIndexJob<T = unknown>(
+  path: string,
+  body: object | undefined,
+  failure: string,
+  callbacks?: ResumeIndexJobCallbacks,
+  externalSignal?: AbortSignal,
+): Promise<T | null> {
   return withSSETimeout(async (signal) => {
-    const res = await authFetch(`${API_BASE}/knowledge-training/resume-index/build`, {
+    const res = await authFetch(`${API_BASE}${path}`, {
       method: "POST",
+      ...(body === undefined
+        ? {}
+        : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
       signal,
     });
-    if (!res.ok) throw await readApiError(res, "简历索引构建失败");
+    if (!res.ok) throw await readApiError(res, failure);
     let completed = false;
+    let result: T | null = null;
     let errorMessage: string | null = null;
     for await (const event of iterSSEFrames(res)) {
       if (event.type === "progress") callbacks?.onProgress?.(event.message);
-      else if (event.type === "complete") completed = true;
-      else if (event.type === "error") errorMessage = event.message || "简历索引构建失败";
+      else if (event.type === "complete") {
+        completed = true;
+        result = (event.data ?? null) as T | null;
+      } else if (event.type === "error") errorMessage = event.message || failure;
     }
     if (errorMessage) throw new SSETerminalError(errorMessage, "error");
-    if (!completed) throw new SSETerminalError("构建进度连接已断开，构建仍在后台进行，请稍后刷新查看");
+    if (!completed) throw new SSETerminalError("进度连接已断开，任务仍在后台进行，请稍后刷新查看");
+    return result;
   }, undefined, externalSignal);
 }
 

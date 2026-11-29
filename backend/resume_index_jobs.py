@@ -14,12 +14,19 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from backend.ai_runtime import bind_deadline, reset_deadline
 from backend.config import settings
-from backend.resume_card_index import ResumeIndexError, build_index
+from backend.resume_card_index import (
+    SUPPLEMENT_TOPIC_KEY,
+    ResumeIndexError,
+    build_index,
+    knowledge_signature,
+    supplement_gaps,
+)
 from backend.storage import resume_card_index as store
 from backend.utils import request_context
 
@@ -84,8 +91,66 @@ def current_job(user_id: str) -> BuildJob | None:
     return job if job is not None and not job.done else None
 
 
+@dataclass(frozen=True)
+class JobOutcome:
+    """What a finished job persists and reports."""
+    index: dict[str, Any]
+    resume_sha256: str
+    resume_filename: str
+    kb_signature: str
+    complete: dict[str, Any]
+
+
+JobRunner = Callable[[Callable[[str], Awaitable[None]]], Awaitable[JobOutcome]]
+
+
 async def start_build(user_id: str) -> BuildJob:
-    """Start a build, or return the one already running for this user."""
+    """Start a full index build, or attach to whatever job is already running."""
+    async def runner(emit) -> JobOutcome:
+        index, resume, signature = await build_index(user_id, emit)
+        return JobOutcome(
+            index=index, resume_sha256=resume.sha256, resume_filename=resume.filename,
+            kb_signature=signature,
+            complete={
+                "stats": index["stats"],
+                "binding_method": index["binding_method"],
+                "warnings": index["warnings"],
+            },
+        )
+
+    return await _start(user_id, runner, stage="bg:resume_index")
+
+
+async def start_supplement(user_id: str, point_ids: list[str] | None) -> BuildJob:
+    """Supplement knowledge-base gaps of the current index (one job per user)."""
+    running = current_job(user_id)
+    if running is not None:
+        return running
+
+    async def runner(emit) -> JobOutcome:
+        row = await asyncio.to_thread(store.get_index_row, user_id)
+        if not row or not row["index"]:
+            raise ResumeIndexError("还没有简历知识索引，请先构建索引")
+        index, report = await supplement_gaps(user_id, row["index"], emit, point_ids)
+        # New notes must reach retrieval too (interview RAG, scattered mode).
+        from backend.embedding_tasks import schedule_index_rebuild
+        from backend.indexer import evict_topic_cache
+
+        evict_topic_cache(SUPPLEMENT_TOPIC_KEY, user_id)
+        schedule_index_rebuild(SUPPLEMENT_TOPIC_KEY, user_id, label="resume_gap_supplement")
+        # The index now accounts for the files it just wrote: refresh the
+        # signature so they don't read as an unexplained knowledge change.
+        signature = await asyncio.to_thread(knowledge_signature, user_id)
+        return JobOutcome(
+            index=index, resume_sha256=row["resume_sha256"], resume_filename=row["resume_filename"],
+            kb_signature=signature,
+            complete={**report, "stats": index["stats"]},
+        )
+
+    return await _start(user_id, runner, stage="bg:resume_gap_supplement")
+
+
+async def _start(user_id: str, runner: JobRunner, *, stage: str) -> BuildJob:
     running = current_job(user_id)
     if running is not None:
         return running
@@ -98,14 +163,14 @@ async def start_build(user_id: str) -> BuildJob:
         raise
     origin = request_context.get_request_id() or request_context.new_request_id()
     # Fresh context: the job must not inherit the request's deadline or lease.
-    job.task = asyncio.create_task(_run(job, origin), context=contextvars.Context())
+    job.task = asyncio.create_task(_run(job, runner, origin, stage), context=contextvars.Context())
     return job
 
 
-async def _run(job: BuildJob, origin_request_id: str) -> None:
+async def _run(job: BuildJob, runner: JobRunner, origin_request_id: str, stage: str) -> None:
     user_id = job.user_id
     tokens = request_context.bind(
-        request_id=origin_request_id, user_id=user_id, route="", stage="bg:resume_index",
+        request_id=origin_request_id, user_id=user_id, route="", stage=stage,
     )
     deadline = bind_deadline(settings.ai_task_timeout_seconds)
 
@@ -115,17 +180,13 @@ async def _run(job: BuildJob, origin_request_id: str) -> None:
     try:
         async with _build_slots():
             async with asyncio.timeout(settings.ai_task_timeout_seconds):
-                index, resume, signature = await build_index(user_id, emit)
+                outcome = await runner(emit)
         await asyncio.to_thread(
             store.save_index, user_id,
-            index=index, resume_sha256=resume.sha256,
-            resume_filename=resume.filename, kb_signature=signature,
+            index=outcome.index, resume_sha256=outcome.resume_sha256,
+            resume_filename=outcome.resume_filename, kb_signature=outcome.kb_signature,
         )
-        job.publish({"type": "complete", "data": {
-            "stats": index["stats"],
-            "binding_method": index["binding_method"],
-            "warnings": index["warnings"],
-        }})
+        job.publish({"type": "complete", "data": outcome.complete})
     except asyncio.CancelledError:
         await _record_failure(user_id, INTERRUPTED_MESSAGE)
         job.publish({"type": "error", "message": INTERRUPTED_MESSAGE})
@@ -134,11 +195,11 @@ async def _run(job: BuildJob, origin_request_id: str) -> None:
         await _record_failure(user_id, str(exc))
         job.publish({"type": "error", "message": str(exc)})
     except TimeoutError:
-        message = "简历索引构建超时，请稍后重试"
+        message = "处理超时，请稍后重试"
         await _record_failure(user_id, message)
         job.publish({"type": "error", "message": message})
     except Exception as exc:  # noqa: BLE001 — the job boundary must always record an outcome
-        logger.error("Resume index build failed (%s)", type(exc).__name__)
+        logger.error("Resume index job failed (%s)", type(exc).__name__)
         await _record_failure(user_id, GENERIC_FAILURE)
         job.publish({"type": "error", "message": GENERIC_FAILURE})
     finally:
