@@ -900,7 +900,10 @@ def test_resume_turn_heartbeat_retries_transient_renewal_error(monkeypatch):
 
     monkeypatch.setattr(interview, "renew_resume_turn_claim", flaky_renew)
     monkeypatch.setattr(interview, "_RESUME_TURN_HEARTBEAT_SECONDS", 0.001)
-    monkeypatch.setattr(interview, "_RESUME_TURN_CLAIM_TTL_SECONDS", 0.2)
+    # The lease must comfortably outlast one failed to_thread round-trip: with a
+    # 0.2s TTL a slow thread-pool start under load ate the whole lease before the
+    # retry, so the heartbeat (correctly) gave up and the test flaked.
+    monkeypatch.setattr(interview, "_RESUME_TURN_CLAIM_TTL_SECONDS", 5.0)
     monkeypatch.setattr(
         interview, "_RESUME_TURN_HEARTBEAT_RENEWAL_GUARD_SECONDS", 0.05,
     )
@@ -910,12 +913,12 @@ def test_resume_turn_heartbeat_retries_transient_renewal_error(monkeypatch):
         task = asyncio.create_task(
             interview._resume_turn_heartbeat("heartbeat", "u1", "token", stop),
         )
-        for _ in range(100):
-            if calls >= 2:
+        for _ in range(500):
+            if calls >= 2 or task.done():
                 break
-            await asyncio.sleep(0.005)
+            await asyncio.sleep(0.01)
         stop.set()
-        await asyncio.wait_for(task, timeout=1)
+        await asyncio.wait_for(task, timeout=5)
 
     asyncio.run(exercise())
     assert calls >= 2

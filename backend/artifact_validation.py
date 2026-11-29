@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from backend.config import settings
 from backend.ai_runtime import bind_deadline, reset_deadline
-from backend.prompts.artifacts import ARTIFACT_REPAIR_PROMPT
+from backend.prompts.artifacts import ARTIFACT_REPAIR_PROMPT, ARTIFACT_REPAIR_SYSTEM
 from backend.utils.request_context import stage
 from backend.utils.sse_helpers import chunk_text
 
@@ -49,7 +49,7 @@ async def validate_or_repair(raw: str, validate, schema: dict, *, llm, context=(
     try:
         with stage("artifact:format-repair"):
             async with asyncio.timeout(timeout):
-                response = await llm.ainvoke([*context, SystemMessage(content="只修复结构，不改变已有内容或判断。"), HumanMessage(content=prompt)])
+                response = await llm.ainvoke([*context, SystemMessage(content=ARTIFACT_REPAIR_SYSTEM), HumanMessage(content=prompt)])
         # Deliberately outside a retry loop: an invalid second response fails.
         return ValidatedArtifact(validate(parse_json(chunk_text(response))), repaired=True)
     finally:

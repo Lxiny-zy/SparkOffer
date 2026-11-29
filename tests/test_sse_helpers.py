@@ -120,9 +120,12 @@ def test_streaming_response_replaces_done_when_cleanup_fails():
 
 
 def test_blocking_sse_returns_as_soon_as_task_finishes():
+    # The heartbeat interval is far above any plausible thread-scheduling delay,
+    # so "returned promptly" and "waited for a heartbeat tick" stay distinguishable
+    # on a loaded CI box (a 1s interval vs a 0.5s bound flaked under load).
     async def collect():
         return [item async for item in stream_blocking_sse(
-            lambda: "done", heartbeat_interval=1.0,
+            lambda: "done", heartbeat_interval=30.0,
         )]
 
     started = time.monotonic()
@@ -130,7 +133,8 @@ def test_blocking_sse_returns_as_soon_as_task_finishes():
     elapsed = time.monotonic() - started
 
     assert events[-1] == ("result", "done")
-    assert elapsed < 0.5
+    assert not any(kind == "sse" and '"ping"' in value for kind, value in events)
+    assert elapsed < 10
 
 
 def test_blocking_sse_does_not_forward_provider_exception_details():
