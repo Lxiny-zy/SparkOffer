@@ -163,7 +163,10 @@ def update_weak_point_sr(topic: str, point_text: str, score: float, user_id: str
             # the single known last score so graduation still needs fresh highs.
             prev_high = prev_sr.get("consecutive_high")
             if prev_high is None:
-                prev_high = 1 if prev_sr.get("last_score", 0) >= 7 else 0
+                # ``last_score`` may be present but None (init_sr_for_existing_points
+                # writes it that way): ``.get(..., 0)`` would return None, not 0.
+                last_score = prev_sr.get("last_score")
+                prev_high = 1 if last_score is not None and last_score >= 7 else 0
             new_sr["consecutive_high"] = (int(prev_high) + 1) if score >= 7 else 0
             wp["sr"] = new_sr
 
@@ -225,6 +228,7 @@ def init_sr_for_existing_points(user_id: str):
                     "repetitions": 0,
                     "next_review": date.today().isoformat(),
                     "last_score": None,
+                    "consecutive_high": 0,
                 }
                 changed = True
             if "mastery" not in wp:

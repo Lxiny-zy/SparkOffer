@@ -281,3 +281,30 @@ def test_due_reviews_topic_filter(monkeypatch):
     monkeypatch.setattr("backend.spaced_repetition._load_profile", lambda uid: prof)
     due = get_due_reviews("u", topic="java")
     assert [wp["point"] for wp in due] == ["jv"]
+
+
+# ── regression: init_sr_for_existing_points → update_weak_point_sr ───────────
+
+def test_update_after_init_does_not_crash_on_null_last_score(monkeypatch):
+    """init writes ``last_score: None``; the next update must treat it as no
+    history. Before the fix, ``.get("last_score", 0) >= 7`` returned None and
+    raised TypeError, failing every drill sync for that topic (found in
+    production: every weak point of the main account was in this state)."""
+    from backend.spaced_repetition import init_sr_for_existing_points
+
+    prof = {"weak_points": [
+        {"point": "GIL 与多线程", "topic": "python"},
+        # Shape already persisted in production by the old init (no consecutive_high).
+        {"point": "缓存一致性", "topic": "python",
+         "sr": {"interval_days": 1, "ease_factor": 2.5, "repetitions": 0,
+                "next_review": date.today().isoformat(), "last_score": None}},
+    ]}
+    monkeypatch.setattr("backend.spaced_repetition._load_profile", lambda uid: prof)
+    monkeypatch.setattr("backend.spaced_repetition._save_profile", lambda p, uid: None)
+
+    init_sr_for_existing_points("u")
+    assert prof["weak_points"][0]["sr"]["consecutive_high"] == 0
+
+    assert update_weak_point_sr("python", "GIL 与多线程", 8.0, "u")
+    assert update_weak_point_sr("python", "缓存一致性", 8.0, "u")
+    assert [wp["sr"]["consecutive_high"] for wp in prof["weak_points"]] == [1, 1]
