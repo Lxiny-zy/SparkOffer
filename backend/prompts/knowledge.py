@@ -5,8 +5,10 @@
 直接喂进"生成未来题目的 RAG 语料"会形成回声室/噪声放大，故必须清洗把关。
 """
 
+from backend.prompts.roles import get_role
+
 # 把一张卡片归入用户知识库的某个现有 topic。强制选一个 key（或 NONE）。
-QA_TOPIC_CLASSIFY_PROMPT = """你是知识分类器。下面是用户知识库的可选主题，以及一张问答总结卡片。
+QA_TOPIC_CLASSIFY_PROMPT = get_role("qa_topic_classifier").identity + """
 判断这张卡片整体最适合归入哪个主题，**只返回那个主题的 key**（例如 java / python / agent），
 不要返回名称、不要解释、不要多余字符。若卡片内容与所有主题都明显不沾边，返回 NONE。
 
@@ -20,7 +22,7 @@ QA_TOPIC_CLASSIFY_PROMPT = """你是知识分类器。下面是用户知识库�
 
 
 # 收录前的"事实化清洗"：只保留确定、可复用、适合长期当参考资料的技术知识。
-QA_KNOWLEDGE_CLEAN_PROMPT = """你是知识库收录前的审校员。下面这张问答总结卡片将被收录进 RAG 知识库，
+QA_KNOWLEDGE_CLEAN_PROMPT = get_role("qa_knowledge_cleaner").identity + """
 作为**未来出题的参考资料**。请做"事实化清洗"，输出可长期复用的知识：
 
 保留：

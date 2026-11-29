@@ -578,21 +578,12 @@ async def generate_core_knowledge(topic: str, user_id: str = Depends(get_current
         raise HTTPException(400, f"Unknown topic: {topic}")
     from langchain_core.messages import SystemMessage, HumanMessage
     from backend.utils.sse_helpers import stream_llm_sse, streaming_response, sse_event
+    from backend.prompts.core_knowledge import CORE_KNOWLEDGE_SYSTEM, build_core_knowledge_prompt
 
     topic_name = topics[topic].get("name", topic)
     lc_messages = [
-        SystemMessage(content="你是一位资深技术面试官，擅长梳理技术领域的核心知识体系。"),
-        HumanMessage(content=(
-            f"请为「{topic_name}」这个技术领域生成一份核心知识梳理，作为面试出题和评分的参考依据。\n\n"
-            "要求：\n"
-            "- 用 Markdown 格式\n"
-            f"- 以 `# {topic_name}` 作为标题\n"
-            "- 列出该领域最核心的 8-12 个知识点，每个用二级标题\n"
-            "- 每个知识点下用简洁的要点说明关键概念、原理、常见面试考点\n"
-            "- 重点覆盖：核心概念、工作原理、最佳实践、常见陷阱\n"
-            "- 保持简洁实用，面向面试准备场景\n"
-            "- 直接输出 Markdown 内容，不要包裹在代码块中"
-        )),
+        SystemMessage(content=CORE_KNOWLEDGE_SYSTEM),
+        HumanMessage(content=build_core_knowledge_prompt(topic_name)),
     ]
 
     async def _gen():

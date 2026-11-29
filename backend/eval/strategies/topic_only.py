@@ -13,6 +13,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from backend.eval.strategies.base import Strategy
 from backend.llm_provider import get_langchain_llm
+from backend.prompts.roles import get_role
 
 logger = logging.getLogger("uvicorn")
 
@@ -50,7 +51,7 @@ class TopicOnlyStrategy(Strategy):
         llm = get_langchain_llm()
         try:
             response = await llm.ainvoke([
-                SystemMessage(content="你是面试出题引擎。只返回 JSON 数组。"),
+                SystemMessage(content=get_role("eval_baseline_question_generator").identity),
                 HumanMessage(content=prompt),
             ])
         except Exception as e:

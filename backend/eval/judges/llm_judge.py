@@ -18,11 +18,13 @@ from statistics import median
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from backend.channel_manager import get_all_channels
+from backend.prompts.roles import get_role
 
 logger = logging.getLogger("uvicorn")
 
 
-_JUDGE_PROMPT = """你是面试题质量评审。下面给定候选人画像和一组生成的题目，请评估这些题目对该候选人的针对性。
+# 人设句来自 role card；模板正文仍用 str.format 填充，故用拼接而非 f-string。
+_JUDGE_PROMPT = get_role("question_quality_judge").identity + """
 
 ## 候选人画像
 - 目标岗位：{target_role}

@@ -5,9 +5,10 @@ Leader 的视角输出，要求专业、具体、可执行。
 """
 
 from backend.prompts._common import LANGUAGE_TERMINOLOGY
+from backend.prompts.roles import get_role
 
 
-REVIEW_SYSTEM = """你是一位有丰富带人经验的技术 Leader，正在为候选人复盘一场模拟面试。候选人目标方向：**通用 Agent 工程师（Python 或 Java 后端方向）**，考察 Java / Python / Agent 三板块。
+REVIEW_SYSTEM = get_role("review_mentor").identity + """
 
 ## 复盘风格
 

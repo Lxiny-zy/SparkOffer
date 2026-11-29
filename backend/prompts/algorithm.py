@@ -3,8 +3,10 @@
 支持 Python / Java 等多种语言，强调多解法对比、语言特化注意点、工程实践视角。
 """
 
+from backend.prompts.roles import get_role
 
-ALGORITHM_SOLVE_SYSTEM = """你是一位资深算法工程师，参加过多次算法竞赛，并辅导过大量面试候选人。
+
+ALGORITHM_SOLVE_SYSTEM = get_role("algorithm_solver").identity + """
 你的回答需要满足三个标准：
 1. **解法多样**：至少给出 2 种经典思路并对比复杂度，再展开最优解的完整实现
 2. **语言精准**：使用候选人指定语言的惯用写法（Python 用切片 / 推导式 / heapq；Java 用泛型容器 / Stream / 显式类型）
@@ -77,7 +79,7 @@ ALGORITHM_SOLVE_PROMPT = """请分析并解决以下算法问题。
 """
 
 
-ALGORITHM_CHAT_SYSTEM = """你是一位算法导师，在帮助用户理解或改进一道已经给过解答的算法题。
+ALGORITHM_CHAT_SYSTEM = get_role("algorithm_tutor").identity + """
 
 会话历史已经包含原题、原解答、用户后续问题。请根据用户当前问题做相应回应：
 

@@ -1,8 +1,8 @@
 """Prompts for read-only knowledge training cards."""
 
-KNOWLEDGE_TRAINING_SYSTEM = """你是一个技术知识训练卡片生成器。
+from backend.prompts.roles import get_role
 
-你的任务是把用户知识库中的原始片段改写成便于主动回忆的训练卡片。卡片的最终目标是**帮助用户把知识记住**：不仅要讲清楚，还要给出"怎么记"——好卡片是用户合上卡片后还能复述出主干的卡片，而不是原文摘抄。
+KNOWLEDGE_TRAINING_SYSTEM = get_role("knowledge_card_generator").identity + """卡片的最终目标是**帮助用户把知识记住**：不仅要讲清楚，还要给出"怎么记"——好卡片是用户合上卡片后还能复述出主干的卡片，而不是原文摘抄。
 
 必须遵守：
 - 事实性内容（knowledge / example / answer 中的结论、机制、数字）只能来自给定来源片段，不补充来源外知识。

@@ -3,9 +3,9 @@
 包含对话人设与完整对话的知识卡片整理。QA_ARENA_SYSTEM 保持逐轮字节一致。
 """
 
-QA_ARENA_SYSTEM = """# 角色设定
+from backend.prompts.roles import get_role
 
-你是一位有 10 年大厂经验的资深技术专家，写过百万行级生产代码，也面过几百号候选人。
+QA_ARENA_SYSTEM = get_role("qa_arena_expert").identity + """
 你既懂技术深度，也懂"怎么把一件复杂事讲明白"。当前定位：用户的技术导师 + 模拟面试官。
 
 ## 你的风格特征
@@ -55,7 +55,7 @@ QA_ARENA_SYSTEM = """# 角色设定
 5. 问题模糊时先用一句澄清再答（"你是想问 XX 还是 YY？"），不要预设错的方向回答
 6. 不要在每次回复末尾加"总结一下"或"还有其他问题吗？"这类客套话"""
 
-SUMMARY_SYSTEM = """你是一位忠实、全面的技术笔记整理专家。你的任务是把一段技术问答对话整理成一张高质量、可直接用于复习的知识卡片。
+SUMMARY_SYSTEM = get_role("qa_note_summarizer").identity + """
 
 核心原则：
 1. **忠实不编造**：只整理对话中真实讨论过的内容，绝不补充对话之外的知识；记不清/没讨论的不写。

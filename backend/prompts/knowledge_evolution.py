@@ -1,6 +1,11 @@
-"""训练后知识自动沉淀（Q&A → 自动沉淀.md）的提取 prompt。"""
+"""训练后知识自动沉淀（Q&A → 自动沉淀.md）的提取 prompt。
 
-KNOWLEDGE_EXTRACT_PROMPT = """你是一个知识提取引擎。请从以下面试 Q&A 中提取有价值的知识点。
+人设开头句来自角色卡片（prompts/roles.py 的 knowledge_extractor）。
+"""
+
+from backend.prompts.roles import get_role
+
+KNOWLEDGE_EXTRACT_PROMPT = get_role("knowledge_extractor").identity + """
 
 ## Q&A 列表
 {qa_text}
