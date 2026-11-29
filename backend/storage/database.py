@@ -628,9 +628,38 @@ def init_all_tables():
         conn.execute("SELECT mnemonic FROM knowledge_cards LIMIT 1")
     except sqlite3.OperationalError:
         conn.execute("ALTER TABLE knowledge_cards ADD COLUMN mnemonic TEXT DEFAULT ''")
+    # Resume-aggregated cards carry the knowledge point they were generated for:
+    # resume_point_id backs per-point coverage counts (SQL GROUP BY), resume_link
+    # is the display JSON (anchor/point titles). Both empty for scattered cards.
+    for column in ("resume_point_id", "resume_link"):
+        try:
+            conn.execute(f"SELECT {column} FROM knowledge_cards LIMIT 1")
+        except sqlite3.OperationalError:
+            conn.execute(f"ALTER TABLE knowledge_cards ADD COLUMN {column} TEXT DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_cards_topic ON knowledge_cards(user_id, topic, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_cards_resume_point ON knowledge_cards(user_id, resume_point_id)")
     # Due-review queue lookup: cards whose next_review has elapsed, per (user, topic).
     conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_cards_due ON knowledge_cards(user_id, topic, next_review)")
+
+    # ── resume_card_indexes ──
+    # One resume-anchored knowledge index per user (the user has one resume).
+    # ``payload`` is the last SUCCESSFUL index and survives a failed rebuild;
+    # ``build_status`` tracks only the latest attempt. resume_sha256 /
+    # kb_signature let the API report staleness without re-running the LLM.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS resume_card_indexes (
+            user_id          TEXT PRIMARY KEY,
+            build_status     TEXT NOT NULL DEFAULT 'idle',
+            build_error      TEXT DEFAULT '',
+            build_started_at TEXT,
+            payload          TEXT DEFAULT '',
+            resume_sha256    TEXT DEFAULT '',
+            resume_filename  TEXT DEFAULT '',
+            kb_signature     TEXT DEFAULT '',
+            built_at         TEXT,
+            updated_at       TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
 
     # ── audit_logs ──
     # Security audit trail: auth events (login/register/password) and global

@@ -44,6 +44,7 @@ TABLE_ORDER = (
     "rag_eval_runs",
     "rag_eval_start_requests",
     "knowledge_cards",
+    "resume_card_indexes",
     "audit_logs",
     "user_id_qdrant_cleanup",
     "pending_index_rebuilds",
@@ -115,6 +116,7 @@ TIMESTAMP_COLUMNS = {
     "rag_eval_runs": {"created_at"},
     "rag_eval_start_requests": {"lease_expires_at", "created_at", "updated_at"},
     "knowledge_cards": {"next_review", "last_reviewed_at", "created_at", "updated_at"},
+    "resume_card_indexes": {"build_started_at", "built_at", "updated_at"},
     "audit_logs": {"created_at"},
     "user_id_qdrant_cleanup": {"created_at", "updated_at"},
 }
@@ -128,7 +130,7 @@ REQUIRED_USER_TABLES = {
     "sessions", "favorites", "algorithm_cards", "live_sessions",
     "assistant_chats", "qa_sessions", "qa_messages", "qa_ingest_requests",
     "rag_metrics", "rag_eval_runs", "rag_eval_start_requests",
-    "knowledge_cards", "pending_index_rebuilds",
+    "knowledge_cards", "pending_index_rebuilds", "resume_card_indexes",
 }
 
 # Constraints that are enforced by ``deploy/postgres/001_initial_schema.sql``.
@@ -156,7 +158,8 @@ TARGET_NOT_NULL = {
     "rag_metrics": {"id", "session_id", "user_id", "topic", "stage", "detail_json", "created_at"},
     "rag_eval_runs": {"id", "job_id", "user_id", "topic", "scope", "n_questions", "k", "judge_mode", "status", "error", "detail_json", "created_at", "eval_kind", "retrieval_mode", "dataset_id", "dataset_version", "dataset_hash", "corpus_hash", "manifest_json"},
     "rag_eval_start_requests": {"user_id", "idempotency_key", "request_hash", "job_id", "response_json", "claim_token", "lease_expires_at", "created_at", "updated_at"},
-    "knowledge_cards": {"id", "user_id", "topic", "title", "knowledge", "example", "question", "answer", "mnemonic", "tags", "source_refs", "source_file", "source_header", "depth", "familiarity", "sr_state", "review_count", "created_at", "updated_at"},
+    "knowledge_cards": {"id", "user_id", "topic", "title", "knowledge", "example", "question", "answer", "mnemonic", "tags", "source_refs", "source_file", "source_header", "depth", "familiarity", "sr_state", "review_count", "created_at", "updated_at", "resume_point_id", "resume_link"},
+    "resume_card_indexes": {"user_id", "build_status", "build_error", "payload", "resume_sha256", "resume_filename", "kb_signature", "updated_at"},
     "audit_logs": {"id", "event", "detail", "created_at", "is_synthetic"},
     "user_id_qdrant_cleanup": {"old_user_id", "new_user_id", "memory_collection", "created_at", "updated_at"},
     "pending_index_rebuilds": {"user_id", "topic", "reason", "status", "attempts", "last_error", "created_at", "updated_at"},
@@ -178,6 +181,7 @@ TARGET_UNIQUE_KEYS = {
     "rag_eval_runs": (("id",), ("user_id", "job_id")),
     "rag_eval_start_requests": (("user_id", "idempotency_key"),),
     "knowledge_cards": (("user_id", "id"),),
+    "resume_card_indexes": (("user_id",),),
     "audit_logs": (("id",),),
     "user_id_qdrant_cleanup": (("old_user_id",),),
     "pending_index_rebuilds": (("user_id", "topic"),),
@@ -187,6 +191,7 @@ TARGET_UNIQUE_KEYS = {
 TARGET_CHECKS = {
     "qa_ingest_requests": {"status": {"pending", "complete"}},
     "pending_index_rebuilds": {"status": {"pending", "failed"}},
+    "resume_card_indexes": {"build_status": {"idle", "building", "succeeded", "failed"}},
 }
 
 # Required target columns that do not have a PostgreSQL default.  If a legacy
@@ -215,6 +220,7 @@ TARGET_REQUIRED_COLUMNS = {
         "lease_expires_at", "created_at", "updated_at",
     },
     "knowledge_cards": {"id", "user_id", "topic", "title", "knowledge"},
+    "resume_card_indexes": {"user_id"},
     "audit_logs": {"event"},
     "user_id_qdrant_cleanup": {"old_user_id", "new_user_id", "memory_collection"},
     "pending_index_rebuilds": {"user_id", "topic", "created_at", "updated_at"},
@@ -333,6 +339,7 @@ def _source_key(table: str, row: sqlite3.Row) -> str:
         "rag_metrics": ("id",), "rag_eval_runs": ("id",),
         "rag_eval_start_requests": ("user_id", "idempotency_key"),
         "knowledge_cards": ("user_id", "id"), "audit_logs": ("id",),
+        "resume_card_indexes": ("user_id",),
         "user_id_qdrant_cleanup": ("old_user_id",),
         "pending_index_rebuilds": ("user_id", "topic"),
         "checkpoint_orphan_watch": ("thread_id",),

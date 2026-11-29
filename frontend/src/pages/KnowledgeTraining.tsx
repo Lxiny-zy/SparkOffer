@@ -16,6 +16,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Target,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -26,10 +27,15 @@ import { cn } from "@/lib/utils";
 import { Markdown } from "@/components/ChatBubble";
 import { getTopicIcon } from "../utils/topicIcons";
 import useDraftPersist, { readDraft } from "../hooks/useDraftPersist";
+import ResumeCardIndexPanel, { type ResumeScope } from "../components/ResumeCardIndexPanel";
+import { uploadResume } from "../api/interview";
 import {
+  buildResumeIndex,
   generateKnowledgeTrainingCards,
+  generateResumeCards,
   getDueKnowledgeCards,
   getKnowledgeTrainingAvailability,
+  getResumeIndex,
   getSavedKnowledgeCards,
   reviewKnowledgeCard,
   type Familiarity,
@@ -37,9 +43,23 @@ import {
   type KnowledgeTrainingCard,
   type KnowledgeTrainingDepth,
   type KnowledgeTrainingMode,
+  type ResumeIndexState,
 } from "../api/knowledgeTraining";
 
 type StudyMode = "new" | "review" | "saved";
+/** 散落 = one user-picked topic; 聚合 = resume-anchored index across all topics. */
+type CardSource = "scatter" | "resume";
+
+const SOURCE_STORAGE_KEY = "knowledge-training:source";
+const RESUME_SESSION_KEY = "knowledge-training:session:__resume__";
+
+function readStoredSource(): CardSource {
+  try {
+    return localStorage.getItem(SOURCE_STORAGE_KEY) === "resume" ? "resume" : "scatter";
+  } catch {
+    return "scatter";
+  }
+}
 
 const COUNT_OPTIONS = [3, 5, 10];
 const MODE_OPTIONS: { value: KnowledgeTrainingMode; label: string }[] = [
@@ -120,12 +140,24 @@ export default function KnowledgeTraining() {
   const [studyMode, setStudyMode] = useState<StudyMode>("new");
   const [presentation, setPresentation] = useState<"learn" | "test">("test");
   const [revealedHints, setRevealedHints] = useState<Record<string, boolean>>({});
+  // Aggregated (resume) mode state.
+  const [source, setSource] = useState<CardSource>(readStoredSource);
+  const [resumeState, setResumeState] = useState<ResumeIndexState | null>(null);
+  const [resumeLoading, setResumeLoading] = useState(false);
+  const [building, setBuilding] = useState(false);
+  const [buildProgress, setBuildProgress] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [scope, setScope] = useState<ResumeScope>({});
+  const [showResumeIndex, setShowResumeIndex] = useState(false);
+  const buildAbort = useRef<AbortController | null>(null);
 
+  const isResume = source === "resume";
+  const resumeIndex = resumeState?.index ?? null;
   const topicKeys = Object.keys(availability);
   const selectedInfo = selected ? availability[selected] : null;
   const currentCard = cards[currentIndex] || null;
-  const dueCount = selectedInfo?.due_count ?? 0;
-  const savedCount = selectedInfo?.saved_count ?? 0;
+  const dueCount = isResume ? resumeIndex?.card_totals.due ?? 0 : selectedInfo?.due_count ?? 0;
+  const savedCount = isResume ? resumeIndex?.card_totals.cards ?? 0 : selectedInfo?.saved_count ?? 0;
 
   const loadAvailability = useCallback(async () => {
     setLoadingTopics(true);
@@ -149,7 +181,89 @@ export default function KnowledgeTraining() {
     loadAvailability();
   }, [loadAvailability]);
 
-  const sessionKey = selected ? `knowledge-training:session:${selected}` : "";
+  const loadResumeIndex = useCallback(async () => {
+    setResumeLoading(true);
+    try {
+      const state = await getResumeIndex();
+      setResumeState(state);
+      return state;
+    } catch (e: any) {
+      setError(e.message || "加载简历知识索引失败");
+      return null;
+    } finally {
+      setResumeLoading(false);
+    }
+  }, []);
+
+  // Follow a server-side build. Re-calling attaches to a running build, so this
+  // is also how a reloaded page resumes showing progress.
+  const runBuild = useCallback(async () => {
+    if (buildAbort.current) return;
+    const controller = new AbortController();
+    buildAbort.current = controller;
+    setBuilding(true);
+    setBuildProgress("正在启动简历分析…");
+    setError("");
+    try {
+      await buildResumeIndex({ onProgress: setBuildProgress }, controller.signal);
+      if (!controller.signal.aborted) toast.success("简历知识索引已构建");
+    } catch (e: any) {
+      if (e?.name !== "AbortError") toast.error(e?.message || "简历索引构建失败");
+    } finally {
+      if (buildAbort.current === controller) buildAbort.current = null;
+      if (!controller.signal.aborted) {
+        setBuilding(false);
+        setBuildProgress("");
+        loadResumeIndex();
+        loadAvailability();
+      }
+    }
+  }, [loadAvailability, loadResumeIndex]);
+
+  // Stop observing (not the build itself) when leaving the page.
+  useEffect(() => () => buildAbort.current?.abort(), []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SOURCE_STORAGE_KEY, source);
+    } catch {
+      // storage unavailable — the choice just won't persist
+    }
+    if (source !== "resume") return;
+    loadResumeIndex().then((state) => {
+      if (state?.build.status === "building") runBuild();
+    });
+  }, [source, loadResumeIndex, runBuild]);
+
+  // A rebuild can drop the anchor/point the user had scoped to; fall back to
+  // the whole resume instead of sending ids the backend no longer knows.
+  useEffect(() => {
+    if (!scope.anchorId && !scope.pointId) return;
+    const anchors = resumeIndex?.anchors ?? [];
+    const anchorOk = !scope.anchorId || anchors.some((a) => a.id === scope.anchorId);
+    const pointOk = !scope.pointId || anchors.some((a) => a.points.some((p) => p.id === scope.pointId));
+    if (!anchorOk || !pointOk) setScope({});
+  }, [resumeIndex, scope]);
+
+  const handleResumeUpload = useCallback(async (file: File) => {
+    setUploading(true);
+    setError("");
+    try {
+      await uploadResume(file);
+      toast.success("简历已上传，开始深度分析");
+      setScope({});
+    } catch (e: any) {
+      toast.error(e?.message || "简历上传失败");
+      return;
+    } finally {
+      setUploading(false);
+    }
+    runBuild();
+  }, [runBuild]);
+
+  const sessionKey = isResume
+    ? RESUME_SESSION_KEY
+    : selected ? `knowledge-training:session:${selected}` : "";
 
   // Familiarity now lives server-side on each card (SM-2 state). Build the
   // in-view lookup from the cards' own familiarity field.
@@ -203,40 +317,45 @@ export default function KnowledgeTraining() {
   }, [cards, familiarity]);
 
   const startTraining = useCallback(async () => {
-    if (!selected || generating) return;
+    if ((!isResume && !selected) || generating) return;
     setGenerating(true);
+    setShowResumeIndex(false);
     setProgress("正在准备训练卡片...");
     setError("");
     setCards([]);
     setCurrentIndex(0);
     setRevealedAnswers({});
     setFamiliarity({});
+    const callbacks = {
+      onProgress: setProgress,
+      onCard: (card: KnowledgeTrainingCard) => {
+        setCards((prev) => (prev.some((item) => item.id === card.id) ? prev : [...prev, card]));
+      },
+    };
     try {
-      const result = await generateKnowledgeTrainingCards(
-        { topic: selected, count, mode, depth },
-        {
-          onProgress: setProgress,
-          onCard: (card) => {
-            setCards((prev) => (prev.some((item) => item.id === card.id) ? prev : [...prev, card]));
-          },
-        },
-      );
+      const result = isResume
+        ? await generateResumeCards(
+          { count, depth, anchor_id: scope.anchorId, point_id: scope.pointId },
+          callbacks,
+        )
+        : await generateKnowledgeTrainingCards({ topic: selected, count, mode, depth }, callbacks);
       setCards(result.cards);
       setCurrentIndex(0);
       hydrateFamiliarity(result.cards);
       setProgress("");
       toast.success(`已生成 ${result.total} 张训练卡片`);
       loadAvailability(); // refresh saved/due badges
+      if (isResume) loadResumeIndex(); // per-point coverage moved
     } catch (e: any) {
       setError(e.message || "训练卡片生成失败");
       setProgress("");
     } finally {
       setGenerating(false);
     }
-  }, [count, depth, generating, hydrateFamiliarity, loadAvailability, mode, selected]);
+  }, [count, depth, generating, hydrateFamiliarity, isResume, loadAvailability, loadResumeIndex, mode, scope, selected]);
 
   const startReview = useCallback(async () => {
-    if (!selected || generating) return;
+    if ((!isResume && !selected) || generating) return;
     setGenerating(true);
     setProgress("正在加载到期卡片...");
     setError("");
@@ -245,7 +364,9 @@ export default function KnowledgeTraining() {
     setRevealedAnswers({});
     setFamiliarity({});
     try {
-      const { cards: due } = await getDueKnowledgeCards(selected);
+      const { cards: due } = isResume
+        ? await getDueKnowledgeCards(undefined, "resume")
+        : await getDueKnowledgeCards(selected);
       setCards(due);
       setCurrentIndex(0);
       hydrateFamiliarity(due);
@@ -258,14 +379,14 @@ export default function KnowledgeTraining() {
     } finally {
       setGenerating(false);
     }
-  }, [generating, hydrateFamiliarity, selected]);
+  }, [generating, hydrateFamiliarity, isResume, selected]);
 
   // Load all server-persisted cards for this topic (incl. unmarked ones). This
   // is the cross-device path: the per-session card view lives in localStorage,
   // but the cards themselves live in SQLite — so on a new browser they're only
   // reachable here, not via the localStorage-restored "new" mode.
   const startSaved = useCallback(async () => {
-    if (!selected || generating) return;
+    if ((!isResume && !selected) || generating) return;
     setGenerating(true);
     setProgress("正在加载已保存卡片...");
     setError("");
@@ -274,12 +395,14 @@ export default function KnowledgeTraining() {
     setRevealedAnswers({});
     setFamiliarity({});
     try {
-      const { items } = await getSavedKnowledgeCards(selected);
+      const { items } = isResume
+        ? await getSavedKnowledgeCards(undefined, undefined, "resume")
+        : await getSavedKnowledgeCards(selected);
       setCards(items);
       setCurrentIndex(0);
       hydrateFamiliarity(items);
       setProgress("");
-      if (items.length === 0) toast.info("当前模块还没有已保存的卡片");
+      if (items.length === 0) toast.info(isResume ? "还没有简历关联卡片" : "当前模块还没有已保存的卡片");
       else toast.success(`加载了 ${items.length} 张已保存卡片`);
     } catch (e: any) {
       setError(e.message || "加载已保存卡片失败");
@@ -287,16 +410,16 @@ export default function KnowledgeTraining() {
     } finally {
       setGenerating(false);
     }
-  }, [generating, hydrateFamiliarity, selected]);
+  }, [generating, hydrateFamiliarity, isResume, selected]);
 
-  // Auto-load on entering "saved" mode or switching topic, so the full card set
-  // appears without a manual click — the direct fix for "cards vanish on another
-  // browser". startSaved guards on selected/generating; deps intentionally omit
-  // it (it changes with `generating`) to avoid a reload loop.
+  // Auto-load on entering "saved" mode or switching topic/source, so the full
+  // card set appears without a manual click — the direct fix for "cards vanish
+  // on another browser". startSaved guards on selected/generating; deps
+  // intentionally omit it (it changes with `generating`) to avoid a reload loop.
   useEffect(() => {
-    if (studyMode === "saved" && selected) startSaved();
+    if (studyMode === "saved" && (isResume || selected)) startSaved();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [studyMode, selected]);
+  }, [studyMode, selected, isResume]);
 
   const startSession =
     studyMode === "review" ? startReview : studyMode === "saved" ? startSaved : startTraining;
@@ -317,6 +440,7 @@ export default function KnowledgeTraining() {
     try {
       await reviewKnowledgeCard(cardId, value);
       loadAvailability(); // due/saved counts shifted
+      if (isResume) loadResumeIndex();
     } catch (e: any) {
       setFamiliarity((prev) => {
         const next = { ...prev };
@@ -339,9 +463,31 @@ export default function KnowledgeTraining() {
     setRevealedAnswers((prev) => ({ ...prev, [currentCard.id]: !prev[currentCard.id] }));
   };
 
-  const canStart =
-    !!selected && !generating &&
-    (studyMode === "review" || studyMode === "saved" || !!selectedInfo?.available);
+  const resumeReady = !!resumeIndex && resumeIndex.stats.bound_points > 0;
+  const canStart = !generating && (
+    isResume
+      ? studyMode !== "new" || (resumeReady && !building)
+      : !!selected && (studyMode === "review" || studyMode === "saved" || !!selectedInfo?.available)
+  );
+
+  const switchSource = (next: CardSource) => {
+    if (next === source || generating) return;
+    setSource(next);
+  };
+
+  const resumePanel = (
+    <ResumeCardIndexPanel
+      state={resumeState}
+      loading={resumeLoading}
+      building={building}
+      buildProgress={buildProgress}
+      uploading={uploading}
+      scope={scope}
+      onScopeChange={setScope}
+      onUpload={handleResumeUpload}
+      onBuild={runBuild}
+    />
+  );
 
   return (
     <div className="sig-page sig-workspace flex flex-1 min-h-0 flex-col overflow-hidden">
@@ -352,6 +498,34 @@ export default function KnowledgeTraining() {
             <h1 className="sig-workspace-title sig-display">知识训练场</h1>
           </div>
           <div className="sig-workspace-toolbar flex flex-wrap items-center gap-2">
+            <div role="group" aria-label="卡片来源" className="flex rounded-md border border-[color:var(--sig-line-2)] p-0.5 text-sm">
+              <button
+                type="button"
+                className={cn(
+                  "flex items-center gap-1 rounded px-3 py-1 transition-colors",
+                  !isResume ? "bg-primary text-primary-foreground" : "text-dim hover:text-text",
+                )}
+                onClick={() => switchSource("scatter")}
+                disabled={generating}
+                aria-pressed={!isResume}
+                title="散落：自选一个知识库，按该库生成卡片"
+              >
+                <Layers size={13} /> 散落
+              </button>
+              <button
+                type="button"
+                className={cn(
+                  "flex items-center gap-1 rounded px-3 py-1 transition-colors",
+                  isResume ? "bg-primary text-primary-foreground" : "text-dim hover:text-text",
+                )}
+                onClick={() => switchSource("resume")}
+                disabled={generating}
+                aria-pressed={isResume}
+                title="聚合：按简历深度分析结果，跨全部知识库生成针对性卡片"
+              >
+                <Target size={13} /> 聚合
+              </button>
+            </div>
             <div className="flex rounded-md border border-[color:var(--sig-line-2)] p-0.5 text-sm">
               <button
                 type="button"
@@ -402,20 +576,22 @@ export default function KnowledgeTraining() {
                 )}
               </button>
             </div>
-            <select
-              aria-label="Knowledge topic"
-              className="h-9 min-w-[150px] rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
-              value={selected}
-              onChange={(e) => setSelected(e.target.value)}
-              disabled={loadingTopics || generating}
-            >
-              {topicKeys.map((key) => (
-                <option key={key} value={key}>
-                  {availability[key]?.name || key}
-                  {availability[key]?.due_count ? ` · ${availability[key]?.due_count} 到期` : ""}
-                </option>
-              ))}
-            </select>
+            {!isResume && (
+              <select
+                aria-label="Knowledge topic"
+                className="h-9 min-w-[150px] rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
+                value={selected}
+                onChange={(e) => setSelected(e.target.value)}
+                disabled={loadingTopics || generating}
+              >
+                {topicKeys.map((key) => (
+                  <option key={key} value={key}>
+                    {availability[key]?.name || key}
+                    {availability[key]?.due_count ? ` · ${availability[key]?.due_count} 到期` : ""}
+                  </option>
+                ))}
+              </select>
+            )}
             {studyMode === "new" && (
               <>
                 <select
@@ -427,15 +603,17 @@ export default function KnowledgeTraining() {
                 >
                   {COUNT_OPTIONS.map((n) => <option key={n} value={n}>{n} 张</option>)}
                 </select>
-                <select
-                  aria-label="Training mode"
-                  className="h-9 rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
-                  value={mode}
-                  onChange={(e) => setMode(e.target.value as KnowledgeTrainingMode)}
-                  disabled={generating}
-                >
-                  {MODE_OPTIONS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-                </select>
+                {!isResume && (
+                  <select
+                    aria-label="Training mode"
+                    className="h-9 rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
+                    value={mode}
+                    onChange={(e) => setMode(e.target.value as KnowledgeTrainingMode)}
+                    disabled={generating}
+                  >
+                    {MODE_OPTIONS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+                  </select>
+                )}
                 <select
                   aria-label="Training depth"
                   className="h-9 rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
@@ -465,7 +643,31 @@ export default function KnowledgeTraining() {
 
       <div className="sig-workspace-context border-b border-border/60 px-4 py-2 md:px-6" style={{ background: "color-mix(in srgb, var(--sig-fg) 3%, transparent)" }}>
         <div className="flex flex-wrap items-center gap-3 text-xs text-dim">
-          {selectedInfo ? (
+          {isResume ? (
+            <>
+              <span className="flex items-center gap-1.5 text-text">
+                <Target size={13} className="text-dim" />
+                简历聚合
+              </span>
+              <span className="flex items-center gap-1">
+                <FileText size={13} /> {resumeState?.resume?.filename || "未上传简历"}
+              </span>
+              {resumeIndex && (
+                <span>
+                  {resumeIndex.stats.bound_points}/{resumeIndex.stats.points} 个知识点已绑定 ·
+                  覆盖 {Object.keys(resumeIndex.stats.topics).length} 个知识库
+                </span>
+              )}
+              {studyMode === "new" && (scope.anchorId || scope.pointId) && (
+                <Badge variant="outline" className="text-[10px]">已限定出卡范围</Badge>
+              )}
+              {building && (
+                <span className="flex items-center gap-1 text-primary">
+                  <Loader2 size={13} className="animate-spin" /> 索引构建中
+                </span>
+              )}
+            </>
+          ) : selectedInfo ? (
             <>
               <span className="flex items-center gap-1.5 text-text">
                 <span className="text-dim">{getTopicIcon(selectedInfo.icon, 14)}</span>
@@ -493,7 +695,31 @@ export default function KnowledgeTraining() {
             </div>
           )}
 
-          {!currentCard ? (
+          {isResume && studyMode === "new" && (!currentCard || showResumeIndex) ? (
+            <div className="space-y-4">
+              {resumePanel}
+              {resumeIndex && (
+                <div className="flex flex-col items-start gap-3 rounded-md border border-primary/30 bg-primary/5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                  <p className="text-sm leading-6 text-dim">
+                    {resumeReady
+                      ? "按「出卡少、优先级高」的顺序挑选简历知识点，取其绑定的知识库原文生成追问式卡片。"
+                      : "简历知识点暂时都没有对应的知识库内容：先补充知识库，再重建索引。"}
+                  </p>
+                  <div className="flex shrink-0 gap-2">
+                    {currentCard && (
+                      <Button variant="outline" onClick={() => setShowResumeIndex(false)} disabled={generating}>
+                        返回本轮卡片（{cards.length}）
+                      </Button>
+                    )}
+                    <Button onClick={startTraining} disabled={!canStart}>
+                      {generating ? <Loader2 className="animate-spin" /> : <Play />}
+                      生成简历卡片
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : !currentCard ? (
             <Card interactive={false} className="min-h-[420px]">
               <CardContent className="flex min-h-[420px] flex-col items-center justify-center p-6 text-center">
                 {loadingTopics ? (
@@ -520,8 +746,8 @@ export default function KnowledgeTraining() {
                     <p className="max-w-md text-sm leading-6 text-dim">
                       生成过的卡片都存在服务器，换浏览器或设备登录同一账户都能在这里找回并继续标记。
                       {savedCount > 0
-                        ? `当前模块已保存 ${savedCount} 张。`
-                        : "当前模块还没有已保存的卡片，先去「新卡生成」生成一组。"}
+                        ? `${isResume ? "简历关联卡片" : "当前模块"}已保存 ${savedCount} 张。`
+                        : `${isResume ? "还没有简历关联卡片" : "当前模块还没有已保存的卡片"}，先去「新卡生成」生成一组。`}
                     </p>
                     <Button className="mt-5" onClick={startSaved} disabled={!canStart}>
                       {generating ? <Loader2 className="animate-spin" /> : <Layers />}
@@ -575,15 +801,36 @@ export default function KnowledgeTraining() {
                       ))}
                     </div>
                     <h2 className="text-xl font-semibold leading-tight tracking-normal">{currentCard.title}</h2>
+                    {currentCard.resume_link && (
+                      <div className="mt-2 flex items-center gap-1.5 text-xs text-primary">
+                        <Target size={13} />
+                        <span className="truncate">
+                          简历 · {currentCard.resume_link.anchor_title} → {currentCard.resume_link.point_name}
+                        </span>
+                      </div>
+                    )}
                     <div className="mt-2 flex items-center gap-1.5 text-xs text-dim">
                       <FileText size={13} />
-                      <span className="truncate">{sourceLabel(currentCard)}</span>
+                      <span className="truncate">
+                        {isResume && availability[currentCard.topic]
+                          ? `${availability[currentCard.topic].name} / `
+                          : ""}
+                        {sourceLabel(currentCard)}
+                      </span>
                     </div>
                   </div>
-                  <Button variant="outline" size="sm" onClick={startSession} disabled={generating} className="shrink-0">
-                    <RefreshCw />
-                    {studyMode === "review" ? "刷新到期" : studyMode === "saved" ? "刷新" : "换一组"}
-                  </Button>
+                  <div className="flex shrink-0 gap-2">
+                    {isResume && studyMode === "new" && (
+                      <Button variant="outline" size="sm" onClick={() => setShowResumeIndex(true)} disabled={generating}>
+                        <Target />
+                        简历索引
+                      </Button>
+                    )}
+                    <Button variant="outline" size="sm" onClick={startSession} disabled={generating || !canStart}>
+                      <RefreshCw />
+                      {studyMode === "review" ? "刷新到期" : studyMode === "saved" ? "刷新" : "换一组"}
+                    </Button>
+                  </div>
                 </div>
 
                 <div className="space-y-5">

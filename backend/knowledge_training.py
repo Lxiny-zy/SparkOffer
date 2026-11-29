@@ -51,6 +51,10 @@ class KnowledgeSection:
     filename: str
     header_path: str
     content: str
+    # Owning topic key. Empty for single-topic callers (the topic is implied by
+    # the request); set when one batch mixes sections from several topics, as
+    # resume-aggregated generation does, so each card is filed under its source.
+    topic: str = ""
 
 
 @dataclass
@@ -279,7 +283,10 @@ def collect_topic_sections(user_id: str, topic: str, mode: str = "random") -> li
 
     deduped = _dedupe_sections(sections)
     trainable = [section for section in deduped if _is_trainable_section(section)]
-    return trainable or deduped
+    selected = trainable or deduped
+    for section in selected:
+        section.topic = topic
+    return selected
 
 
 def sample_topic_sections(
@@ -339,7 +346,7 @@ def build_llm_messages(
     ]
 
 
-def _strip_reasoning_and_fences(raw: str) -> str:
+def strip_reasoning_and_fences(raw: str) -> str:
     text = (raw or "").strip()
     text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
     if text.lower().startswith("<think>"):
@@ -352,7 +359,7 @@ def _strip_reasoning_and_fences(raw: str) -> str:
 
 
 def _parse_llm_cards(raw: str) -> list[dict[str, Any]]:
-    text = _strip_reasoning_and_fences(raw)
+    text = strip_reasoning_and_fences(raw)
     if not text:
         return []
     try:
@@ -587,12 +594,13 @@ def normalize_training_cards(
         source_refs = _normalize_source_refs(
             item.get("source_refs"), fallback, sections, prefer_fallback=from_index
         )
+        card_topic = fallback.topic or topic
         card_hash = hashlib.sha1(
-            f"{topic}|{title}|{source_refs[0]['filename']}|{source_refs[0].get('header_path', '')}".encode("utf-8")
+            f"{card_topic}|{title}|{source_refs[0]['filename']}|{source_refs[0].get('header_path', '')}".encode("utf-8")
         ).hexdigest()[:12]
         cards.append(KnowledgeTrainingCard(
             id=f"kt-{card_hash}",
-            topic=topic,
+            topic=card_topic,
             title=title,
             knowledge=knowledge,
             example=example,

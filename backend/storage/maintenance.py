@@ -314,7 +314,7 @@ def database_sizes() -> dict:
     conn = get_db()
     for table in (
         "sessions", "qa_messages", "qa_sessions", "assistant_chats",
-        "knowledge_cards", "favorites", "algorithm_cards",
+        "knowledge_cards", "resume_card_indexes", "favorites", "algorithm_cards",
         "memory_vectors", "question_embeddings",
         "rag_metrics", "rag_eval_runs", "audit_logs",
     ):

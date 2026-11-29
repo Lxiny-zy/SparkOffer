@@ -22,6 +22,7 @@ def _row_to_dict(row) -> dict:
     d["tags"] = json.loads(d.get("tags") or "[]")
     d["source_refs"] = json.loads(d.get("source_refs") or "[]")
     d["sr_state"] = json.loads(d.get("sr_state") or "{}")
+    d["resume_link"] = json.loads(d.get("resume_link") or "null")
     d["review_source"] = "self_report"
     return d
 
@@ -36,7 +37,12 @@ def _first_ref(source_refs: list) -> tuple[str, str]:
 def upsert_cards(user_id: str, topic: str, depth: str, cards: list[dict]) -> list[dict]:
     """Persist generated cards (exact dedup via PRIMARY KEY). Existing cards keep
     their SRS state untouched. Returns the stored rows for all given ids, so the
-    caller can return cards with their current familiarity / due state."""
+    caller can return cards with their current familiarity / due state.
+
+    A card's own ``topic`` wins over the ``topic`` argument (resume-aggregated
+    batches mix topics). When a resume-generated card hits an existing scattered
+    card, the existing row only gains the resume link it was missing — its
+    content and review history are never overwritten."""
     if not cards:
         return []
     conn = get_db()
@@ -47,19 +53,29 @@ def upsert_cards(user_id: str, topic: str, depth: str, cards: list[dict]) -> lis
             continue
         ids.append(cid)
         src_file, src_header = _first_ref(card.get("source_refs") or [])
+        link = card.get("resume_link") or None
         conn.execute(
-            "INSERT OR IGNORE INTO knowledge_cards "
+            "INSERT INTO knowledge_cards "
             "(id, user_id, topic, title, knowledge, example, question, answer, "
-            " mnemonic, tags, source_refs, source_file, source_header, depth) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " mnemonic, tags, source_refs, source_file, source_header, depth, "
+            " resume_point_id, resume_link) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id, id) DO UPDATE SET "
+            " resume_point_id = excluded.resume_point_id, "
+            " resume_link = excluded.resume_link, "
+            " updated_at = CURRENT_TIMESTAMP "
+            "WHERE COALESCE(knowledge_cards.resume_point_id, '') = '' "
+            "  AND excluded.resume_point_id <> ''",
             (
-                cid, user_id, topic,
+                cid, user_id, card.get("topic") or topic,
                 card.get("title", ""), card.get("knowledge", ""),
                 card.get("example", ""), card.get("question", ""), card.get("answer", ""),
                 card.get("mnemonic", ""),
                 json.dumps(card.get("tags") or [], ensure_ascii=False),
                 json.dumps(card.get("source_refs") or [], ensure_ascii=False),
                 src_file, src_header, depth,
+                (link or {}).get("point_id", "") if link else "",
+                json.dumps(link, ensure_ascii=False) if link else "",
             ),
         )
     conn.commit()
@@ -75,16 +91,25 @@ def upsert_cards(user_id: str, topic: str, depth: str, cards: list[dict]) -> lis
     return [by_id[cid] for cid in ids if cid in by_id]
 
 
+CARD_ORIGINS = {"resume"}
+
+
 def list_cards(
     *, user_id: str, topic: str | None = None, familiarity: str | None = None,
-    due_only: bool = False, limit: int = 200, offset: int = 0,
+    due_only: bool = False, origin: str | None = None,
+    limit: int = 200, offset: int = 0,
 ) -> dict:
+    """List cards. ``origin="resume"`` keeps only resume-linked cards (any topic)."""
+    if origin is not None and origin not in CARD_ORIGINS:
+        raise ValueError(f"unknown card origin: {origin}")
     conn = get_db()
     where = ["user_id = ?"]
     params: list = [user_id]
     if topic:
         where.append("topic = ?")
         params.append(topic)
+    if origin == "resume":
+        where.append("COALESCE(resume_point_id, '') <> ''")
     if familiarity:
         where.append("familiarity = ?")
         params.append(familiarity)
@@ -104,8 +129,12 @@ def list_cards(
     return {"items": [_row_to_dict(r) for r in rows], "total": total}
 
 
-def get_due_cards(*, user_id: str, topic: str | None = None, limit: int = 50) -> list[dict]:
-    return list_cards(user_id=user_id, topic=topic, due_only=True, limit=limit)["items"]
+def get_due_cards(
+    *, user_id: str, topic: str | None = None, origin: str | None = None, limit: int = 50,
+) -> list[dict]:
+    return list_cards(
+        user_id=user_id, topic=topic, origin=origin, due_only=True, limit=limit,
+    )["items"]
 
 
 def record_review(*, user_id: str, card_id: str, familiarity: str) -> dict | None:
@@ -154,6 +183,35 @@ def covered_section_keys(user_id: str, topic: str) -> set[tuple[str, str]]:
         (user_id, topic),
     ).fetchall()
     return {(r["source_file"] or "", r["source_header"] or "") for r in rows}
+
+
+def covered_section_keys_all(user_id: str) -> set[tuple[str, str, str]]:
+    """(topic, filename, header_path) of every carded section, across topics.
+    Resume-aggregated generation spans topics, so its coverage key has to
+    include the topic (two topics may both contain a ``README.md > 概述``)."""
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT topic, source_file, source_header FROM knowledge_cards WHERE user_id = ?",
+        (user_id,),
+    ).fetchall()
+    return {(r["topic"], r["source_file"] or "", r["source_header"] or "") for r in rows}
+
+
+def resume_point_stats(user_id: str) -> dict[str, dict[str, int]]:
+    """Per resume knowledge point: generated / mastered / due card counts."""
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT resume_point_id AS pid, COUNT(*) AS total, "
+        " SUM(CASE WHEN familiarity = 'known' THEN 1 ELSE 0 END) AS known, "
+        " SUM(CASE WHEN next_review IS NOT NULL AND next_review <= ? THEN 1 ELSE 0 END) AS due "
+        "FROM knowledge_cards WHERE user_id = ? AND COALESCE(resume_point_id, '') <> '' "
+        "GROUP BY resume_point_id",
+        (date.today().isoformat(), user_id),
+    ).fetchall()
+    return {
+        r["pid"]: {"cards": r["total"], "known": r["known"] or 0, "due": r["due"] or 0}
+        for r in rows
+    }
 
 
 def topic_due_counts(user_id: str) -> dict[str, int]:

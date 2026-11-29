@@ -1,4 +1,4 @@
-import { API_BASE, authFetch, iterSSEFrames } from "./client";
+import { API_BASE, authFetch, iterSSEFrames, readApiError } from "./client";
 import { SSETerminalError, withSSETimeout } from "./sse";
 
 export type KnowledgeTrainingMode = "random" | "high_freq";
@@ -27,6 +27,93 @@ export interface KnowledgeTrainingCard {
   familiarity?: Familiarity | "";
   next_review?: string | null;
   review_count?: number;
+  // Set on cards generated in aggregated (resume) mode.
+  resume_link?: ResumeLink | null;
+}
+
+/** Which resume item / knowledge point a card was generated for. */
+export interface ResumeLink {
+  anchor_id: string;
+  anchor_title: string;
+  point_id: string;
+  point_name: string;
+  priority: ResumePointPriority;
+}
+
+export type CardOrigin = "resume";
+export type ResumePointPriority = "high" | "medium" | "low";
+export type BindingMethod = "verified" | "lexical" | "mixed" | "none";
+
+export interface ResumeIndexBinding {
+  topic: string;
+  topic_name: string;
+  filename: string;
+  header_path: string;
+  score: number;
+}
+
+export interface ResumeCardStats {
+  cards: number;
+  known: number;
+  due: number;
+}
+
+export interface ResumeIndexPoint {
+  id: string;
+  name: string;
+  priority: ResumePointPriority;
+  why: string;
+  keywords: string[];
+  bindings: ResumeIndexBinding[];
+  binding_method: BindingMethod;
+  card_stats: ResumeCardStats;
+}
+
+export interface ResumeIndexAnchor {
+  id: string;
+  title: string;
+  kind: "project" | "experience" | "skill" | "education";
+  evidence: string;
+  points: ResumeIndexPoint[];
+}
+
+export interface ResumeIndexStats {
+  anchors: number;
+  points: number;
+  bound_points: number;
+  gap_points: number;
+  bound_sections: number;
+  topics: Record<string, { name: string; points: number }>;
+}
+
+export interface ResumeIndex {
+  version: number;
+  resume: { filename: string; sha256: string; chars: number };
+  candidate_summary: string;
+  target_roles: string[];
+  anchors: ResumeIndexAnchor[];
+  binding_method: BindingMethod;
+  warnings: string[];
+  stats: ResumeIndexStats;
+  card_totals: ResumeCardStats;
+}
+
+export type ResumeIndexBuildStatus = "idle" | "building" | "succeeded" | "failed";
+
+export interface ResumeIndexState {
+  resume: { filename: string } | null;
+  build: { status: ResumeIndexBuildStatus; error: string; started_at: string | null };
+  built_at: string | null;
+  stale: { resume_changed: boolean; knowledge_changed: boolean };
+  index: ResumeIndex | null;
+}
+
+export interface ResumeCardsPayload {
+  count: number;
+  depth: KnowledgeTrainingDepth;
+  anchor_id?: string;
+  point_id?: string;
+  seed?: string;
 }
 
 export interface KnowledgeTrainingAvailabilityItem {
@@ -72,8 +159,25 @@ export async function generateKnowledgeTrainingCards(
   payload: KnowledgeTrainingCardsPayload,
   callbacks?: KnowledgeTrainingCallbacks,
 ): Promise<KnowledgeTrainingCardsResult> {
+  return streamCardGeneration("/knowledge-training/cards", payload, payload.seed, callbacks);
+}
+
+/** Aggregated mode: generate cards from the resume knowledge index. */
+export async function generateResumeCards(
+  payload: ResumeCardsPayload,
+  callbacks?: KnowledgeTrainingCallbacks,
+): Promise<KnowledgeTrainingCardsResult> {
+  return streamCardGeneration("/knowledge-training/resume-cards", payload, payload.seed, callbacks);
+}
+
+async function streamCardGeneration(
+  path: string,
+  payload: object,
+  seed: string | undefined,
+  callbacks?: KnowledgeTrainingCallbacks,
+): Promise<KnowledgeTrainingCardsResult> {
   return withSSETimeout(async (signal) => {
-    const res = await authFetch(`${API_BASE}/knowledge-training/cards`, {
+    const res = await authFetch(`${API_BASE}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -104,14 +208,52 @@ export async function generateKnowledgeTrainingCards(
     if (!sawDone) throw new SSETerminalError("训练卡片连接提前关闭，未收到完成事件，请重试");
     if (result) return result;
     if (streamedCards.length > 0) {
-      return { cards: streamedCards, total: streamedCards.length, seed: payload.seed || "" };
+      return { cards: streamedCards, total: streamedCards.length, seed: seed || "" };
     }
     throw new Error("训练卡片生成失败：未收到结果");
   });
 }
 
-export async function getDueKnowledgeCards(topic?: string): Promise<{ cards: KnowledgeTrainingCard[]; total: number }> {
-  const qs = topic ? `?topic=${encodeURIComponent(topic)}` : "";
+export async function getResumeIndex(): Promise<ResumeIndexState> {
+  const res = await authFetch(`${API_BASE}/knowledge-training/resume-index`);
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+/**
+ * Start (or re-attach to) the resume index build and follow its progress.
+ * The build runs server-side; aborting this stream does not cancel it.
+ */
+export async function buildResumeIndex(
+  callbacks?: { onProgress?: (message: string) => void },
+  externalSignal?: AbortSignal,
+): Promise<void> {
+  return withSSETimeout(async (signal) => {
+    const res = await authFetch(`${API_BASE}/knowledge-training/resume-index/build`, {
+      method: "POST",
+      signal,
+    });
+    if (!res.ok) throw await readApiError(res, "简历索引构建失败");
+    let completed = false;
+    let errorMessage: string | null = null;
+    for await (const event of iterSSEFrames(res)) {
+      if (event.type === "progress") callbacks?.onProgress?.(event.message);
+      else if (event.type === "complete") completed = true;
+      else if (event.type === "error") errorMessage = event.message || "简历索引构建失败";
+    }
+    if (errorMessage) throw new SSETerminalError(errorMessage, "error");
+    if (!completed) throw new SSETerminalError("构建进度连接已断开，构建仍在后台进行，请稍后刷新查看");
+  }, undefined, externalSignal);
+}
+
+export async function getDueKnowledgeCards(
+  topic?: string,
+  origin?: CardOrigin,
+): Promise<{ cards: KnowledgeTrainingCard[]; total: number }> {
+  const params = new URLSearchParams();
+  if (topic) params.set("topic", topic);
+  if (origin) params.set("origin", origin);
+  const qs = params.toString() ? `?${params.toString()}` : "";
   const res = await authFetch(`${API_BASE}/knowledge-training/due${qs}`);
   if (!res.ok) throw new Error(await res.text());
   return res.json();
@@ -120,10 +262,12 @@ export async function getDueKnowledgeCards(topic?: string): Promise<{ cards: Kno
 export async function getSavedKnowledgeCards(
   topic?: string,
   familiarity?: Familiarity,
+  origin?: CardOrigin,
 ): Promise<{ items: KnowledgeTrainingCard[]; total: number }> {
   const params = new URLSearchParams();
   if (topic) params.set("topic", topic);
   if (familiarity) params.set("familiarity", familiarity);
+  if (origin) params.set("origin", origin);
   const qs = params.toString() ? `?${params.toString()}` : "";
   const res = await authFetch(`${API_BASE}/knowledge-training/cards/saved${qs}`);
   if (!res.ok) throw new Error(await res.text());

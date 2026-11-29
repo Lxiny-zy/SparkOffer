@@ -240,7 +240,25 @@ CREATE TABLE IF NOT EXISTS knowledge_cards (
     last_reviewed_at timestamptz,
     created_at       timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at       timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    -- Resume-aggregated cards: point id for coverage counts, display JSON
+    -- (text, because SQLite stores '' for scattered cards).
+    resume_point_id  text NOT NULL DEFAULT '',
+    resume_link      text NOT NULL DEFAULT '',
     PRIMARY KEY (user_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS resume_card_indexes (
+    user_id          text PRIMARY KEY REFERENCES users(id) ON DELETE RESTRICT,
+    build_status     text NOT NULL DEFAULT 'idle'
+                     CHECK (build_status IN ('idle', 'building', 'succeeded', 'failed')),
+    build_error      text NOT NULL DEFAULT '',
+    build_started_at timestamptz,
+    payload          text NOT NULL DEFAULT '',
+    resume_sha256    text NOT NULL DEFAULT '',
+    resume_filename  text NOT NULL DEFAULT '',
+    kb_signature     text NOT NULL DEFAULT '',
+    built_at         timestamptz,
+    updated_at       timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS audit_logs (
@@ -321,6 +339,8 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_cards_topic
     ON knowledge_cards(user_id, topic, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_knowledge_cards_due
     ON knowledge_cards(user_id, topic, next_review);
+CREATE INDEX IF NOT EXISTS idx_knowledge_cards_resume_point
+    ON knowledge_cards(user_id, resume_point_id);
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_logs(event, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pending_rebuilds_status

@@ -44,6 +44,7 @@ _USER_SCOPED_TABLES = (
     "rag_eval_start_requests",
     "knowledge_cards",
     "pending_index_rebuilds",
+    "resume_card_indexes",
 )
 
 _PRIMARY_KEY_FALLBACKS = {
@@ -53,6 +54,7 @@ _PRIMARY_KEY_FALLBACKS = {
     "qa_messages": ("id",),
     "qa_ingest_requests": ("user_id", "session_id", "idempotency_key"),
     "pending_index_rebuilds": ("user_id", "topic"),
+    "resume_card_indexes": ("user_id",),
 }
 
 

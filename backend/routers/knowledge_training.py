@@ -1,6 +1,13 @@
-"""Knowledge training routes."""
+"""Knowledge training routes.
+
+Two card-generation modes share persistence and SM-2 review:
+- scattered (散落): ``POST /cards`` samples one user-selected topic;
+- aggregated (聚合): ``/resume-index`` builds a resume-anchored index over all
+  topics, and ``POST /resume-cards`` generates cards from it.
+"""
 
 import asyncio
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -15,12 +22,18 @@ from backend.knowledge_training import (
     sample_topic_sections,
     topic_availability,
 )
+from backend import resume_card_index as rci
+from backend import resume_index_jobs
+from backend.storage import resume_card_index as index_store
 from backend.storage.knowledge_cards import (
+    CARD_ORIGINS,
     FAMILIARITY_SCORE,
     covered_section_keys,
+    covered_section_keys_all,
     get_due_cards,
     list_cards,
     record_review,
+    resume_point_stats,
     topic_due_counts,
     topic_saved_counts,
     upsert_cards,
@@ -28,6 +41,7 @@ from backend.storage.knowledge_cards import (
 from backend.utils.sse_helpers import sse_event, stream_llm_sse, streaming_response
 
 router = APIRouter(prefix="/api/knowledge-training", tags=["knowledge-training"])
+logger = logging.getLogger("uvicorn")
 
 
 class KnowledgeTrainingCardsRequest(BaseModel):
@@ -36,6 +50,14 @@ class KnowledgeTrainingCardsRequest(BaseModel):
     mode: str = "random"
     depth: str = "understand"
     seed: str | None = None
+
+
+class ResumeCardsRequest(BaseModel):
+    count: int = Field(default=5, ge=1, le=10)
+    depth: str = "understand"
+    anchor_id: str | None = Field(default=None, max_length=40)
+    point_id: str | None = Field(default=None, max_length=40)
+    seed: str | None = Field(default=None, max_length=200)
 
 
 class ReviewRequest(BaseModel):
@@ -54,23 +76,35 @@ async def get_availability(user_id: str = Depends(get_current_user)):
     return avail
 
 
+def _check_origin(origin: str | None) -> None:
+    if origin is not None and origin not in CARD_ORIGINS:
+        raise HTTPException(400, "未知卡片来源")
+
+
 @router.get("/cards/saved")
 async def get_saved_cards(
     topic: str | None = None,
     familiarity: str | None = None,
+    origin: str | None = None,
     user_id: str = Depends(get_current_user),
 ):
+    _check_origin(origin)
     return await asyncio.to_thread(
-        list_cards, user_id=user_id, topic=topic, familiarity=familiarity, limit=500
+        list_cards, user_id=user_id, topic=topic, familiarity=familiarity,
+        origin=origin, limit=500,
     )
 
 
 @router.get("/due")
 async def get_due(
     topic: str | None = None,
+    origin: str | None = None,
     user_id: str = Depends(get_current_user),
 ):
-    cards = await asyncio.to_thread(get_due_cards, user_id=user_id, topic=topic, limit=100)
+    _check_origin(origin)
+    cards = await asyncio.to_thread(
+        get_due_cards, user_id=user_id, topic=topic, origin=origin, limit=100,
+    )
     return {"cards": cards, "total": len(cards)}
 
 
@@ -160,6 +194,136 @@ async def generate_cards(
             yield sse_event({"type": "card", "data": card})
 
         result = {"cards": stored, "total": len(stored), "seed": effective_seed}
+        yield sse_event({"type": "complete", "data": result})
+        yield sse_event({"type": "done", "total": len(stored)})
+
+    return streaming_response(_gen())
+
+
+# ── aggregated mode: resume-anchored index ─────────────────────────────────
+
+
+def _resume_index_state(user_id: str) -> dict:
+    """Index + build status + staleness, as one synchronous snapshot."""
+    row = resume_index_jobs.reconcile_status(user_id, index_store.get_index_row(user_id))
+    fingerprint = rci.resume_fingerprint(user_id)
+    index = row["index"] if row else None
+    stale = {"resume_changed": False, "knowledge_changed": False}
+    if index:
+        stale["resume_changed"] = fingerprint is None or fingerprint[1] != row["resume_sha256"]
+        stale["knowledge_changed"] = rci.knowledge_signature(user_id) != row["kb_signature"]
+    if resume_index_jobs.current_job(user_id) is not None:
+        status = index_store.BUILD_RUNNING
+    else:
+        status = row["build_status"] if row else index_store.BUILD_IDLE
+    return {
+        "resume": {"filename": fingerprint[0]} if fingerprint else None,
+        "build": {
+            "status": status,
+            "error": (row or {}).get("build_error") or "",
+            "started_at": (row or {}).get("build_started_at"),
+        },
+        "built_at": (row or {}).get("built_at"),
+        "stale": stale,
+        "index": rci.decorate_index(index, resume_point_stats(user_id)),
+    }
+
+
+@router.get("/resume-index")
+async def get_resume_index(user_id: str = Depends(get_current_user)):
+    return await asyncio.to_thread(_resume_index_state, user_id)
+
+
+@router.post("/resume-index/build")
+async def build_resume_index(user_id: str = Depends(get_current_user)):
+    """Start (or attach to) the user's index build and stream its progress.
+
+    The build is detached: disconnecting stops this stream, not the build.
+    Calling again while a build runs re-attaches and replays its progress.
+    """
+    if resume_index_jobs.current_job(user_id) is None:
+        if await asyncio.to_thread(rci.find_resume_pdf, user_id) is None:
+            raise HTTPException(400, "还没有上传简历，请先上传 PDF 简历")
+    job = await resume_index_jobs.start_build(user_id)
+
+    async def _gen():
+        yield sse_event({"type": "progress", "message": "已开始构建简历知识索引…"})
+        async for event in job.follow():
+            yield sse_event(event)
+            if event.get("type") in {"complete", "error"}:
+                break
+        yield sse_event({"type": "done"})
+
+    return streaming_response(_gen())
+
+
+@router.post("/resume-cards")
+async def generate_resume_cards(
+    body: ResumeCardsRequest,
+    user_id: str = Depends(get_current_user),
+):
+    async def _gen():
+        if body.depth not in SUPPORTED_DEPTHS:
+            yield sse_event({"type": "error", "message": "未知训练深度"})
+            return
+        row = await asyncio.to_thread(index_store.get_index_row, user_id)
+        index = row["index"] if row else None
+        if not index:
+            yield sse_event({"type": "error", "message": "还没有简历知识索引，请先上传简历并构建索引"})
+            return
+
+        yield sse_event({"type": "progress", "message": "正在按简历索引挑选知识点..."})
+        stats = await asyncio.to_thread(resume_point_stats, user_id)
+        covered = await asyncio.to_thread(covered_section_keys_all, user_id)
+        names = await asyncio.to_thread(rci.topic_names, user_id)
+        picks, effective_seed = rci.plan_batch(
+            index, count=body.count, point_stats=stats, covered=covered,
+            anchor_id=body.anchor_id, point_id=body.point_id, seed=body.seed,
+        )
+        if not picks:
+            scope = "所选范围内" if body.anchor_id or body.point_id else "简历"
+            yield sse_event({
+                "type": "error",
+                "message": f"{scope}知识点还没有对应的知识库内容，请先补充知识库后重建索引",
+            })
+            return
+        try:
+            sections, owner = await asyncio.to_thread(rci.resolve_batch_sections, user_id, picks)
+        except Exception as exc:
+            logger.error("Resume card section loading failed (%s)", type(exc).__name__)
+            yield sse_event({"type": "error", "message": "知识片段暂时不可用，请稍后重试"})
+            return
+        if not sections:
+            yield sse_event({"type": "error", "message": "索引绑定的知识库章节已变化，请重建简历索引"})
+            return
+
+        messages = rci.build_card_messages(index, body.depth, sections, owner, body.count, names)
+        raw = ""
+        async for kind, value in stream_llm_sse(messages, progress_prefix="正在生成简历关联卡片"):
+            if kind == "sse":
+                yield value
+            elif kind == "error":
+                return
+            else:
+                raw = value
+
+        cards = normalize_training_cards(raw, topic="", sections=sections)
+        cards = rci.attach_resume_links(cards, owner)[:body.count]
+        if not cards:
+            yield sse_event({"type": "error", "message": "训练卡片解析失败，请稍后重试。"})
+            return
+
+        stored = await asyncio.to_thread(upsert_cards, user_id, "", body.depth, cards)
+        if not stored:
+            stored = cards
+        for card in stored:
+            yield sse_event({"type": "card", "data": card})
+        result = {
+            "cards": stored,
+            "total": len(stored),
+            "seed": effective_seed,
+            "points": [rci.resume_link_for(pick) for pick in picks],
+        }
         yield sse_event({"type": "complete", "data": result})
         yield sse_event({"type": "done", "total": len(stored)})
 
