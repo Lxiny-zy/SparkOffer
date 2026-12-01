@@ -31,7 +31,7 @@ def test_redact_channel_does_not_mutate_or_leak_key():
     original = {"id": "one", "keys": ["super-secret"], "api_key": "another-secret"}
     redacted = redact_channel(original)
 
-    assert redacted["keys"] == [SECRET_MASK]
+    assert redacted["keys"] == [f"{SECRET_MASK}#0"]
     assert redacted["api_key"] == SECRET_MASK
     assert original["keys"] == ["super-secret"]
     assert "super-secret" not in repr(redacted)

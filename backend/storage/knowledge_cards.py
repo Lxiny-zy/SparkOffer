@@ -152,6 +152,16 @@ def record_review(*, user_id: str, card_id: str, familiarity: str) -> dict | Non
         if row is None:
             conn.rollback()
             return None
+        # Repeating the mark the card already has before it is due again (a retry
+        # after a lost response, or a second click) is not a new review: applying
+        # SM-2 again would push the interval forward twice for one recall.
+        if (
+            row["familiarity"] == familiarity
+            and row["next_review"]
+            and str(row["next_review"]) > date.today().isoformat()
+        ):
+            conn.rollback()
+            return _row_to_dict(row)
         sr_state = json.loads(row["sr_state"] or "{}")
         new_sr = sm2_update(sr_state, FAMILIARITY_SCORE[familiarity])
         conn.execute(

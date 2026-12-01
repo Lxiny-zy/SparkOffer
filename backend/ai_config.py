@@ -10,6 +10,7 @@ import threading
 import logging
 import uuid
 import copy
+import re
 from pathlib import Path
 
 from backend.config import settings
@@ -27,10 +28,23 @@ _config_version: int = 0
 # render one input per configured key.  The placeholder is never persisted as a
 # credential: save helpers restore the previous value when it is submitted.
 SECRET_MASK = "********"
+# Masked entries of a channel's ``keys`` list carry their stored slot
+# ("********#2"), so deleting or blanking a middle row in the settings UI still
+# restores the right credential. A bare SECRET_MASK is restored by position
+# (older clients).
+_KEY_SLOT_MASK = re.compile(r"^\*{8}#(\d{1,4})$")
 
 
 def is_secret_mask(value: object) -> bool:
-    return isinstance(value, str) and value == SECRET_MASK
+    return isinstance(value, str) and (value == SECRET_MASK or _KEY_SLOT_MASK.match(value) is not None)
+
+
+def key_mask_slot(value: object) -> int | None:
+    """Stored key index referenced by a slot mask, or None for anything else."""
+    if not isinstance(value, str):
+        return None
+    match = _KEY_SLOT_MASK.match(value)
+    return int(match.group(1)) if match else None
 
 
 def mask_secret(value: object) -> str:
@@ -42,11 +56,14 @@ def redact_channel(channel: dict) -> dict:
     result = copy.deepcopy(channel)
     keys = result.get("keys")
     if isinstance(keys, list):
-        # Preserve list positions.  ``save_channels`` uses the position of a
-        # masked key to restore the value from the persisted channel; dropping
-        # empty slots here would shift later keys and could restore the wrong
-        # credential after an otherwise harmless settings edit.
-        result["keys"] = [mask_secret(key) for key in keys]
+        # Preserve list positions and tag each mask with its slot.
+        # ``save_channels`` restores a masked key from the persisted channel by
+        # that slot; a plain positional restore would bring back the wrong
+        # credential after the UI removes or blanks a middle row.
+        result["keys"] = [
+            f"{SECRET_MASK}#{index}" if key not in (None, "") else ""
+            for index, key in enumerate(keys)
+        ]
     for field in ("api_key", "token", "password", "secret"):
         if field in result:
             result[field] = mask_secret(result.get(field))
@@ -261,11 +278,17 @@ def save_channels(channels_config: dict):
                 incoming_keys = ch.get("keys")
                 old_keys = old.get("keys") if isinstance(old, dict) else []
                 if isinstance(incoming_keys, list):
+                    old_list = old_keys if isinstance(old_keys, list) else []
                     kept = []
+                    used_slots: set[int] = set()
                     for idx, key in enumerate(incoming_keys):
-                        if is_secret_mask(key):
-                            old_key = old_keys[idx] if isinstance(old_keys, list) and idx < len(old_keys) else ""
-                            if old_key:
+                        slot = key_mask_slot(key)
+                        if slot is None and is_secret_mask(key):
+                            slot = idx  # bare mask from an older client: positional
+                        if slot is not None:
+                            old_key = old_list[slot] if 0 <= slot < len(old_list) else ""
+                            if old_key and slot not in used_slots:
+                                used_slots.add(slot)
                                 kept.append(old_key)
                         elif key not in (None, ""):
                             kept.append(key)

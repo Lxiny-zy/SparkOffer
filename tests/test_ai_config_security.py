@@ -28,7 +28,7 @@ def test_channel_reads_are_redacted_and_do_not_mutate_cache(monkeypatch):
 
     result = ai_config.get_channels("llm")
 
-    assert result[0]["keys"] == [ai_config.SECRET_MASK, ai_config.SECRET_MASK]
+    assert result[0]["keys"] == [f"{ai_config.SECRET_MASK}#0", f"{ai_config.SECRET_MASK}#1"]
     assert result[0]["api_key"] == ai_config.SECRET_MASK
     assert raw["keys"][0] == "first-live-secret"
 
@@ -44,7 +44,7 @@ def test_legacy_env_channels_use_same_secret_redaction(monkeypatch):
     monkeypatch.setattr(ai_config.settings, "reranker_api_base", "https://provider.invalid/v1")
     for builder in (ai_config._env_llm_channel, ai_config._env_embedding_channel, ai_config._env_reranker_channel):
         public = ai_config.redact_channel(builder())
-        assert public["keys"] == [ai_config.SECRET_MASK]
+        assert public["keys"] == [f"{ai_config.SECRET_MASK}#0"]
         assert "live-secret" not in repr(public)
 
 
@@ -105,6 +105,56 @@ def test_masked_channel_save_preserves_existing_keys(monkeypatch, tmp_path):
     assert stored["keys"] == ["old-a", "new-b"]
     assert stored["model"] == "new"
     assert ai_config.SECRET_MASK not in repr(stored)
+
+
+@pytest.mark.parametrize("edit", ["remove_middle", "blank_middle_then_filter", "remove_first_add_new"])
+def test_masked_key_slots_survive_ui_list_edits(monkeypatch, tmp_path, edit):
+    """N1 (2026-12-01): removing a middle key must not delete the last one."""
+    monkeypatch.setattr(ai_config, "AI_CONFIG_PATH", tmp_path / "ai_config.json")
+    monkeypatch.setattr(
+        ai_config, "_cache",
+        {"embedding": {"channels": [{"id": "e1", "keys": ["slot-a", "slot-b", "slot-c"]}]}},
+    )
+    monkeypatch.setattr(ai_config, "_reload_channel_manager", lambda: None)
+    public = ai_config.get_channels("embedding")[0]
+    keys = list(public["keys"])
+    if edit == "remove_middle":
+        keys.pop(1)
+        expected = ["slot-a", "slot-c"]
+    elif edit == "blank_middle_then_filter":
+        keys[1] = ""
+        keys = [k for k in keys if k]  # ChannelManager drops empty rows before saving
+        expected = ["slot-a", "slot-c"]
+    else:
+        keys = keys[1:] + ["slot-new"]
+        expected = ["slot-b", "slot-c", "slot-new"]
+
+    ai_config.save_channels({"embedding": [{**public, "keys": keys}]})
+
+    assert ai_config._cache["embedding"]["channels"][0]["keys"] == expected
+
+
+def test_slot_mask_cannot_duplicate_or_invent_a_key(monkeypatch, tmp_path):
+    monkeypatch.setattr(ai_config, "AI_CONFIG_PATH", tmp_path / "ai_config.json")
+    monkeypatch.setattr(ai_config, "_cache", {"llm": {"channels": [{"id": "l1", "keys": ["only"]}]}})
+    monkeypatch.setattr(ai_config, "_reload_channel_manager", lambda: None)
+    mask = ai_config.SECRET_MASK
+    ai_config.save_channels({"llm": [{"id": "l1", "keys": [f"{mask}#0", f"{mask}#0", f"{mask}#7"]}]})
+    assert ai_config._cache["llm"]["channels"][0]["keys"] == ["only"]
+
+
+def test_connection_test_uses_the_masked_slot_shown_first(monkeypatch):
+    from backend.routers import settings_router
+    import backend.channel_manager as channel_manager
+
+    monkeypatch.setattr(
+        channel_manager, "get_all_channels",
+        lambda section: [{"id": "e1", "keys": ["slot-a", "slot-b", "slot-c"]}],
+    )
+    channel = {"id": "e1", "api_key": f"{ai_config.SECRET_MASK}#2"}
+    assert settings_router._resolve_test_api_key("embedding", channel) == "slot-c"
+    channel = {"id": "e1", "api_key": ai_config.SECRET_MASK}
+    assert settings_router._resolve_test_api_key("embedding", channel) == "slot-a"
 
 
 def test_masked_channel_save_preserves_url_credentials(monkeypatch, tmp_path):

@@ -398,7 +398,13 @@ export default function QAArena() {
     }
   };
 
-  const consumeStream = useCallback(async (sid: string, makeStream: (signal: AbortSignal) => AsyncGenerator<any>) => {
+  // ``restoreOnFailure``: the reply the server keeps when a regeneration fails or
+  // is stopped; show it again instead of the partial/empty attempt.
+  const consumeStream = useCallback(async (
+    sid: string,
+    makeStream: (signal: AbortSignal) => AsyncGenerator<any>,
+    restoreOnFailure?: QAMessage,
+  ) => {
     const streamGeneration = ++streamGenerationRef.current;
     const sessionsMutationGeneration = sessionsMutationGenerationRef.current;
     setIsStreaming(true);
@@ -413,6 +419,7 @@ export default function QAArena() {
     let assistantReasoning = "";
     let pendingUpdate = false;
     let errMsg: string | null = null;
+    let aborted = false;
 
     const flushUpdate = () => {
       rafRef.current = null;
@@ -460,6 +467,8 @@ export default function QAArena() {
     } catch (err: any) {
       if (err?.name !== "AbortError") {
         errMsg = err?.message || "网络异常，请点击重新生成";
+      } else {
+        aborted = true;
       }
     } finally {
       if (streamGenerationRef.current === streamGeneration && rafRef.current !== null) {
@@ -467,9 +476,10 @@ export default function QAArena() {
         rafRef.current = null;
       }
       if (streamGenerationRef.current === streamGeneration && activeIdRef.current === sid) {
+        const restored = (errMsg || aborted) && restoreOnFailure ? restoreOnFailure : null;
         setMessages((prev) => {
           const updated = [...prev];
-          updated[updated.length - 1] = {
+          updated[updated.length - 1] = restored ?? {
             role: "assistant",
             content: assistantContent,
             created_at: "",
@@ -622,6 +632,8 @@ export default function QAArena() {
       return;
     }
     const sid = activeId;
+    const lastMessage = messages[messages.length - 1];
+    const previousReply = lastMessage?.role === "assistant" && lastMessage.content ? lastMessage : undefined;
     cancelSummaryWork();
     cancelIngestWork();
     setSummaryResult(null);
@@ -640,7 +652,7 @@ export default function QAArena() {
       return [...prev, { role: "assistant", content: "", created_at: "" }];
     });
 
-    await consumeStream(sid, (signal) => regenerateQAChat(sid, signal));
+    await consumeStream(sid, (signal) => regenerateQAChat(sid, signal), previousReply);
   };
 
   const handleClearMessages = async () => {

@@ -503,32 +503,45 @@ def clear_messages(session_id: str, user_id: str) -> bool:
         raise
 
 
-def delete_last_message_if_assistant(
+def replace_last_assistant_message(
     session_id: str,
     user_id: str,
+    content: str,
     *,
-    expected_message_version: int | None = None,
+    expected_message_version: int,
 ) -> bool:
-    """Delete the most recent message iff it is an assistant turn.
+    """Atomically swap the trailing assistant reply for a regenerated one.
 
-    Used by the regenerate flow to drop a broken/partial/empty AI reply before
-    re-answering the same user question — without touching the user message.
-    Returns True if a row was deleted.
+    The regenerate flow calls this only after the new answer finished, so a
+    failed or empty regeneration leaves the previous reply in place. If the
+    trailing message is the user question (no prior reply), the new answer is
+    appended. Returns False when the session was cleared/deleted meanwhile.
     """
     conn = get_db()
-    version_clause = "" if expected_message_version is None else " AND s.message_version = ?"
-    params: list = [session_id, user_id]
-    if expected_message_version is not None:
-        params.append(expected_message_version)
-    row = conn.execute(
-        "SELECT m.id, m.role FROM qa_messages AS m "
-        "JOIN qa_sessions AS s ON s.id = m.session_id AND s.user_id = m.user_id "
-        "WHERE m.session_id = ? AND m.user_id = ?"
-        f"{version_clause} ORDER BY m.id DESC LIMIT 1",
-        params,
-    ).fetchone()
-    if not row or row["role"] != "assistant":
-        return False
-    conn.execute("DELETE FROM qa_messages WHERE id = ?", (row["id"],))
-    conn.commit()
-    return True
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE qa_sessions SET updated_at = ? "
+            "WHERE id = ? AND user_id = ? AND message_version = ?",
+            (datetime.now(timezone.utc).isoformat(), session_id, user_id, expected_message_version),
+        )
+        if cur.rowcount == 0:
+            conn.rollback()
+            return False
+        row = conn.execute(
+            "SELECT id, role FROM qa_messages WHERE session_id = ? AND user_id = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (session_id, user_id),
+        ).fetchone()
+        if row is not None and row["role"] == "assistant":
+            conn.execute("DELETE FROM qa_messages WHERE id = ?", (row["id"],))
+        conn.execute(
+            "INSERT INTO qa_messages (session_id, user_id, role, content, images) "
+            "VALUES (?, ?, 'assistant', ?, NULL)",
+            (session_id, user_id, content),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise

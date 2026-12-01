@@ -133,7 +133,8 @@ export async function* streamQAChat(sessionId: string, message: string, images: 
 }
 
 // Re-answer the last user question (regenerate). No body: the backend re-uses the
-// last stored user message and drops any trailing (broken/partial/empty) AI reply.
+// last stored user message; the trailing AI reply is replaced only once the new
+// answer finishes, so a failed attempt leaves the old reply in place.
 export async function* regenerateQAChat(sessionId: string, signal?: AbortSignal): AsyncGenerator<any> {
   yield* withSSETimeoutGen(async function* (innerSignal) {
     const res = await authFetch(`${API_BASE}/qa-arena/sessions/${sessionId}/regenerate`, {

@@ -32,7 +32,7 @@ def test_legacy_read_is_nonmutating_and_save_consolidates_without_key_loss(tmp_p
     channels = ai_config.get_channels("llm")
     assert ai_config._cache == legacy and not ai_config.AI_CONFIG_PATH.exists()
     assert channels[0]["context_window"] == 200000 and channels[0]["max_output_tokens"] == 80000
-    assert channels[0]["keys"] == [ai_config.SECRET_MASK]
+    assert channels[0]["keys"] == [f"{ai_config.SECRET_MASK}#0"]
     assert set(ai_config.get_tuning_config()["values"]) == {"retrieval"}
     ai_config.save_channels({"llm": channels})
     saved = json.loads(ai_config.AI_CONFIG_PATH.read_text())

@@ -26,7 +26,9 @@ def isolated_db(tmp_path):
         database._local.conn = original_conn
 
 
-def test_concurrent_reviews_advance_sm2_state_twice(isolated_db, monkeypatch):
+def test_concurrent_reviews_serialize_without_lost_update(isolated_db, monkeypatch):
+    # Different marks, so the second is a real review (an identical repeat before
+    # the card is due is a no-op; see test_review_fixes_20261201).
     knowledge_cards.upsert_cards("user-1", "python", "understand", [{
         "id": "card-1",
         "title": "GIL",
@@ -63,7 +65,7 @@ def test_concurrent_reviews_advance_sm2_state_twice(isolated_db, monkeypatch):
             knowledge_cards.record_review,
             user_id="user-1",
             card_id="card-1",
-            familiarity="known",
+            familiarity="unknown",
         )
         release_first.set()
         first.result(timeout=3)
@@ -74,6 +76,6 @@ def test_concurrent_reviews_advance_sm2_state_twice(isolated_db, monkeypatch):
         "WHERE user_id = ? AND id = ?",
         ("user-1", "card-1"),
     ).fetchone()
-    expected = sm2_update(sm2_update({}, 9.0), 9.0)
+    expected = sm2_update(sm2_update({}, 9.0), 2.0)
     assert row["review_count"] == 2
     assert json.loads(row["sr_state"]) == expected

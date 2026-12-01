@@ -2,7 +2,7 @@
 import hashlib
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 
 import numpy as np
 
@@ -107,8 +107,13 @@ def _get_or_compute_embeddings(
 ) -> np.ndarray:
     """Return (N, 1024) embedding matrix. Uses cache table, computes missing."""
     from backend.indexer import _embedding_fingerprint
+    from backend.llm_provider import get_embedding
 
-    fingerprint = _embedding_fingerprint()
+    # Bind the producer first and key the cache by that instance's identity.
+    # Reading the global config identity separately lets a concurrent settings
+    # save store model B's vectors under model A's key, reused forever after.
+    embed_model = get_embedding()
+    fingerprint = getattr(embed_model, "text_cache_identity", None) or _embedding_fingerprint()
     hashes = [
         _hash_question(q["question"], user_id, topic, fingerprint)
         for q in questions
@@ -136,10 +141,8 @@ def _get_or_compute_embeddings(
 
     # Batch embed missing
     if to_embed:
-        from backend.llm_provider import get_embedding
-        embed_model = get_embedding()
         vectors = embed_model.get_text_embedding_batch(to_embed)
-        now = datetime.now().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         for text, vec, idx in zip(to_embed, vectors, to_embed_idx):
             vec_np = np.array(vec, dtype=np.float32)
             h = hashes[idx]

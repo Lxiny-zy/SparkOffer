@@ -399,6 +399,11 @@ async def search_memory(
     """Semantic search with time decay. Returns [{content, chunk_type, topic, score, created_at}]."""
     # Embed query (async with timeout)
     query_vec = await _embed(query)
+    if not np.any(query_vec):
+        # Breaker-open / failed embedding fallback. A zero vector scores 0 against
+        # every row; numpy would still return arbitrary memories as "relevant"
+        # while Qdrant returns none. No query vector means no semantic recall.
+        return []
 
     # Backend search returns raw cosine; we apply time decay + sort + top_k here
     # so numpy and qdrant produce identical final ordering. Pull the full filtered

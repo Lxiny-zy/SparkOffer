@@ -242,6 +242,8 @@ async def _stream_chat_answer(
     prompt_images: list[str] | None = None,
     *,
     message_version: int,
+    replace_previous: bool = False,
+    keep_previous_on_error: bool = False,
 ) -> AsyncGenerator[str, None]:
     """Core QA streaming, shared by first-send and regenerate.
 
@@ -252,6 +254,10 @@ async def _stream_chat_answer(
       - non-empty content, clean finish     → save assistant + ``done``
       - non-empty content, mid-stream error → save partial  + ``error`` + terminal ``done``
       - empty content (any reason)          → persist nothing + ``error`` + terminal ``done``
+
+    Regenerate passes ``replace_previous`` so a finished answer swaps out the old reply
+    in one transaction. With ``keep_previous_on_error`` (there is an old reply), a
+    mid-stream error keeps the old reply instead of a partial new one.
 
     Emits ``stage`` events (memory → thinking → answering) and ``reasoning`` deltas so the
     front end can show progress and the SSE stream never goes byte-silent during a long
@@ -327,6 +333,7 @@ async def _stream_chat_answer(
     # a blank turn or send a silent ``done`` (which renders an empty bubble): surface a
     # retry so the user can regenerate — a fresh attempt / channel often succeeds. Mirrors
     # the guard already on the summary path.
+    kept_note = "（原回答已保留）" if keep_previous_on_error else ""
     if not content:
         logger.warning(
             "QA arena produced empty content for session %s (had_reasoning=%s, stream_error=%s)",
@@ -337,18 +344,31 @@ async def _stream_chat_answer(
             if had_reasoning
             else "模型暂时无响应，请点击重新生成"
         )
-        yield _sse({"type": "error", "message": msg})
+        yield _sse({"type": "error", "message": msg + kept_note})
+        return
+
+    if stream_error and keep_previous_on_error:
+        # A partial regeneration must not replace a reply the user already had.
+        yield _sse({"type": "error", "message": "重新生成被中断" + kept_note})
         return
 
     # Persist whatever we got (full or partial) so a reload shows it and regenerate can
     # cleanly replace it.
-    persisted = store.save_message(
-        session_id,
-        user_id,
-        "assistant",
-        content,
-        expected_message_version=message_version,
-    )
+    if replace_previous:
+        persisted = store.replace_last_assistant_message(
+            session_id,
+            user_id,
+            content,
+            expected_message_version=message_version,
+        )
+    else:
+        persisted = store.save_message(
+            session_id,
+            user_id,
+            "assistant",
+            content,
+            expected_message_version=message_version,
+        )
     if not persisted:
         yield _sse({
             "type": "error",
@@ -438,24 +458,23 @@ async def _stream_qa_regenerate_unlocked(
 ) -> AsyncGenerator[str, None]:
     """Re-answer the last user question, replacing any prior broken/partial/empty reply.
 
-    The user message is NOT re-saved; the trailing assistant message (if any) is dropped
-    so the regenerated answer cleanly replaces it. Shares the same context window as
-    ``stream_qa_chat`` so the regenerated answer sees the same history — including any
-    images attached to that last user turn.
+    The user message is NOT re-saved. The trailing assistant message (if any) stays
+    in place until the new answer finishes, then is swapped out in one transaction,
+    so a failed regeneration never loses the reply the user already had. Shares the
+    same context window as ``stream_qa_chat`` so the regenerated answer sees the same
+    history — including any images attached to that last user turn.
     """
     message_version = store.get_message_version(session_id, user_id)
     if message_version is None:
         yield _sse({"type": "error", "message": "会话不存在"})
         return
-    store.delete_last_message_if_assistant(
-        session_id,
-        user_id,
-        expected_message_version=message_version,
-    )
     messages = store.load_messages(session_id, user_id, limit=None)
     if not store.message_version_is_current(session_id, user_id, message_version):
         yield _sse({"type": "error", "message": "会话已被清空或删除"})
         return
+    had_previous = bool(messages) and messages[-1]["role"] == "assistant"
+    if had_previous:
+        messages = messages[:-1]
     if not messages or messages[-1]["role"] != "user":
         yield f"data: {json.dumps({'type': 'error', 'message': '没有可重新生成的提问'}, ensure_ascii=False)}\n\n"
         return
@@ -469,6 +488,8 @@ async def _stream_qa_regenerate_unlocked(
         prompt,
         prompt_images,
         message_version=message_version,
+        replace_previous=True,
+        keep_previous_on_error=had_previous,
     ):
         yield event
 

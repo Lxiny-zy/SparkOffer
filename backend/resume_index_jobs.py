@@ -158,7 +158,9 @@ async def _start(user_id: str, runner: JobRunner, *, stage: str) -> BuildJob:
     _jobs[user_id] = job
     try:
         await asyncio.to_thread(store.mark_build_started, user_id)
-    except Exception:
+    except BaseException:
+        # Includes cancellation: a registered job with no task would never
+        # finish, and every later build/supplement would attach to it.
         _jobs.pop(user_id, None)
         raise
     origin = request_context.get_request_id() or request_context.new_request_id()

@@ -50,13 +50,14 @@ def _probe_client(proxy: str | None = None, **kw) -> _httpx.AsyncClient:
 
 def _resolve_test_api_key(section: str, channel: dict) -> str:
     """Resolve a masked key from the persisted channel for a connection test."""
-    from backend.ai_config import SECRET_MASK, is_secret_mask
+    from backend.ai_config import is_secret_mask, key_mask_slot
 
     supplied = channel.get("api_key")
     if isinstance(supplied, str) and supplied and not is_secret_mask(supplied):
         return supplied
-    if supplied not in (None, "", SECRET_MASK):
+    if supplied not in (None, "") and not is_secret_mask(supplied):
         return str(supplied)
+    slot = key_mask_slot(supplied)
     channel_id = str(channel.get("id") or "")
     if channel_id:
         from backend.channel_manager import get_all_channels
@@ -64,6 +65,8 @@ def _resolve_test_api_key(section: str, channel: dict) -> str:
             if str(stored.get("id") or "") != channel_id:
                 continue
             keys = stored.get("keys") or []
+            if slot is not None:
+                return str(keys[slot]) if 0 <= slot < len(keys) else ""
             if keys:
                 return str(keys[0])
     keys = channel.get("keys") or []
