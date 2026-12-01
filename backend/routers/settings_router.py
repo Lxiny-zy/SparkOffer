@@ -267,16 +267,23 @@ async def test_channel(req: TestChannelRequest, user_id: str = Depends(require_o
     elif section == "embedding":
         try:
             from llama_index.embeddings.openai import OpenAIEmbedding
+            from backend.embedding_space import EmbeddingSpace
+            space = EmbeddingSpace.for_channel(ch)
+            if space is None:
+                return {"ok": False, "error": "Only API embedding channels can be tested here"}
             async with _probe_client(proxy) as http_client:
                 kwargs = {
                     "model_name": ch.get("api_model", ""),
                     "api_key": test_api_key,
                     "async_http_client": http_client,
+                    "max_retries": 0,
                 }
                 if api_base:
                     kwargs["api_base"] = api_base
                 embed = OpenAIEmbedding(**kwargs)
                 result = await embed.aget_text_embedding("hello")
+            if space.dimensions is not None and len(result) != space.dimensions:
+                return {"ok": False, "dimensions": len(result), "error": f"预期维度 {space.dimensions}，实际 {len(result)}"}
             return {"ok": True, "dimensions": len(result)}
         except Exception as e:
             return {"ok": False, "error": _redact_probe_error(e, test_api_key, proxy, *(ch.get("keys") or []))}

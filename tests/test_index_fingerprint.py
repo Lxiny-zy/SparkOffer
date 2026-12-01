@@ -253,7 +253,7 @@ def test_manifest_rejects_reverted_identity_with_new_config_generation(
     hashes = indexer._compute_file_hashes(source_dir, [".md"])
 
     monkeypatch.setattr(indexer, "_embedding_fingerprint", lambda: "same-identity")
-    monkeypatch.setattr(indexer, "get_config_version", lambda: 2)
+    monkeypatch.setattr(indexer, "get_embedding_epoch", lambda: 2)
 
     assert not indexer._save_manifest_if_unchanged(
         cache_dir, source_dir, hashes, [".md"], "same-identity", 1,
@@ -269,7 +269,7 @@ def test_manifest_writes_captured_fingerprint(tmp_path, monkeypatch):
     hashes = indexer._compute_file_hashes(source_dir, [".md"])
 
     monkeypatch.setattr(indexer, "_embedding_fingerprint", lambda: "captured")
-    monkeypatch.setattr(indexer, "get_config_version", lambda: 7)
+    monkeypatch.setattr(indexer, "get_embedding_epoch", lambda: 7)
 
     assert indexer._save_manifest_if_unchanged(
         cache_dir, source_dir, hashes, [".md"], "captured", 7,
@@ -289,7 +289,7 @@ def test_dirty_mark_prevents_older_build_from_revalidating_index(
     hashes = indexer._compute_file_hashes(source_dir, [".md"])
 
     monkeypatch.setattr(indexer, "_embedding_fingerprint", lambda: "stable")
-    monkeypatch.setattr(indexer, "get_config_version", lambda: 1)
+    monkeypatch.setattr(indexer, "get_embedding_epoch", lambda: 1)
     monkeypatch.setattr(
         type(indexer.settings),
         "user_index_cache_path",

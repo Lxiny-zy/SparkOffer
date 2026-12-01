@@ -26,7 +26,8 @@ from llama_index.core.node_parser import MarkdownNodeParser, SentenceSplitter
 from llama_index.core.schema import MetadataMode
 
 from backend.config import settings
-from backend.ai_config import get_config_version, get_effective
+from backend.ai_config import get_effective
+from backend.channel_manager import get_embedding_epoch
 from backend.llm_provider import (
     get_llama_llm, get_embedding, get_embedding_for_index,
     _EMBED_BATCH_SIZE, _EMBED_NUM_WORKERS,
@@ -271,34 +272,16 @@ def _manifest_path(cache_dir: Path) -> Path:
 
 def _embedding_fingerprint() -> str:
     """Stable, secret-free identity for the active embedding configuration."""
-    channels: list[dict] = []
-    try:
-        from backend.channel_manager import get_all_channels
-
-        for channel in get_all_channels("embedding"):
-            if not channel.get("enabled", True):
-                continue
-            backend = str(channel.get("backend") or "api").strip().lower()
-            identity = {
-                "backend": backend,
-                "priority": int(channel.get("priority") or 1),
-            }
-            if backend == "api":
-                identity.update({
-                    "api_model": str(channel.get("api_model") or "").strip(),
-                    "api_base": str(channel.get("api_base") or "").strip(),
-                })
-            else:
-                identity.update({
-                    "local_model": str(channel.get("local_model") or "").strip(),
-                    "local_path": str(channel.get("local_path") or "").strip(),
-                })
-            channels.append(identity)
-    except Exception:
-        channels = []
-
-    if channels:
-        data = {"channels": channels}
+    from backend.channel_manager import get_all_channels
+    from backend.embedding_space import EmbeddingSpace
+    primary = next((c for c in get_all_channels("embedding") if c.get("enabled", True)), None)
+    if primary is not None:
+        space = EmbeddingSpace.for_channel(primary)
+        if space is not None:
+            return space.fingerprint()
+        data = {"channels": [{"backend": "local", "priority": 1,
+                              "local_model": str(primary.get("local_model") or "").strip(),
+                              "local_path": str(primary.get("local_path") or "").strip()}]}
     else:
         backend = str(get_effective("embedding", "backend") or "").strip().lower()
         api_base = str(get_effective("embedding", "api_base") or "").strip()
@@ -403,7 +386,7 @@ def _save_manifest_if_unchanged(
     if (
         current_hashes != expected_hashes
         or current_fingerprint != expected_fingerprint
-        or get_config_version() != expected_config_version
+        or get_embedding_epoch() != expected_config_version
         or _get_index_dirty_generation(cache_dir) != expected_dirty_generation
     ):
         logger.info(
@@ -429,7 +412,7 @@ def _save_manifest_if_unchanged(
     if (
         _compute_file_hashes(source_dir, required_exts) != expected_hashes
         or _embedding_fingerprint() != expected_fingerprint
-        or get_config_version() != expected_config_version
+        or get_embedding_epoch() != expected_config_version
         or _get_index_dirty_generation(cache_dir) != expected_dirty_generation
     ):
         _discard_embedding_fingerprint(cache_dir)
@@ -850,7 +833,7 @@ def _try_incremental_qdrant_update(
     yet, embedding model changed, or an unexpected error mid-update.
     """
     build_fingerprint = _embedding_fingerprint()
-    build_config_version = get_config_version()
+    build_config_version = get_embedding_epoch()
     build_dirty_generation = _get_index_dirty_generation(manifest_dir)
     old_hashes = _load_manifest(manifest_dir)
     if not old_hashes or not _embedding_fingerprint_matches(
@@ -881,7 +864,7 @@ def _try_incremental_qdrant_update(
             if (
                 _compute_file_hashes(source_dir, required_exts) != new_hashes
                 or _embedding_fingerprint() != build_fingerprint
-                or get_config_version() != build_config_version
+                or get_embedding_epoch() != build_config_version
                 or _get_index_dirty_generation(manifest_dir)
                 != build_dirty_generation
             ):
@@ -1013,7 +996,7 @@ def _build_or_load_qdrant_index(
         raise IndexNotReady(f"qdrant collection missing: {collection}")
 
     build_fingerprint = _embedding_fingerprint()
-    build_config_version = get_config_version()
+    build_config_version = get_embedding_epoch()
     build_dirty_generation = (
         _get_index_dirty_generation(manifest_dir) if manifest_dir else 0
     )
@@ -1064,7 +1047,7 @@ def _try_incremental_local_update(
     rebuild is needed (no manifest yet, corrupted index, or unexpected error).
     """
     build_fingerprint = _embedding_fingerprint()
-    build_config_version = get_config_version()
+    build_config_version = get_embedding_epoch()
     build_dirty_generation = _get_index_dirty_generation(cache_dir)
     old_hashes = _load_manifest(cache_dir)
     if not old_hashes or not _embedding_fingerprint_matches(
@@ -1083,7 +1066,7 @@ def _try_incremental_local_update(
             if (
                 _compute_file_hashes(source_dir, required_exts) != new_hashes
                 or _embedding_fingerprint() != build_fingerprint
-                or get_config_version() != build_config_version
+                or get_embedding_epoch() != build_config_version
                 or _get_index_dirty_generation(cache_dir)
                 != build_dirty_generation
             ):
@@ -1212,7 +1195,7 @@ def _build_or_load_local_index(
         raise IndexNotReady(f"local index missing: {cache_dir}")
 
     build_fingerprint = _embedding_fingerprint()
-    build_config_version = get_config_version()
+    build_config_version = get_embedding_epoch()
     build_dirty_generation = _get_index_dirty_generation(cache_dir)
     if not source_dir.exists():
         if not allow_empty:

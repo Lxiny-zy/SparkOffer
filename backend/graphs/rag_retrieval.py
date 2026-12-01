@@ -444,7 +444,17 @@ async def _embed_many(
     Cache miss → call the LlamaIndex embedding model in a thread.
     Failures degrade to ``None`` for that slot — never raise.
     """
+    if not texts:
+        return [], 0, 0
     cache = get_cache()
+    # A single snapshot owns cache reads, inference, and writes. A settings
+    # reload mid-batch must never relabel late vectors under the new model.
+    from backend.llm_provider import get_embedding
+    try:
+        embed_model = await asyncio.to_thread(get_embedding)
+    except Exception as exc:
+        log_content_failure(logger, "RAG dedup embedding backend unavailable", exc=exc, level=logging.WARNING)
+        return [None] * len(texts), 0, len(texts)
 
     # Probe the cache for all texts in a single thread hop: keeps a slow Redis
     # GET (socket_timeout up to 3s) off the event loop, and for the in-memory
@@ -454,7 +464,7 @@ async def _embed_many(
         hit = 0
         miss: list[tuple[int, str]] = []
         for idx, text in enumerate(texts):
-            cached = cache.get_embedding(text)
+            cached = cache.get_embedding(text, model=embed_model)
             if cached is not None:
                 probed[idx] = cached
                 hit += 1
@@ -466,16 +476,6 @@ async def _embed_many(
 
     if not misses_to_compute:
         return out, hits, 0
-
-    try:
-        from backend.llm_provider import get_embedding
-        embed_model = get_embedding()
-    except Exception as exc:
-        log_content_failure(
-            logger, "RAG dedup embedding backend unavailable", exc=exc,
-            level=logging.WARNING,
-        )
-        return out, hits, len(misses_to_compute)
 
     # Cap concurrency to the same bound as the retrieval fan-out — both hit the
     # SAME embedding key, and an unbounded gather (one task per miss, easily 20+
@@ -493,7 +493,7 @@ async def _embed_many(
         # worker thread, so neither blocks the event loop.
         vec = embed_model.get_text_embedding(text)
         arr = np.asarray(vec, dtype=np.float32)
-        cache.set_embedding(text, arr)
+        cache.set_embedding(text, arr, model=embed_model)
         return arr
 
     async def _one(text: str) -> np.ndarray | None:

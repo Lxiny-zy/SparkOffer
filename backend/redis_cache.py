@@ -10,8 +10,8 @@ Used by:
 - topic→subtopic cache (Phase 3)
 - seed pool inverted index (Phase 7c)
 
-Embedding payloads use a small header so a model swap (different dim) is
-caught on read rather than silently returning garbage to downstream cosine.
+Embedding keys include the bound producer's identity; headers check payload
+shape/integrity, not semantic model compatibility.
 """
 from __future__ import annotations
 
@@ -176,11 +176,11 @@ class RedisCache:
     async def aset(self, key: str, value: bytes, ttl: int) -> None:
         await asyncio.to_thread(self._set, key, value, ttl)
 
-    async def aget_embedding(self, text: str) -> Optional[np.ndarray]:
-        return await asyncio.to_thread(self.get_embedding, text)
+    async def aget_embedding(self, text: str, *, model) -> Optional[np.ndarray]:
+        return await asyncio.to_thread(self.get_embedding, text, model=model)
 
-    async def aset_embedding(self, text: str, vector: np.ndarray, ttl: int = _EMBED_TTL) -> None:
-        await asyncio.to_thread(self.set_embedding, text, vector, ttl)
+    async def aset_embedding(self, text: str, vector: np.ndarray, ttl: int = _EMBED_TTL, *, model) -> None:
+        await asyncio.to_thread(self.set_embedding, text, vector, ttl, model=model)
 
     # ── high-level helpers ──
 
@@ -204,15 +204,10 @@ class RedisCache:
             return
         self._set(key, payload, ttl)
 
-    def get_embedding(self, text: str) -> Optional[np.ndarray]:
-        """Returns cached embedding as float32 ndarray, or None on miss.
-
-        Validates the header so an entry written by a different embedding
-        model (different dim, different schema) is reported as miss instead
-        of silently returning a misshaped vector to the caller.
-        """
-        key = self._embed_key(text)
-        raw = self._get(key)
+    def get_embedding(self, text: str, *, model) -> Optional[np.ndarray]:
+        """Return a vector only for this specific text-embedding producer."""
+        key = self._embed_key(text, model)
+        raw = self._get(key) if key else None
         if raw is None or len(raw) < _EMBED_HEADER_LEN:
             self.stats.misses += 1
             return None
@@ -233,7 +228,10 @@ class RedisCache:
             self.stats.errors += 1
             return None
 
-    def set_embedding(self, text: str, vector: np.ndarray, ttl: int = _EMBED_TTL) -> None:
+    def set_embedding(self, text: str, vector: np.ndarray, ttl: int = _EMBED_TTL, *, model) -> None:
+        key = self._embed_key(text, model)
+        if not key:
+            return
         try:
             arr = np.asarray(vector, dtype=np.float32)
         except (TypeError, ValueError):
@@ -241,7 +239,15 @@ class RedisCache:
         if arr.ndim != 1 or arr.size == 0:
             return
         header = _EMBED_MAGIC + struct.pack("<I", int(arr.size))
-        self._set(self._embed_key(text), header + arr.tobytes(), ttl)
+        self._set(key, header + arr.tobytes(), ttl)
+
+    def embed_text(self, text: str, *, model) -> np.ndarray:
+        cached = self.get_embedding(text, model=model)
+        if cached is not None:
+            return cached
+        vector = np.asarray(model.get_text_embedding(text), dtype=np.float32)
+        self.set_embedding(text, vector, model=model)
+        return vector
 
     def delete(self, key: str) -> None:
         if self._redis is not None:
@@ -255,23 +261,12 @@ class RedisCache:
     # ── key helpers ──
 
     @staticmethod
-    def _model_tag() -> str:
-        """当前 embedding 配置的标识，拼进缓存 key。
-
-        换 embedding 模型（维度可能变化）后，配置版本号 +1，历史文本天然 miss
-        并按新模型重算，绝不返回旧维度向量给下游 cosine。优先用配置版本号；
-        取不到时退化为固定串（仅丢失跨模型隔离，不影响正确性）。
-        """
-        try:
-            from backend.ai_config import get_config_version
-            return f"v{get_config_version()}"
-        except Exception:
-            return "v0"
-
-    @classmethod
-    def _embed_key(cls, text: str) -> str:
+    def _embed_key(text: str, model) -> str | None:
+        identity = getattr(model, "text_cache_identity", None)
+        if not identity:
+            return None
         digest = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
-        return f"embed:{cls._model_tag()}:{digest}"
+        return f"embed:model-v1:{identity}:{digest}"
 
     def health(self) -> dict:
         return {

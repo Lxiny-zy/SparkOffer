@@ -285,11 +285,20 @@ class EmbeddingChannelConfig(BaseModel):
     api_base: str = ""
     keys: list[str] = Field(default_factory=list)
     api_model: str = ""
+    vector_space: str = Field(default="", max_length=128)
+    expected_dimensions: int | None = Field(default=None, gt=0)
     local_model: str = ""
     local_path: str = ""
     priority: int = 1
     enabled: bool = True
     proxy: str = ""
+
+    @model_validator(mode="after")
+    def validate_mirror(self):
+        self.vector_space = self.vector_space.strip()
+        if self.enabled and self.vector_space and (self.backend.strip().lower() != "api" or self.expected_dimensions is None):
+            raise ValueError("镜像向量空间仅用于 API 渠道，且必须声明预期维度")
+        return self
 
 class RerankerChannelConfig(BaseModel):
     id: str = ""

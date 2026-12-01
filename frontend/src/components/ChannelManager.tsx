@@ -402,6 +402,14 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                           <AlertTriangle size={10} /> Model synced across all channels
                         </p>
                       )}
+                      {ch.backend !== "local" && <details className="mt-2 space-y-2">
+                        <summary className="cursor-pointer text-xs text-dim">跨端点镜像（可选）</summary>
+                        <p className="text-xs text-dim">默认只在同一端点、同一模型间切换。只有确认模型版本及向量生成方式相同，才为主备端点填写同一空间标识和预期维度；同名或同维并不代表兼容。</p>
+                        <Label htmlFor={fieldId("vector-space")}>向量空间标识</Label>
+                        <Input id={fieldId("vector-space")} maxLength={128} value={ch.vector_space || ""} onChange={e => updateChannel(idx, { vector_space: e.target.value })} />
+                        <Label htmlFor={fieldId("expected-dimensions")}>预期向量维度</Label>
+                        <Input id={fieldId("expected-dimensions")} type="number" min={1} step={1} value={ch.expected_dimensions ?? ""} onChange={e => updateChannel(idx, { expected_dimensions: e.target.value === "" ? null : Number(e.target.value) })} />
+                      </details>}
                     </div>
                   ) : section === "reranker" ? (
                     <div>

@@ -51,15 +51,14 @@ def test_embedding_backend_is_canonicalized_before_persisting():
 
 def test_legacy_channel_backend_is_normalized_at_runtime(monkeypatch):
     marker = object()
-    monkeypatch.setattr(channel_manager, "has_channels", lambda _section: True)
     monkeypatch.setattr(
         channel_manager,
-        "get_channel",
-        lambda _section: {
+        "get_all_channels",
+        lambda _section: [{
             "backend": " LOCAL ",
             "local_path": "model-path",
             "local_model": "",
-        },
+        }],
     )
     monkeypatch.setattr(
         llm_provider, "_create_local_embedding", lambda *_args: marker,

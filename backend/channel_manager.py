@@ -142,12 +142,30 @@ class ChannelManager:
         self._channels: dict[str, list[dict]] = {}
         self._states: dict[str, dict[str, ChannelState]] = {}
         self._lock = threading.Lock()
+        self._embedding_stamp = None
+        self._embedding_epoch = 0
+
+    def embedding_epoch(self):
+        with self._lock:
+            return self._embedding_epoch
     def load_channels(self, section: str, channels: list[dict]):
         with self._lock:
             for ch in channels:
                 if not ch.get("id"):
                     ch["id"] = uuid.uuid4().hex[:8]
             sorted_channels = sorted(channels, key=lambda c: c.get("priority", 1))
+            if section == "embedding":
+                from backend.embedding_space import EmbeddingSpace
+                primary = next((ch for ch in sorted_channels if ch.get("enabled", True)), None)
+                stamp = None
+                if primary is not None:
+                    try:
+                        stamp = EmbeddingSpace.for_channel(primary) or ("local", primary.get("local_model"), primary.get("local_path"))
+                    except ValueError:
+                        stamp = object()  # Malformed legacy configuration cannot certify a stable build.
+                if stamp != self._embedding_stamp:
+                    self._embedding_stamp = stamp
+                    self._embedding_epoch += 1
             previous = {ch["id"]: ch for ch in self._channels.get(section, [])}
             self._channels[section] = sorted_channels
 
@@ -164,8 +182,8 @@ class ChannelManager:
                     state.generation = uuid.uuid4().hex
                     # A replacement endpoint/credential set must not inherit
                     # the old credential quarantine or its channel cooldown.
-                    new_states[cid] = ChannelState(cid) if section == "llm" and any(
-                        previous[cid].get(k) != ch.get(k) for k in ("keys", "api_base", "proxy", "model")
+                    new_states[cid] = ChannelState(cid) if section in {"llm", "embedding"} and any(
+                        previous[cid].get(k) != ch.get(k) for k in ("keys", "api_base", "proxy", "model", "api_model", "backend", "vector_space", "expected_dimensions")
                     ) else state
                 else:
                     new_states[cid] = ChannelState(cid)
@@ -178,10 +196,18 @@ class ChannelManager:
         with self._lock:
             return self._select(section, exclude)
 
-    def _select(self, section: str, exclude: set[str]) -> dict | None:
+    def embedding_for_space(self, space, exclude: set[str]) -> dict | None:
+        from backend.embedding_space import EmbeddingSpace
+        with self._lock:
+            primary = next((c for c in self._channels.get("embedding", []) if c.get("enabled", True)), None)
+            if not primary or EmbeddingSpace.for_channel(primary) != space:
+                return None  # A handle retained by an old index cannot adopt the new space.
+            return self._select("embedding", exclude, lambda ch: EmbeddingSpace.for_channel(ch) == space)
+
+    def _select(self, section: str, exclude: set[str], eligible=None) -> dict | None:
         for channel in self._channels.get(section, []):
             cid = channel["id"]
-            if cid in exclude or not channel.get("enabled", True):
+            if cid in exclude or not channel.get("enabled", True) or (eligible and not eligible(channel)):
                 continue
             state = self._states.get(section, {}).get(cid)
             keys = channel.get("keys") or []
@@ -203,13 +229,16 @@ class ChannelManager:
         return None
 
     def reject_llm_key(self, selected: dict) -> bool:
+        return self.reject_key("llm", selected)
+
+    def reject_key(self, section: str, selected: dict) -> bool:
         """Quarantine a 401/403 credential and indicate if a sibling can serve.
 
         Called for selections with key provenance only. A stale failure neither
         consumes a newer probe nor quarantines the replacement configuration.
         """
         with self._lock:
-            state = self._states.get("llm", {}).get(selected["id"])
+            state = self._states.get(section, {}).get(selected["id"])
             if state is None or state.generation != selected.get("_generation"):
                 return False
             if not state._accept_probe_completion(selected.get("_probe_token")):
@@ -324,6 +353,15 @@ def report_error(section: str, channel_id: str, probe_token: str | None = None, 
 
 def reject_llm_key(selected: dict) -> bool:
     return _manager.reject_llm_key(selected)
+
+def embedding_for_space(space, exclude: set[str]) -> dict | None:
+    return _manager.embedding_for_space(space, exclude)
+
+def get_embedding_epoch() -> int:
+    return _manager.embedding_epoch()
+
+def reject_embedding_key(selected: dict) -> bool:
+    return _manager.reject_key("embedding", selected)
 
 def report_success(section: str, channel_id: str, probe_token: str | None = None, generation: str | None = None, key_index: int | None = None):
     _manager.report_success(section, channel_id, probe_token=probe_token, generation=generation, key_index=key_index)

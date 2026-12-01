@@ -24,6 +24,8 @@ export interface EmbeddingChannel {
   api_base: string;
   keys: string[];
   api_model: string;
+  vector_space?: string;
+  expected_dimensions?: number | null;
   local_model: string;
   local_path: string;
   priority: number;

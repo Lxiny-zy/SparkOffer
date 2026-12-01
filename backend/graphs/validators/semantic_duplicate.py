@@ -34,15 +34,9 @@ class SemanticDuplicateValidator:
             cache = get_cache()
 
             def _embed(text: str):
-                cached = cache.get_embedding(text)
-                if cached is not None:
-                    return cached
                 try:
                     from backend.llm_provider import get_embedding
-                    vec = get_embedding().get_text_embedding(text)
-                    arr = np.asarray(vec, dtype=np.float32)
-                    cache.set_embedding(text, arr)
-                    return arr
+                    return cache.embed_text(text, model=get_embedding())
                 except Exception:
                     return None
 
