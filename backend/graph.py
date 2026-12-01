@@ -106,14 +106,14 @@ def _get_or_compute_embeddings(
     user_id: str,
 ) -> np.ndarray:
     """Return (N, 1024) embedding matrix. Uses cache table, computes missing."""
-    from backend.indexer import _embedding_fingerprint
+    from backend.indexer import embedding_producer_identity
     from backend.llm_provider import get_embedding
 
     # Bind the producer first and key the cache by that instance's identity.
     # Reading the global config identity separately lets a concurrent settings
     # save store model B's vectors under model A's key, reused forever after.
     embed_model = get_embedding()
-    fingerprint = getattr(embed_model, "text_cache_identity", None) or _embedding_fingerprint()
+    fingerprint = embedding_producer_identity(embed_model)
     hashes = [
         _hash_question(q["question"], user_id, topic, fingerprint)
         for q in questions

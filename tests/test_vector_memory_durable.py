@@ -28,12 +28,12 @@ async def test_durable_index_rejects_partial_zero_vectors_before_write(monkeypat
 
     async def partial_embeddings(_texts):
         return [
-            np.array([1.0, 0.0], dtype=np.float32),
-            np.zeros(2, dtype=np.float32),
-            np.array([0.0, 1.0], dtype=np.float32),
+            (np.array([1.0, 0.0], dtype=np.float32), "space-a"),
+            (np.zeros(2, dtype=np.float32), None),
+            (np.array([0.0, 1.0], dtype=np.float32), "space-a"),
         ]
 
-    monkeypatch.setattr(vector_memory, "_embed_batch", partial_embeddings)
+    monkeypatch.setattr(vector_memory, "_embed_batch_with_space", partial_embeddings)
     monkeypatch.setattr(vector_memory, "get_vector_store", lambda: store)
 
     with pytest.raises(
@@ -60,11 +60,11 @@ async def test_background_index_keeps_partial_embedding_degradation(monkeypatch)
 
     async def partial_embeddings(_texts):
         return [
-            np.array([1.0, 0.0], dtype=np.float32),
-            np.zeros(2, dtype=np.float32),
+            (np.array([1.0, 0.0], dtype=np.float32), "space-a"),
+            (np.zeros(2, dtype=np.float32), None),
         ]
 
-    monkeypatch.setattr(vector_memory, "_embed_batch", partial_embeddings)
+    monkeypatch.setattr(vector_memory, "_embed_batch_with_space", partial_embeddings)
     monkeypatch.setattr(vector_memory, "get_vector_store", lambda: store)
 
     await vector_memory.index_session_memory(
@@ -87,7 +87,7 @@ async def test_durable_index_with_no_chunks_is_successful_noop(monkeypatch):
     async def unexpected_embeddings(_texts):
         raise AssertionError("empty sessions must not request embeddings")
 
-    monkeypatch.setattr(vector_memory, "_embed_batch", unexpected_embeddings)
+    monkeypatch.setattr(vector_memory, "_embed_batch_with_space", unexpected_embeddings)
     monkeypatch.setattr(vector_memory, "get_vector_store", lambda: store)
 
     await vector_memory.index_session_memory(
@@ -128,8 +128,8 @@ async def test_embed_batch_length_mismatch_degrades_to_matching_zero_vectors(mon
     monkeypatch.setattr(vector_memory, "_MAX_EMBED_RETRIES", 0)
     monkeypatch.setattr(
         vector_memory,
-        "_embed_batch_sync",
-        lambda _texts: [[1.0, 0.0]],
+        "_embed_batch_sync_with_space",
+        lambda _texts: ([[1.0, 0.0]], "space-a"),
     )
 
     vectors = await vector_memory._embed_batch(["first", "second"])

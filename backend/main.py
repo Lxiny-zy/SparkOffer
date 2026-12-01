@@ -97,6 +97,13 @@ async def lifespan(app: FastAPI):
     if recovered["found"]:
         logger.info("Rebuild recovery: %s", recovered)
 
+    # Long-term memory rows from another embedding space (model switched while
+    # the process was down, or rows written before spaces were recorded) are
+    # excluded from recall until re-embedded. Queued LOW like the rebuilds
+    # above; the job is a no-op when nothing is stale.
+    from backend.memory_reembed import schedule_memory_reembed
+    schedule_memory_reembed("startup")
+
     # Pre-warm knowledge indices in the background. The first retrieval per topic
     # otherwise pays a 12-27s cold start (synchronous index load / full rebuild +
     # re-embedding). Fire-and-forget so startup isn't blocked; lazy-load still

@@ -218,6 +218,19 @@ def update_channel_section(section: str, request: Request,
     config = {section: [ch.model_dump() for ch in parsed]}
     save_channels(config)
     invalidate_singletons()
+    if section == "embedding":
+        # The model may have changed: memory rows from the old space drop out
+        # of recall until re-embedded. The job is a no-op if nothing is stale.
+        # This route runs in a worker thread and the task queue is an asyncio
+        # queue, so hop to the loop; that hop drops contextvars, hence the id.
+        from anyio import from_thread
+        from backend.memory_reembed import schedule_memory_reembed
+        from backend.utils.request_context import get_request_id
+
+        request_id = get_request_id()
+        from_thread.run_sync(lambda: schedule_memory_reembed(
+            "embedding_channels_saved", request_id=request_id,
+        ))
     log_event("channel_section_updated", user_id=user_id, ip=client_ip(request),
               detail={section: [c.get("name", "?") for c in config[section]]})
     return {"ok": True, "section": section}

@@ -10,6 +10,7 @@ import logging
 from backend.ai_config import get_config_version
 from backend.config import settings
 from backend.vector_store.base import (
+    EMBEDDING_SPACE_KEY,
     MAX_VECTORS_PER_USER,
     AbstractVectorStore,
     MemoryRecord,
@@ -74,4 +75,5 @@ __all__ = [
     "MemoryRecord",
     "SearchHit",
     "MAX_VECTORS_PER_USER",
+    "EMBEDDING_SPACE_KEY",
 ]

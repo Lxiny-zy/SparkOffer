@@ -13,6 +13,10 @@
   若运行期换了 embedding 模型导致维度变化：add() 会检测到 collection 维度与新向量
   不符并抛清晰错误（提示重跑迁移）；search() 则返回空（降级为「本回合无记忆」），
   二者都不会把脏维度数据写坏或抛出难懂的 Qdrant 400。
+- 向量空间：维度相同的模型切换靠 payload `embedding_space` 识别（KEYWORD 索引，
+  新 collection 建表时建、存量 collection 每进程补建一次）。传入 embedding_space
+  的 search/iter_embeddings 只看同空间的点；stale 查询用 must_not，缺该键的
+  legacy 点也算 stale。
 - 时间衰减不在此做：search() 返回原始 cosine（query_points 的 score），由
   vector_memory.search_memory 统一做衰减，保证与 numpy 后端逐条等价。
 - 内存画像：collection 由 vector_store.qdrant_tuning 统一建表（向量 on_disk +
@@ -41,7 +45,9 @@ from qdrant_client.models import (
 )
 
 from backend.vector_store.base import (
+    EMBEDDING_SPACE_KEY,
     MAX_VECTORS_PER_USER,
+    RESERVED_METADATA_KEYS,
     AbstractVectorStore,
     MemoryRecord,
     SearchHit,
@@ -75,6 +81,7 @@ class QdrantVectorStore(AbstractVectorStore):
         self.client.get_collections()
         self._exists_cached = False      # collection 是否已确认存在（True 后不再查）
         self._dim: int | None = None     # collection 的向量维度（确认存在后缓存）
+        self._space_index_ensured = False  # embedding_space 索引本进程是否已确认
         self._lock = threading.Lock()
 
     # ── collection 存在性 / 维度（懒探测 + 缓存） ──
@@ -85,8 +92,21 @@ class QdrantVectorStore(AbstractVectorStore):
             return True
         if self.client.collection_exists(self.collection_name):
             self._exists_cached = True
+            self._ensure_space_index()
             return True
         return False
+
+    def _ensure_space_index(self) -> None:
+        """存量 collection 补建 embedding_space 索引（每进程一次，幂等，失败不致命）。"""
+        if self._space_index_ensured:
+            return
+        self._space_index_ensured = True
+        try:
+            self.client.create_payload_index(
+                self.collection_name, EMBEDDING_SPACE_KEY, PayloadSchemaType.KEYWORD,
+            )
+        except Exception as e:  # 索引已存在 / 只读权限等：过滤仍可用，只是不走索引
+            logger.debug("create_payload_index(%s) skipped: %s", EMBEDDING_SPACE_KEY, e)
 
     def _collection_dim(self) -> int | None:
         """collection 的向量维度；不存在返回 None。确认后缓存。"""
@@ -112,7 +132,7 @@ class QdrantVectorStore(AbstractVectorStore):
                 vectors_config=low_memory_vector_params(dim),
             )
             # 在过滤字段上建 payload index，加速 multitenant 检索。
-            for field in ("user_id", "chunk_type", "topic"):
+            for field in ("user_id", "chunk_type", "topic", EMBEDDING_SPACE_KEY):
                 try:
                     self.client.create_payload_index(
                         self.collection_name, field, PayloadSchemaType.KEYWORD,
@@ -121,6 +141,7 @@ class QdrantVectorStore(AbstractVectorStore):
                     logger.debug("create_payload_index(%s) skipped: %s", field, e)
             self._dim = dim
             self._exists_cached = True
+            self._space_index_ensured = True
             logger.info(
                 "Qdrant collection '%s' created (dim=%d, cosine)",
                 self.collection_name, dim,
@@ -128,7 +149,8 @@ class QdrantVectorStore(AbstractVectorStore):
 
     @staticmethod
     def _user_filter(user_id: str, chunk_type: str | None = None,
-                     chunk_types: list[str] | None = None, topic: str | None = None) -> Filter:
+                     chunk_types: list[str] | None = None, topic: str | None = None,
+                     embedding_space: str | None = None) -> Filter:
         must = [FieldCondition(key="user_id", match=MatchValue(value=user_id))]
         if chunk_type is not None:
             must.append(FieldCondition(key="chunk_type", match=MatchValue(value=chunk_type)))
@@ -136,7 +158,41 @@ class QdrantVectorStore(AbstractVectorStore):
             must.append(FieldCondition(key="chunk_type", match=MatchAny(any=list(chunk_types))))
         if topic:
             must.append(FieldCondition(key="topic", match=MatchValue(value=topic)))
+        if embedding_space is not None:
+            must.append(FieldCondition(
+                key=EMBEDDING_SPACE_KEY, match=MatchValue(value=embedding_space),
+            ))
         return Filter(must=must)
+
+    @staticmethod
+    def _stale_filter(embedding_space: str, user_id: str | None = None) -> Filter:
+        """存储空间 != embedding_space。must_not 对缺该键（或值为 null）的点成立，
+        故 legacy 点也算 stale。"""
+        must = [] if user_id is None else [
+            FieldCondition(key="user_id", match=MatchValue(value=user_id)),
+        ]
+        return Filter(
+            must=must,
+            must_not=[FieldCondition(
+                key=EMBEDDING_SPACE_KEY, match=MatchValue(value=embedding_space),
+            )],
+        )
+
+    def _scroll_all(self, flt: Filter, with_payload) -> list:
+        points = []
+        offset = None
+        while True:
+            batch, offset = self.client.scroll(
+                self.collection_name,
+                scroll_filter=flt,
+                limit=_SCROLL_BATCH,
+                offset=offset,
+                with_payload=with_payload,
+                with_vectors=False,
+            )
+            points.extend(batch)
+            if offset is None:
+                return points
 
     # ── Write ──
 
@@ -158,21 +214,28 @@ class QdrantVectorStore(AbstractVectorStore):
             PointStruct(
                 id=make_point_id(user_id, r.session_id, r.chunk_type, r.content),
                 vector=r.embedding.astype(np.float32).tolist(),
-                payload={
-                    "user_id": user_id,
-                    "chunk_type": r.chunk_type,
-                    "topic": r.topic,
-                    "session_id": r.session_id,
-                    "content": r.content,
-                    "created_at": r.created_at,
-                    # 额外 meta（如 times_seen）合并进 payload；不覆盖上面的核心字段。
-                    **{k: v for k, v in (r.metadata or {}).items()
-                       if k not in {"user_id", "chunk_type", "topic", "session_id", "content", "created_at"}},
-                },
+                payload=self._payload(user_id, r),
             )
             for r in records
         ]
         self.client.upsert(self.collection_name, points=points)
+
+    @staticmethod
+    def _payload(user_id: str, r: MemoryRecord) -> dict:
+        payload = {
+            "user_id": user_id,
+            "chunk_type": r.chunk_type,
+            "topic": r.topic,
+            "session_id": r.session_id,
+            "content": r.content,
+            "created_at": r.created_at,
+            # 额外 meta（如 times_seen）合并进 payload；不覆盖核心字段与空间字段。
+            **{k: v for k, v in (r.metadata or {}).items() if k not in RESERVED_METADATA_KEYS},
+        }
+        # upsert 整体替换 payload：同身份重写时旧空间随之被覆盖；None 则不写（legacy）。
+        if r.embedding_space is not None:
+            payload[EMBEDDING_SPACE_KEY] = r.embedding_space
+        return payload
 
     # ── Read ──
 
@@ -184,6 +247,7 @@ class QdrantVectorStore(AbstractVectorStore):
         chunk_types: list[str] | None = None,
         topic: str | None = None,
         limit: int = MAX_VECTORS_PER_USER,
+        embedding_space: str | None = None,
     ) -> list[SearchHit]:
         # query embedding 失败会退化成零向量；Qdrant 对零范数向量会报错，而 numpy
         # 后端此时返回的全 0 分在上层 score>阈值 处也会被滤掉 —— 故直接返回空，
@@ -203,7 +267,9 @@ class QdrantVectorStore(AbstractVectorStore):
         resp = self.client.query_points(
             self.collection_name,
             query=query_vec.astype(np.float32).tolist(),
-            query_filter=self._user_filter(user_id, chunk_types=chunk_types, topic=topic),
+            query_filter=self._user_filter(
+                user_id, chunk_types=chunk_types, topic=topic, embedding_space=embedding_space,
+            ),
             limit=limit,
             with_payload=True,
         )
@@ -220,12 +286,14 @@ class QdrantVectorStore(AbstractVectorStore):
             ))
         return hits
 
-    def iter_embeddings(self, user_id: str, chunk_type: str) -> dict[str, np.ndarray]:
+    def iter_embeddings(
+        self, user_id: str, chunk_type: str, *, embedding_space: str | None = None,
+    ) -> dict[str, np.ndarray]:
         if not self._exists():
             return {}
         out: dict[str, np.ndarray] = {}
         offset = None
-        flt = self._user_filter(user_id, chunk_type=chunk_type)
+        flt = self._user_filter(user_id, chunk_type=chunk_type, embedding_space=embedding_space)
         while True:
             batch, offset = self.client.scroll(
                 self.collection_name,
@@ -242,6 +310,38 @@ class QdrantVectorStore(AbstractVectorStore):
             if offset is None:
                 break
         return out
+
+    def stale_records(
+        self, user_id: str, embedding_space: str, limit: int = MAX_VECTORS_PER_USER,
+    ) -> list[MemoryRecord]:
+        if not self._exists():
+            return []
+        points = self._scroll_all(self._stale_filter(embedding_space, user_id), True)
+        # created_at 升序；point id 作确定性 tie-break（同 cleanup_oldest）。
+        points.sort(key=lambda p: ((p.payload or {}).get("created_at", ""), str(p.id)))
+        records = []
+        for p in points[:limit]:
+            pl = p.payload or {}
+            records.append(MemoryRecord(
+                content=pl.get("content", ""),
+                chunk_type=pl.get("chunk_type", ""),
+                topic=pl.get("topic"),
+                session_id=pl.get("session_id"),
+                embedding=np.zeros(0, dtype=np.float32),
+                created_at=pl.get("created_at", ""),
+                metadata={k: v for k, v in pl.items() if k not in RESERVED_METADATA_KEYS},
+                embedding_space=pl.get(EMBEDDING_SPACE_KEY),
+            ))
+        return records
+
+    def users_with_stale_records(self, embedding_space: str) -> list[str]:
+        if not self._exists():
+            return []
+        points = self._scroll_all(self._stale_filter(embedding_space), ["user_id"])
+        return sorted({
+            uid for p in points
+            if isinstance(uid := (p.payload or {}).get("user_id"), str) and uid
+        })
 
     def count(self, user_id: str) -> int:
         if not self._exists():

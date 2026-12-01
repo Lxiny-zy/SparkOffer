@@ -30,7 +30,7 @@ from collections import defaultdict
 
 from backend.config import settings
 from backend.storage.database import get_db
-from backend.vector_store.base import MemoryRecord, _deserialize
+from backend.vector_store.base import EMBEDDING_SPACE_KEY, MemoryRecord, _deserialize
 from backend.vector_store.qdrant_store import QdrantVectorStore
 
 _COLS = "chunk_type, content, topic, session_id, metadata, embedding, user_id, created_at"
@@ -50,6 +50,8 @@ def _to_record(row) -> MemoryRecord:
         meta = json.loads(row["metadata"]) if row["metadata"] else {}
     except (json.JSONDecodeError, TypeError):
         meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
     return MemoryRecord(
         content=row["content"],
         chunk_type=row["chunk_type"],
@@ -58,6 +60,9 @@ def _to_record(row) -> MemoryRecord:
         embedding=_deserialize(row["embedding"]),
         created_at=row["created_at"],
         metadata=meta,
+        # numpy 把向量空间存在 metadata 里；qdrant 存为独立 payload 字段，store.add
+        # 不会从 metadata 里读它，所以这里显式搬过去，否则迁移后全变成 legacy 点。
+        embedding_space=meta.pop(EMBEDDING_SPACE_KEY, None),
     )
 
 
@@ -99,7 +104,7 @@ def main():
         store.client.create_collection(
             collection, vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
         )
-        for field in ("user_id", "chunk_type", "topic"):
+        for field in ("user_id", "chunk_type", "topic", EMBEDDING_SPACE_KEY):
             try:
                 store.client.create_payload_index(collection, field, PayloadSchemaType.KEYWORD)
             except Exception:

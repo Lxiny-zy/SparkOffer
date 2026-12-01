@@ -17,7 +17,9 @@ import numpy as np
 
 from backend.storage.database import get_db
 from backend.vector_store.base import (
+    EMBEDDING_SPACE_KEY,
     MAX_VECTORS_PER_USER,
+    RESERVED_METADATA_KEYS,
     AbstractVectorStore,
     MemoryRecord,
     SearchHit,
@@ -28,6 +30,32 @@ from backend.vector_store.base import (
 
 
 logger = logging.getLogger("uvicorn")
+
+# 存储的向量空间标识（metadata JSON 的 embedding_space 键；无需 schema 迁移）。
+# metadata 为 NULL / 非法 JSON / 非对象时视为未记录空间（NULL）—— CASE 惰性求值，
+# 非法 JSON 不会进入 json_extract（否则 SQLite 会抛 malformed JSON）。
+_SPACE_SQL = (
+    "(CASE WHEN json_valid(metadata) "
+    f"THEN json_extract(metadata, '$.{EMBEDDING_SPACE_KEY}') END)"
+)
+
+
+def _metadata_json(r: MemoryRecord) -> str:
+    """空间只取自 record.embedding_space；metadata 里同名键不作数。"""
+    meta = {k: v for k, v in (r.metadata or {}).items() if k != EMBEDDING_SPACE_KEY}
+    if r.embedding_space is not None:
+        meta[EMBEDDING_SPACE_KEY] = r.embedding_space
+    return json.dumps(meta, ensure_ascii=False)
+
+
+def _user_metadata(raw: str | None) -> dict:
+    try:
+        meta = json.loads(raw) if raw else {}
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    if not isinstance(meta, dict):
+        return {}
+    return {k: v for k, v in meta.items() if k not in RESERVED_METADATA_KEYS}
 
 
 class NumpyVectorStore(AbstractVectorStore):
@@ -55,7 +83,7 @@ class NumpyVectorStore(AbstractVectorStore):
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     r.chunk_type, r.content, r.topic, r.session_id,
-                    json.dumps(r.metadata or {}, ensure_ascii=False),
+                    _metadata_json(r),
                     _serialize(r.embedding), user_id, r.created_at,
                 ),
             )
@@ -69,6 +97,7 @@ class NumpyVectorStore(AbstractVectorStore):
         chunk_types: list[str] | None = None,
         topic: str | None = None,
         limit: int = MAX_VECTORS_PER_USER,
+        embedding_space: str | None = None,
     ) -> list[SearchHit]:
         # 纯字符串拼装的过滤条件 —— 与重构前 search_memory 的 WHERE 子句一致。
         where = ["user_id = ?"]
@@ -80,6 +109,9 @@ class NumpyVectorStore(AbstractVectorStore):
         if topic:
             where.append("topic = ?")
             params.append(topic)
+        if embedding_space is not None:
+            where.append(f"{_SPACE_SQL} = ?")
+            params.append(embedding_space)
         where_clause = " WHERE " + " AND ".join(where)
 
         rows = get_db().execute(
@@ -151,9 +183,43 @@ class NumpyVectorStore(AbstractVectorStore):
             "SELECT COUNT(*) FROM memory_vectors WHERE user_id = ?", (user_id,)
         ).fetchone()[0]
 
-    def iter_embeddings(self, user_id: str, chunk_type: str) -> dict[str, np.ndarray]:
-        rows = get_db().execute(
-            "SELECT content, embedding FROM memory_vectors WHERE chunk_type = ? AND user_id = ?",
-            (chunk_type, user_id),
-        ).fetchall()
+    def iter_embeddings(
+        self, user_id: str, chunk_type: str, *, embedding_space: str | None = None,
+    ) -> dict[str, np.ndarray]:
+        sql = "SELECT content, embedding FROM memory_vectors WHERE chunk_type = ? AND user_id = ?"
+        params: list = [chunk_type, user_id]
+        if embedding_space is not None:
+            sql += f" AND {_SPACE_SQL} = ?"
+            params.append(embedding_space)
+        rows = get_db().execute(sql, params).fetchall()
         return {r["content"]: _deserialize(r["embedding"]) for r in rows}
+
+    def stale_records(
+        self, user_id: str, embedding_space: str, limit: int = MAX_VECTORS_PER_USER,
+    ) -> list[MemoryRecord]:
+        # `IS NOT` 是 SQLite 的 NULL 安全不等：未记录空间（NULL）的 legacy 行也算 stale。
+        rows = get_db().execute(
+            f"SELECT chunk_type, content, topic, session_id, metadata, created_at, "
+            f"{_SPACE_SQL} AS space FROM memory_vectors "
+            f"WHERE user_id = ? AND {_SPACE_SQL} IS NOT ? "
+            f"ORDER BY created_at ASC, id ASC LIMIT ?",
+            (user_id, embedding_space, limit),
+        ).fetchall()
+        return [
+            MemoryRecord(
+                content=r["content"], chunk_type=r["chunk_type"], topic=r["topic"],
+                session_id=r["session_id"], embedding=np.zeros(0, dtype=np.float32),
+                created_at=r["created_at"], metadata=_user_metadata(r["metadata"]),
+                embedding_space=r["space"],
+            )
+            for r in rows
+        ]
+
+    def users_with_stale_records(self, embedding_space: str) -> list[str]:
+        rows = get_db().execute(
+            f"SELECT DISTINCT user_id FROM memory_vectors "
+            f"WHERE user_id IS NOT NULL AND user_id != '' AND {_SPACE_SQL} IS NOT ? "
+            f"ORDER BY user_id",
+            (embedding_space,),
+        ).fetchall()
+        return [r["user_id"] for r in rows]

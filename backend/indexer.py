@@ -313,6 +313,17 @@ def _embedding_fingerprint() -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def embedding_producer_identity(embed_model) -> str:
+    """Vector-space identity of the instance that actually encodes.
+
+    Bind the producer first and ask it: reading the global config separately
+    lets a concurrent settings save label model B's vectors as model A's.
+    Producers that cannot describe themselves (e.g. a local model not pinned
+    to a snapshot) fall back to the configuration fingerprint.
+    """
+    return getattr(embed_model, "text_cache_identity", None) or _embedding_fingerprint()
+
+
 def _fingerprint_path(cache_dir: Path) -> Path:
     return cache_dir / "_embedding_fingerprint"
 

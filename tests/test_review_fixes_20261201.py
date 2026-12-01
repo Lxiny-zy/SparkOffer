@@ -143,13 +143,15 @@ def test_zero_query_vector_returns_no_memories(monkeypatch):
     offline = [False]
 
     async def embed(text):
-        return np.zeros(2, dtype=np.float32) if offline[0] else np.array(space[text], dtype=np.float32)
+        if offline[0]:
+            return np.zeros(2, dtype=np.float32), None
+        return np.array(space[text], dtype=np.float32), "space-a"
 
     async def batch(texts):
         return [await embed(t) for t in texts]
 
-    monkeypatch.setattr(vm, "_embed", embed)
-    monkeypatch.setattr(vm, "_embed_batch", batch)
+    monkeypatch.setattr(vm, "_embed_with_space", embed)
+    monkeypatch.setattr(vm, "_embed_batch_with_space", batch)
 
     async def run():
         for text in space:

@@ -55,12 +55,32 @@ def _zero_vec() -> np.ndarray:
         return np.zeros(1536, dtype=np.float32)
 
 
+def _space_of(embed_model) -> str:
+    from backend.indexer import embedding_producer_identity
+    return embedding_producer_identity(embed_model)
+
+
+def current_embedding_space() -> str:
+    """Vector-space identity of the current query embedding instance."""
+    return _space_of(get_embedding())
+
+
 async def _embed(text: str) -> np.ndarray:
     """Async embed text with timeout, retry, and circuit breaker protection.
 
+    Returns zero vector on failure (graceful degradation). Callers that store
+    or compare against stored vectors need the space: use _embed_with_space.
+    """
+    vec, _space = await _embed_with_space(text)
+    return vec
+
+
+async def _embed_with_space(text: str) -> tuple[np.ndarray, str | None]:
+    """Like _embed, plus the vector-space identity of the instance that encoded.
+
     Uses asyncio.to_thread so the blocking llama_index sync call runs in a
     thread pool where asyncio.wait_for can actually cancel it.
-    Returns zero vector on failure (graceful degradation).
+    The zero-vector fallback has space None.
     """
     from backend.embedding_tasks import get_circuit_breaker
 
@@ -69,14 +89,14 @@ async def _embed(text: str) -> np.ndarray:
         permit = cb.acquire()
         if permit is None:
             logger.debug("Embedding circuit breaker OPEN, returning zero vector")
-            return _zero_vec()
+            return _zero_vec(), None
         try:
-            vec = await asyncio.wait_for(
-                asyncio.to_thread(_embed_sync, text),
+            vec, space = await asyncio.wait_for(
+                asyncio.to_thread(_embed_sync_with_space, text),
                 timeout=_EMBED_TIMEOUT_SECONDS,
             )
             cb.record_success(permit)
-            return np.array(vec, dtype=np.float32)
+            return np.array(vec, dtype=np.float32), space
         except asyncio.CancelledError:
             cb.release_probe(permit)
             raise
@@ -103,20 +123,29 @@ async def _embed(text: str) -> np.ndarray:
             else:
                 logger.error(f"Embedding permanently failed: {e}")
 
-    return _zero_vec()
+    return _zero_vec(), None
 
 
-def _embed_sync(text: str) -> list[float]:
+def _embed_sync_with_space(text: str) -> tuple[list[float], str]:
     """Synchronous single-text embedding (runs in thread pool)."""
     embed_model = get_embedding()
-    return embed_model.get_text_embedding(text)
+    return embed_model.get_text_embedding(text), _space_of(embed_model)
 
 
 async def _embed_batch(texts: list[str]) -> list[np.ndarray]:
+    """Async batch embed; returns float32 vectors (zero vectors on failure)."""
+    return [vec for vec, _space in await _embed_batch_with_space(texts)]
+
+
+async def _embed_batch_with_space(
+    texts: list[str],
+) -> list[tuple[np.ndarray, str | None]]:
     """Async batch embed with timeout, retry, and circuit breaker.
 
     For large batches, splits into smaller chunks to avoid single-point failures.
-    Returns list of float32 vectors (zero vectors on failure).
+    Returns (vector, space) per text; each chunk carries the identity of the
+    instance that encoded it, so a config switch between chunks is visible.
+    Zero-vector fallbacks have space None.
     """
     if not texts:
         return []
@@ -138,7 +167,7 @@ async def _embed_batch(texts: list[str]) -> list[np.ndarray]:
     return await _embed_batch_chunk(texts, cb)
 
 
-async def _embed_batch_chunk(texts: list[str], cb) -> list[np.ndarray]:
+async def _embed_batch_chunk(texts: list[str], cb) -> list[tuple[np.ndarray, str | None]]:
     """Embed a single chunk with retry logic."""
     timeout = max(_EMBED_TIMEOUT_SECONDS, len(texts) * 3.0)
 
@@ -149,10 +178,10 @@ async def _embed_batch_chunk(texts: list[str], cb) -> list[np.ndarray]:
                 "Embedding circuit breaker OPEN, returning %d zero vectors",
                 len(texts),
             )
-            return [_zero_vec() for _ in texts]
+            return [(_zero_vec(), None) for _ in texts]
         try:
-            vecs = await asyncio.wait_for(
-                asyncio.to_thread(_embed_batch_sync, texts),
+            vecs, space = await asyncio.wait_for(
+                asyncio.to_thread(_embed_batch_sync_with_space, texts),
                 timeout=timeout,
             )
             vecs = list(vecs)
@@ -161,7 +190,7 @@ async def _embed_batch_chunk(texts: list[str], cb) -> list[np.ndarray]:
                     "Embedding batch returned "
                     f"{len(vecs)} vectors for {len(texts)} texts"
                 )
-            converted = [np.array(v, dtype=np.float32) for v in vecs]
+            converted = [(np.array(v, dtype=np.float32), space) for v in vecs]
             cb.record_success(permit)
             return converted
         except asyncio.CancelledError:
@@ -189,13 +218,13 @@ async def _embed_batch_chunk(texts: list[str], cb) -> list[np.ndarray]:
             else:
                 logger.error(f"Batch embedding permanently failed ({len(texts)} texts): {e}")
 
-    return [_zero_vec() for _ in texts]
+    return [(_zero_vec(), None) for _ in texts]
 
 
-def _embed_batch_sync(texts: list[str]) -> list[list[float]]:
+def _embed_batch_sync_with_space(texts: list[str]) -> tuple[list[list[float]], str]:
     """Synchronous batch embedding (runs in thread pool)."""
     embed_model = get_embedding()
-    return embed_model.get_text_embedding_batch(texts)
+    return embed_model.get_text_embedding_batch(texts), _space_of(embed_model)
 
 
 # ── Sync-compatible wrappers (bridge async → sync for legacy callers) ──
@@ -320,22 +349,22 @@ async def index_session_memory(
 
     # Async batch embed with timeout
     texts = [c[1] for c in chunks]
-    vectors = await _embed_batch(texts)
+    embedded = await _embed_batch_with_space(texts)
 
-    if len(vectors) != len(chunks):
+    if len(embedded) != len(chunks):
         message = (
             "index_session_memory: embedding batch returned "
-            f"{len(vectors)} vectors for {len(chunks)} chunks"
+            f"{len(embedded)} vectors for {len(chunks)} chunks"
         )
         if require_complete:
             raise IncompleteMemoryIndexError(message)
         logger.warning("%s; usable results will still be indexed.", message)
 
     usable: list[tuple[
-        tuple[str, str, str | None, str | None, dict], np.ndarray,
+        tuple[str, str, str | None, str | None, dict], np.ndarray, str | None,
     ]] = []
-    invalid_count = max(0, len(chunks) - len(vectors))
-    for chunk, vector in zip(chunks, vectors):
+    invalid_count = max(0, len(chunks) - len(embedded))
+    for chunk, (vector, space) in zip(chunks, embedded):
         vec = np.asarray(vector, dtype=np.float32)
         if (
             vec.ndim != 1
@@ -345,9 +374,9 @@ async def index_session_memory(
         ):
             invalid_count += 1
             continue
-        usable.append((chunk, vec))
+        usable.append((chunk, vec, space))
 
-    dimensions = {vec.size for _, vec in usable}
+    dimensions = {vec.size for _, vec, _ in usable}
     if require_complete and (
         invalid_count
         or len(usable) != len(chunks)
@@ -370,8 +399,9 @@ async def index_session_memory(
         MemoryRecord(
             content=content, chunk_type=chunk_type, topic=t,
             session_id=sid, embedding=vec, created_at=now, metadata=meta,
+            embedding_space=space,
         )
-        for (chunk_type, content, t, sid, meta), vec in usable
+        for (chunk_type, content, t, sid, meta), vec, space in usable
     ]
     if not records:
         logger.warning("index_session_memory: 所有向量均为兜底零向量，跳过写库。")
@@ -398,7 +428,7 @@ async def search_memory(
 ) -> list[dict]:
     """Semantic search with time decay. Returns [{content, chunk_type, topic, score, created_at}]."""
     # Embed query (async with timeout)
-    query_vec = await _embed(query)
+    query_vec, query_space = await _embed_with_space(query)
     if not np.any(query_vec):
         # Breaker-open / failed embedding fallback. A zero vector scores 0 against
         # every row; numpy would still return arbitrary memories as "relevant"
@@ -416,9 +446,13 @@ async def search_memory(
         from backend.memory_evidence import reviewed_memory_text
         current_profile = _load_profile(user_id)
         store = get_vector_store()
+        # Rank only rows produced in the query's vector space. A same-dimension
+        # model switch leaves old rows numerically comparable but semantically
+        # meaningless; they come back once memory_reembed re-embeds them.
         hits = store.search(
             user_id, query_vec,
             chunk_types=chunk_types, topic=topic, limit=MAX_VECTORS_PER_USER,
+            embedding_space=query_space,
         )
         results = [
             {
@@ -455,14 +489,19 @@ async def find_similar_weak_point(
     if not existing_points:
         return None
 
+    # Embed the new point first: its space decides which cached vectors are
+    # comparable at all. Cross-space cached vectors are misses (re-embedded).
+    new_vec, space = await _embed_with_space(new_point)
+    if not np.any(new_vec):
+        # Breaker-open / failed fallback: no vector, no semantic match.
+        return None
+
     # Pull cached weak_point embeddings from the store (content → embedding).
     # Sync backend call → to_thread so the event loop isn't blocked.
     store = get_vector_store()
-    cached = await asyncio.to_thread(store.iter_embeddings, user_id, "weak_point")
-
-    # Embed the new point (async with timeout)
-    new_vec = await _embed(new_point)
-
+    cached = await asyncio.to_thread(
+        store.iter_embeddings, user_id, "weak_point", embedding_space=space,
+    )
     # Resolve a vector for every existing weak point — cache hits plus a single
     # batch embed for the misses — then do ONE matrix cosine + argmax, instead of
     # N reshape(1,-1) calls each recomputing new_vec's norm (cf. search_memory).
@@ -488,8 +527,10 @@ async def find_similar_weak_point(
     # Embed uncached points once and write them back into `cached`, so a point
     # rewritten by an LLM UPDATE isn't re-embedded on every subsequent call.
     if missing_texts:
-        embedded = await _embed_batch(missing_texts)
-        for slot, text, vec in zip(missing_slots, missing_texts, embedded):
+        embedded = await _embed_batch_with_space(missing_texts)
+        for slot, text, (vec, vec_space) in zip(missing_slots, missing_texts, embedded):
+            if vec_space != space:
+                continue  # failed, or encoded by a different model: not comparable
             vec_np = np.array(vec, dtype=np.float32)
             vectors[slot] = vec_np
             cached[text] = vec_np
@@ -500,7 +541,10 @@ async def find_similar_weak_point(
     # 维度过滤要在 stack 之前：批量 embed 失败时返回的零向量维度走探测/默认值，
     # 可能与缓存向量不同——混合维度会让 np.stack 直接抛 ValueError（第 421 行的
     # 守卫在 stack 之后，protect 不到）。逐条剔除异维向量，保持 indices 对齐。
-    aligned = [(idx, vec) for idx, vec in zip(indices, vectors) if vec.shape == new_vec.shape]
+    aligned = [
+        (idx, vec) for idx, vec in zip(indices, vectors)
+        if vec is not None and vec.shape == new_vec.shape
+    ]
     if not aligned:
         logger.warning(
             "weak_point 去重维度不一致（全部候选与 new_vec %s 不符），跳过本次匹配。",
@@ -540,6 +584,7 @@ def rebuild_index_from_profile(user_id: str):
     texts = [wp["point"] for wp in valid_wps]
 
     embed_model = get_embedding()
+    space = _space_of(embed_model)
     vectors = embed_model.get_text_embedding_batch(texts)
     now = datetime.now().isoformat()
 
@@ -552,6 +597,7 @@ def rebuild_index_from_profile(user_id: str):
             embedding=np.array(vec, dtype=np.float32),
             created_at=wp.get("first_seen", now),
             metadata={"topic": wp.get("topic", ""), "times_seen": wp.get("times_seen", 1)},
+            embedding_space=space,
         )
         for text, vec, wp in zip(texts, vectors, valid_wps)
     ]
