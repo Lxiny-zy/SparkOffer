@@ -27,6 +27,8 @@ import { cn } from "@/lib/utils";
 import { Markdown } from "@/components/ChatBubble";
 import { getTopicIcon } from "../utils/topicIcons";
 import useDraftPersist, { readDraft } from "../hooks/useDraftPersist";
+import { userDraftKey } from "../lib/userDrafts";
+import { useAuth } from "../contexts/AuthContext";
 import ResumeCardIndexPanel, { type ResumeScope } from "../components/ResumeCardIndexPanel";
 import { uploadResume } from "../api/interview";
 import {
@@ -122,6 +124,7 @@ function familiarityClass(value?: Familiarity) {
 }
 
 export default function KnowledgeTraining() {
+  const { user } = useAuth();
   const [searchParams] = useSearchParams();
   const [availability, setAvailability] = useState<Record<string, KnowledgeTrainingAvailabilityItem>>({});
   const [selected, setSelected] = useState<string>("");
@@ -287,9 +290,9 @@ export default function KnowledgeTraining() {
     runBuild();
   }, [runBuild]);
 
-  const sessionKey = isResume
+  const sessionKey = userDraftKey(user?.id, isResume
     ? RESUME_SESSION_KEY
-    : selected ? `knowledge-training:session:${selected}` : "";
+    : selected ? `knowledge-training:session:${selected}` : "");
 
   // Familiarity now lives server-side on each card (SM-2 state). Build the
   // in-view lookup from the cards' own familiarity field.

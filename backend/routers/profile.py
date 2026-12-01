@@ -5,6 +5,7 @@ import re
 import shutil
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel, Field
@@ -140,6 +141,12 @@ class WeakPointReview(BaseModel):
     expected_point: str = Field(min_length=1, max_length=100_000)
 
 
+class TopicMemoryReview(BaseModel):
+    status: Literal["accepted", "disputed"]
+    note: str = Field(default="", max_length=2000)
+    expected_claim: str = Field(min_length=1, max_length=240)
+
+
 class ActivitySample(BaseModel):
     phase: str = Field(pattern="^(training|review)$")
     bucket: int = Field(strict=True, ge=0)
@@ -192,6 +199,29 @@ def review_weak_point(point_id: str, body: WeakPointReview, user_id: str = Depen
     from backend.memory_evidence import review_point
     try:
         return review_point(user_id, point_id, disputed=body.disputed, note=body.note, expected_point=body.expected_point)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/profile/topic-memories/{topic}/{memory_id}/review")
+def review_topic_memory_route(
+    topic: str,
+    memory_id: str,
+    body: TopicMemoryReview,
+    user_id: str = Depends(get_current_user),
+):
+    from backend.memory_dreaming import review_topic_memory
+    try:
+        return review_topic_memory(
+            user_id,
+            topic,
+            memory_id,
+            status=body.status,
+            note=body.note,
+            expected_claim=body.expected_claim,
+        )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:

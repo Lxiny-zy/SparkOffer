@@ -162,7 +162,7 @@ TARGET_NOT_NULL = {
     "resume_card_indexes": {"user_id", "build_status", "build_error", "payload", "resume_sha256", "resume_filename", "kb_signature", "updated_at"},
     "audit_logs": {"id", "event", "detail", "created_at", "is_synthetic"},
     "user_id_qdrant_cleanup": {"old_user_id", "new_user_id", "memory_collection", "created_at", "updated_at"},
-    "pending_index_rebuilds": {"user_id", "topic", "reason", "status", "attempts", "last_error", "created_at", "updated_at"},
+    "pending_index_rebuilds": {"user_id", "topic", "reason", "status", "attempts", "last_error", "created_at", "updated_at", "generation", "force_invalidate"},
     "checkpoint_orphan_watch": {"thread_id", "first_seen_at"},
 }
 

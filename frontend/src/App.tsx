@@ -83,6 +83,7 @@ function AuthPage() {
 
 function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation();
+  const { user } = useAuth();
   const mainRef = useRef<HTMLElement>(null);
   const routeLabel = (() => {
     const path = location.pathname;
@@ -149,7 +150,9 @@ function AppShell({ children }: { children: ReactNode }) {
           </div>
         </div>
         <div className="sig-app-content relative z-[1] flex-1 flex flex-col min-h-0">
-          <div key={location.key} className="sig-page-enter flex-1 flex flex-col min-h-0">
+          {/* Consuming an interview's one-shot navigation state is a replace on
+              the same URL, not a new session. Keep its in-flight evaluation. */}
+          <div key={`${user?.id ?? ""}:${location.pathname.startsWith("/interview/") ? location.pathname : location.key}`} className="sig-page-enter flex-1 flex flex-col min-h-0">
             <Suspense
               fallback={
                 <div className="flex-1 flex items-center justify-center">

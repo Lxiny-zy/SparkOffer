@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { AlertCircle, ChevronDown, ChevronRight, Loader2, RefreshCw, Sparkles, Upload, X } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -25,12 +25,13 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
 import useDraftPersist, { readDraft } from "../hooks/useDraftPersist";
+import { userDraftKey } from "../lib/userDrafts";
+import { useAuth } from "../contexts/AuthContext";
 import type { TopicInfo } from "../types/api";
 import {
   formatAbsoluteTime,
   formatFileSize,
   formatRelativeTime,
-  hasOwnContent,
   type CoreFile,
 } from "../features/knowledge/knowledgeUtils";
 import { CoreFileEditor } from "../features/knowledge/CoreFileEditor";
@@ -42,7 +43,12 @@ import {
 } from "../features/knowledge/IndexRebuildBar";
 import { useIndexRebuildPolling } from "../features/knowledge/useIndexRebuildPolling";
 
+type KnowledgeDraft = { content: string; baseVersion: string | null };
+const conflictNotice = "服务器内容已更新，不能用旧草稿覆盖。请先复制需要保留的修改，再撤销草稿、以最新内容为基础合并。";
+
 export default function Knowledge() {
+  const { user } = useAuth();
+  const userId = user?.id;
   const [topics, setTopics] = useState<Record<string, TopicInfo>>({});
   const [selected, setSelected] = useState<string | null>(null);
   const [tab, setTab] = useState<"core" | "high_freq">("core");
@@ -54,12 +60,13 @@ export default function Knowledge() {
   const [topicsLoadError, setTopicsLoadError] = useState<string | null>(null);
   const [coreLoadedTopic, setCoreLoadedTopic] = useState<string | null>(null);
   const [expandedFile, setExpandedFile] = useState<string | null>(null);
-  const [editContent, setEditContent] = useState<Record<string, string>>({});
+  const [coreDrafts, setCoreDrafts] = useState<Record<string, KnowledgeDraft>>({});
   const [coreSaving, setCoreSaving] = useState<string | null>(null);
   const [coreLoadingFile, setCoreLoadingFile] = useState<string | null>(null);
 
   const [highFreq, setHighFreq] = useState("");
-  const [highFreqDraft, setHighFreqDraft] = useState("");
+  const [hfEdit, setHfEdit] = useState<KnowledgeDraft | null>(null);
+  const highFreqDraft = hfEdit?.content ?? highFreq;
   const [highFreqMtime, setHighFreqMtime] = useState(0);
   const [highFreqVersion, setHighFreqVersion] = useState<string | undefined>(undefined);
   const [highFreqLoading, setHighFreqLoading] = useState(false);
@@ -82,6 +89,7 @@ export default function Knowledge() {
   const coreListRequestRef = useRef(0);
   const highFreqRequestRef = useRef(0);
   const selectedRef = useRef<string | null>(null);
+  const hydratedCoreTopic = useRef<string | null>(null);
 
   useEffect(() => {
     selectedRef.current = selected;
@@ -142,17 +150,13 @@ export default function Knowledge() {
       }
       setCoreFiles(files);
       setExpandedFile(null);
-      const buf: Record<string, string> = {};
-      files.forEach((f) => {
-        if (f.content !== undefined) buf[f.filename] = f.content;
-      });
-      const draft = readDraft<Record<string, string>>(`knowledge:core:${topic}`);
-      if (draft) {
-        Object.entries(draft).forEach(([name, content]) => {
-          if (name in buf && content !== buf[name]) buf[name] = content;
-        });
+      // Keep entries for lazily opened files as well. Listing their metadata
+      // is not an acknowledgement of a local editor's version or contents.
+      if (hydratedCoreTopic.current !== topic) {
+        const stored = readDraft<Record<string, KnowledgeDraft>>(userDraftKey(userId, `knowledge:core:${topic}`));
+        setCoreDrafts(stored || {});
+        hydratedCoreTopic.current = topic;
       }
-      setEditContent(buf);
       setCoreLoadedTopic(topic);
       setCoreLoadError(null);
     } catch (error: unknown) {
@@ -166,7 +170,7 @@ export default function Knowledge() {
     } finally {
       if (requestId === coreListRequestRef.current) setCoreLoading(false);
     }
-  }, []);
+  }, [userId]);
 
   const loadHighFreq = useCallback(async (topic: string, generation = topicGenerationRef.current) => {
     if (generation !== topicGenerationRef.current || selectedRef.current !== topic) return;
@@ -183,8 +187,8 @@ export default function Knowledge() {
         return;
       }
       setHighFreq(data.content || "");
-      const draft = readDraft<string>(`knowledge:hf:${topic}`);
-      setHighFreqDraft(draft ?? (data.content || ""));
+      const draft = readDraft<KnowledgeDraft>(userDraftKey(userId, `knowledge:hf:${topic}`));
+      setHfEdit(draft && typeof draft.content === "string" ? draft : null);
       setHighFreqMtime(data.mtime || 0);
       setHighFreqVersion(data.version);
       setHighFreqLoadedTopic(topic);
@@ -200,7 +204,7 @@ export default function Knowledge() {
     } finally {
       if (requestId === highFreqRequestRef.current) setHighFreqLoading(false);
     }
-  }, []);
+  }, [userId]);
 
   const loadStats = useCallback(async (topic: string, generation = topicGenerationRef.current) => {
     try {
@@ -239,7 +243,6 @@ export default function Knowledge() {
       }
 
       const content = typeof data?.content === "string" ? data.content : "";
-      const draft = readDraft<Record<string, string>>(`knowledge:core:${topic}`);
       setCoreFiles((prev) =>
         prev.map((file) =>
           file.filename === filename
@@ -254,11 +257,6 @@ export default function Knowledge() {
             : file
         )
       );
-      setEditContent((prev) => {
-        if (hasOwnContent(prev, filename)) return prev;
-        const draftContent = draft?.[filename];
-        return { ...prev, [filename]: typeof draftContent === "string" ? draftContent : content };
-      });
       return true;
     } catch (error: unknown) {
       if (generation === topicGenerationRef.current && selectedRef.current === topic) {
@@ -281,35 +279,33 @@ export default function Knowledge() {
     }
   };
 
-  const dirtyCoreDraft = useMemo(() => {
-    if (coreLoadedTopic !== selected) return {};
-    const dirty: Record<string, string> = {};
-    coreFiles.forEach((f) => {
-      if (f.content === undefined) return;
-      const current = editContent[f.filename] ?? f.content;
-      if (current !== f.content) dirty[f.filename] = current;
-    });
-    return dirty;
-  }, [coreFiles, editContent, coreLoadedTopic, selected]);
-
   const hfDirty = highFreqLoadedTopic === selected && highFreqDraft !== highFreq;
-  const anyDirty = Object.keys(dirtyCoreDraft).length > 0 || hfDirty;
+  const hfConflict = hfDirty && (!hfEdit?.baseVersion || hfEdit.baseVersion !== highFreqVersion);
+  const anyDirty = Object.keys(coreDrafts).length > 0 || hfDirty;
 
   useDraftPersist({
-    key: selected ? `knowledge:core:${selected}` : null,
-    value: dirtyCoreDraft,
+    key: selected && selected === coreLoadedTopic ? userDraftKey(userId, `knowledge:core:${selected}`) : null,
+    value: coreDrafts,
     isEmpty: (obj) => Object.keys(obj).length === 0,
   });
 
-  const { clear: clearHfDraft } = useDraftPersist({
-    key: selected ? `knowledge:hf:${selected}` : null,
-    value: highFreqDraft,
-    isEmpty: () => !hfDirty,
+  useDraftPersist({
+    key: selected && selected === highFreqLoadedTopic ? userDraftKey(userId, `knowledge:hf:${selected}`) : null,
+    value: hfEdit,
+    isEmpty: (draft) => !draft,
   });
 
   const handleSyncDraft = useCallback((filename: string, value: string) => {
-    setEditContent((prev) => ({ ...prev, [filename]: value }));
-  }, []);
+    if (selected !== selectedRef.current) return;
+    const file = coreFiles.find(f => f.filename === filename);
+    if (!file || file.content === undefined) return;
+    setCoreDrafts(prev => {
+      const next = { ...prev };
+      if (value === file.content) delete next[filename];
+      else next[filename] = { content: value, baseVersion: prev[filename] ? prev[filename].baseVersion : file.version ?? null };
+      return next;
+    });
+  }, [coreFiles, selected]);
 
   const handleSaveCore = async (filename: string, content: string) => {
     const topic = selected;
@@ -318,7 +314,9 @@ export default function Knowledge() {
     setCoreSaving(filename);
     try {
       const currentFile = coreFiles.find((file) => file.filename === filename);
-      const result = await updateCoreKnowledge(topic, filename, content, currentFile?.version);
+      const baseVersion = coreDrafts[filename] ? coreDrafts[filename].baseVersion : currentFile?.version;
+      if (!baseVersion || baseVersion !== currentFile?.version) { toast.error(conflictNotice); return; }
+      const result = await updateCoreKnowledge(topic, filename, content, baseVersion);
       if (selectedRef.current !== topic || generation !== topicGenerationRef.current) return;
       setCoreFiles((prev) =>
         prev.map((f) =>
@@ -334,6 +332,12 @@ export default function Knowledge() {
             : f
         )
       );
+      setCoreDrafts(prev => {
+        const next = { ...prev };
+        if (next[filename]?.content === content) delete next[filename];
+        else if (next[filename]) next[filename] = { ...next[filename], baseVersion: result.version };
+        return next;
+      });
       void loadStats(topic, generation);
       toast.success(`${filename} 已保存`);
     } catch (e: unknown) {
@@ -346,17 +350,18 @@ export default function Knowledge() {
   const handleSaveHighFreq = async () => {
     const topic = selected;
     const generation = topicGenerationRef.current;
-    if (!topic || highFreqLoading || highFreqLoadError) return;
+    if (!topic || highFreqLoading || highFreqLoadError || !hfEdit) return;
+    if (hfConflict || !hfEdit.baseVersion) { toast.error(conflictNotice); return; }
     setHfSaving(true);
     try {
       const content = highFreqDraft;
-      const result = await updateHighFreq(topic, content, highFreqVersion);
+      const result = await updateHighFreq(topic, content, hfEdit.baseVersion);
       if (selectedRef.current !== topic || generation !== topicGenerationRef.current) return;
       setHighFreq(content);
       setHighFreqMtime(result.mtime);
       setHighFreqVersion(result.version);
+      setHfEdit(prev => prev && prev.content !== content ? { ...prev, baseVersion: result.version } : null);
       void loadStats(topic, generation);
-      clearHfDraft();
       toast.success("高频题库已保存");
     } catch (e: unknown) {
       toast.error("保存失败: " + (e instanceof Error ? e.message : String(e)));
@@ -397,11 +402,21 @@ export default function Knowledge() {
         return isMd;
       })
       .filter((f) => {
-        const tooLarge = f.size > 200 * 1024 * 1024;
-        if (tooLarge) toast.error(`${f.name} 超过 200MB，已跳过`);
+        const tooLarge = f.size > 32 * 1024 * 1024;
+        if (tooLarge) toast.error(`${f.name} 超过 32MB，已跳过`);
         return !tooLarge;
       });
     if (validFiles.length === 0) {
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
+    if (validFiles.length > 20) {
+      toast.error("单次最多上传 20 个文件");
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
+    if (validFiles.reduce((total, file) => total + file.size, 0) > 60 * 1024 * 1024) {
+      toast.error("单次上传总大小不能超过 60MB");
       if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
@@ -431,7 +446,7 @@ export default function Knowledge() {
       await deleteCoreKnowledge(topic, file.filename, file.version);
       if (selectedRef.current !== topic) return;
       setCoreFiles((prev) => prev.filter((f) => f.filename !== file.filename));
-      setEditContent((prev) => {
+      setCoreDrafts((prev) => {
         const next = { ...prev };
         delete next[file.filename];
         return next;
@@ -472,13 +487,15 @@ export default function Knowledge() {
     if (key === selected) return;
     if (anyDirty && !window.confirm("当前领域有未保存的修改，切换会丢失。是否继续？")) return;
     setCoreFiles([]);
-    setEditContent({});
+    selectedRef.current = key;
+    hydratedCoreTopic.current = null;
+    setCoreDrafts({});
     setExpandedFile(null);
     setCoreLoadingFile(null);
     setCoreLoadError(null);
     setCoreLoadedTopic(null);
     setHighFreq("");
-    setHighFreqDraft("");
+    setHfEdit(null);
     setHighFreqMtime(0);
     setHighFreqVersion(undefined);
     setHighFreqLoadError(null);
@@ -603,7 +620,7 @@ export default function Knowledge() {
               {tab === "core" ? (
                 <div>
                   <div className="text-[13px] text-dim mb-3">
-                    AI 出题和评分的参考依据，编辑后影响该领域的题目质量。支持 .md / .txt / .py 格式。也可直接上传 .md 文件（单文件最大 200MB）。
+                    AI 出题和评分的参考依据，编辑后影响该领域的题目质量。支持 .md / .txt / .py 格式。也可直接上传 .md 文件（单文件最大 32MB，单次总计最大 60MB）。
                   </div>
                   <div className="flex gap-2 mb-4">
                     {showNewFile ? (
@@ -689,10 +706,9 @@ export default function Knowledge() {
                   ) : (
                     <div className="flex flex-col gap-3 stagger-children">
                       {visibleCoreFiles.map((f) => {
-                        const fileDirty =
-                          f.content !== undefined &&
-                          hasOwnContent(editContent, f.filename) &&
-                          editContent[f.filename] !== f.content;
+                        const draft = coreDrafts[f.filename];
+                        const fileDirty = Boolean(draft && draft.content !== f.content);
+                        const conflict = fileDirty && (!draft.baseVersion || draft.baseVersion !== f.version);
                         const isAutoDeposit = f.filename === "自动沉淀.md";
                         const isLoading = coreLoadingFile === f.filename;
                         return (
@@ -783,16 +799,18 @@ export default function Knowledge() {
                                     )}
                                   </div>
                                 ) : (
-                                  <CoreFileEditor
-                                    filename={f.filename}
-                                    savedContent={f.content}
-                                    initialDraft={
-                                      hasOwnContent(editContent, f.filename) ? editContent[f.filename] : undefined
-                                    }
-                                    saving={coreSaving}
-                                    onSync={handleSyncDraft}
-                                    onSave={(fn, c) => void handleSaveCore(fn, c)}
-                                  />
+                                  <>
+                                    {conflict && <p role="alert" className="text-sm text-dim mb-2">{conflictNotice}</p>}
+                                    <CoreFileEditor
+                                      filename={f.filename}
+                                      savedContent={f.content}
+                                      initialDraft={draft?.content}
+                                      conflict={conflict}
+                                      saving={coreSaving}
+                                      onSync={handleSyncDraft}
+                                      onSave={(fn, c) => void handleSaveCore(fn, c)}
+                                    />
+                                  </>
                                 )}
                               </div>
                             )}
@@ -825,10 +843,14 @@ export default function Knowledge() {
                     </div>
                   ) : (
                     <>
+                      {hfConflict && <p role="alert" className="text-sm text-dim mb-2">{conflictNotice}</p>}
                       <textarea
                         className="w-full min-h-[300px] md:min-h-[500px] p-3 rounded-md border border-border bg-bg text-text text-[13px] font-mono leading-relaxed resize-y focus:outline-none focus:border-primary"
                         value={highFreqDraft}
-                        onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setHighFreqDraft(e.target.value)}
+                        onChange={e => {
+                          const content = e.target.value;
+                          setHfEdit(prev => content === highFreq ? null : { content, baseVersion: prev ? prev.baseVersion : highFreqVersion ?? null });
+                        }}
                         placeholder={
                           "# 高频题\n\n## 1. xxx原理是什么？为什么这样设计？\n\n## 2. 实际项目中遇到xxx问题怎么解决？"
                         }
@@ -836,7 +858,7 @@ export default function Knowledge() {
                       <div className="flex gap-2 mt-3 justify-end">
                         {hfSaving && <span className="text-xs text-dim self-center mr-3">保存中...</span>}
                         {highFreqDraft !== highFreq && (
-                          <Button variant="outline" size="sm" onClick={() => setHighFreqDraft(highFreq)}>
+                          <Button variant="outline" size="sm" onClick={() => setHfEdit(null)}>
                             撤销修改
                           </Button>
                         )}
@@ -844,7 +866,7 @@ export default function Knowledge() {
                           variant="default"
                           size="sm"
                           onClick={() => void handleSaveHighFreq()}
-                          disabled={highFreqDraft === highFreq || hfSaving}
+                          disabled={highFreqDraft === highFreq || hfSaving || hfConflict}
                         >
                           {hfSaving ? (
                             <>

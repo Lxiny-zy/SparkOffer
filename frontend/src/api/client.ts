@@ -97,16 +97,10 @@ export function resetSessionExpired() {
 }
 
 export function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  let token: string | null = null;
-  try {
-    token = localStorage.getItem("token");
-  } catch {
-    // Authentication can still proceed in-memory when browser storage is
-    // blocked (private mode, embedded webviews, or quota/security errors).
-  }
   const headers: Record<string, string> = { ...extra };
-  const activeToken = token || _memoryToken;
-  if (activeToken) headers["Authorization"] = `Bearer ${activeToken}`;
+  // AuthProvider owns this tab's identity. Reading shared storage here could
+  // send an old editor's contents with another tab's newly signed-in account.
+  if (_memoryToken) headers["Authorization"] = `Bearer ${_memoryToken}`;
   return headers;
 }
 

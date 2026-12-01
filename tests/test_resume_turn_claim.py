@@ -542,6 +542,7 @@ def test_resume_retry_replays_committed_reply_without_invoking_graph(monkeypatch
         "get_session",
         lambda *args, **kwargs: {
             "mode": "resume",
+            "meta": {"resume_phase": "technical", "resume_is_finished": False},
             "transcript": [
                 {"role": "user", "content": "answer"},
                 {"role": "assistant", "content": "next question"},
@@ -699,6 +700,9 @@ def test_resume_retry_continues_pending_checkpoint_without_duplicate_user(monkey
     calls = []
 
     class Graph:
+        def get_state(self, _config):
+            return SimpleNamespace(values={"messages": [HumanMessage(content="answer")]})
+
         def invoke(self, value, config):
             calls.append(("invoke", value, config))
             return {
@@ -753,6 +757,9 @@ def test_resume_retry_continues_pending_checkpoint_without_duplicate_user(monkey
 
 def test_resume_retry_rejects_result_without_new_assistant(monkeypatch):
     class Graph:
+        def get_state(self, _config):
+            return SimpleNamespace(values={"messages": [HumanMessage(content="answer")]})
+
         def invoke(self, _value, _config):
             return {
                 "messages": [
@@ -801,6 +808,9 @@ def test_resume_retry_submits_preserved_message_when_original_never_arrived(monk
     calls = []
 
     class Graph:
+        def get_state(self, _config):
+            return SimpleNamespace(values={"messages": [AIMessage(content="opening")]})
+
         def update_state(self, config, value):
             calls.append(("update", config, value["messages"][0].content))
 
@@ -892,7 +902,7 @@ def test_resume_chat_rejects_new_input_while_reply_is_pending(monkeypatch):
 def test_resume_chat_rejects_input_after_graph_completion(monkeypatch):
     class Graph:
         def get_state(self, _config):
-            return SimpleNamespace(values={"phase": "end", "is_finished": True})
+            return SimpleNamespace(values={"phase": "end", "is_finished": True, "messages": [AIMessage(content="final reply")]})
 
         def update_state(self, *_args, **_kwargs):
             raise AssertionError("completed interviews cannot accept new input")

@@ -1,12 +1,15 @@
 """Interview routes — start, chat, end for drill / resume / JD-prep modes."""
 import asyncio
+import anyio
 import hashlib
 import json
 import logging
 import threading
 import weakref
+from functools import partial
 
 from fastapi import APIRouter, HTTPException, Depends, Query
+from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage, AIMessage
 
 from backend.models import (
@@ -39,7 +42,12 @@ from backend.live_store import (
 from backend.storage.live_sessions import save_live_session, load_live_session
 from backend.utils.sse_helpers import chunk_text, sse_event, streaming_response
 from backend.utils.safe_logging import log_content_failure
+from backend.utils.durable_task import (
+    await_durable_task as _await_task_after_disconnect,
+    finish_durable as _finish_despite_cancellation,
+)
 from backend.auth import get_current_user
+from backend.graphs.resume_reconciliation import ResumeTranscriptConflict, checked_resume_values, visible as _visible_resume_messages
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger("uvicorn")
@@ -79,6 +87,37 @@ def _has_valid_side_effect_score(scores: list) -> bool:
         isinstance(s, dict) and _numeric_score(s.get("score")) is not None and not s.get("skipped")
         for s in (scores or [])
     )
+
+
+def _unusable_replacement(scores: list) -> bool:
+    # Unanswered questions may be skipped. Do not replace an existing report
+    # with an empty evaluation or a batch missing a grade for an answered item.
+    answered = [row for row in scores if not row.get("skipped")]
+    return not answered or any(row.get("score") is None for row in answered)
+
+
+async def _prepare_batch_evaluation(session_id, user_id, body, questions):
+    token = await _claim_evaluation_or_409(session_id, user_id)
+    try:
+        # A preceding evaluation may have committed between routing and claim.
+        current = await asyncio.to_thread(get_session, session_id, user_id=user_id)
+        if current is None:
+            raise _SyncClaimLost("claimed session no longer exists")
+        answers = _resolve_answers(body, current, questions)
+        replacing = bool(current.get("review")) or _has_valid_side_effect_score(current.get("scores", []))
+        # A first attempt still saves the answers early for disconnect/retry.
+        # On replacement, the candidate answers belong to the new report and
+        # are not published until both can be written in the same fenced UPDATE.
+        if not replacing and not await asyncio.to_thread(
+            save_drill_answers, session_id, answers, user_id=user_id, evaluation_token=token,
+        ):
+            raise _SyncClaimLost("evaluation generation changed before answers were saved")
+        return token, answers, replacing, bool((current.get("meta") or {}).get("synced_at"))
+    except BaseException:
+        await _finish_despite_cancellation(asyncio.to_thread(
+            release_session_evaluation_claim, session_id, user_id=user_id, claim_token=token,
+        ))
+        raise
 
 
 def _normalize_scores(raw_scores, questions: list | None = None) -> list[dict]:
@@ -161,6 +200,45 @@ def _normalize_overall(raw_overall) -> dict:
     return overall
 
 
+def _resume_inline_scores(history, messages) -> list[dict]:
+    """Resolve inline grades to the actual preceding question and answer.
+
+    Old checkpoints can lack a turn reference (and may omit evaluations on
+    arbitrary turns). Never align them positionally and invent evidence.
+    """
+    pairs = {
+        i: (messages[i - 1].content, messages[i].content)
+        for i in range(1, len(messages))
+        if isinstance(messages[i - 1], AIMessage) and isinstance(messages[i], HumanMessage)
+        and isinstance(messages[i - 1].content, str) and isinstance(messages[i].content, str)
+        and messages[i - 1].content.strip() and messages[i].content.strip()
+    }
+    rows = []
+    for raw in history:
+        if not isinstance(raw, dict):
+            continue
+        score = _numeric_score(raw.get("score"))
+        if score is None:
+            continue
+        row = {"score": score, "phase": raw.get("phase", ""),
+               "assessment": raw.get("observation") or raw.get("brief") or raw.get("assessment") or ""}
+        index = raw.get("answer_message_index")
+        if "answer_message_index" not in raw and raw.get("question") and raw.get("answer"):
+            matches = [i for i, pair in pairs.items() if pair == (raw["question"], raw["answer"])]
+            index = matches[0] if len(matches) == 1 else None
+        if type(index) is int and index in pairs and (
+            not raw.get("answer_message_id") or raw["answer_message_id"] == messages[index].id
+        ):
+            question, answer = pairs[index]
+            row.update(question_id=messages[index].id or f"resume-turn-{index}", question=question, answer=answer)
+        else:
+            # The historical grade is real; which utterance it graded isn't
+            # known. Preserve the number but never write an invented Q&A pair.
+            row["evidence_status"] = "unlinked"
+        rows.append(row)
+    return rows
+
+
 def _normalize_answers(value) -> list[dict]:
     """Normalize legacy dict answers for callers/tests that bypass Pydantic."""
     if value is None:
@@ -184,32 +262,54 @@ def _normalize_answers(value) -> list[dict]:
     return result
 
 
-async def _release_eval_claim_after(stream, session_id: str, user_id: str,
-                                    claim_token: str):
-    """Wrap an SSE generator so disconnects cannot leave an eval claim forever."""
-    try:
-        async for item in stream:
-            yield item
-    finally:
-        await asyncio.to_thread(
-            release_session_evaluation_claim, session_id,
-            user_id=user_id, claim_token=claim_token,
-        )
+class _DurableStreamingResponse(StreamingResponse):
+    def __init__(self, *args, release=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._release = release
 
-
-async def _finish_despite_cancellation(coro):
-    """Wait for a shielded durable write before releasing its generation claim."""
-    task = asyncio.create_task(coro)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        # asyncio.shield keeps the task alive but normally returns cancellation
-        # immediately. Waiting here keeps the evaluation claim held until the
-        # durable review/profile/knowledge write actually reaches a terminal state.
+    async def stream_response(self, send):
         try:
-            await task
+            await super().stream_response(send)
         finally:
-            raise
+            # A failed ASGI send leaves the iterator suspended at yield. Close
+            # it in the same task/context (no GC or contextvar reset in a new
+            # task) so pending resume turns also drain before the response exits.
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # The eval lease predates sending headers or starting the iterator.
+            if self._release is not None:
+                await self._release()
+
+
+def _evaluation_response(stream, session_id: str, user_id: str, claim_token: str):
+    release_task = None
+
+    async def release():
+        nonlocal release_task
+        if release_task is None:
+            release_task = asyncio.create_task(asyncio.to_thread(
+                release_session_evaluation_claim, session_id,
+                user_id=user_id, claim_token=claim_token,
+            ))
+        await _await_task_after_disconnect(release_task)
+
+    async def frames():
+        try:
+            async for item in stream:
+                yield item
+        finally:
+            try:
+                with anyio.CancelScope(shield=True):
+                    await stream.aclose()
+            finally:
+                await release()
+
+    return streaming_response(frames(), response_class=partial(_DurableStreamingResponse, release=release))
 
 
 # Map internal turn-flow errors to messages the user can act on. The generic
@@ -228,6 +328,8 @@ _RESUME_TURN_ERROR_MESSAGES = {
 
 
 def _resume_turn_error_message(exc: Exception, fallback: str) -> str:
+    if isinstance(exc, ResumeTranscriptConflict):
+        return str(exc)
     return _RESUME_TURN_ERROR_MESSAGES.get(str(exc), fallback)
 
 
@@ -353,9 +455,8 @@ async def _apply_drill_side_effects(session_id: str, topic: str, questions: list
     """Apply drill side-effects with durable per-step idempotency."""
     steps = await asyncio.to_thread(session_sync_steps, session_id, user_id=user_id)
     if "sr" not in steps:
-        from backend.spaced_repetition import update_weak_point_sr
+        from backend.spaced_repetition import apply_drill_session_sr, update_weak_point_sr
         from backend.memory_evidence import score_evidence
-        applied_operations: set[str] = set()
         persisted = await asyncio.to_thread(get_session, session_id, user_id=user_id)
         target = ((persisted or {}).get("meta") or {}).get("practice_target")
         if target:
@@ -366,28 +467,29 @@ async def _apply_drill_side_effects(session_id: str, topic: str, questions: list
                 # increment for every question in the same batch.
                 average = sum(_numeric_score(row["score"]) for row in relevant) / len(relevant)
                 evidence_rows = score_evidence(questions, [{**row,"weak_point":target["point"]} for row in relevant], topic)
-                update_weak_point_sr(topic,target["point"],average,user_id,
+                await asyncio.to_thread(update_weak_point_sr, topic,target["point"],average,user_id,
                     difficulty=round(sum(row.get("difficulty", 3) for row in relevant) / len(relevant)), point_id=target["weak_point_id"],
                     operation_id=_sync_operation_id(session_id,"sr:target"),
                     question_evidence=evidence_rows or None)
-        for index, score_row in enumerate(scores):
-            if target:
-                continue
-            weak_point = score_row.get("weak_point")
-            score = _numeric_score(score_row.get("score"))
-            if weak_point and score is not None:
-                operation_id = _sr_operation_id(
-                    session_id, score_row, questions, index,
-                )
-                if not operation_id or operation_id in applied_operations:
-                    continue
-                applied_operations.add(operation_id)
-                update_weak_point_sr(
-                    topic, weak_point, score, user_id,
-                    difficulty=score_row.get("difficulty", 3),
-                    operation_id=operation_id,
-                    question_evidence=next(iter(score_evidence(questions, [score_row], topic)), None),
-                )
+        else:
+            targets = ((persisted or {}).get("meta") or {}).get("sr_question_targets") or {}
+            # Positive grades have weak_point=null by contract. Only the
+            # server's frozen question-to-point mapping may attribute them.
+            candidates = []
+            for row in scores:
+                binding = targets.get(str(row.get("question_id"))) if isinstance(targets, dict) else None
+                if isinstance(binding, dict) and isinstance(binding.get("weak_point_id"), str) and binding.get("point"):
+                    candidates.append({**row, "weak_point": binding["point"]})
+                elif (grade := _numeric_score(row.get("score"))) is not None and grade <= 5:
+                    candidates.append(row)
+            evidence = score_evidence(questions, candidates, topic)
+            for item in evidence:
+                binding = targets.get(str(item["question_id"])) if isinstance(targets, dict) else None
+                if isinstance(binding, dict) and isinstance(binding.get("weak_point_id"), str) and binding.get("point"):
+                    item["weak_point_id"] = binding["weak_point_id"]
+            legacy_operations = [(_sr_operation_id(session_id, row, questions, index), row.get("weak_point"))
+                                 for index, row in enumerate(scores) if isinstance(row.get("weak_point"), str)]
+            await asyncio.to_thread(apply_drill_session_sr, topic, user_id, session_id, evidence, legacy_operations)
         await _mark_sync_step(session_id, "sr", user_id, claim_token)
 
     if "profile" not in steps:
@@ -430,6 +532,14 @@ async def _apply_drill_side_effects(session_id: str, topic: str, questions: list
     )
     if synced:
         await _confirm_profile_operations(session_id, user_id)
+        try:
+            from backend.memory_dreaming import schedule_topic_memory_dream
+            schedule_topic_memory_dream(user_id, topic)
+        except Exception as exc:
+            import logging
+            logging.getLogger("uvicorn").warning(
+                "Could not schedule memory consolidation: %s", type(exc).__name__,
+            )
     return synced
 
 
@@ -635,6 +745,8 @@ def _initialize_resume_interview(
             if isinstance(msg, AIMessage):
                 ai_message = msg.content
                 break
+        if _visible_resume_messages(result["messages"]) != [("assistant", str(ai_message).strip())]:
+            raise ResumeTranscriptConflict()
         from backend.ai_runtime import task_remaining, AIDeadlineExceeded
         if task_remaining() == 0:
             raise AIDeadlineExceeded("面试初始化超时，未提交过期结果")
@@ -835,8 +947,11 @@ async def _commit_resume_turn(entry: dict, session_id: str, message: str,
                 raise RuntimeError("No interview reply is available to retry")
             completed, reply = _completed_resume_reply(transcript, message)
             if completed:
-                recovered = await asyncio.to_thread(_resume_graph_values, entry)
-                recovered["_recovered"] = True
+                # This is a read-only replay, not permission to consume the
+                # current graph head (its unpublished phase might differ).
+                meta = stored.get("meta") or {}
+                recovered = {"_recovered": True, "phase": meta.get("resume_phase"),
+                             "is_finished": bool(meta.get("resume_is_finished"))}
                 return recovered, reply
             if transcript[-1].get("role") == "user":
                 if str(transcript[-1].get("content") or "").strip() != message:
@@ -851,9 +966,8 @@ async def _commit_resume_turn(entry: dict, session_id: str, message: str,
 
         if not retry_pending:
             current = await asyncio.to_thread(_resume_graph_values, entry)
-            if current.get("is_finished") or current.get("phase") in (
-                InterviewPhase.END.value,
-                "end",
+            if (current.get("is_finished") or current.get("phase") == "end") and (
+                current.get("messages") and _visible_resume_messages(current["messages"]) == _visible_resume_messages(transcript)
             ):
                 raise RuntimeError("Resume interview is already complete")
 
@@ -871,20 +985,17 @@ async def _commit_resume_turn(entry: dict, session_id: str, message: str,
             )
         )
         try:
+            latest = await asyncio.to_thread(get_session, session_id, user_id=user_id)
+            transcript = (latest or {}).get("transcript")
+            current = await asyncio.to_thread(checked_resume_values, entry, transcript)
             if retry_request:
                 # Re-check after the durable claim. In a multi-worker deployment
                 # the original request may have committed while this worker was
                 # waiting to claim; replay that result instead of advancing the
                 # graph a second time without a new human answer.
-                latest = await asyncio.to_thread(
-                    get_session, session_id, user_id=user_id,
-                )
-                transcript = (latest or {}).get("transcript") or []
                 completed, reply = _completed_resume_reply(transcript, message)
                 if completed:
-                    recovered = await asyncio.to_thread(_resume_graph_values, entry)
-                    recovered["_recovered"] = True
-                    return recovered, reply
+                    return {**current, "_recovered": True}, reply
                 if transcript and transcript[-1].get("role") == "user":
                     if str(transcript[-1].get("content") or "").strip() != message:
                         raise RuntimeError("A different interview turn is pending")
@@ -893,6 +1004,11 @@ async def _commit_resume_turn(entry: dict, session_id: str, message: str,
                     retry_pending = False
                 else:
                     raise RuntimeError("The last interview turn cannot be retried")
+            elif transcript[-1].get("role") == "user":
+                raise RuntimeError("The previous interview reply is pending recovery")
+
+            if not retry_pending and (current.get("is_finished") or current.get("phase") == "end"):
+                raise RuntimeError("Resume interview is already complete")
 
             if retry_pending:
                 try:
@@ -922,6 +1038,8 @@ async def _commit_resume_turn(entry: dict, session_id: str, message: str,
 
             if not turn_messages:
                 raise invoke_error
+            if invoke_error is None and _visible_resume_messages(result.get("messages")) != _visible_resume_messages(transcript + turn_messages):
+                raise ResumeTranscriptConflict()
 
             committed_phase = None
             committed_finished = None
@@ -1015,6 +1133,8 @@ def _regenerate_resume_graph_reply(entry: dict, message: str) -> tuple[dict, str
             and state_messages
             and isinstance(state_messages[-1], HumanMessage)
             and str(state_messages[-1].content or "").strip() == message
+            and _visible_resume_messages(state_messages) == _visible_resume_messages(latest_messages[:-1])
+            and (not latest_messages[-2].id or latest_messages[-2].id == state_messages[-1].id)
         ):
             pre_ask = dict(values)
             break
@@ -1076,9 +1196,18 @@ async def _commit_resume_regeneration(
             )
         )
         try:
+            latest = await asyncio.to_thread(get_session, session_id, user_id=user_id)
+            transcript = (latest or {}).get("transcript")
+            await asyncio.to_thread(checked_resume_values, entry, transcript)
+            if not _completed_resume_reply(transcript, message)[0]:
+                raise ResumeTranscriptConflict()
             result, ai_message = await asyncio.to_thread(
                 _regenerate_resume_graph_reply, entry, message,
             )
+            if _visible_resume_messages(result.get("messages")) != _visible_resume_messages(
+                transcript[:-1] + [{"role": "assistant", "content": ai_message}]
+            ):
+                raise ResumeTranscriptConflict()
             raw_phase = result.get("phase")
             committed_phase = (
                 raw_phase.value
@@ -1291,15 +1420,9 @@ async def chat(req: ChatRequest, user_id: str = Depends(get_current_user)):
             # Keep the lock and wait for the checkpoint + transcript commit so
             # the next request cannot observe or extend half of this turn.
             try:
-                await asyncio.shield(turn_task)
-            except asyncio.CancelledError:
-                try:
-                    await turn_task
-                except Exception as exc:
-                    import logging
-                    logging.getLogger("uvicorn").error(
-                        "Resume turn failed after client disconnect: %s", exc,
-                    )
+                await _await_task_after_disconnect(turn_task)
+            except (asyncio.CancelledError, GeneratorExit):
+                raise
             except Exception as exc:
                 import logging
                 logging.getLogger("uvicorn").error(
@@ -1330,7 +1453,7 @@ async def chat(req: ChatRequest, user_id: str = Depends(get_current_user)):
         }})
         yield sse_event({"type": "done"})
 
-    return streaming_response(_gen())
+    return streaming_response(_gen(), response_class=_DurableStreamingResponse)
 
 
 @router.post("/interview/regenerate/{session_id}")
@@ -1375,12 +1498,9 @@ async def regenerate_resume_reply(
             result, ai_message = turn_task.result()
         except (asyncio.CancelledError, GeneratorExit):
             try:
-                await asyncio.shield(turn_task)
-            except asyncio.CancelledError:
-                try:
-                    await turn_task
-                except Exception as exc:
-                    logger.error("Resume retry failed after client disconnect: %s", exc)
+                await _await_task_after_disconnect(turn_task)
+            except (asyncio.CancelledError, GeneratorExit):
+                raise
             except Exception as exc:
                 logger.error("Resume retry failed after client disconnect: %s", exc)
             raise
@@ -1414,7 +1534,7 @@ async def regenerate_resume_reply(
         }})
         yield sse_event({"type": "done"})
 
-    return streaming_response(_gen())
+    return streaming_response(_gen(), response_class=_DurableStreamingResponse)
 
 
 @router.post("/interview/withdraw/{session_id}")
@@ -1464,6 +1584,15 @@ async def withdraw_resume_turn(
             )
         released = False
         try:
+            latest = await asyncio.to_thread(get_session, session_id, user_id=user_id)
+            if _visible_resume_messages((latest or {}).get("transcript")) != _visible_resume_messages(transcript):
+                raise HTTPException(409, "该回合已改变，请刷新后重试。")
+            # Keep the confirmed user answer durable until we have restored
+            # the exact preceding graph state (including phase/inline grades).
+            try:
+                await asyncio.to_thread(checked_resume_values, entry, transcript[:-1])
+            except ResumeTranscriptConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
             withdrawn = await asyncio.to_thread(
                 withdraw_resume_user_tail,
                 session_id,
@@ -1479,34 +1608,6 @@ async def withdraw_resume_turn(
                     409, "该回合刚刚已完成回复，请刷新查看最新对话。",
                 )
 
-            # Mirror the removal into the graph checkpoint so the next invoke
-            # doesn't resume the abandoned turn. Best-effort: transcript is the
-            # durable source the chat path re-checks first.
-            def _drop_checkpoint_tail():
-                from langchain_core.messages import RemoveMessage
-                graph = entry["graph"]
-                config = entry["config"]
-                snapshot = graph.get_state(config)
-                values = getattr(snapshot, "values", None) or {}
-                messages = list(values.get("messages", []))
-                if (
-                    messages
-                    and isinstance(messages[-1], HumanMessage)
-                    and str(messages[-1].content or "").strip() == message
-                    and getattr(messages[-1], "id", None)
-                ):
-                    graph.update_state(
-                        config,
-                        {"messages": [RemoveMessage(id=messages[-1].id)]},
-                        as_node="wait",
-                    )
-            try:
-                await asyncio.to_thread(_drop_checkpoint_tail)
-            except Exception as exc:
-                logger.warning(
-                    "Could not drop withdrawn turn from checkpoint %s: %s",
-                    session_id, exc,
-                )
             return {"ok": True, "withdrawn": True}
         finally:
             if not released:
@@ -1523,9 +1624,8 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
     set_session_id(session_id)
     # Re-evaluation is allowed from any state (the 时光机 "重新评估" entry): a
     # prior attempt may have produced an empty / failed review, or none at all.
-    # We always overwrite review/scores/overall, but skip the profile/SR/knowledge
-    # side-effects when they were already applied so re-evaluating a *completed*
-    # session never double-counts.
+    # Only publish a usable replacement for an existing batch report. Skip the
+    # profile/SR/knowledge side-effects when they were already applied.
     #
     # "Already scored" must mean a previous eval actually counted toward those
     # side-effects — NOT merely that score rows exist. A failed eval still
@@ -1535,9 +1635,6 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
     # re-evaluating a previously-failed session correctly (re)applies profile /
     # SR / knowledge updates instead of silently skipping them.
     existing = await asyncio.to_thread(get_session, session_id, user_id=user_id)
-    already_synced = bool(existing) and bool(
-        (existing.get("meta") or {}).get("synced_at")
-    )
 
     # -- Drill mode --
     entry = get_live(drill_sessions, session_id, "drill", user_id)
@@ -1551,22 +1648,9 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
 
         topic = entry["topic"]
         questions = entry["questions"]
-        answers = _resolve_answers(body, existing, questions)
-        evaluation_token = await _claim_evaluation_or_409(session_id, user_id)
-        try:
-            if not save_drill_answers(
-                session_id, answers, user_id=user_id,
-                evaluation_token=evaluation_token,
-            ):
-                raise _SyncClaimLost(
-                    "evaluation generation changed before answers were saved"
-                )
-        except Exception:
-            await asyncio.to_thread(
-                release_session_evaluation_claim, session_id,
-                user_id=user_id, claim_token=evaluation_token,
-            )
-            raise
+        evaluation_token, answers, replacing, already_synced = await _prepare_batch_evaluation(
+            session_id, user_id, body, questions,
+        )
 
         async def _stream_drill():
             eval_result = {}
@@ -1586,6 +1670,10 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
             overall = _normalize_overall(eval_result.get("overall", {}))
             from backend.assessment import reconcile_scores
             scores, overall = reconcile_scores(scores, overall, questions, answers)
+
+            if replacing and _unusable_replacement(scores):
+                yield sse_event({"type": "error", "message": "本次重评未得到完整有效评分，已保留原复盘和作答记录。"})
+                return
 
             # Clamp LLM-emitted RAG scores to 0-10 (or drop) before they feed
             # the metrics, per-question badges, and persisted detail — a model
@@ -1645,7 +1733,7 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
 
             # Persist the evaluation outcome. Shielded so a client disconnect during/after
             # the (possibly minutes-long) eval doesn't leave the session evaluated-but-unsaved:
-            # answers were saved before streaming; this saves review + SR + profile + knowledge.
+            # the fenced review write includes the candidate transcript on a re-evaluation.
             async def _persist_drill():
                 try:
                     review_ = format_drill_review(questions, answers, scores, overall)
@@ -1653,6 +1741,7 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                         session_id, review_, scores,
                         overall.get("new_weak_points", []), overall,
                         user_id=user_id, evaluation_token=evaluation_token,
+                        **({"answers": answers} if replacing else {}),
                     ):
                         raise _SyncClaimLost("evaluation generation changed before drill persistence")
 
@@ -1760,9 +1849,9 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
             yield sse_event({"type": "complete", "data": result})
             yield sse_event({"type": "done"})
 
-        return streaming_response(_release_eval_claim_after(
+        return _evaluation_response(
             _stream_drill(), session_id, user_id, evaluation_token,
-        ))
+        )
 
     # -- JD prep mode --
     entry = get_live(job_prep_sessions, session_id, "job_prep", user_id)
@@ -1776,22 +1865,9 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
         questions = entry["questions"]
         preview = entry["preview"]
         meta = entry["meta"]
-        answers = _resolve_answers(body, existing, questions)
-        evaluation_token = await _claim_evaluation_or_409(session_id, user_id)
-        try:
-            if not save_drill_answers(
-                session_id, answers, user_id=user_id,
-                evaluation_token=evaluation_token,
-            ):
-                raise _SyncClaimLost(
-                    "evaluation generation changed before answers were saved"
-                )
-        except Exception:
-            await asyncio.to_thread(
-                release_session_evaluation_claim, session_id,
-                user_id=user_id, claim_token=evaluation_token,
-            )
-            raise
+        evaluation_token, answers, replacing, already_synced = await _prepare_batch_evaluation(
+            session_id, user_id, body, questions,
+        )
 
         async def _stream_job_prep():
             eval_result = {}
@@ -1810,6 +1886,10 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
             from backend.assessment import reconcile_scores
             scores, overall = reconcile_scores(scores, overall, questions, answers)
 
+            if replacing and _unusable_replacement(scores):
+                yield sse_event({"type": "error", "message": "本次重评未得到完整有效评分，已保留原复盘和作答记录。"})
+                return
+
             # Shielded persistence — see _persist_drill. Survives a client disconnect.
             async def _persist_job_prep():
                 try:
@@ -1818,6 +1898,7 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                         session_id, review_, scores,
                         overall.get("new_weak_points", []), overall,
                         user_id=user_id, evaluation_token=evaluation_token,
+                        **({"answers": answers} if replacing else {}),
                     ):
                         raise _SyncClaimLost("evaluation generation changed before JD persistence")
 
@@ -1919,9 +2000,9 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
             yield sse_event({"type": "complete", "data": result})
             yield sse_event({"type": "done"})
 
-        return streaming_response(_release_eval_claim_after(
+        return _evaluation_response(
             _stream_job_prep(), session_id, user_id, evaluation_token,
-        ))
+        )
 
     # -- Resume mode --
     entry = _get_resume_graph(session_id, user_id)
@@ -1930,12 +2011,7 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
     if entry.get("user_id") != user_id:
         raise HTTPException(403, "Access denied.")
 
-    graph = entry["graph"]
-    config = entry["config"]
-
-    evaluation_token = await asyncio.to_thread(
-        try_claim_session_evaluation, session_id, user_id=user_id,
-    )
+    evaluation_token = await _try_claim_evaluation(session_id, user_id)
     if not evaluation_token:
         latest = await asyncio.to_thread(
             get_session, session_id, user_id=user_id,
@@ -1949,16 +2025,24 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
         raise HTTPException(409, "Evaluation is already in progress for this session.")
 
     async def _stream_resume_unlocked():
-        state = graph.get_state(config)
-        messages = state.values.get("messages", [])
-        scores = _normalize_scores(state.values.get("scores", []))
-        weak_points = state.values.get("weak_points", [])
-        eval_history = state.values.get("eval_history", [])
-        topic_name = state.values.get("topic_name", entry.get("topic"))
+        # Use the report protected by THIS generation, not the routing read
+        # from before the evaluation lease was acquired.
+        existing = await asyncio.to_thread(get_session, session_id, user_id=user_id)
+        try:
+            checked = await asyncio.to_thread(checked_resume_values, entry, (existing or {}).get("transcript"))
+        except ResumeTranscriptConflict as exc:
+            yield sse_event({"type": "error", "code": "resume_transcript_conflict", "message": str(exc)})
+            return
+        messages = checked.get("messages", [])
+        eval_history = checked.get("eval_history", [])
+        scores = _resume_inline_scores(eval_history, messages)
+        weak_points = (existing or {}).get("weak_points", [])
+        topic_name = checked.get("topic_name", entry.get("topic"))
 
         yield sse_event({"type": "eval_start", "total": len(messages)})
 
         review_text = ""
+        partial_review = False
         async for sse_line in stream_generate_review(
             mode=entry["mode"],
             messages=messages,
@@ -1973,8 +2057,15 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                     evt = json.loads(sse_line[6:].strip())
                     if evt.get("type") == "review_result":
                         review_text = evt["data"]
+                        partial_review = bool(evt.get("partial"))
                 except (json.JSONDecodeError, KeyError):
                     pass
+
+        if (existing or {}).get("review") and (
+            partial_review or not review_text.strip() or review_text == "复盘报告生成失败，请重试。"
+        ):
+            yield sse_event({"type": "error", "message": "本次重评未生成完整报告，已保留原复盘。"})
+            return
 
         # Shielded persistence — see _persist_drill. The profile extraction (an LLM call)
         # plus review/knowledge writeback complete even if the client disconnects mid-review.
@@ -2054,8 +2145,9 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                 # Always persist the generated review. Only the profile / knowledge
                 # side-effects are claim-gated; on duplicate calls we preserve the
                 # previous overall metrics instead of wiping them with an empty extraction.
+                extracted_points = extraction_.get("weak_points")
                 if not save_review(
-                    session_id, review_text, scores, weak_points,
+                    session_id, review_text, scores, extracted_points if isinstance(extracted_points, list) else weak_points,
                     overall=resume_overall, user_id=user_id,
                     evaluation_token=evaluation_token,
                 ):
@@ -2064,14 +2156,14 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                 if claim_token:
                     from backend.knowledge_evolution import extract_and_writeback, collect_high_freq
                     resume_topics = frozen_resume_targets
-                    if resume_topics and eval_history:
-                        rows = [e for e in eval_history if e.get("question")]
-                        resume_qs = [{"question": e.get("question", "")} for e in rows]
-                        resume_scores = [
-                            {"score": e.get("score"), "assessment": e.get("assessment", "")}
-                            for e in rows
-                        ]
-                        resume_answers = [e.get("answer", "") for e in rows]
+                    linked_scores = [row for row in scores if row.get("question") and row.get("answer")]
+                    if resume_topics and not linked_scores:
+                        await _mark_sync_step(session_id, "knowledge_skipped:no_scored_turn", user_id, claim_token,
+                                              result={"topics": resume_topics})
+                    if resume_topics and linked_scores:
+                        resume_qs = [{"id": e["question_id"], "question": e["question"]} for e in linked_scores]
+                        resume_scores = linked_scores
+                        resume_answers = [e["answer"] for e in linked_scores]
                         for target_topic in resume_topics:
                             extract_step = f"knowledge_extract:{target_topic}"
                             freq_step = f"high_freq:{target_topic}"
@@ -2180,9 +2272,25 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
             async for item in _stream_resume_unlocked():
                 yield item
 
-    return streaming_response(_release_eval_claim_after(
+    return _evaluation_response(
         _stream_resume(), session_id, user_id, evaluation_token,
-    ))
+    )
+
+
+async def _try_claim_evaluation(session_id: str, user_id: str) -> str | None:
+    # Cancellation of to_thread does not undo a SQLite UPDATE already running.
+    # If the caller goes away before receiving the token, release that token.
+    acquire = asyncio.create_task(asyncio.to_thread(try_claim_session_evaluation, session_id, user_id=user_id))
+    try:
+        return await asyncio.shield(acquire)
+    except asyncio.CancelledError:
+        async def undo():
+            token = await acquire
+            if token:
+                await asyncio.to_thread(release_session_evaluation_claim, session_id, user_id=user_id, claim_token=token)
+
+        await _finish_despite_cancellation(undo())
+        raise
 
 
 async def _claim_evaluation_or_409(session_id: str, user_id: str) -> str:
@@ -2195,9 +2303,7 @@ async def _claim_evaluation_or_409(session_id: str, user_id: str) -> str:
     exact loop users hit on JD prep). When nothing was actually applied, clear
     the marker and retry the claim once; otherwise report the real conflict.
     """
-    token = await asyncio.to_thread(
-        try_claim_session_evaluation, session_id, user_id=user_id,
-    )
+    token = await _try_claim_evaluation(session_id, user_id)
     if token:
         return token
 
@@ -2211,9 +2317,7 @@ async def _claim_evaluation_or_409(session_id: str, user_id: str) -> str:
         if await asyncio.to_thread(
             clear_unstarted_sync_pending, session_id, user_id=user_id,
         ):
-            token = await asyncio.to_thread(
-                try_claim_session_evaluation, session_id, user_id=user_id,
-            )
+            token = await _try_claim_evaluation(session_id, user_id)
             if token:
                 return token
         raise HTTPException(

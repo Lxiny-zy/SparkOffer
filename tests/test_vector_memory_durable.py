@@ -22,6 +22,22 @@ class RecordingStore:
         self.cleanup_calls.append((user_id, max_count))
 
 
+def test_zero_vector_uses_cached_dimension_without_provider_probe(monkeypatch):
+    import backend.indexer as indexer
+
+    monkeypatch.setattr(indexer, "cached_embedding_dimension", lambda: 7)
+    monkeypatch.setattr(indexer, "_current_embed_dim", lambda: (_ for _ in ()).throw(AssertionError("network probe")))
+    assert vector_memory._zero_vec().shape == (7,)
+
+
+def test_zero_vector_uses_fallback_dimension_without_network_probe(monkeypatch):
+    import backend.indexer as indexer
+
+    monkeypatch.setattr(indexer, "cached_embedding_dimension", lambda: None)
+    monkeypatch.setattr(indexer, "_current_embed_dim", lambda: (_ for _ in ()).throw(AssertionError("network probe")))
+    assert vector_memory._zero_vec().shape == (1536,)
+
+
 @pytest.mark.asyncio
 async def test_durable_index_rejects_partial_zero_vectors_before_write(monkeypatch):
     store = RecordingStore()

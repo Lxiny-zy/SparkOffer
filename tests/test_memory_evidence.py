@@ -65,4 +65,4 @@ def test_question_evidence_requires_exact_identity_and_marks_rule_match(profile_
     observations = memory.get_profile("u")["weak_points"][0]["evidence"]
     assert len(observations) == 1
     assert observations[0]["questions"][0]["score"] == 4
-    assert observations[0]["match_method"] == "substring"
+    assert observations[0]["match_method"] == "exact_text"

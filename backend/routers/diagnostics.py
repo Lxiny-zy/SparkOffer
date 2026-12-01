@@ -220,6 +220,10 @@ def diagnostics_summary(_owner: str = Depends(require_owner)):
     _collect("database", maintenance.database_sizes)
     _collect("maintenance", lambda: {
         "interval_hours": settings.maintenance_interval_hours,
+        "resume_checkpoint_compaction_days": {
+            "completed": settings.checkpoint_completed_after_days,
+            "idle": settings.checkpoint_idle_after_days,
+        },
         "retention_days": {
             "rag_metrics": settings.retention_days_rag_metrics,
             "llm_usage": settings.retention_days_llm_usage,

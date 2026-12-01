@@ -287,11 +287,16 @@ CREATE TABLE IF NOT EXISTS pending_index_rebuilds (
     reason     text NOT NULL DEFAULT '',
     status     text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'failed')),
     attempts   integer NOT NULL DEFAULT 0,
+    generation text NOT NULL DEFAULT 'legacy',
+    force_invalidate integer NOT NULL DEFAULT 0,
     last_error text NOT NULL DEFAULT '',
     created_at double precision NOT NULL,
     updated_at double precision NOT NULL,
     PRIMARY KEY (user_id, topic)
 );
+
+ALTER TABLE pending_index_rebuilds ADD COLUMN IF NOT EXISTS generation text NOT NULL DEFAULT 'legacy';
+ALTER TABLE pending_index_rebuilds ADD COLUMN IF NOT EXISTS force_invalidate integer NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS checkpoint_orphan_watch (
     thread_id     text PRIMARY KEY,
@@ -312,6 +317,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_user_created
     ON sessions(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_user_topic
     ON sessions(user_id, topic);
+CREATE INDEX IF NOT EXISTS idx_recent_drill_questions
+    ON sessions(user_id, topic, created_at DESC, session_id DESC) WHERE mode = 'topic_drill';
 CREATE INDEX IF NOT EXISTS idx_favorites_user ON favorites(user_id);
 CREATE INDEX IF NOT EXISTS idx_favorites_topic ON favorites(user_id, topic);
 CREATE INDEX IF NOT EXISTS idx_algo_user ON algorithm_cards(user_id);

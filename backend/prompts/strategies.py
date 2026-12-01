@@ -14,6 +14,7 @@ questions for the warm ones.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from collections import Counter
 import random
 
 
@@ -32,6 +33,12 @@ TOTAL_SLOTS = sum(SLOT_BUDGET.values())  # 10
 # yields: mastery 0→0→1, 20→1, 40→2, 60→3, 80→4, 100→5.
 DIFF_JITTER = 1
 
+# Only used when an ordinary batch is generated entirely against its slot plan.
+SR_SLOT_CONFIRMATION = (
+    "\n每题返回 sr_slot：仅当题目确实针对该位置指定的薄弱点时，填对应槽位序号（整数）；"
+    "探索题、偏离或不确定的题填 null。不要改填其他槽位。"
+)
+
 
 @dataclass
 class Slot:
@@ -40,6 +47,7 @@ class Slot:
     weak_point: str | None        # None means "exploration of new ground"
     difficulty_target: int        # 1-5
     is_due_review: bool = False   # True if this weak_point is due for SR review
+    weak_point_id: str | None = None  # server-side only; never model-selected
 
 
 @dataclass
@@ -95,12 +103,17 @@ def allocate_slots(
     enriched = [
         {
             "point": wp.get("point", ""),
+            "point_id": wp.get("id"),
             "mastery": int(wp.get("mastery", 20)),
             "is_due": wp.get("point", "") in due_points,
         }
         for wp in weak_points
-        if wp.get("point")
+        if isinstance(wp.get("point"), str) and wp["point"].strip()
     ]
+    label_counts = Counter(" ".join(w["point"].split()).casefold() for w in enriched)
+    for w in enriched:
+        if label_counts[" ".join(w["point"].split()).casefold()] != 1:
+            w["point_id"] = None  # the prompt cannot distinguish identical labels
 
     # Sort: due first, then by ascending mastery (weakest first).
     enriched.sort(key=lambda w: (not w["is_due"], w["mastery"]))
@@ -133,7 +146,7 @@ def allocate_slots(
             diff = max(1, min(5, base + jitter))
             slots.append(Slot(role=role, weak_point=wp["point"],
                               difficulty_target=diff,
-                              is_due_review=wp["is_due"]))
+                              is_due_review=wp["is_due"], weak_point_id=wp["point_id"]))
 
     _emit("focus", focus_pool, role_budget["focus"])
     _emit("consolidate", consolidate_pool, role_budget["consolidate"])

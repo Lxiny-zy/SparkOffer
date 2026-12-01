@@ -1,6 +1,7 @@
-import { createContext, useContext, useState, useEffect, useMemo, useCallback, ReactNode } from "react";
+import { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef, ReactNode } from "react";
 import { User } from "../types/api";
 import { setMemoryAuthToken } from "../api/client";
+import { clearUserDrafts } from "../lib/userDrafts";
 
 interface AuthContextValue {
   user: User | null;
@@ -37,12 +38,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [token, setToken] = useState<string | null>(readStoredToken);
   const [user, setUser] = useState<User | null>(() => token ? readStoredUser() : null);
   const [loading, setLoading] = useState(() => Boolean(token));
+  const ownerId = useRef(user?.id);
+  useEffect(() => { ownerId.current = user?.id; }, [user?.id]);
 
   useEffect(() => {
     setMemoryAuthToken(token);
   }, [token]);
 
   const logout = useCallback(() => {
+    clearUserDrafts(ownerId.current);
     try {
       localStorage.removeItem("token");
       localStorage.removeItem("user");
@@ -54,6 +58,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setMemoryAuthToken(null);
     setLoading(false);
   }, []);
+
+  useEffect(() => {
+    const switched = (event: StorageEvent) => {
+      if (event.key !== "token" && event.key !== null) return;
+      const next = readStoredToken();
+      if (next === token) return;
+      // Unmount the old owner's pages before the new /me bootstrap exposes
+      // any user-scoped data. Never adopt a new token in an old editor.
+      setMemoryAuthToken(null);
+      setUser(null);
+      setLoading(Boolean(next));
+      setToken(next);
+    };
+    window.addEventListener("storage", switched);
+    return () => window.removeEventListener("storage", switched);
+  }, [token]);
 
   useEffect(() => {
     if (!token) return;

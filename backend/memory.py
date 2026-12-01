@@ -653,6 +653,8 @@ def get_profile(user_id: str) -> dict:
 
 def get_topic_context_for_drill(topic: str, user_id: str) -> dict:
     """Get personalized context for drill question generation."""
+    from backend.storage.sessions import list_recent_drill_questions
+
     profile = _load_profile(user_id)
 
     mastery = profile.get("topic_mastery", {}).get(topic, {})
@@ -670,15 +672,18 @@ def get_topic_context_for_drill(topic: str, user_id: str) -> dict:
         if w.get("topic") == topic and active_weak_point(w)
     ]
 
-    # Recent questions from score_history for this topic
-    recent_questions = [
-        h.get("question", "")
-        for h in profile.get("stats", {}).get("score_history", [])
-        if h.get("topic") == topic and h.get("question")
-    ][-20:]  # last 20
+    # An issued question was seen even if the user hasn't answered it. Score
+    # history measures mastery and isn't the source of published question text.
+    recent_questions = list_recent_drill_questions(topic, user_id=user_id)
 
-    # Semantic retrieval of past insights for this topic
+    # Keep the compact, cross-session memory view ahead of episodic retrieval.
     past_insights = []
+    try:
+        from backend.memory_dreaming import render_topic_dream_memory
+        past_insights.extend(render_topic_dream_memory(profile, topic))
+    except Exception:
+        pass
+
     try:
         from backend.vector_memory import search_memory_sync
         results = search_memory_sync(
@@ -688,7 +693,7 @@ def get_topic_context_for_drill(topic: str, user_id: str) -> dict:
             user_id=user_id,
             top_k=3,
         )
-        past_insights = [r["content"] for r in results if r["score"] > 0.3]
+        past_insights.extend(r["content"] for r in results if r["score"] > 0.3)
     except Exception:
         pass  # vector table may not exist yet
 
@@ -715,16 +720,18 @@ def update_profile_realtime(
     # embedding call can take seconds and must not stall other profile writers.
     # Failure here must not lose the score entry below, so degrade to "no match"
     # (worst case: a near-duplicate weak point gets appended).
-    match_point: str | None = None
+    snapshot = _load_profile(user_id) if weak_point else {}
+    match_ref = None
     if weak_point:
         from backend.vector_memory import find_similar_weak_point_sync
-        snapshot_wps = _load_profile(user_id).get("weak_points", [])
-        try:
-            match_idx = find_similar_weak_point_sync(weak_point, snapshot_wps, user_id=user_id)
-            if match_idx is not None:
-                match_point = snapshot_wps[match_idx].get("point")
-        except Exception as e:
-            logger.warning("weak point semantic match failed (%s), treating as new", e)
+        candidates = _merge_candidates(snapshot, {topic or ""})
+        if candidates and not _inactive_exact(snapshot, weak_point, topic or ""):
+            try:
+                idx = find_similar_weak_point_sync(weak_point, candidates, user_id=user_id)
+                if type(idx) is int and 0 <= idx < len(candidates):
+                    match_ref = candidates[idx]
+            except Exception as exc:
+                logger.warning("weak point semantic match failed (%s)", type(exc).__name__)
 
     with profile_transaction(user_id) as profile:
         # Record score
@@ -748,29 +755,13 @@ def update_profile_realtime(
             if recent:
                 profile["stats"]["avg_score"] = round(sum(recent) / len(recent), 1)
 
-        # Record weak point (semantic match resolved above; re-locate by point
-        # text because the list may have shifted while we were embedding)
         if weak_point:
-            target = None
-            if match_point is not None:
-                target = next(
-                    (wp for wp in profile.get("weak_points", []) if wp.get("point") == match_point),
-                    None,
-                )
-            if target is not None:
-                target["times_seen"] = target.get("times_seen", 1) + 1
-                target["last_seen"] = now
-            else:
-                profile.setdefault("weak_points", []).append({
-                    "point": weak_point,
-                    "topic": topic or "",
-                    "first_seen": now,
-                    "last_seen": now,
-                    "times_seen": 1,
-                    "improved": False,
-                    "mastery": 20,    # 默认 20 = "未证明"
-                    "attempts": 0,
-                })
+            session = (score_entry or {}).get("session_id")
+            source = session if isinstance(session, str) and session.strip() else None
+            evidence = [{**(score_entry or {}), "topic": topic or "", "weak_point": weak_point}]
+            if not _handle_inactive_observation(profile, snapshot, weak_point, topic or "", now, source, evidence):
+                if match_ref is None or _live_merge_target(profile, match_ref):
+                    _add_or_bump(profile, weak_point, topic or "", now, match_ref)
 
         # Track that we have activity (for profile page display)
         record_observations(profile, before_points, user_id, None, mode, now)
@@ -877,21 +868,133 @@ def _parse_json_safe(content: str) -> dict | list:
     raise json.JSONDecodeError("No valid JSON found", content, 0)
 
 
+def _weak_key(text):
+    return " ".join(text.split()).casefold() if isinstance(text, str) else ""
+
+
+def _merge_candidates(profile, topics):
+    return [p for p in profile.get("weak_points", []) if isinstance(p, dict) and p.get("id")
+            and (p.get("topic") or "") in topics and active_weak_point(p)]
+
+
+def _same_review_state(a, b):
+    return all(a.get(k) == b.get(k) for k in ("id", "topic", "point", "review_status", "user_reviews", "improved"))
+
+
+def _live_merge_target(profile, original):
+    """Never retarget a slow decision by array position or mutable display text."""
+    return next((p for p in profile.get("weak_points", []) if active_weak_point(p)
+                 and _same_review_state(p, original)), None)
+
+
+def _inactive_exact(profile, text, topic):
+    key = _weak_key(text)
+    if not key:
+        return []
+    matches = []
+    for p in profile.get("weak_points", []):
+        if not isinstance(p, dict) or active_weak_point(p) or (p.get("topic") or "") != topic:
+            continue
+        # Older versions could rewrite the label *after* the user disputed it.
+        # The review still records which words the user actually challenged.
+        aliases = {_weak_key(p.get("point"))}
+        if p.get("review_status") == "disputed":
+            aliases.update(_weak_key(r.get("point")) for r in p.get("user_reviews", [])
+                           if isinstance(r, dict) and r.get("disputed") is True)
+        if key in aliases:
+            matches.append(p)
+    return matches
+
+
+def _add_or_bump(profile, text, topic, now, ref=None):
+    points = profile.setdefault("weak_points", [])
+    if not _weak_key(text) or _inactive_exact(profile, text, topic):
+        return
+    exact = [p for p in points if (p.get("topic") or "") == topic and _weak_key(p.get("point")) == _weak_key(text)]
+    if len(exact) > 1:
+        return
+    target = _live_merge_target(profile, ref) if ref is not None else next(iter(exact), None)
+    if ref is not None and target is None:
+        return  # stale semantic decision: don't append a surrogate for the reviewed/deleted item
+    if target is not None:
+        target["times_seen"] = target.get("times_seen", 1) + 1
+        target["last_seen"] = now
+    else:
+        points.append({"point": text, "topic": topic, "first_seen": now, "last_seen": now,
+                       "times_seen": 1, "improved": False, "mastery": 20, "attempts": 0})
+
+
+def _handle_inactive_observation(profile, snapshot, text, topic, now, source, evidence):
+    """Inactive labels are not model-editable. Only fresh, attributable failures matter."""
+    closed = _inactive_exact(profile, text, topic)
+    previous = _inactive_exact(snapshot, text, topic)
+    if not closed and not previous:
+        return False
+    if not topic or not source or len(closed) != 1 or len(previous) != 1 or not _same_review_state(closed[0], previous[0]):
+        return True  # ambiguous or user changed the state since the model read it
+    point = closed[0]
+    if any(p is not point and (p.get("topic") or "") == topic and _weak_key(p.get("point")) == _weak_key(text)
+           for p in profile.get("weak_points", []) if isinstance(p, dict)):
+        return True  # the evidence text also names a different live point
+    if any(item.get("session_id") == source for item in [*point.get("evidence", []), *point.get("lifecycle_history", [])]):
+        return True
+    rows = []
+    seen = set()
+    ambiguous = set()
+    for row in evidence:
+        if not isinstance(row, dict) or row.get("skipped") or row.get("topic") != topic:
+            continue
+        score, qid = row.get("score"), row.get("question_id")
+        if (not isinstance(score, (float, int)) or isinstance(score, bool) or not 0 <= score <= 5
+                or type(qid) not in (str, int) or not str(qid).strip() or _weak_key(row.get("weak_point")) != _weak_key(text)):
+            continue
+        if row.get("weak_point_id") and row["weak_point_id"] != point["id"]:
+            continue
+        key = str(qid)
+        if key in seen:
+            ambiguous.add(key)
+        seen.add(key)
+        rows.append({"question_id": qid, "score": score})
+    rows = [r for r in rows if str(r["question_id"]) not in ambiguous]
+    if not rows:
+        return True
+    if point.get("review_status") == "disputed":
+        # A new scored occurrence is evidence, not permission to undo the user's
+        # decision. Keep it separate from the immutable point and its counters.
+        history = profile.setdefault("disputed_point_observations", {}).setdefault(point["id"], [])
+        if not any(h.get("session_id") == source for h in history):
+            history.append({"session_id": source, "questions": rows, "observed_at": now})
+        return True
+    if not point.get("improved"):
+        return True
+    old_sr = point.get("sr") or {}
+    transition = {"event": "reopened", "at": now, "session_id": source,
+        "questions": rows, "previous_sr": copy.deepcopy(old_sr), "improved_at": point.pop("improved_at", None),
+        "improved_reason": point.pop("improved_reason", None)}
+    point.setdefault("lifecycle_history", []).append(transition)
+    point.update(improved=False, times_seen=point.get("times_seen", 1) + 1, last_seen=now,
+                 sr={"interval_days": 1, "ease_factor": old_sr.get("ease_factor", 2.5), "repetitions": 0,
+                     "consecutive_high": 0, "last_score": min(r["score"] for r in rows), "next_review": now[:10]})
+    marker = f"已掌握: {point['point']}"
+    if transition["improved_reason"] == "spaced_repetition_mastery":
+        prior = [p for p in profile.get("strong_points", []) if isinstance(p, dict)
+                 and p.get("point") == marker and p.get("topic") == topic]
+        if prior:
+            transition["graduation_markers"] = prior
+            profile["strong_points"] = [p for p in profile["strong_points"] if p not in prior]
+    return True
+
+
 def _apply_memory_ops(profile: dict, ops: dict, topic: str | None, now: str,
-                      index_points: list[str] | None = None):
+                      index_points, weak_scopes, strong_scopes, allowed_adds, source_texts=None):
     """Execute LLM-decided ADD/UPDATE/NOOP/IMPROVE operations on profile.
 
-    ``index_points`` is the weak-point text list of the SNAPSHOT the ops were
-    generated against. The live list may have shifted while the LLM ran
-    (realtime updates append concurrently), so op indices are remapped via the
-    snapshot's point text instead of being trusted as positions.
+    Indices select stable-ID snapshots, not mutable profile positions.
     """
     weak_points = profile.setdefault("weak_points", [])
     if not isinstance(weak_points, list):
         weak_points = []
         profile["weak_points"] = weak_points
-    if index_points is not None and not isinstance(index_points, list):
-        index_points = None
 
     def _coerce_index(value) -> int | None:
         # LLMs frequently serialize JSON indexes as strings. Accept only
@@ -910,50 +1013,76 @@ def _apply_memory_ops(profile: dict, ops: dict, topic: str | None, now: str,
                     return None
         return None
 
-    def _resolve(raw_idx) -> int | None:
+    def _resolve(raw_idx, scopes):
         idx = _coerce_index(raw_idx)
-        if idx is None:
+        if idx is None or not 0 <= idx < len(index_points):
             return None
-        if index_points is not None:
-            if not (0 <= idx < len(index_points)):
-                return None
-            text = index_points[idx]
-            for i, wp in enumerate(weak_points):
-                if isinstance(wp, dict) and wp.get("point") == text:
-                    return i
-            return None
-        return idx if 0 <= idx < len(weak_points) else None
+        orig = index_points[idx]
+        return _live_merge_target(profile, orig) if (orig.get("topic") or "") in scopes else None
 
+    # Keep the domains of the prompt as well as those still eligible to commit.
+    # A concurrent dispute can remove one domain from allowed_adds; that must
+    # not retroactively turn a mixed-domain decision into a single-domain one.
+    mixed_weak = len(weak_scopes | {t for t, _ in (source_texts or {})}) > 1
+    accounted = set()
+    needs_scoped_fallback = False
     for op in ops.get("weak_point_ops", []):
         action = op.get("action", "NOOP")
         if action == "ADD":
             point = op.get("point")
-            if not point:
-                continue
-            weak_points.append({
-                "point": point,
-                "topic": op.get("topic", topic or ""),
-                "first_seen": now, "last_seen": now,
-                "times_seen": 1, "improved": False,
-                "mastery": 20, "attempts": 0,
-            })
+            scope = _point_topic(op, topic)
+            if not op.get("topic") and (scope, _weak_key(point)) not in allowed_adds:
+                scoped = [t for t, key in allowed_adds if key == _weak_key(point)]
+                if len(scoped) == 1:
+                    scope = scoped[0]
+            if (scope, _weak_key(point)) in allowed_adds:
+                _add_or_bump(profile, point, scope, now)
+                accounted.add((scope, _weak_key(point)))
         elif action == "UPDATE":
-            idx = _resolve(op.get("index"))
-            if idx is not None:
-                wp = weak_points[idx]
-                if not isinstance(wp, dict):
+            wp = _resolve(op.get("index"), weak_scopes)
+            if wp is not None:
+                scope = wp.get("topic") or ""
+                if mixed_weak:
+                    # An index identifies a target, not the new fact that
+                    # supplied the observation. The legacy UPDATE format has
+                    # no source index. Never use its self-declared topic as
+                    # proof: the source text must have one actual input scope.
+                    key = _weak_key(op.get("new_point") or wp.get("point"))
+                    origins = {t for t, text in allowed_adds if text == key}
+                    if origins != {scope}:
+                        needs_scoped_fallback = True
+                        continue
+                    if (scope, key) in accounted:
+                        continue
+                if op.get("topic") and op["topic"] != scope:
+                    continue
+                if op.get("new_point") and (_inactive_exact(profile, op["new_point"], scope) or any(
+                    other is not wp and (other.get("topic") or "") == scope
+                    and _weak_key(other.get("point")) == _weak_key(op["new_point"]) for other in weak_points)):
                     continue
                 if op.get("new_point"):
                     wp["point"] = op["new_point"]
                 wp["times_seen"] = wp.get("times_seen", 1) + 1
                 wp["last_seen"] = now
+                if mixed_weak:
+                    accounted.add((scope, key))
+
+    if needs_scoped_fallback:
+        # Keep unmapped incoming observations in their *input* topics. No
+        # speculative rename, duplicate record, or extra count for a NOOP.
+        for t, key in sorted(allowed_adds - accounted):
+            if not any((p.get("topic") or "") == t and _weak_key(p.get("point")) == key for p in weak_points):
+                _add_or_bump(profile, (source_texts or {}).get((t, key), key), t, now)
 
     for imp in ops.get("improvements", []):
-        idx = _resolve(imp.get("weak_index"))
-        if idx is not None:
-            if isinstance(weak_points[idx], dict):
-                weak_points[idx]["improved"] = True
-                weak_points[idx]["improved_at"] = now
+        # IMPROVE contains only a target index and free-form explanation. A
+        # mixed set of strengths doesn't prove which domain supplied it.
+        if len(strong_scopes) != 1:
+            continue
+        wp = _resolve(imp.get("weak_index"), strong_scopes)
+        if wp is not None:
+            wp["improved"] = True
+            wp["improved_at"] = now
 
     strong_points = profile.setdefault("strong_points", [])
     if not isinstance(strong_points, list):
@@ -972,62 +1101,28 @@ def _apply_memory_ops(profile: dict, ops: dict, topic: str | None, now: str,
             })
 
 
-async def _resolve_new_weak_points(
-    snapshot: dict, new_weak: list, topic: str | None, user_id: str,
-) -> list[tuple[str, str | None, str]]:
-    """Deterministic-fallback phase 1 (runs OUTSIDE the profile lock).
-
-    Resolves each new weak point against a snapshot via embedding similarity
-    and returns ``(point, matched_point_text_or_None, topic)`` tuples. New
-    points still dedup against ones resolved earlier in the same batch — the
-    working list grows as we go. Embedding failures degrade to "no match"
-    rather than aborting the whole update.
-    """
+async def _resolve_new_weak_points(snapshot, new_weak, topic, user_id):
+    """Resolve semantic candidates outside the lock, only within the same active topic."""
     from backend.vector_memory import find_similar_weak_point
-
-    working = list(snapshot.get("weak_points", []))
-    resolved: list[tuple[str, str | None, str]] = []
-    for wp in new_weak:
-        point = wp.get("point", wp) if isinstance(wp, dict) else str(wp)
-        t = wp.get("topic", topic) if isinstance(wp, dict) else (topic or "")
-        try:
-            match_idx = await find_similar_weak_point(point, working, user_id=user_id)
-        except Exception as e:
-            logger.warning("weak point semantic match failed (%s), treating as new", e)
-            match_idx = None
-        if match_idx is not None:
-            resolved.append((point, working[match_idx].get("point"), t or ""))
-        else:
-            working.append({"point": point, "topic": t or ""})
-            resolved.append((point, None, t or ""))
+    resolved = []
+    for finding in new_weak:
+        point, scope = _point_text(finding), _point_topic(finding, topic)
+        candidates = _merge_candidates(snapshot, {scope})
+        ref = None
+        if candidates:
+            try:
+                idx = await find_similar_weak_point(point, candidates, user_id=user_id)
+                if type(idx) is int and 0 <= idx < len(candidates):
+                    ref = candidates[idx]
+            except Exception as exc:
+                logger.warning("weak point semantic match failed (%s)", type(exc).__name__)
+        resolved.append((point, ref, scope))
     return resolved
 
 
-def _apply_deterministic_update(profile: dict, resolved: list, new_strong: list,
-                                topic: str | None, now: str):
-    """Deterministic-fallback phase 2 (runs INSIDE the profile lock).
-
-    Applies pre-resolved weak-point matches to the FRESH profile, re-locating
-    matches by point text (the list may have shifted since the snapshot).
-    """
-    for point, matched_text, t in resolved:
-        target = None
-        if matched_text is not None:
-            target = next(
-                (w for w in profile.get("weak_points", []) if w.get("point") == matched_text),
-                None,
-            )
-        if target is not None:
-            target["times_seen"] = target.get("times_seen", 1) + 1
-            target["last_seen"] = now
-        else:
-            profile.setdefault("weak_points", []).append({
-                "point": point,
-                "topic": t,
-                "first_seen": now, "last_seen": now,
-                "times_seen": 1, "improved": False,
-                "mastery": 20, "attempts": 0,
-            })
+def _apply_deterministic_update(profile, resolved, new_strong, topic, now):
+    for text, ref, scope in resolved:
+        _add_or_bump(profile, text, scope, now, ref)
 
     for sp in new_strong:
         sp_text = sp.get("point", sp) if isinstance(sp, dict) else str(sp)
@@ -1226,15 +1321,21 @@ async def llm_update_profile(
     now = datetime.now().isoformat()
 
     # ── LLM-based update for weak/strong points (slow part — OUTSIDE the lock) ──
-    has_new_facts = bool(new_weak_points or new_strong_points)
+    # Inactive labels never enter the model's action space, even as proposed
+    # ADDs. New attributable evidence for them is handled under lock below.
+    editable_facts = [p for p in new_weak_points
+                      if not _inactive_exact(snapshot, _point_text(p), _point_topic(p, topic))]
+    weak_scopes = {_point_topic(p, topic) for p in editable_facts}
+    strong_scopes = {_point_topic(p, topic) for p in new_strong_points}
+    snapshot_points = _merge_candidates(snapshot, weak_scopes | strong_scopes)
+    has_new_facts = bool(editable_facts or new_strong_points)
     ops: dict | None = None
     resolved_fallback: list | None = None
-    snapshot_points = [wp.get("point") for wp in snapshot.get("weak_points", [])]
 
     if has_new_facts:
         # Format existing points with indices for LLM reference
         existing_weak_lines = []
-        for i, wp in enumerate(snapshot.get("weak_points", [])):
+        for i, wp in enumerate(snapshot_points):
             status = "已改善" if wp.get("improved") else f"出现{wp.get('times_seen', 1)}次"
             existing_weak_lines.append(
                 f"[{i}] {wp['point']} (领域: {wp.get('topic', '?')}, {status})"
@@ -1244,7 +1345,7 @@ async def llm_update_profile(
             existing_strong_lines.append(f"[{i}] {sp['point']} (领域: {sp.get('topic', '?')})")
 
         new_weak_lines = []
-        for wp in new_weak_points:
+        for wp in editable_facts:
             point = wp.get("point", wp) if isinstance(wp, dict) else str(wp)
             t = wp.get("topic", topic) if isinstance(wp, dict) else topic
             new_weak_lines.append(f"- {point} (领域: {t})")
@@ -1278,7 +1379,7 @@ async def llm_update_profile(
         except Exception as e:
             logger.warning("Profile operation format validation failed (%s), falling back to deterministic", type(e).__name__)
             resolved_fallback = await _resolve_new_weak_points(
-                snapshot, new_weak_points, topic, user_id,
+                snapshot, editable_facts, topic, user_id,
             )
 
     # ── Apply everything to a FRESH profile under the lock (fast, no awaits) ──
@@ -1289,10 +1390,21 @@ async def llm_update_profile(
         if _get_applied_operation(profile, operation_id) is not None:
             raise ProfileTransactionAbort
         before_points = snapshot_evidence_points(profile)
+        source = (operation_id.split(":", 2)[1] if operation_id and operation_id.startswith("session-sync:") else None)
+        evidence = question_evidence or []
+        signals = {(_point_topic(p, topic), _weak_key(_point_text(p))) for p in new_weak_points}
+        signals.update((e["topic"], _weak_key(e.get("weak_point"))) for e in evidence
+                       if isinstance(e, dict) and isinstance(e.get("topic"), str) and e.get("weak_point"))
+        guarded = {(t, text) for t, text in signals if _handle_inactive_observation(
+            profile, snapshot, text, t, now, source, evidence)}
+        allowed_adds = {(_point_topic(p, topic), _weak_key(_point_text(p))) for p in editable_facts} - guarded
         if ops is not None:
-            _apply_memory_ops(profile, ops, topic, now, index_points=snapshot_points)
+            source_texts = {(_point_topic(p, topic), _weak_key(_point_text(p))): _point_text(p) for p in editable_facts}
+            _apply_memory_ops(profile, ops, topic, now, snapshot_points,
+                              {t for t, _ in allowed_adds}, strong_scopes, allowed_adds, source_texts)
         elif resolved_fallback is not None:
-            _apply_deterministic_update(profile, resolved_fallback, new_strong_points, topic, now)
+            current_fallback = [(p, ref, t) for p, ref, t in resolved_fallback if (t, _weak_key(p)) in allowed_adds]
+            _apply_deterministic_update(profile, current_fallback, new_strong_points, topic, now)
         record_observations(profile, before_points, user_id, operation_id, mode, now, question_evidence or ())
 
         # Snapshot current mastery for frontend comparison overlay
@@ -1386,8 +1498,15 @@ async def update_profile_after_interview(
             for s in scores
         )
 
-    profile_context = copy.deepcopy(profile)
-    profile_context.pop(_PROFILE_OPERATIONS_KEY, None)
+    # The extractor needs current facts, not historical evidence, dispute
+    # ledgers, or the results of earlier model consolidation. Feeding those
+    # back as a "current profile" can turn a correction into a fresh finding.
+    profile_context = {key: profile[key] for key in DEFAULT_PROFILE
+                       if key != "weak_points" and key in profile}
+    profile_context["weak_points"] = [
+        {key: point[key] for key in ("point", "topic", "times_seen", "mastery") if key in point}
+        for point in profile.get("weak_points", []) if isinstance(point, dict) and active_weak_point(point)
+    ]
     extract_msg = EXTRACT_PROMPT.format(
         current_profile=json.dumps(profile_context, ensure_ascii=False),
         mode=mode,

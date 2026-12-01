@@ -8,6 +8,12 @@ from backend.model_limits import DEFAULT_MAX_OUTPUT_TOKENS
 
 
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
+REQUEST_BODY_CEILINGS = {
+    "max_request_body_bytes": 1 * 1024 * 1024,
+    "max_knowledge_upload_request_bytes": 64 * 1024 * 1024,
+    "max_resume_upload_request_bytes": 32 * 1024 * 1024,
+    "max_qa_chat_request_bytes": 40 * 1024 * 1024,
+}
 _DEVELOPMENT_ENVS = {"dev", "development", "local", "test"}
 _DEFAULT_JWT_SECRET = "change-me-in-production"
 _DEFAULT_PASSWORD = "legend"
@@ -92,12 +98,16 @@ class Settings(BaseSettings):
     # Comma-separated IP addresses or CIDRs whose forwarding headers may be
     # trusted. Empty means the direct TCP peer is always used.
     trusted_proxy_cidrs: str = ""
-    max_request_body_bytes: int = 40 * 1024 * 1024
+    max_request_body_bytes: int = REQUEST_BODY_CEILINGS["max_request_body_bytes"]
     # Multipart uploads are streamed and have their own route-level limits.
     # These defaults include multipart framing overhead around the documented
     # per-file/batch payload caps.
-    max_knowledge_upload_request_bytes: int = 512 * 1024 * 1024
-    max_resume_upload_request_bytes: int = 32 * 1024 * 1024
+    max_knowledge_upload_request_bytes: int = REQUEST_BODY_CEILINGS["max_knowledge_upload_request_bytes"]
+    max_resume_upload_request_bytes: int = REQUEST_BODY_CEILINGS["max_resume_upload_request_bytes"]
+    max_qa_chat_request_bytes: int = REQUEST_BODY_CEILINGS["max_qa_chat_request_bytes"]
+    knowledge_upload_quota_bytes: int = Field(default=256 * 1024 * 1024, gt=0)
+    knowledge_upload_max_files_per_user: int = Field(default=4096, ge=1)
+    knowledge_upload_concurrency: int = Field(default=2, ge=1, le=16)
 
     # Interview settings
     max_questions_per_phase: int = 5
@@ -127,6 +137,9 @@ class Settings(BaseSettings):
 
     # Scheduled maintenance (storage/maintenance.py)
     maintenance_interval_hours: int = Field(default=6, gt=0)
+    # Derived LangGraph state ONLY. Zero disables this class of compaction.
+    checkpoint_completed_after_days: int = Field(default=1, ge=0, le=36500)
+    checkpoint_idle_after_days: int = Field(default=30, ge=0, le=36500)
     # Retention in days; 0 = keep forever. Only telemetry / transient ledgers are
     # expired automatically — interview sessions, QA messages, assistant chats and
     # knowledge cards are the user's training history and are never auto-deleted.

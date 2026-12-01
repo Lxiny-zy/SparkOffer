@@ -252,6 +252,25 @@ class TaskSubmitResult:
     reason: str | None = None
 
 
+def _recover_lost_insert(topic: str, user_id: str, *, enqueue: bool = True) -> None:
+    """The source append already committed; never silently drop its index update."""
+    from backend.indexer import mark_topic_index_dirty
+
+    try:
+        mark_topic_index_dirty(topic, user_id)
+    except Exception:
+        logger.exception("Could not mark stale index for %s/%s", user_id, topic)
+    # A marker failure must not prevent scheduling, or vice versa. During
+    # shutdown just record intent: starting a fresh worker here would race stop().
+    if not enqueue:
+        from backend.storage.rebuild_queue import mark_pending
+        mark_pending(user_id, topic, reason="incremental insert interrupted")
+        return
+    rebuild = try_schedule_index_rebuild(topic, user_id)  # persists intent before submission
+    if not rebuild.submitted:
+        logger.warning("Recovery rebuild deferred for %s/%s: %s", user_id, topic, rebuild.reason)
+
+
 class EmbeddingTaskQueue:
     """Async background task queue for embedding operations.
 
@@ -301,7 +320,11 @@ class EmbeddingTaskQueue:
             return
         try:
             from backend.storage.rebuild_queue import record_failure
-            record_failure(task.user_id, task.topic, error)
+            generation = task.kwargs.get("intent_generation")
+            if generation:
+                record_failure(task.user_id, task.topic, error, generation=generation)
+            else:
+                record_failure(task.user_id, task.topic, error)
         except Exception as exc:
             logger.warning(
                 "Could not record durable rebuild queue failure %s/%s: %s",
@@ -479,6 +502,8 @@ class EmbeddingTaskQueue:
             self._stats["dropped"] += 1
             logger.warning(f"Embedding task queue full, dropping: {task.task_id}")
             self._record_durable_failure(task, "队列已满，重建任务未入队")
+            if task.task_id.startswith("insert:"):
+                _recover_lost_insert(task.topic, task.user_id)
             self._update_status(task.task_id, state="failed",
                                 finished_at=time.time(), error="队列已满")
         except Exception:
@@ -558,6 +583,8 @@ class EmbeddingTaskQueue:
             error=error,
             message=error,
         )
+        if task_id.startswith("insert:") and status.user_id and status.topic:
+            _recover_lost_insert(status.topic, status.user_id, enqueue=False)
 
     def _spawn_retry(self, task: EmbeddingTask, delay: float):
         """Reserve the dedup id and schedule a delayed re-enqueue off the worker."""
@@ -588,6 +615,8 @@ class EmbeddingTaskQueue:
             self._stats["dropped"] += 1
             logger.warning(f"Embedding task queue full, dropping retry: {task.task_id}")
             self._record_durable_failure(task, "队列已满，重建重试已丢弃")
+            if task.task_id.startswith("insert:"):
+                _recover_lost_insert(task.topic, task.user_id)
             self._update_status(task.task_id, state="failed",
                                 finished_at=time.time(), error="队列已满，重试已丢弃")
             self._promote_followup(task.task_id)
@@ -664,6 +693,8 @@ class EmbeddingTaskQueue:
                 self._record_durable_failure(
                     task, "嵌入任务连续失败触发队列熔断，重建任务已耗尽重试"
                 )
+                if task.task_id.startswith("insert:"):
+                    _recover_lost_insert(task.topic, task.user_id)
                 self._update_status(task.task_id, state="failed",
                                     finished_at=time.time(),
                                     error="嵌入任务连续失败触发队列熔断，请查看后端日志定位首个失败原因")
@@ -714,6 +745,9 @@ class EmbeddingTaskQueue:
                     f"Embedding task {task.task_id} permanently failed after "
                     f"{task.max_retries} retries: {e}"
                 )
+                self._record_durable_failure(task, f"{type(e).__name__}: {e}")
+                if task.task_id.startswith("insert:"):
+                    _recover_lost_insert(task.topic, task.user_id)
                 self._update_status(task.task_id, state="failed",
                                     finished_at=time.time(), error=str(e)[:300])
 
@@ -802,7 +836,8 @@ def get_task_queue() -> EmbeddingTaskQueue:
 
 def try_schedule_index_rebuild(topic: str, user_id: str, file_count: int = 0,
                                label: str | None = None,
-                               force_invalidate: bool = False) -> TaskSubmitResult:
+                               force_invalidate: bool = False, *, passive: bool = False,
+                               recovery_generation: str | None = None) -> TaskSubmitResult:
     """Schedule a topic index rebuild and expose whether it really entered the queue."""
     task_id = f"rebuild:{user_id}:{topic}"
     inflight = _task_queue.get_status(task_id)
@@ -812,11 +847,18 @@ def try_schedule_index_rebuild(topic: str, user_id: str, file_count: int = 0,
     # is lost silently and retrieval degrades to empty context indefinitely.
     # Recorded even when the submit below is rejected — queue_full is precisely
     # the case that most needs recovering on the next start.
-    try:
-        from backend.storage.rebuild_queue import mark_pending
-        mark_pending(user_id, topic, reason="scheduled")
-    except Exception as exc:
-        logger.warning("Could not persist rebuild intent for %s/%s: %s", user_id, topic, exc)
+    generation = recovery_generation
+    if recovery_generation is None:
+        try:
+            from backend.storage.rebuild_queue import mark_pending
+            intent = mark_pending(user_id, topic, reason="scheduled", force_invalidate=force_invalidate, passive=passive)
+            if intent is not None:
+                if intent.status == "failed":
+                    return TaskSubmitResult(task_id=task_id, submitted=False, reason="retry_exhausted")
+                generation = intent.generation
+                force_invalidate = intent.force_invalidate
+        except Exception as exc:
+            logger.warning("Could not persist rebuild intent for %s/%s: %s", user_id, topic, exc)
     submitted = _task_queue.submit(
         task_id,
         _do_index_rebuild,
@@ -828,7 +870,8 @@ def try_schedule_index_rebuild(topic: str, user_id: str, file_count: int = 0,
         label=label or f"重建 {topic} 向量索引",
         file_count=file_count,
         force_invalidate=force_invalidate,
-        coalesce=True,
+        intent_generation=generation,
+        coalesce=not passive and recovery_generation is None,
     )
     if submitted:
         return TaskSubmitResult(
@@ -848,7 +891,7 @@ def try_schedule_index_rebuild(topic: str, user_id: str, file_count: int = 0,
 
 def schedule_index_rebuild(topic: str, user_id: str, file_count: int = 0,
                            label: str | None = None,
-                           force_invalidate: bool = False) -> str:
+                           force_invalidate: bool = False, *, passive: bool = False) -> str:
     """Schedule a topic index rebuild in background and return its task_id.
 
     This compatibility wrapper intentionally keeps the old return type. Callers
@@ -857,7 +900,7 @@ def schedule_index_rebuild(topic: str, user_id: str, file_count: int = 0,
     """
     result = try_schedule_index_rebuild(
         topic, user_id, file_count=file_count, label=label,
-        force_invalidate=force_invalidate,
+        force_invalidate=force_invalidate, passive=passive,
     )
     if not result.submitted and result.reason in {"queue_full", "queue_stopping"}:
         # Source-mutating compatibility callers historically ignore the submit
@@ -885,15 +928,14 @@ def schedule_incremental_insert(
         topic, user_id, text, source,
         priority=TaskPriority.HIGH,
         max_retries=3,
+        user_id=user_id, topic=topic,
     )
     if not submitted:
         # Callers append to the source file before scheduling.  If this exact
         # insert is deduplicated or the bounded queue is full, force subsequent
         # retrieval to rebuild from that durable source instead of serving an
         # indefinitely stale persisted index.
-        from backend.indexer import mark_topic_index_dirty
-
-        mark_topic_index_dirty(topic, user_id)
+        _recover_lost_insert(topic, user_id)
     return submitted
 
 
@@ -931,10 +973,10 @@ def schedule_session_memory_index(
 
 # ── Task implementations ──
 
-def _do_index_rebuild(topic: str, user_id: str, force_invalidate: bool = False):
+def _do_index_rebuild(topic: str, user_id: str, force_invalidate: bool = False, *, intent_generation: str | None = None):
     """Synchronous index rebuild (runs in thread pool)."""
     from backend.indexer import build_topic_index, invalidate_topic_index
-    from backend.storage.rebuild_queue import clear_pending, record_failure
+    from backend.storage.rebuild_queue import clear_pending
     # Report embedding progress back to this task's status so the UI shows a real
     # progress bar. task_id is deterministic (see schedule_index_rebuild).
     task_id = f"rebuild:{user_id}:{topic}"
@@ -942,17 +984,10 @@ def _do_index_rebuild(topic: str, user_id: str, force_invalidate: bool = False):
     def _progress(done: int, total: int):
         _task_queue.set_progress(task_id, done, total)
 
-    try:
-        if force_invalidate:
-            invalidate_topic_index(topic, user_id)
-        build_topic_index(topic, user_id, force_rebuild=True, progress_cb=_progress)
-    except Exception as exc:
-        # Count the attempt and keep the row visible, then re-raise so the queue's
-        # own exponential-retry path is unchanged. Only a genuinely completed
-        # rebuild clears the durable marker.
-        record_failure(user_id, topic, f"{type(exc).__name__}: {exc}")
-        raise
-    clear_pending(user_id, topic)
+    if force_invalidate:
+        invalidate_topic_index(topic, user_id)
+    build_topic_index(topic, user_id, force_rebuild=True, progress_cb=_progress)
+    clear_pending(user_id, topic, intent_generation)
     logger.info(f"Background index rebuild completed: topic={topic}, user={user_id}")
 
 

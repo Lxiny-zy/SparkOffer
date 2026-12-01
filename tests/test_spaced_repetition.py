@@ -97,7 +97,7 @@ def _patch_profile(monkeypatch, profile):
 def test_mastery_contribution_first_time(monkeypatch):
     prof = _profile_with([{"point": "对 gil 理解不深", "topic": "python"}])
     _patch_profile(monkeypatch, prof)
-    update_weak_point_sr("python", "gil", 10.0, "u", difficulty=5)
+    update_weak_point_sr("python", " 对 GIL 理解不深 ", 10.0, "u", difficulty=5)
     # contribution = (5/5)*(10/10)*100 = 100; no prior mastery → round(100)
     assert prof["weak_points"][0]["mastery"] == 100
 
@@ -110,7 +110,7 @@ def test_mastery_ewma_blend(monkeypatch):
     assert prof["weak_points"][0]["mastery"] == 65
 
 
-def test_updates_all_substring_matching_weak_points(monkeypatch):
+def test_only_unique_exact_label_can_credit_a_weak_point(monkeypatch):
     prof = _profile_with([
         {"point": "gil 释放时机", "topic": "python"},
         {"point": "gil", "topic": "python"},
@@ -118,10 +118,49 @@ def test_updates_all_substring_matching_weak_points(monkeypatch):
     ])
     _patch_profile(monkeypatch, prof)
     update_weak_point_sr("python", "gil", 8.0, "u", difficulty=3)
-    # Both 'gil'-matching WPs updated; the asyncio one untouched.
-    assert "mastery" in prof["weak_points"][0]
+    assert "mastery" not in prof["weak_points"][0]
     assert "mastery" in prof["weak_points"][1]
     assert "mastery" not in prof["weak_points"][2]
+
+
+def test_ordinary_drill_sr_is_per_session_per_point_and_replay_safe(monkeypatch):
+    from backend.spaced_repetition import apply_drill_session_sr
+
+    prof = _profile_with([{"point": label, "topic": "python"}
+                          for label in ("GIL", "GIL contention", "Locks", "DUP", "dup")])
+    prof["weak_points"][0]["id"] = "frozen-gil-id"
+    _patch_profile(monkeypatch, prof)
+
+    def row(qid, label, score):
+        return {"question_id": qid, "weak_point": label, "score": score, "difficulty": 3,
+                **({"weak_point_id": "frozen-gil-id"} if label.strip().lower() == "gil" else {})}
+
+    observations = [row(1, "gil", 9), row(2, "GIL ", 8), row(3, " Gil", 7), row(4, "locks", 4),
+                    row(5, "dup", 9), row(6, "contention", 8), row(7, "gil", 0), row("7", "gil", 0)]
+    for attempt in (observations, list(reversed(observations))):
+        apply_drill_session_sr("python", "u", "s1", attempt, [])
+    gil, near, lock, *ambiguous = prof["weak_points"]
+    assert gil["attempts"] == gil["sr"]["consecutive_high"] == 1 and gil["sr"]["last_score"] == 8
+    assert not gil.get("improved") and [r["question_id"] for r in gil["evidence"][0]["questions"]] == [1, 2, 3]
+    assert lock["attempts"] == 1 and lock["sr"]["last_score"] == 4
+    assert all("sr" not in wp for wp in [near, *ambiguous])
+    for sid in ("s2", "s3"):
+        apply_drill_session_sr("python", "u", sid, observations, [])
+    assert gil["improved"] and gil["sr"]["consecutive_high"] == 3 and gil["attempts"] == 3
+
+
+def test_preupgrade_partial_drill_sr_does_not_recredit_an_old_substring_match(monkeypatch):
+    from backend.spaced_repetition import apply_drill_session_sr
+
+    prof = _profile_with([{"point": "GIL contention", "topic": "python", "attempts": 1},
+                          {"point": "Locks", "topic": "python"}])
+    _patch_profile(monkeypatch, prof)
+    prof["_applied_operations"] = {"old-q1": {"applied_at": "previous"}}
+    rows = [{"question_id": i, "weak_point": label, "score": 4, "difficulty": 3}
+            for i, label in enumerate(("GIL", "GIL contention", "Locks"))]
+    apply_drill_session_sr("python", "u", "partly-applied", rows, [("old-q1", "GIL")])
+    assert prof["weak_points"][0]["attempts"] == 1 and "sr" not in prof["weak_points"][0]
+    assert prof["weak_points"][1]["attempts"] == 1
 
 
 def test_topic_filter_skips_other_topics(monkeypatch):

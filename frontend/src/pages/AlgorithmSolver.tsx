@@ -13,6 +13,8 @@ import ChatBubble, { Markdown } from "@/components/ChatBubble";
 import { scrollToElement } from "@/lib/utils";
 import useDraftPersist from "../hooks/useDraftPersist";
 import type { ChatMessage } from "../types/api";
+import { useAuth } from "../contexts/AuthContext";
+import { userDraftKey } from "../lib/userDrafts";
 
 const LANGUAGES = [
   { value: "python", label: "Python" },
@@ -24,6 +26,7 @@ const LANGUAGES = [
 ];
 
 export default function AlgorithmSolver() {
+  const { user } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -112,7 +115,7 @@ export default function AlgorithmSolver() {
   // Draft persistence — backup the unsubmitted problem description. Disabled
   // once a session starts (problem submitted) or in read-only review mode.
   const { clear: clearProblemDraft } = useDraftPersist({
-    key: !sessionId && !reviewing ? "algo:draft:problem" : null,
+    key: !sessionId && !reviewing ? userDraftKey(user?.id, "algo:draft:problem") : null,
     value: problemText,
     onRestore: (restored) => setProblemText((cur) => cur || restored),
     isEmpty: (text) => !text.trim(),

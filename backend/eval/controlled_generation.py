@@ -21,25 +21,39 @@ def build_cases(fixture: dict, repeats: int, seed: int):
     required = ("topic", "knowledge", "profile", "memory")
     if any(not isinstance(fixture.get(key), str) for key in required):
         raise ValueError("fixture requires string topic, knowledge, profile, memory")
+    dream_memory = fixture.get("dream_memory", "")
+    if not isinstance(dream_memory, str):
+        raise TypeError("fixture dream_memory must be a string")
     from backend.prompts.evaluation import CONTROLLED_QUESTION_PROMPT
     count = fixture.get("question_count", 5)
     if count not in {5, 10, 15}:
         raise ValueError("question_count must be 5, 10 or 15")
-    variants = [("none", "", ""), ("profile", fixture["profile"], ""), ("profile_memory", fixture["profile"], fixture["memory"])]
+    variants = [
+        ("none", "", "", ""),
+        ("profile", fixture["profile"], "", ""),
+        ("profile_memory", fixture["profile"], fixture["memory"], ""),
+        ("profile_dream", fixture["profile"], "", dream_memory),
+        ("profile_memory_dream", fixture["profile"], fixture["memory"], dream_memory),
+    ]
     cases = []
     for repetition in range(repeats):
         order = list(variants)
         random.Random(seed + repetition).shuffle(order)
-        for variant, profile, memory in order:
-            prompt = CONTROLLED_QUESTION_PROMPT.format(topic=fixture["topic"], count=count, knowledge=fixture["knowledge"], profile=profile or "未提供", memory=memory or "未提供")
+        for variant, profile, memory, dream in order:
+            prompt = CONTROLLED_QUESTION_PROMPT.format(
+                topic=fixture["topic"], count=count, knowledge=fixture["knowledge"],
+                profile=profile or "未提供", memory=memory or "未提供",
+                dream_memory=dream or "未提供",
+            )
             cases.append({"variant": variant, "repetition": repetition, "question_count": count, "prompt": prompt})
     return cases
 
 
 async def execute(cases, channel):
-    from backend.llm_provider import ResilientChatModel, _extract_usage
-    from backend.graphs.topic_drill import _parse_json_response
     from langchain_core.messages import HumanMessage
+
+    from backend.graphs.topic_drill import _parse_json_response
+    from backend.llm_provider import ResilientChatModel, _extract_usage
     from backend.utils.request_context import bind, unbind
     model = ResilientChatModel()
     # No cross-model fallback in a paired experiment. Provider runtime still
@@ -56,10 +70,10 @@ async def execute(cases, channel):
             response = await model.ainvoke(messages)
             questions = _parse_json_response(response.content)
             if not isinstance(questions, list):
-                raise ValueError("expected question array")
+                raise TypeError("expected question array")
             questions = [{**question, "id": index + 1} for index, question in enumerate(questions)]
             result.update(status="succeeded", questions=validate_questions(questions, minimum=case["question_count"], maximum=case["question_count"]), usage=_extract_usage(response))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             result.update(status="failed", error_type=type(exc).__name__)
         finally:
             unbind(token)
@@ -82,7 +96,7 @@ def main():
     raw = args.fixture.read_bytes()
     cases = build_cases(json.loads(raw), args.repeats, args.seed)
     from backend.prompts.evaluation import CONTROLLED_QUESTION_PROMPT
-    report = {"experiment": "context-ablation-v1", "fixture_sha256": hashlib.sha256(raw).hexdigest(),
+    report = {"experiment": "context-ablation-v2", "fixture_sha256": hashlib.sha256(raw).hexdigest(),
               "prompt_sha256": hashlib.sha256(CONTROLLED_QUESTION_PROMPT.encode()).hexdigest(),
               "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
               "working_tree_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip()),

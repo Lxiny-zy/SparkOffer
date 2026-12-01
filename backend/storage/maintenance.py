@@ -8,9 +8,9 @@ separate leaks compound:
   2. **WAL growth.** A long-running process with ``journal_mode=WAL`` never
      truncates the -wal file on its own; it can sit at hundreds of MB. Nothing in
      this codebase ever issued ``wal_checkpoint``.
-  3. **Orphaned LangGraph checkpoints.** ``delete_thread_checkpoints`` runs only
-     when a session is explicitly deleted, so an abandoned interview leaves its
-     full per-turn state blobs in ``checkpoints.db`` forever.
+  3. **LangGraph checkpoints.** A deleted session can leave an orphaned
+     thread. An existing but completed or idle interview is NOT an orphan:
+     it can be re-evaluated or resumed, so only redundant snapshots are trimmed.
 
 Deliberately NOT deleted here: interview ``sessions``, ``qa_messages``,
 ``assistant_chats``, ``knowledge_cards``, ``rag_eval_runs``. That is the user's
@@ -25,10 +25,15 @@ explicit admin action instead.
 """
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
+import threading
 import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from backend.config import settings
@@ -57,6 +62,13 @@ _RETENTION_TABLES: tuple[tuple[str, str, str], ...] = (
 # ordering change cannot cost a live interview its state.
 _ORPHAN_GRACE_SECONDS = 24 * 3600
 
+# Per pass: cursor-scan only narrow primary keys, and bound the amount of
+# graph history inspected/deleted. A small database usually finishes in one pass.
+_RESUME_PAGE = 64
+_RESUME_PLAN_LIMIT = 4
+_RESUME_ROW_LIMIT = 64
+_resume_sweep_lock = threading.Lock()
+
 
 @dataclass
 class MaintenanceReport:
@@ -68,6 +80,11 @@ class MaintenanceReport:
     wal_truncated: dict[str, bool] = field(default_factory=dict)
     checkpoints_pruned: int = 0
     orphans_watched: int = 0
+    resume_compaction_keys_examined: int = 0
+    resume_candidates_planned: int = 0
+    resume_threads_compacted: int = 0
+    resume_snapshots_removed: int = 0
+    resume_writes_removed: int = 0
     live_sessions_cleaned: int = 0
     skipped: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -84,6 +101,11 @@ class MaintenanceReport:
             "wal_truncated": self.wal_truncated,
             "checkpoints_pruned": self.checkpoints_pruned,
             "orphans_watched": self.orphans_watched,
+            "resume_compaction_keys_examined": self.resume_compaction_keys_examined,
+            "resume_candidates_planned": self.resume_candidates_planned,
+            "resume_threads_compacted": self.resume_threads_compacted,
+            "resume_snapshots_removed": self.resume_snapshots_removed,
+            "resume_writes_removed": self.resume_writes_removed,
             "live_sessions_cleaned": self.live_sessions_cleaned,
             "skipped": self.skipped,
             "errors": self.errors,
@@ -99,7 +121,7 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
 
 
 def ensure_maintenance_tables() -> None:
-    """Create the orphan-watch table. Called from ``init_all_tables``."""
+    """Maintenance bookkeeping, not user history. Called from init_all_tables."""
     conn = get_db()
     conn.execute(
         """
@@ -109,6 +131,8 @@ def ensure_maintenance_tables() -> None:
         )
         """
     )
+    conn.execute("CREATE TABLE IF NOT EXISTS checkpoint_compaction_cursor ("
+                 "id INTEGER PRIMARY KEY CHECK(id = 1), after_id TEXT NOT NULL)")
     conn.commit()
 
 
@@ -280,6 +304,127 @@ def prune_orphan_checkpoints(report: MaintenanceReport) -> None:
     report.orphans_watched = len(orphans) - pruned
 
 
+# ── Compact derived state belonging to EXISTING resume sessions ──
+
+
+def _resume_candidate(conn, sid, cutoffs):
+    # Don't load reports or arbitrary large blobs while searching. A fresh
+    # activity sample matters even when the user has not yet submitted a turn.
+    return conn.execute("""
+        WITH candidate AS (
+            SELECT session_id, user_id, meta, transcript, updated_at,
+                   (review IS NOT NULL AND review != '') AS completed,
+                   CASE WHEN review IS NOT NULL AND review != '' THEN :done ELSE :idle END AS cutoff
+              FROM sessions WHERE session_id=:sid AND mode='resume'
+               AND typeof(user_id)='text' AND length(trim(user_id))>0
+               AND (review IS NULL OR review='' OR (typeof(review)='text' AND length(trim(review))>0))
+               AND length(CAST(transcript AS BLOB)) BETWEEN 1 AND 2097152
+               AND length(CAST(meta AS BLOB)) BETWEEN 1 AND 1048576
+        )
+        SELECT user_id, meta, transcript, updated_at, completed FROM candidate c
+         WHERE julianday(updated_at) < julianday(c.cutoff, 'unixepoch')
+           AND NOT EXISTS (SELECT 1 FROM live_sessions l WHERE l.session_id=c.session_id
+             AND (l.user_id IS NOT c.user_id OR l.session_type IS NOT 'resume'
+                  OR julianday(l.updated_at) IS NULL OR julianday(l.updated_at) >= julianday(c.cutoff, 'unixepoch')))
+           AND NOT EXISTS (SELECT 1 FROM learning_activity a WHERE a.session_id=c.session_id
+             AND a.phase='training' AND a.bucket >= CAST(c.cutoff/15 AS INTEGER) AND a.active_ms>0)
+    """, {**cutoffs, "sid": sid}).fetchone()
+
+
+def _settled_resume_transcript(row):
+    _, raw_meta, raw_transcript, _, done = row
+    try:
+        meta = json.loads(raw_meta)
+        transcript = json.loads(raw_transcript)
+        if (not isinstance(meta, dict) or meta.get("initialization_status") != "ready"
+                or not isinstance(transcript, list) or not transcript):
+            return None
+        if done:
+            # A non-empty placeholder is not evidence that side effects finished.
+            datetime.fromisoformat(meta.get("synced_at") or "")
+        elif meta.get("synced_at") is not None or meta.get("sync_steps"):
+            return None  # includes partially synced pre-marker legacy sessions
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if any(meta.get(key) is not None for key in (
+        "sync_pending_at", "sync_claim_token", "sync_claimed_at", "evaluation_claim_token",
+        "evaluation_claimed_at", "resume_turn_claim_token", "resume_turn_claimed_at",
+    )):
+        return None
+    return transcript
+
+
+@contextmanager
+def _resume_publish_guard(conn, sid, cutoffs, expected):
+    # Only after graph planning. Lock order: main DB → checkpoint DB. No
+    # graph deserialization under the application's writer lock.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield _resume_candidate(conn, sid, cutoffs) == expected
+    finally:
+        conn.rollback()
+
+
+def compact_resume_history(report: MaintenanceReport) -> None:
+    """Round-robin over existing sessions; never change their contents/last activity."""
+    from backend.storage import database
+    from backend.storage.checkpoint_retention import compact_resume_checkpoints
+
+    now = time.time()
+    cutoffs = {key: now - days * 86400 if days else None for key, days in (
+        ("done", settings.checkpoint_completed_after_days), ("idle", settings.checkpoint_idle_after_days))}
+    if not any(v is not None for v in cutoffs.values()) or not settings.checkpoint_db_path.is_file():
+        return
+    if not _resume_sweep_lock.acquire(blocking=False):
+        report.skipped.append("resume_compaction_already_running")
+        return
+    try:
+        # Isolate BEGIN/ROLLBACK from the normal thread-local unit of work.
+        uri = Path(database.DB_PATH).resolve().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.1, isolation_level=None)) as conn:
+            prior = conn.execute("SELECT after_id FROM checkpoint_compaction_cursor WHERE id=1").fetchone()
+            after = prior[0] if prior else ""
+            page = conn.execute("SELECT session_id,mode FROM sessions WHERE session_id>? "
+                                "ORDER BY session_id LIMIT ?", (after, _RESUME_PAGE)).fetchall()
+            cursor = ""
+            for sid, mode in page:
+                cursor = sid
+                report.resume_compaction_keys_examined += 1
+                row = _resume_candidate(conn, sid, cutoffs) if mode == "resume" else None
+                if row is not None:
+                    transcript = _settled_resume_transcript(row)
+                    if transcript is None:
+                        continue
+                    report.resume_candidates_planned += 1
+                    try:
+                        removed, writes = compact_resume_checkpoints(
+                            settings.checkpoint_db_path, sid, completed=bool(row[-1]), transcript=transcript,
+                            max_delete=_RESUME_ROW_LIMIT - report.resume_snapshots_removed,
+                            publish_guard=partial(_resume_publish_guard, conn, sid, cutoffs, row),
+                        )
+                    except sqlite3.Error as exc:
+                        # A single busy/corrupt thread must not strand the cursor
+                        # on that candidate and starve every following session.
+                        if (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                            report.skipped.append("resume_compaction_database_busy")
+                        else:
+                            report.errors.append(f"resume_compaction: {type(exc).__name__}")
+                        removed, writes = 0, 0
+                    report.resume_threads_compacted += int(removed > 0)
+                    report.resume_snapshots_removed += removed
+                    report.resume_writes_removed += writes
+                if report.resume_candidates_planned >= _RESUME_PLAN_LIMIT or report.resume_snapshots_removed >= _RESUME_ROW_LIMIT:
+                    break
+            else:
+                if len(page) < _RESUME_PAGE:
+                    cursor = ""  # next pass starts a new sweep, including previously busy sessions
+            if cursor != after:
+                conn.execute("INSERT INTO checkpoint_compaction_cursor VALUES (1, ?) "
+                             "ON CONFLICT(id) DO UPDATE SET after_id=excluded.after_id", (cursor,))
+    finally:
+        _resume_sweep_lock.release()
+
+
 # ── Sizes (diagnostics) ──
 
 
@@ -400,7 +545,20 @@ def run_scheduled_maintenance() -> MaintenanceReport:
         report.errors.append(f"checkpoint_prune: {exc}")
         logger.warning("Checkpoint orphan prune failed: %s", exc)
 
-    # WAL truncation last: it reclaims the space freed by everything above.
+    try:
+        compact_resume_history(report)
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            report.skipped.append("resume_compaction_database_busy")
+        else:
+            report.errors.append(f"resume_compaction: {exc}")
+            logger.warning("Resume checkpoint compaction failed: %s", exc)
+    except Exception as exc:
+        report.errors.append(f"resume_compaction: {type(exc).__name__}")
+        logger.exception("Resume checkpoint compaction failed")
+
+    # WAL truncation last; free main-file pages are reusable, not necessarily
+    # returned to the OS (do not VACUUM automatically).
     for label, path in (
         ("interviews.db", settings.db_path),
         ("checkpoints.db", settings.checkpoint_db_path),

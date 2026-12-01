@@ -1,9 +1,11 @@
 """面试记录持久化 (SQLite)."""
 import json
+import math
 import uuid
 from datetime import datetime, timedelta
 
 from backend.storage.database import get_db
+from backend.utils.question_text import question_text_key
 
 
 def new_session_id() -> str:
@@ -70,21 +72,13 @@ def append_message(session_id: str, role: str, content: str, *, user_id: str):
     )
 
 
-def save_drill_answers(
-    session_id: str,
-    answers: list[dict],
-    *,
-    user_id: str,
-    evaluation_token: str | None = None,
-) -> bool:
-    """Save canonical Q&A pairs, fenced to the active evaluation generation."""
-    conn = get_db()
+def _encoded_batch_transcript(conn, session_id: str, user_id: str, answers: list[dict]) -> str | None:
     row = conn.execute(
         "SELECT questions FROM sessions WHERE session_id = ? AND user_id = ?",
         (session_id, user_id),
     ).fetchone()
     if not row:
-        return False
+        return None
     questions = json.loads(row["questions"])
     answer_map = {}
     for answer_row in answers or []:
@@ -118,10 +112,25 @@ def save_drill_answers(
                 "question_id": q["id"],
                 "time": datetime.now().isoformat(),
             })
+    return json.dumps(transcript, ensure_ascii=False)
+
+
+def save_drill_answers(
+    session_id: str,
+    answers: list[dict],
+    *,
+    user_id: str,
+    evaluation_token: str | None = None,
+) -> bool:
+    """Save canonical Q&A pairs, fenced to the active evaluation generation."""
+    conn = get_db()
+    encoded = _encoded_batch_transcript(conn, session_id, user_id, answers)
+    if encoded is None:
+        return False
 
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
     where = "session_id = ? AND user_id = ?"
-    params = [json.dumps(transcript, ensure_ascii=False), session_id, user_id]
+    params = [encoded, session_id, user_id]
     if evaluation_token is not None:
         where += f" AND json_extract({doc}, '$.evaluation_claim_token') = ?"
         params.append(evaluation_token)
@@ -136,20 +145,28 @@ def save_drill_answers(
 
 def save_review(session_id: str, review: str, scores: list = None,
                 weak_points: list = None, overall: dict = None, *, user_id: str,
-                evaluation_token: str | None = None) -> bool:
+                evaluation_token: str | None = None, answers: list[dict] | None = None) -> bool:
+    """Optionally publish replacement answers together with their scored review."""
     conn = get_db()
     where = "session_id = ? AND user_id = ?"
+    columns = "review = ?, scores = ?, weak_points = ?, overall = ?"
     params = [
         review, json.dumps(scores or [], ensure_ascii=False),
         json.dumps(weak_points or [], ensure_ascii=False),
         json.dumps(overall or {}, ensure_ascii=False),
-        session_id, user_id,
     ]
+    if answers is not None:
+        encoded = _encoded_batch_transcript(conn, session_id, user_id, answers)
+        if encoded is None:
+            return False
+        columns += ", transcript = ?"
+        params.append(encoded)
+    params.extend((session_id, user_id))
     if evaluation_token is not None:
         where += " AND json_extract(COALESCE(NULLIF(meta, ''), '{}'), '$.evaluation_claim_token') = ?"
         params.append(evaluation_token)
     cursor = conn.execute(
-        "UPDATE sessions SET review = ?, scores = ?, weak_points = ?, overall = ?, updated_at = CURRENT_TIMESTAMP "
+        f"UPDATE sessions SET {columns}, updated_at = CURRENT_TIMESTAMP "
         f"WHERE {where}",
         params,
     )
@@ -607,6 +624,30 @@ def try_claim_resume_turn(session_id: str, *, user_id: str) -> str | None:
     return claim_token if cursor.rowcount > 0 else None
 
 
+def recover_session_claims() -> int:
+    """Fence durable request claims left behind by a prior single-process run.
+
+    Startup runs after SQLite is initialized and before the app accepts work.
+    Clearing only the claim lease/token fields lets unfinished sync operations
+    resume from their durable ``sync_steps`` while preventing the previous
+    process generation from committing with stale tokens.
+    """
+    conn = get_db()
+    doc = "COALESCE(NULLIF(meta, ''), '{}')"
+    cursor = conn.execute(
+        f"UPDATE sessions SET meta = json_remove({doc}, "
+        "'$.sync_claimed_at', '$.sync_claim_token', "
+        "'$.evaluation_claimed_at', '$.evaluation_claim_token', "
+        "'$.resume_turn_claimed_at', '$.resume_turn_claim_token'), "
+        "updated_at = CURRENT_TIMESTAMP "
+        f"WHERE json_extract({doc}, '$.sync_claim_token') IS NOT NULL "
+        f"OR json_extract({doc}, '$.evaluation_claim_token') IS NOT NULL "
+        f"OR json_extract({doc}, '$.resume_turn_claim_token') IS NOT NULL"
+    )
+    conn.commit()
+    return int(cursor.rowcount)
+
+
 def renew_resume_turn_claim(
     session_id: str, *, user_id: str, claim_token: str,
 ) -> bool:
@@ -916,6 +957,171 @@ def list_sessions_by_topic(topic: str, *, user_id: str, limit: int = 50) -> list
             "updated_at": r["updated_at"],
         })
     return results
+
+
+def list_recent_drill_questions(
+    topic: str, *, user_id: str, limit: int = 20, session_limit: int = 8,
+) -> list[str]:
+    """Recent *published* questions, oldest first so [-N:] selects the newest.
+
+    A drill's durable row is inserted with its final questions at publication;
+    it need not have answers or a review yet. Later saves do not refresh its
+    age. CURRENT_TIMESTAMP has second precision: session_id breaks ties
+    deterministically (it doesn't claim to reconstruct subsecond ordering).
+    """
+    if not isinstance(user_id, str) or not user_id.strip() or not isinstance(topic, str) or not topic.strip():
+        return []
+    limit = max(0, min(int(limit), 20))
+    session_limit = max(0, min(int(session_limit), 12))
+    if not limit or not session_limit:
+        return []
+    # The partial index serves this order directly. Invalid legacy rows consume
+    # a slot too: never search an unbounded history to fill the requested N.
+    rows = get_db().execute(
+        "SELECT questions FROM sessions WHERE user_id = ? AND topic = ? AND mode = 'topic_drill' "
+        "ORDER BY created_at DESC, session_id DESC LIMIT ?", (user_id, topic, session_limit),
+    )
+    newest: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        try:
+            batch = json.loads(row["questions"] or "[]")
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if not isinstance(batch, list):
+            continue
+        for entry in reversed(batch):
+            # Also accept older question-only strings, but never substitute an
+            # answer, hint, or serialization of an unknown object as a question.
+            text = entry.get("question") if isinstance(entry, dict) else entry
+            if not isinstance(text, str):
+                continue
+            text = text.strip()
+            key = question_text_key(text)
+            if key and key not in seen:
+                seen.add(key)
+                newest.append(text)
+                if len(newest) == limit:
+                    return newest[::-1]
+    return newest[::-1]
+
+
+def list_topic_memory_sources(
+    topic: str, *, user_id: str, limit: int = 8, questions_per_session: int = 4,
+) -> list[dict]:
+    """Load a bounded, user-scoped set of completed drill answers for memory review."""
+    if not isinstance(topic, str) or not topic.strip() or not user_id:
+        return []
+    limit = max(1, min(int(limit), 12))
+    questions_per_session = max(1, min(int(questions_per_session), 8))
+    rows = get_db().execute(
+        "SELECT session_id, topic, questions, transcript, scores, created_at "
+        "FROM sessions WHERE user_id = ? AND topic = ? AND mode = 'topic_drill' "
+        "AND review IS NOT NULL AND review != '' "
+        "ORDER BY created_at DESC, session_id DESC LIMIT ?",
+        (user_id, topic, limit),
+    ).fetchall()
+
+    result = []
+    for row in rows:
+        try:
+            questions = json.loads(row["questions"] or "[]")
+            transcript = json.loads(row["transcript"] or "[]")
+            scores = json.loads(row["scores"] or "[]")
+        except (json.JSONDecodeError, TypeError):
+            result.append({
+                "session_id": row["session_id"], "topic": row["topic"],
+                "created_at": row["created_at"], "evidence": [],
+            })
+            continue
+        if not isinstance(questions, list) or not isinstance(transcript, list):
+            result.append({
+                "session_id": row["session_id"], "topic": row["topic"],
+                "created_at": row["created_at"], "evidence": [],
+            })
+            continue
+
+        question_rows: dict[str, list[dict]] = {}
+        for question in questions:
+            if not isinstance(question, dict) or question.get("id") is None:
+                continue
+            question_rows.setdefault(str(question["id"]), []).append(question)
+
+        answers: dict[str, list[str]] = {}
+        for message in transcript:
+            if (not isinstance(message, dict) or message.get("role") != "user"
+                    or message.get("question_id") is None):
+                continue
+            answer = message.get("content")
+            if isinstance(answer, str) and answer.strip():
+                answers.setdefault(str(message["question_id"]), []).append(answer.strip())
+
+        score_rows: dict[str, list[dict]] = {}
+        if isinstance(scores, list):
+            for score in scores:
+                if isinstance(score, dict) and score.get("question_id") is not None:
+                    score_rows.setdefault(str(score["question_id"]), []).append(score)
+
+        evidence = []
+        for question_id, matches in question_rows.items():
+            answer_matches = answers.get(question_id, [])
+            if len(matches) != 1 or len(answer_matches) != 1:
+                continue
+            question = matches[0].get("question")
+            if not isinstance(question, str) or not question.strip():
+                continue
+            score = None
+            assessment = ""
+            matching_scores = score_rows.get(question_id, [])
+            if len(matching_scores) == 1:
+                raw_score = matching_scores[0].get("score")
+                if (not isinstance(raw_score, bool)
+                        and isinstance(raw_score, (int, float))
+                        and math.isfinite(raw_score) and 0 <= raw_score <= 10):
+                    score = raw_score
+                raw_assessment = matching_scores[0].get("assessment")
+                if isinstance(raw_assessment, str):
+                    assessment = raw_assessment[:1000]
+            evidence.append({
+                "question_id": matches[0]["id"],
+                "question": question.strip()[:1000],
+                "answer": answer_matches[0][:2000],
+                "score": score,
+                "assessment": assessment,
+            })
+            if len(evidence) >= questions_per_session:
+                break
+
+        result.append({
+            "session_id": row["session_id"],
+            "topic": row["topic"],
+            "created_at": row["created_at"],
+            "evidence": evidence,
+        })
+    return result
+
+
+def count_completed_topic_sessions_since(
+    topic: str, *, user_id: str, created_at: str | None = None,
+    session_id: str | None = None,
+) -> int:
+    """Count completed topic drills newer than a stored memory consolidation cursor."""
+    if not isinstance(topic, str) or not topic.strip() or not user_id:
+        return 0
+    if not created_at or not session_id:
+        row = get_db().execute(
+            "SELECT COUNT(*) FROM sessions WHERE user_id = ? AND topic = ? "
+            "AND mode = 'topic_drill' AND review IS NOT NULL AND review != ''",
+            (user_id, topic),
+        ).fetchone()
+    else:
+        row = get_db().execute(
+            "SELECT COUNT(*) FROM sessions WHERE user_id = ? AND topic = ? "
+            "AND mode = 'topic_drill' AND review IS NOT NULL AND review != '' "
+            "AND (created_at > ? OR (created_at = ? AND session_id > ?))",
+            (user_id, topic, created_at, created_at, session_id),
+        ).fetchone()
+    return int(row[0]) if row else 0
 
 
 def list_sessions(

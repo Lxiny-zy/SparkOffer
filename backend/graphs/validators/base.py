@@ -33,6 +33,9 @@ class ValidationResult:
     bad_ids: list[int] = field(default_factory=list)
     reasons: dict[int, str] = field(default_factory=dict)
     summary: str = ""
+    # False when only part of a check could be performed. Known defects still
+    # have bad_ids and may be repaired; no findings is not a certified pass.
+    complete: bool = True
 
 
 class Validator(Protocol):

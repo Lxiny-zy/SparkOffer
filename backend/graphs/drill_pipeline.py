@@ -39,10 +39,8 @@ from backend.config import settings
 from backend.ai_config import get_retrieval_setting
 from backend.live_store import drill_sessions, save_live
 from backend.memory import get_profile_summary_for_drill, get_topic_context_for_drill, _load_profile
-from backend.prompts.interviewer import (
-    DRILL_REPAIR_PROMPT,
-)
-from backend.prompts.strategies import allocate_slots, render_strategy_block, difficulty_range_for_plan
+from backend.prompts.interviewer import DRILL_REPAIR_PROMPT, recent_drill_history_block
+from backend.prompts.strategies import allocate_slots, render_strategy_block, difficulty_range_for_plan, SR_SLOT_CONFIRMATION
 from backend.redis_cache import get_cache
 from backend.spaced_repetition import get_due_reviews, init_sr_for_existing_points
 from backend.storage.sessions import create_session, new_session_id
@@ -525,6 +523,9 @@ class DrillPipeline:
         if plan is not None and any(s.weak_point for s in plan.slots):
             question_strategy = render_strategy_block(plan)
             diff_min, diff_max = difficulty_range_for_plan(plan)
+            if not seed_questions and not (self.session_meta or {}).get("practice_target"):
+                self.ctx["uses_sr_slots"] = True
+                question_strategy += SR_SLOT_CONFIRMATION
         else:
             mastery_score = drill_ctx["mastery_score"]
             diff_min, diff_max, question_strategy = self._strategy_for_mastery(mastery_score)
@@ -543,7 +544,6 @@ class DrillPipeline:
 
         profile_summary = get_profile_summary_for_drill(self.user_id)
         weak_points_text = "\n".join(weak_lines) or "暂无"
-        recent_text = "\n".join(f"- {q}" for q in drill_ctx["recent_questions"][-10:]) or "暂无"
         knowledge_text = self.ctx.get("knowledge_ctx", "")
 
         from backend.prompts.interviewer import sized_drill_prompt
@@ -556,7 +556,7 @@ class DrillPipeline:
             mastery_info=drill_ctx["mastery_info"],
             weak_points=weak_points_text,
             high_freq_questions=high_freq or "暂无",
-            recent_questions=recent_text or "暂无",
+            recent_history=recent_drill_history_block(drill_ctx.get("recent_questions", [])),
             past_insights=past_insights_text or "暂无历史数据",
             question_strategy=question_strategy,
             diff_min=diff_min,
@@ -654,7 +654,7 @@ class DrillPipeline:
         )
 
     async def _generate_cold_start(self) -> AsyncGenerator[str, None]:
-        """Phase 7b: shorter diagnostic prompt for never-trained users."""
+        """Keep diagnostics for users without mastery evidence, even on a second set."""
         topic_name = self.ctx["topic_name"]
         knowledge_raw = self.ctx.get("knowledge_ctx", "")
         from backend.prompts.interviewer import sized_drill_prompt
@@ -663,10 +663,11 @@ class DrillPipeline:
             topic_name=topic_name,
             knowledge_context=knowledge_raw,
             rag_quality_hint=self._rag_quality_hint(),
+            recent_history=recent_drill_history_block(self.ctx.get("drill_ctx", {}).get("recent_questions", [])),
         )
 
         async for event in self._stream_questions([
-            SystemMessage(content="你是初次诊断的出题引擎，只返回 JSON 数组。"),
+            SystemMessage(content="你是诊断训练的出题引擎，只返回 JSON 数组。"),
             HumanMessage(content=prompt),
         ], [], self.question_count):
             yield event
@@ -686,10 +687,7 @@ class DrillPipeline:
                 yield sse_event({"type": "question_update", "data": current})
         self.questions = validated
 
-        # Cold start has no weak_points and no slot plan — the validators would
-        # flag every question as "doesn't cover any WP" and trigger a useless
-        # repair loop. Skip validation entirely on cold start.
-        if self.ctx.get("is_cold_start"):
+        if self.ctx.get("is_cold_start") and not self.ctx.get("drill_ctx", {}).get("recent_questions"):
             self.ctx["validator_summary"] = ["cold_start=skipped"]
             return
 
@@ -731,7 +729,7 @@ class DrillPipeline:
             self.ctx["validator_summary"] = ["validation=no-result-skipped"]
             return
 
-        bad_ids, reasons, validator_summaries = validation
+        bad_ids, reasons, validator_summaries, _complete = validation
 
         self.ctx["validator_summary"] = validator_summaries
 
@@ -781,20 +779,26 @@ class DrillPipeline:
 
     def _run_validators(
         self, ctx: ValidationContext,
-    ) -> tuple[list[int], dict[int, str], list[str]]:
+    ) -> tuple[list[int], dict[int, str], list[str], bool]:
         """Run sync validators off the event loop; the caller emits heartbeats."""
         bad_ids: list[int] = []
         reasons: dict[int, str] = {}
         summaries: list[str] = []
-        for validator in DEFAULT_VALIDATORS:
+        # A diagnostic may already have published history but still no mastery
+        # or weak-point plan. Check repetition, not personalized slot coverage.
+        validators = ([v for v in DEFAULT_VALIDATORS if v.name == "semantic_duplicate"]
+                      if self.ctx.get("is_cold_start") else DEFAULT_VALIDATORS)
+        complete = bool(validators)
+        for validator in validators:
             try:
                 result: ValidationResult = validator.validate(self.questions, ctx)
             except Exception as exc:
                 logger.warning("Validator %s crashed: %s", validator.name, exc)
+                complete = False
                 continue
-            summaries.append(
-                f"{validator.name}={'ok' if result.ok else 'fail'}({result.summary})"
-            )
+            complete = complete and result.complete
+            verdict = "fail" if not result.ok else "ok" if result.complete else "incomplete"
+            summaries.append(f"{validator.name}={verdict}({result.summary})")
             if not result.ok:
                 for question_id in result.bad_ids:
                     if question_id in bad_ids:
@@ -804,7 +808,7 @@ class DrillPipeline:
                         question_id, f"{validator.name} flagged this question",
                     )
 
-        return bad_ids, reasons, summaries
+        return bad_ids, reasons, summaries, complete
 
     async def _repair_partial(self, bad_ids: list[int], reasons: dict[int, str]) -> list[dict]:
         """Single LLM call that re-emits ONLY the questions listed in bad_ids."""
@@ -829,10 +833,16 @@ class DrillPipeline:
             topic_name=self.ctx["topic_name"],
             original_questions=original_q_text,
             bad_questions="\n".join(bad_lines),
+            recent_history=recent_drill_history_block(drill_ctx.get("recent_questions", [])),
             user_profile=get_profile_summary_for_drill(self.user_id),
             mastery_info=drill_ctx["mastery_info"],
             weak_points=weak_lines,
         )
+        # Replacing a duplicate must not replace the user's chosen practice
+        # objective. Keep the same target while asking for a different task.
+        if target := (self.session_meta or {}).get("practice_target"):
+            from backend.prompts.practice import TARGETED_PRACTICE_PROMPT
+            prompt += TARGETED_PRACTICE_PROMPT.format(target=target["point"])
 
         from langchain_core.messages import HumanMessage as _Hum, SystemMessage as _Sys
 
@@ -876,7 +886,7 @@ class DrillPipeline:
         # Judge the final artifact, including repaired text and calibrated
         # difficulty. One repair attempt only; a failed recheck is an explicit
         # degraded result, never an unbounded generation loop.
-        if self.ctx.get("is_cold_start"):
+        if self.ctx.get("is_cold_start") and not self.ctx.get("drill_ctx", {}).get("recent_questions"):
             quality = {"status": "not_applicable", "reason": "cold_start"}
         else:
             plan = self.ctx.get("plan")
@@ -899,8 +909,7 @@ class DrillPipeline:
                         yield value
                     else:
                         final_validation = value
-                bad_ids, reasons, summaries = final_validation or ([], {}, [])
-                checked = len(summaries) == len(DEFAULT_VALIDATORS)
+                bad_ids, reasons, summaries, checked = final_validation or ([], {}, [], False)
                 quality = {
                     "status": "passed" if checked and not bad_ids else "degraded",
                     "bad_ids": bad_ids, "checks": summaries,
@@ -917,6 +926,19 @@ class DrillPipeline:
         final_meta = {**(self.session_meta or {}), "question_quality": quality,
                       "artifact_validation": {"repaired": bool(self.ctx.get("format_repaired")), "schema": "artifacts-v1"},
                       "training_spec": {"question_count": self.question_count, "estimated_minutes": self.question_count * 3}}
+        final_meta.pop("sr_question_targets", None)  # only this finalized artifact may assign SR targets
+        # The generator may attest to its own assigned slot, but cannot choose
+        # a point ID. Do not infer a link from text, a seed's position, or a
+        # pre-repair version of the question. Missing attestations cost no retry.
+        if (self.ctx.get("uses_sr_slots") and not self.ctx.get("seed_count") and not self.ctx.get("repair_used")
+                and quality.get("status") == "passed" and len(self.questions) == self.question_count):
+            bindings = {}
+            for i, (q, slot) in enumerate(zip(self.questions, self.ctx["plan"].slots), 1):
+                if (q["id"] == i and type(q.get("sr_slot")) is int and q["sr_slot"] == i
+                        and isinstance(slot.weak_point_id, str) and slot.weak_point_id and slot.weak_point):
+                    bindings[str(i)] = {"weak_point_id": slot.weak_point_id, "point": slot.weak_point}
+            if bindings:
+                final_meta["sr_question_targets"] = bindings
         create_session(
             self.session_id, self.mode, self.topic,
             questions=self.questions, user_id=self.user_id,

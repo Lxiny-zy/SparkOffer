@@ -133,6 +133,38 @@ def test_rebuild_submission_failure_rolls_back_promoted_batch(monkeypatch, tmp_p
     assert list(topic_dir.glob("*.upload")) == []
 
 
+def test_repeated_cancel_cannot_release_staging_during_a_commit(monkeypatch, tmp_path):
+    _patch_topic(monkeypatch, tmp_path)
+
+    async def scenario():
+        started, proceed = asyncio.Event(), asyncio.Event()
+        commit = knowledge._commit_upload_transaction
+
+        async def pause(*args):
+            started.set()
+            await proceed.wait()
+            return await commit(*args)
+
+        monkeypatch.setattr(knowledge, "_commit_upload_transaction", pause)
+        request = asyncio.create_task(knowledge.upload_core_knowledge(
+            "python", [UploadFile(filename="saved.md", file=BytesIO(b"safe"))], user_id="user-1",
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            for _ in range(2):
+                request.cancel()
+                await asyncio.sleep(0)
+            assert knowledge._upload_promote_lock.locked() and not request.done()
+        finally:
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(request, 2)
+
+    asyncio.run(scenario())
+    assert (tmp_path / "python/saved.md").read_bytes() == b"safe"
+    assert not list((tmp_path / "python").glob("*.upload"))
+
+
 def test_batch_size_limit_leaves_no_partial_files(monkeypatch, tmp_path):
     _patch_topic(monkeypatch, tmp_path)
     monkeypatch.setattr(knowledge, "MAX_UPLOAD_BATCH_BYTES", 5)
@@ -155,6 +187,31 @@ def test_batch_size_limit_leaves_no_partial_files(monkeypatch, tmp_path):
     assert existing.read_bytes() == b"keep"
     assert [path.name for path in topic_dir.glob("*.md")] == ["existing.md"]
     assert list(topic_dir.glob("*.upload")) == []
+
+
+@pytest.mark.parametrize("byte_cap,file_cap", [(6, 100), (100, 2)])
+def test_upload_quota_counts_other_topics_but_not_other_users_and_rejects_entire_batch(
+    monkeypatch, tmp_path, byte_cap, file_cap,
+):
+    _patch_topic(monkeypatch, tmp_path)
+    monkeypatch.setattr(type(knowledge.settings), "user_knowledge_path", lambda _, uid: tmp_path / uid)
+    monkeypatch.setattr(knowledge.settings, "knowledge_upload_quota_bytes", byte_cap)
+    monkeypatch.setattr(knowledge.settings, "knowledge_upload_max_files_per_user", file_cap)
+    for uid in ("alice", "other"):
+        directory = tmp_path / uid / "another-topic"
+        directory.mkdir(parents=True)
+        (directory / "old.md").write_bytes(b"keep" if uid == "alice" else b"x" * 128)
+    def submit(*names):
+        return asyncio.run(knowledge.upload_core_knowledge("python", [
+            UploadFile(filename=name, file=BytesIO(b"12")) for name in names
+        ], user_id="alice"))
+
+    with pytest.raises(HTTPException) as err:
+        submit("one.md", "two.md")
+    assert err.value.status_code == 413
+    assert list((tmp_path / "alice/python").iterdir()) == []
+    assert (tmp_path / "alice/another-topic/old.md").read_bytes() == b"keep"
+    assert submit("fits.md")["saved"] == ["fits.md"]
 
 
 def test_core_gets_return_content_version(monkeypatch, tmp_path):

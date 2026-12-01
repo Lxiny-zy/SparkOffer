@@ -12,6 +12,31 @@ class _StaticLLM:
         return AIMessage(content=self.content)
 
 
+def test_inline_grade_references_actual_preceding_turn_not_model_supplied_evidence(monkeypatch):
+    from backend.routers.interview import _resume_inline_scores
+
+    monkeypatch.setattr(resume_interview, "get_langchain_llm", lambda: _StaticLLM(
+        '下一个问题。<!--EVAL:{"score":8,"observation":"准确","question":"invented",'
+        '"answer":"invented","answer_message_index":5,"answer_message_id":"wrong"}-->'
+    ))
+    messages = [AIMessage(content="请介绍项目"), HumanMessage(content="真实作答", id="user-turn")]
+    result = resume_interview._make_interviewer_ask("u")({
+        "system_prompt": "stable", "messages": messages, "phase": "self_intro", "questions_asked": [],
+    })
+    grade = result["eval_history"][0]
+    assert grade["answer_message_index"] == 1 and grade["answer_message_id"] == "user-turn"
+    assert not {"question", "answer"} & grade.keys()
+    assert _resume_inline_scores([grade], messages) == [{
+        "question_id": "user-turn", "question": "请介绍项目", "answer": "真实作答",
+        "score": 8, "assessment": "准确", "phase": "self_intro",
+    }]
+    # Old inline grades and stale message IDs retain the number but must not
+    # acquire an invented association merely because there is one visible pair.
+    for unlinked in ({"score": 8}, {**grade, "answer_message_id": "other"}):
+        row, = _resume_inline_scores([unlinked], messages)
+        assert row["score"] == 8 and row["evidence_status"] == "unlinked" and "question" not in row
+
+
 def test_resume_opening_rejects_empty_model_content(monkeypatch):
     monkeypatch.setattr(resume_interview, "retrieve_resume_chunks", lambda *args, **kwargs: ["resume"])
     monkeypatch.setattr(

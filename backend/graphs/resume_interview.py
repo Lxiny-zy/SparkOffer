@@ -137,9 +137,9 @@ def _make_init_interview(user_id: str):
 
         return {
             "messages": [AIMessage(content=opening)],
+            # This frozen prefix already contains the complete resume, KB and
+            # profile. SqliteSaver serializes all channel values per checkpoint.
             "system_prompt": system_prompt,
-            "resume_context": resume_ctx,
-            "knowledge_context": knowledge_ctx,
             "phase": InterviewPhase.GREETING.value,
             "questions_asked": [],
             "phase_question_count": 0,
@@ -206,6 +206,14 @@ def _make_interviewer_ask(user_id: str):
         if eval_data:
             eval_data["phase"] = state.get("phase", "")
             eval_data["question_index"] = count
+            # Keep one reference rather than duplicating two long utterances in
+            # every subsequent checkpoint. The model must not choose the turn.
+            for key in ("question", "answer", "answer_message_index", "answer_message_id"):
+                eval_data.pop(key, None)
+            if len(history) >= 2 and isinstance(history[-2], AIMessage) and isinstance(history[-1], HumanMessage):
+                eval_data["answer_message_index"] = len(history) - 1
+                if history[-1].id:
+                    eval_data["answer_message_id"] = history[-1].id
             result["last_eval"] = eval_data
             result["eval_history"] = list(state.get("eval_history", [])) + [eval_data]
             logger.info(
@@ -278,7 +286,7 @@ def wait_for_answer(state: ResumeInterviewState) -> dict:
     return {}
 
 
-def compile_resume_interview(user_id: str):
+def compile_resume_interview(user_id: str, *, checkpointer=None):
     """Build and compile the resume interview graph."""
     graph = StateGraph(ResumeInterviewState)
 
@@ -299,6 +307,6 @@ def compile_resume_interview(user_id: str):
     })
 
     return graph.compile(
-        checkpointer=get_checkpointer(),
+        checkpointer=get_checkpointer() if checkpointer is None else checkpointer,
         interrupt_before=["wait"],
     )

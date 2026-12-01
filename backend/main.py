@@ -1,16 +1,18 @@
 """FastAPI entry point — SparkOffer interview training system."""
 import logging
 import os
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from backend.config import settings
+from backend.config import REQUEST_BODY_CEILINGS, settings
 from backend.utils import request_context
 from backend.utils.error_store import get_error_store, init_error_store
 from backend.utils.obs_logging import install_structured_logging, resolve_log_format
@@ -53,6 +55,14 @@ async def lifespan(app: FastAPI):
     init_config()
     init_all_tables()
 
+    # Claims are process-local leases persisted in session metadata. On startup
+    # there is no live request owner from the prior process; clearing their
+    # tokens fences stale workers while preserving resumable sync_steps.
+    from backend.storage.sessions import recover_session_claims
+    recovered_claims = recover_session_claims()
+    if recovered_claims:
+        logger.info("Recovered %d session claim(s) from the previous process", recovered_claims)
+
     emb_backend = get_effective("embedding", "backend") or settings.embedding_backend_mode()
     emb_model = get_effective("embedding", "api_model") or settings.active_embedding_target()
     logger.info("Initializing embedding backend=%s target=%s", emb_backend, emb_model)
@@ -77,6 +87,8 @@ async def lifespan(app: FastAPI):
     # Start background embedding task queue
     from backend.embedding_tasks import get_task_queue
     await get_task_queue().start()
+    from backend.memory_dreaming import start_memory_dream_worker
+    await start_memory_dream_worker()
     from backend.training_runs import recover as recover_training_runs
     await recover_training_runs()
     from backend.storage.assistant_turns import recover as recover_assistant_turns
@@ -121,6 +133,8 @@ async def lifespan(app: FastAPI):
     logger.info("Startup complete.")
 
     yield
+    from backend.memory_dreaming import stop_memory_dream_worker
+    await stop_memory_dream_worker()
     from backend.training_runs import stop as stop_training_runs
     await stop_training_runs()
 
@@ -151,14 +165,76 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="SparkOffer", version="0.3.0", lifespan=lifespan)
 
 
-def _request_limit_for_path(path: str) -> int | None:
-    """Return the larger streaming limit only for multipart upload routes."""
+def _large_body_route(path: str) -> str | None:
+    """Single allowlist shared by the byte cap and pre-parser authentication."""
     normalized = path.rstrip("/")
-    if normalized.startswith("/api/knowledge/") and normalized.endswith("/upload"):
-        return settings.max_knowledge_upload_request_bytes
+    segments = normalized.split("/")
+    if (len(segments) == 5 and segments[:3] == ["", "api", "knowledge"]
+            and segments[3] and segments[4] == "upload"):
+        return "knowledge"
     if normalized == "/api/resume/upload":
-        return settings.max_resume_upload_request_bytes
+        return "resume"
+    if (len(segments) == 6 and segments[:4] == ["", "api", "qa-arena", "sessions"]
+            and segments[4] and segments[5] == "chat"):
+        return "qa_chat"
     return None
+
+
+def _effective_body_limit(setting: str) -> int:
+    # Older .env examples set 40 MiB/512 MiB. Keep accepting those files at
+    # startup without letting them raise an ASGI parser ceiling; lower is fine.
+    return max(1, min(getattr(settings, setting), REQUEST_BODY_CEILINGS[setting]))
+
+
+def _request_limit_for_path(path: str) -> int | None:
+    setting = {
+        "knowledge": "max_knowledge_upload_request_bytes",
+        "resume": "max_resume_upload_request_bytes",
+        "qa_chat": "max_qa_chat_request_bytes",
+    }.get(_large_body_route(path))
+    return _effective_body_limit(setting) if setting else None
+
+
+_active_knowledge_uploads: set[str] = set()
+
+
+@asynccontextmanager
+async def _large_body_guard(scope):
+    route = _large_body_route(scope.get("path", ""))
+    if route is None:
+        yield None
+        return
+    authorization = next(
+        (value for name, value in scope.get("headers", []) if name.lower() == b"authorization"),
+        b"",
+    ).decode("latin-1", errors="ignore")
+    scheme, separator, token = authorization.partition(" ")
+    if not separator or scheme.lower() != "bearer" or not token.strip():
+        yield (401, "Not authenticated")
+        return
+    try:
+        from backend.auth import get_current_user
+        credentials = HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials=token.strip(),
+        )
+        user_id = await asyncio.to_thread(get_current_user, credentials)
+    except HTTPException as exc:
+        yield (exc.status_code, str(exc.detail))
+        return
+    if route != "knowledge":
+        yield None
+        return
+
+    # Single-worker deployment: check and reserve without an await. Reject,
+    # don't queue multipart bodies. A busy tenant cannot occupy both slots.
+    if user_id in _active_knowledge_uploads or len(_active_knowledge_uploads) >= settings.knowledge_upload_concurrency:
+        yield (429, "知识上传正在进行，请稍后重试")
+        return
+    _active_knowledge_uploads.add(user_id)
+    try:
+        yield None
+    finally:
+        _active_knowledge_uploads.discard(user_id)
 
 
 @app.get("/health/live", include_in_schema=False)
@@ -334,8 +410,9 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 # limit so the id is bound before an oversized body can be rejected.
 app.add_middleware(
     RequestBodyLimitMiddleware,
-    max_bytes=settings.max_request_body_bytes,
+    max_bytes=_effective_body_limit("max_request_body_bytes"),
     path_limit_resolver=_request_limit_for_path,
+    pre_parse_guard=_large_body_guard,
 )
 app.add_middleware(RequestContextMiddleware)
 _cors_origins = [o.strip() for o in settings.cors_allow_origins.split(",") if o.strip()]

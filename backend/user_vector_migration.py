@@ -256,6 +256,7 @@ class QdrantUserMigration:
             payload["user_id"] = self.new_user_id
             point_id = make_point_id(
                 self.new_user_id, session_id, chunk_type, content,
+                topic=payload.get("topic"), metadata=payload,
             )
             if point_id in mapped:
                 raise RuntimeError(

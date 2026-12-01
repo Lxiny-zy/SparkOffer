@@ -16,6 +16,7 @@ from backend.config import settings
 from backend.indexer import load_topics, evict_topic_cache, topic_chunk_count
 from backend.embedding_tasks import schedule_index_rebuild, try_schedule_index_rebuild, get_task_queue
 from backend.auth import get_current_user
+from backend.utils.durable_task import finish_durable
 from backend.utils.files import (
     atomic_write_text,
     exclusive_file_lock,
@@ -32,9 +33,9 @@ _WINDOWS_RESERVED_NAMES = {
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
-MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200MB per file
+MAX_UPLOAD_BYTES = 32 * 1024 * 1024  # 32 MiB per file
 MAX_UPLOAD_FILES = 20
-MAX_UPLOAD_BATCH_BYTES = 500 * 1024 * 1024
+MAX_UPLOAD_BATCH_BYTES = 60 * 1024 * 1024  # leave multipart overhead below the ASGI 64 MiB cap
 MAX_CORE_INLINE_BYTES = 256 * 1024
 MAX_CORE_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_SINGLE_CORE_READ_BYTES = 8 * 1024 * 1024
@@ -262,12 +263,45 @@ def _rollback_promoted_uploads(promoted: list[Path]) -> None:
             )
 
 
+def _check_upload_quota(user_id: str, staged: list[tuple[str, Path]]) -> None:
+    """Count this tenant's knowledge sources, not sidecars, vectors or staging.
+
+    Called under _upload_promote_lock before publishing ANY file of the batch.
+    Existing or over-budget libraries remain readable; nothing is evicted.
+    """
+    size = sum(path.stat().st_size for _, path in staged)
+    count = len(staged)
+    byte_limit = settings.knowledge_upload_quota_bytes
+    file_limit = settings.knowledge_upload_max_files_per_user
+
+    def check():
+        if size > byte_limit or count > file_limit:
+            raise HTTPException(413, "本次上传将超过个人知识库的容量或文件数上限，未保存任何文件")
+
+    def fail_scan(exc):
+        raise exc  # do not approve an upload based on an incomplete directory scan
+
+    check()
+    for directory, _, files in os.walk(settings.user_knowledge_path(user_id), onerror=fail_scan):
+        for filename in files:
+            path = Path(directory) / filename
+            if path.suffix.lower() not in KNOWLEDGE_EXTS or path.is_symlink():
+                continue
+            try:
+                size += path.stat().st_size
+            except FileNotFoundError:
+                continue  # deleted by a concurrent user edit
+            count += 1
+            check()
+
+
 async def _commit_upload_transaction(
     topic_dir: Path,
     staged: list[tuple[str, Path]],
     topic: str,
     user_id: str,
 ) -> list[str]:
+    await asyncio.to_thread(_check_upload_quota, user_id, staged)
     promoted = await asyncio.to_thread(_promote_staged_uploads, topic_dir, staged)
     try:
         # Queue submission owns asyncio state and must run on the event-loop
@@ -283,18 +317,6 @@ async def _commit_upload_transaction(
             logger.warning("Unable to evict topic cache during upload rollback: %s", cache_exc)
         raise
     return [path.name for path in promoted]
-
-
-async def _run_transaction_to_completion(coro):
-    """Wait for a filesystem worker even when the HTTP client disconnects."""
-    task = asyncio.create_task(coro)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        try:
-            await task
-        finally:
-            raise
 
 
 def _glob_knowledge_files(topic_dir: Path) -> list[Path]:
@@ -561,7 +583,7 @@ async def upload_core_knowledge(topic: str, files: list[UploadFile] = File(...),
 
         if staged:
             async with _upload_promote_lock:
-                saved = await _run_transaction_to_completion(
+                saved = await finish_durable(
                     _commit_upload_transaction(topic_dir, staged, topic, user_id),
                 )
     finally:

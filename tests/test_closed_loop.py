@@ -555,6 +555,69 @@ def test_targeted_generation_commits_snapshot_then_drives_exact_sr_update(
     assert updated["evidence"][-1]["match_method"] == "stable_id"
 
 
+def test_ordinary_drill_positive_null_uses_only_frozen_attested_slots(store, monkeypatch):
+    from backend.graphs import drill_pipeline, difficulty_anchors
+    from backend.graphs.validators.base import ValidationResult
+    from backend.prompts.strategies import allocate_slots
+    from backend.routers import interview
+    from backend.storage.sessions import get_session
+
+    with memory.profile_transaction("u") as p:
+        p["weak_points"] = [{"point": "唯一目标", "topic": "agent", "mastery": 20}]
+    point = memory.get_profile("u")["weak_points"][0]
+    plan = allocate_slots([point], set(), seed=8, total_slots=5)
+    class Good:
+        name = "check"
+        def validate(self, *args):
+            return ValidationResult(ok=True, summary="ok")
+    monkeypatch.setattr(drill_pipeline, "DEFAULT_VALIDATORS", [Good()])
+    monkeypatch.setattr(drill_pipeline, "has_pool", lambda _topic: False)
+    monkeypatch.setattr(drill_pipeline, "_load_high_freq", lambda *_: "")
+    monkeypatch.setattr(drill_pipeline, "get_profile_summary_for_drill", lambda *a: "")
+    monkeypatch.setattr(difficulty_anchors, "calibrate_difficulties", lambda *a: (0, 5))
+    monkeypatch.setattr(drill_pipeline, "save_live", lambda *a, **kw: None)
+    monkeypatch.setattr(interview, "session_sync_steps", lambda *a, **kw: {"profile", "knowledge_extract:agent", "high_freq:agent"})
+
+    async def noop(*a, **kw): return True
+    for name in ("_mark_sync_step", "_skip_deleted_topic_steps", "_confirm_profile_operations"):
+        monkeypatch.setattr(interview, name, noop)
+    monkeypatch.setattr(interview, "mark_session_synced", lambda *a, **kw: True)
+
+    async def exercise(pass_number, no_attestation=False):
+        pipeline = drill_pipeline.DrillPipeline("agent", "u", question_count=5)
+        pipeline.ctx = {"topic_name": "agent", "drill_ctx": {"mastery_info": "", "recent_questions": []},
+                        "due_points": [], "all_weak": [point["point"]], "plan": plan}
+        # Exercise the real streaming parser + finalization; mock only model
+        # tokens and optional validators. Even free questions mention the same
+        # words; their correct answers must NOT count as targeted evidence.
+        async def tokens(_llm, messages):
+            assert "sr_slot" in messages[-1].content
+            yield "token", json.dumps([{"id": i, "question": f"唯一目标 {i}", "difficulty": 3,
+                                        "sr_slot": (None if no_attestation else i)} for i in range(1, 6)])
+        monkeypatch.setattr(drill_pipeline, "get_langchain_llm", lambda: object())
+        monkeypatch.setattr(drill_pipeline, "iter_llm_stream", tokens)
+        _ = [item async for item in pipeline._stage_generate()]
+        _ = [item async for item in pipeline._stage_finalize()]
+        session = get_session(pipeline.session_id, user_id="u")
+        expected = [] if no_attestation else [str(i) for i, slot in enumerate(plan.slots, 1) if slot.weak_point_id]
+        assert list(session["meta"].get("sr_question_targets", {})) == expected
+        high_scores = [{"question_id": q["id"], "score": 8, "weak_point": None, "difficulty": 3}
+                       for q in session["questions"]]
+        for _retry in (False, True):
+            await interview._apply_drill_side_effects(pipeline.session_id, "agent", session["questions"], [], high_scores, {}, "u", "claim")
+        wp = memory.get_profile("u")["weak_points"][0]
+        assert wp.get("attempts", 0) == pass_number
+        if expected:
+            assert wp["sr"]["consecutive_high"] == pass_number
+            assert [str(q["question_id"]) for q in wp["evidence"][-1]["questions"]] == expected
+            assert wp["evidence"][-1]["match_method"] == "stable_id"
+        assert bool(wp.get("improved")) == (pass_number == 3)
+
+    asyncio.run(exercise(0, no_attestation=True))
+    for n in (1, 2, 3):
+        asyncio.run(exercise(n))
+
+
 def test_turn_api_owner_boundary_and_read_retry_authorization(store):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

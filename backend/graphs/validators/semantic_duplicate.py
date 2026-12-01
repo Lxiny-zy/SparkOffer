@@ -1,4 +1,4 @@
-"""Validator: drop questions that look like recent ones or duplicate each other.
+"""Flag questions that look like recent ones or duplicate each other.
 
 Uses Redis-cached embeddings (Phase 0). The cosine threshold is intentionally
 high (0.9) — the dedup validator should only fire on near-identical paraphrases,
@@ -8,8 +8,12 @@ from __future__ import annotations
 
 import logging
 
-from .base import ValidationContext, ValidationResult
+import numpy as np
 
+from backend.utils.question_text import question_text_key
+from backend.vector_store.base import _cosine_similarity
+
+from .base import ValidationContext, ValidationResult
 
 logger = logging.getLogger("uvicorn")
 
@@ -22,73 +26,71 @@ class SemanticDuplicateValidator:
     name = "semantic_duplicate"
 
     def validate(self, questions: list[dict], ctx: ValidationContext) -> ValidationResult:
-        if not questions:
-            return ValidationResult(ok=True, summary="empty")
+        history = {key: text for text in ctx.recent_questions[-20:] if (key := question_text_key(text))}
+        reasons = {}
+        ids = []
+        candidates = []
+        seen = set()
+        for q in questions:
+            qid, text = q.get("id"), q.get("question")
+            key = question_text_key(text)
+            if qid is None or not key:
+                continue  # schema validation owns incomplete question objects
+            ids.append(qid)
+            if key in history:
+                reasons[qid] = "本题与最近历史题的完整题干相同。请保留练习目标，改用不同问题。"
+            elif key in seen:
+                reasons[qid] = "本题与同批早一题题干相同。请改用不同问题。"
+            else:
+                candidates.append((qid, text))
+            seen.add(key)
 
-        try:
-            import numpy as np
+        complete = True
+        if candidates and (history or len(candidates) > 1):
+            try:
+                from backend.llm_provider import get_embedding
+                from backend.redis_cache import get_cache
 
-            from backend.redis_cache import get_cache
-            from backend.vector_memory import _cosine_similarity
+                model, cache = get_embedding(), get_cache()
 
-            cache = get_cache()
+                def embed(text):
+                    try:
+                        v = np.asarray(cache.embed_text(text, model=model), dtype=np.float32)
+                        if v.ndim != 1 or not v.size or not np.all(np.isfinite(v)) or not (1e-10 < np.linalg.norm(v) < np.inf):
+                            return None
+                        return v
+                    except Exception:  # noqa: BLE001 -- optional provider row; missing coverage is recorded below
+                        return None
 
-            def _embed(text: str):
-                try:
-                    from backend.llm_provider import get_embedding
-                    return cache.embed_text(text, model=get_embedding())
-                except Exception:
-                    return None
+                def matches(vector, refs):
+                    nonlocal complete
+                    compatible = [v for v in refs if v is not None and v.shape == vector.shape]
+                    if len(compatible) != len(refs):
+                        complete = False
+                    return bool(compatible and float(_cosine_similarity(vector, np.stack(compatible)).max()) >= DUP_THRESHOLD)
 
-            recent_embs = [e for e in (_embed(q) for q in ctx.recent_questions[-20:] if q) if e is not None]
-
-            def _dim_safe_matrix(rows, ref):
-                """混维度守卫：换过 embedding 模型后缓存里可能残留旧维度向量，
-                直接 np.stack 后与 ref 做 cosine 会 ValueError 打断出题。这里只保留
-                与 ref 同维度的行；过滤后为空返回 None（视为无可比项，安全跳过）。"""
-                same = [r for r in rows if r.shape == ref.shape]
-                return np.stack(same) if same else None
-
-            bad_ids: list[int] = []
-            reasons: dict[int, str] = {}
-            kept_embs: list[np.ndarray] = []
-            for q in questions:
-                qtext = q.get("question") or ""
-                if not qtext:
-                    continue
-                emb = _embed(qtext)
-                if emb is None:
-                    # Don't push None into kept_embs — the later np.stack would
-                    # filter it out and fall over when *every* embed failed.
-                    continue
-                # Check against recent history.
-                recent_matrix = _dim_safe_matrix(recent_embs, emb)
-                if recent_matrix is not None:
-                    sims = _cosine_similarity(emb, recent_matrix)
-                    if float(sims.max()) >= DUP_THRESHOLD:
-                        bad_ids.append(q.get("id"))
-                        reasons[q.get("id")] = "本题与最近 20 道历史题重复（cosine ≥ 0.9）。请改一道明显不同的题。"
-                        # A rejected duplicate must NOT become a reference vector —
-                        # otherwise a later question gets compared against a question
-                        # we already threw away, corrupting the dedup decision.
+                recent = [embed(text) for text in history.values()]
+                kept = []
+                for qid, text in candidates:
+                    vector = embed(text)
+                    if vector is None:
+                        complete = False
+                    elif matches(vector, recent):
+                        reasons[qid] = "本题与最近历史题语义重复（cosine ≥ 0.9）。请保留练习目标，改用不同问题。"
                         continue
-                # Check against earlier questions in the same batch.
-                batch_matrix = _dim_safe_matrix(kept_embs, emb)
-                if batch_matrix is not None:
-                    sims = _cosine_similarity(emb, batch_matrix)
-                    if float(sims.max()) >= DUP_THRESHOLD:
-                        bad_ids.append(q.get("id"))
-                        reasons[q.get("id")] = "本题与同批早一题重复。请改成考察不同角度。"
+                    elif matches(vector, kept):
+                        reasons[qid] = "本题与同批早一题语义重复。请改成考察不同角度。"
                         continue
-                kept_embs.append(emb)
+                    kept.append(vector)  # a rejected duplicate is never a comparison reference
+            except Exception as exc:  # noqa: BLE001 -- keep exact matches if the optional provider is unavailable
+                complete = False
+                logger.warning("Question duplicate check could not complete semantic comparisons (%s)", type(exc).__name__)
 
-            bad_ids = [i for i in bad_ids if i is not None][:MAX_BAD_QUESTIONS]
-            if not bad_ids:
-                return ValidationResult(ok=True, summary="no semantic duplicates")
-            return ValidationResult(
-                ok=False, bad_ids=bad_ids, reasons=reasons,
-                summary=f"{len(bad_ids)} semantic duplicate(s)",
-            )
-        except Exception as exc:
-            logger.warning("SemanticDuplicate validator skipped: %s", exc)
-            return ValidationResult(ok=True, summary=f"skipped ({exc})")
+        # Repair is bounded and follows the artifact's order, not the order in
+        # which lexical/semantic checks find duplicates.
+        bad_ids = [qid for qid in ids if qid in reasons][:MAX_BAD_QUESTIONS]
+        summary = f"{len(reasons)} duplicate(s)" if reasons else "no semantic duplicates"
+        if not complete:
+            summary = f"semantic_incomplete; {len(reasons)} duplicate(s)"
+        return ValidationResult(ok=not bad_ids, bad_ids=bad_ids, reasons={i: reasons[i] for i in bad_ids},
+                                summary=summary, complete=complete)

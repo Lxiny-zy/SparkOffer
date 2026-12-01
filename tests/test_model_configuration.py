@@ -139,7 +139,7 @@ def test_full_jd_and_resume_evidence_survive_generation(monkeypatch, tmp_path):
     monkeypatch.setattr(resume_interview, "get_profile_summary", lambda *a: "profile")
     monkeypatch.setattr(resume_interview, "get_langchain_llm", Fake)
     state = resume_interview._make_init_interview("u")({})
-    assert state["resume_context"] == evidence and state["knowledge_context"] == evidence
+    assert state["system_prompt"] == seen[0][0].content and state["system_prompt"].count(evidence) == 2
     assert seen[0][0].content.count("END-REFERENCE") == 2
 
 

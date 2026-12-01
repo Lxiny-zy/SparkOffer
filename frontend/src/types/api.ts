@@ -83,6 +83,35 @@ export interface TopicMastery {
   last_assessed?: string;
 }
 
+export interface TopicMemoryEvidence {
+  session_id: string;
+  question_id: number | string;
+  quote: string;
+  score?: number | null;
+}
+
+export interface TopicMemoryItem {
+  id: string;
+  category: "recurring_gap" | "effective_strategy" | "progress_pattern";
+  claim: string;
+  evidence: TopicMemoryEvidence[];
+  review_status?: "candidate" | "accepted" | "disputed";
+  user_note?: string;
+  user_reviews?: { status: "accepted" | "disputed"; note: string; at: string }[];
+}
+
+export interface TopicMemory {
+  schema?: string;
+  source_sessions?: string[];
+  updated_at?: string;
+  items?: TopicMemoryItem[];
+  reviews?: Record<string, {
+    status: "accepted" | "disputed";
+    note?: string;
+    anchor?: Pick<TopicMemoryItem, "claim" | "category" | "evidence">;
+  }>;
+}
+
 export interface Profile {
   stats?: {
     total_sessions: number;
@@ -102,6 +131,7 @@ export interface Profile {
   strong_points?: StrongPoint[];
   thinking_patterns?: ThinkingPatterns;
   communication?: CommunicationObservations;
+  topic_memories?: Record<string, TopicMemory>;
   /** key→display-name for topics (mastery/weak/strong store topic *keys*). */
   topic_names?: Record<string, string>;
   updated_at?: string;

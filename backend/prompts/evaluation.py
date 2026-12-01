@@ -6,6 +6,7 @@ CONTROLLED_QUESTION_PROMPT = """为 {topic} 生成 {count} 道面试题。
 <knowledge>{knowledge}</knowledge>
 <profile>{profile}</profile>
 <memory>{memory}</memory>
+<dream_memory>{dream_memory}</dream_memory>
 只返回 JSON 数组，每项包括 question（非空题目）、difficulty（1–5 的整数）、focus_area。
 不要输出参考答案或分析过程。
 """

@@ -13,9 +13,20 @@ import TopicRadarChart from "@/components/charts/TopicRadarChart";
 import DimensionTrendChart from "@/components/charts/DimensionTrendChart";
 import LearningHeatmap from "@/components/charts/LearningHeatmap";
 import KnowledgeTreemap from "@/components/charts/KnowledgeTreemap";
-import type { Profile as ProfileType } from "../types/api";
+import type { Profile as ProfileType, TopicMemory, TopicMemoryItem } from "../types/api";
 import { WeakPointEvidence } from "../components/WeakPointEvidence";
+import { TopicMemoryEvidence } from "../components/TopicMemoryEvidence";
 import LearningProgress from "../components/LearningProgress";
+
+function archivedDisputes(memory: TopicMemory): TopicMemoryItem[] {
+  const visible = new Set((memory.items ?? []).map(item => item.id));
+  return Object.entries(memory.reviews ?? {}).flatMap(([id, review]) => {
+    // Some pre-upgrade ledger rows have only a hash. Do not invent the text
+    // or present a restore button that cannot supply a verified claim.
+    if (visible.has(id) || review.status !== "disputed" || !review.anchor?.claim) return [];
+    return [{ ...review.anchor, id, review_status: "disputed", user_note: review.note }];
+  });
+}
 
 interface CollapsibleListProps {
   items: any[];
@@ -80,11 +91,14 @@ export default function Profile() {
     );
   }
 
+  const hasTopicMemory = Object.values(profile?.topic_memories ?? {}).some(memory =>
+    (memory.items ?? []).length > 0 || archivedDisputes(memory).length > 0);
   const hasData = profile && (
     (profile.stats?.total_sessions ?? 0) > 0 ||
     (profile.stats?.total_answers ?? 0) > 0 ||
     (profile.weak_points || []).length > 0 ||
-    (profile.strong_points || []).length > 0
+    (profile.strong_points || []).length > 0 ||
+    hasTopicMemory
   );
 
   if (!hasData) {
@@ -362,6 +376,48 @@ export default function Profile() {
             ))}
           </div>
         </div>
+      )}
+
+      {hasTopicMemory && (
+        <section className="mb-7" aria-labelledby="topic-memory-heading">
+          <div className="flex items-center gap-2 text-base font-semibold mb-1">
+            <Brain size={18} className="text-primary" />
+            <h2 id="topic-memory-heading">跨会话记忆</h2>
+          </div>
+          <p className="text-xs text-dim mb-4">模型整理的候选观察保留作答引用；审核状态会影响后续同主题训练。</p>
+          {Object.entries(profile!.topic_memories ?? {}).map(([topic, memory]) => {
+            const items = memory.items ?? [];
+            const archived = archivedDisputes(memory);
+            if (!items.length && !archived.length) return null;
+            return (
+              <div key={topic} className="mb-5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2 mb-2">
+                  <h3 className="text-sm font-semibold">{profile!.topic_names?.[topic] ?? topic}</h3>
+                  {memory.updated_at && <span className="text-xs text-dim">整理于 {memory.updated_at.slice(0, 10)}</span>}
+                </div>
+                {items.map(item => (
+                  <TopicMemoryEvidence
+                    key={item.id}
+                    topic={topic}
+                    topicName={profile!.topic_names?.[topic] ?? topic}
+                    item={item}
+                    onChanged={loadProfile}
+                  />
+                ))}
+                {archived.length > 0 && (
+                  <details className="mt-2 text-sm">
+                    <summary className="cursor-pointer text-dim">不在最近训练中的已排除观察 · {archived.length} 条</summary>
+                    <p className="my-2 text-xs text-dim">恢复只会撤销排除；有可核验的作答依据时，这条观察才可能再次用于训练。</p>
+                    {archived.map(item => (
+                      <TopicMemoryEvidence key={item.id} topic={topic} topicName={profile!.topic_names?.[topic] ?? topic}
+                        item={item} onChanged={loadProfile} />
+                    ))}
+                  </details>
+                )}
+              </div>
+            );
+          })}
+        </section>
       )}
 
       {((profile!.thinking_patterns?.strengths || []).length > 0 ||

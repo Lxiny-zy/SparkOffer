@@ -73,6 +73,8 @@ vim .env
 | `QDRANT_IMAGE`        | 默认固定 `qdrant/qdrant:v1.12.0`；升级前先做 snapshot 与恢复演练 |
 | `QDRANT_API_KEY`      | Qdrant 鉴权密钥，compose 部署必填，backend 与 Qdrant 使用同一值 |
 
+**上传与入口配置：**普通请求体上限为 1 MiB；只有已认证的知识上传、简历上传、图片问答分别放宽到 64、32、40 MiB（含请求封装）。旧 `.env` 中更大的值不再生效，小值仍然有效。知识上传默认每账户同时 1 个、进程同时 2 个；上传后的知识源文件总量默认不得超过 256 MiB / 4096 个文件，超额时整批拒绝，不删除旧数据。变量名见 `.env.example`。外层代理如有自己的请求体上限，要允许相应路由的合法大小；`proxy_request_buffering off` 让后端有机会在外层完整缓存上传前拒绝请求。
+
 可用以下命令分别生成独立密钥：
 
 ```bash
@@ -107,6 +109,10 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
+        # The inner proxy and ASGI enforce the lower per-route limits.
+        client_max_body_size 64m;
+        proxy_http_version 1.1;
+        proxy_request_buffering off;
         proxy_buffering off;
         proxy_read_timeout 300s;
     }
@@ -264,7 +270,7 @@ python scripts/check_sqlite_integrity.py --db data/interviews.db
 
 ### 数据留存
 
-后台维护任务（默认每 6 小时，见 `MAINTENANCE_INTERVAL_HOURS`）只清理遥测与瞬时账本：
+后台维护任务（默认每 6 小时，见 `MAINTENANCE_INTERVAL_HOURS`）按以下周期清理遥测与瞬时账本：
 
 | 表 | 默认留存 | 环境变量 |
 |---|---|---|
@@ -278,9 +284,9 @@ python scripts/check_sqlite_integrity.py --db data/interviews.db
 `knowledge_cards`、`rag_eval_runs` 是长期画像、趋势图和 SM-2 调度的输入，静默过期会
 直接摧毁产品核心价值。它们的行数在 `/diagnostics` 页面上报，增长由你判断。
 
-同一个维护任务还会：截断 WAL（`wal_checkpoint(TRUNCATE)`，此前从未执行过，长跑进程
-的 -wal 会持续膨胀）、清理 24 小时未更新的 live session、剪除孤儿 LangGraph
-checkpoint（被放弃的面试留下的状态；有 24 小时宽限期，且 `sessions` 表为空时拒绝执行）。
+同一个任务也会截断 WAL、清理过期的 live-session 缓存，并剪除**没有对应会话行**的孤儿 checkpoint（有 24 小时宽限期，`sessions` 表为空时不执行）。长期未打开的面试仍有会话行，**不是孤儿**。
+
+对仍有会话的简历面试，维护只折叠已经证明多余的图快照：默认已完成且同步的满 1 天、未完成的静置满 30 天才进入候选。`CHECKPOINT_COMPLETED_AFTER_DAYS`、`CHECKPOINT_IDLE_AFTER_DAYS` 可分别调整，设 `0` 关闭相应类别。近期训练活动、正在初始化/回复/评估/同步、状态不明或无法核对已发布对话时跳过。整轮最多扫描 64 个会话键、规划 4 个线程、删除 64 条旧快照；后续从维护游标继续。诊断的 `maintenance.last_run` 单独报告受影响线程、快照和关联 writes 的行数，不与整线程孤儿删除混算。删除后页可被 SQLite 再利用，不保证 `.db` 文件立刻缩小，也不自动 `VACUUM`。
 
 `VACUUM` **不在**自动路径里 —— 它需要排它锁和与库等大的空闲磁盘。要执行时在
 `/diagnostics` 页面点「维护 + VACUUM」。

@@ -6,6 +6,7 @@ behaviours that make them safe to run unattended — above all, that maintenance
 never deletes the user's training history and never prunes a live interview's
 graph state.
 """
+import asyncio
 import sqlite3
 import time
 
@@ -45,31 +46,27 @@ def test_mark_and_clear_pending(isolated_db):
     assert items[0]["status"] == "pending"
     assert items[0]["reason"] == "upload"
 
-    rebuild_queue.clear_pending("u1", "python")
+    rebuild_queue.clear_pending("u1", "python", items[0]["generation"])
     assert rebuild_queue.list_pending() == []
 
 
-def test_mark_pending_is_idempotent_and_preserves_attempts(isolated_db):
-    rebuild_queue.mark_pending("u1", "python")
-    rebuild_queue.record_failure("u1", "python", "boom")
-    rebuild_queue.mark_pending("u1", "python", reason="re-requested")
+def test_fresh_request_resets_budget_but_passive_read_preserves_it(isolated_db):
+    first = rebuild_queue.mark_pending("u1", "python")
+    rebuild_queue.record_failure("u1", "python", "boom", generation=first.generation)
+    observed = rebuild_queue.mark_pending("u1", "python", passive=True)
+    assert observed.generation == first.generation
+    assert rebuild_queue.list_pending()[0]["attempts"] == 1
+    second = rebuild_queue.mark_pending("u1", "python", reason="re-requested")
 
     row = rebuild_queue.list_pending()[0]
-    # A fresh request re-arms the row without wiping the retry budget, so a
-    # repeatedly-failing topic cannot loop forever by being re-requested.
-    assert row["attempts"] == 1
+    assert second.generation != first.generation
+    assert row["attempts"] == 0
     assert row["status"] == "pending"
     assert row["reason"] == "re-requested"
 
 
 def test_mark_pending_preserves_the_original_reason(isolated_db):
-    """Restart recovery re-marks intent, so the label must not be overwritten.
-
-    ``requeue_pending`` goes through ``try_schedule_index_rebuild``, which marks
-    intent again with a generic reason. If that clobbered the original, every
-    reboot would erase why the rebuild was first queued — precisely the field the
-    diagnostics page is being read for.
-    """
+    """Coalescing retains the original trigger for diagnostics."""
     rebuild_queue.mark_pending("u1", "python", reason="upload:3 files")
     rebuild_queue.mark_pending("u1", "python", reason="scheduled")
 
@@ -83,9 +80,9 @@ def test_mark_pending_preserves_the_original_reason(isolated_db):
 
 
 def test_record_failure_parks_row_at_ceiling(isolated_db):
-    rebuild_queue.mark_pending("u1", "python")
+    first = rebuild_queue.mark_pending("u1", "python")
     for i in range(rebuild_queue.MAX_ATTEMPTS):
-        rebuild_queue.record_failure("u1", "python", f"failure-{i}")
+        rebuild_queue.record_failure("u1", "python", f"failure-{i}", generation=first.generation)
 
     row = rebuild_queue.list_pending()[0]
     assert row["attempts"] == rebuild_queue.MAX_ATTEMPTS
@@ -115,9 +112,9 @@ def test_record_failure_truncates_long_errors(isolated_db):
 
 def test_list_pending_filters_by_status(isolated_db):
     rebuild_queue.mark_pending("u1", "a")
-    rebuild_queue.mark_pending("u1", "b")
+    first = rebuild_queue.mark_pending("u1", "b")
     for _ in range(rebuild_queue.MAX_ATTEMPTS):
-        rebuild_queue.record_failure("u1", "b", "err")
+        rebuild_queue.record_failure("u1", "b", "err", generation=first.generation)
 
     assert [r["topic"] for r in rebuild_queue.list_pending(status="pending")] == ["a"]
     assert [r["topic"] for r in rebuild_queue.list_pending(status="failed")] == ["b"]
@@ -125,9 +122,9 @@ def test_list_pending_filters_by_status(isolated_db):
 
 def test_requeue_pending_resubmits_and_skips_exhausted(isolated_db, monkeypatch):
     rebuild_queue.mark_pending("u1", "fresh")
-    rebuild_queue.mark_pending("u1", "exhausted")
+    first = rebuild_queue.mark_pending("u1", "exhausted")
     for _ in range(rebuild_queue.MAX_ATTEMPTS):
-        rebuild_queue.record_failure("u1", "exhausted", "err")
+        rebuild_queue.record_failure("u1", "exhausted", "err", generation=first.generation)
 
     submitted = []
 
@@ -151,6 +148,100 @@ def test_mark_pending_ignores_blank_identifiers(isolated_db):
     rebuild_queue.mark_pending("", "python")
     rebuild_queue.mark_pending("u1", "")
     assert rebuild_queue.list_pending() == []
+
+
+def _queue_without_workers(monkeypatch):
+    """A deterministic real queue; the tests drive individual tasks inline."""
+    from backend import embedding_tasks as et
+
+    q = et.EmbeddingTaskQueue()
+    q._queue = asyncio.PriorityQueue()
+    q._started = True
+    monkeypatch.setattr(et, "_task_queue", q)
+    return q
+
+
+def test_coalesced_generation_survives_old_completion_and_process_loss(isolated_db, monkeypatch):
+    from backend import embedding_tasks as et, indexer
+
+    built, forced = [], []
+    monkeypatch.setattr(indexer, "build_topic_index", lambda *a, **kw: built.append(a))
+    monkeypatch.setattr(indexer, "invalidate_topic_index", lambda *a: forced.append(a))
+    q = _queue_without_workers(monkeypatch)
+    assert et.try_schedule_index_rebuild("py", "u").submitted
+    old = q._queue.get_nowait()
+    assert et.try_schedule_index_rebuild("py", "u", force_invalidate=True).reason == "followup_queued"
+    assert et.try_schedule_index_rebuild("py", "u").reason == "followup_queued"
+    assert et.try_schedule_index_rebuild("py", "u", passive=True).reason == "already_queued"
+    latest = q._followup_tasks[old.task_id]
+    generation = latest.kwargs["intent_generation"]
+    assert latest.kwargs["force_invalidate"]
+    old.func(*old.args, **old.kwargs)
+    q._record_durable_failure(old, "late failure cannot charge new intent")
+    debt = rebuild_queue.list_pending()[0]
+    assert debt["generation"] == generation and debt["attempts"] == 0
+    # A lost in-memory follow-up is recoverable with the exact same scope/budget.
+    rebuild_queue.record_failure("u", "py", "previous execution", generation=generation)
+    new_queue = _queue_without_workers(monkeypatch)
+    assert rebuild_queue.requeue_pending() == {"found": 1, "requeued": 1, "skipped": 0}
+    resumed = new_queue._queue.get_nowait()
+    assert resumed.kwargs == latest.kwargs
+    assert rebuild_queue.list_pending()[0]["attempts"] == 1
+    resumed.func(*resumed.args, **resumed.kwargs)
+    assert rebuild_queue.list_pending() == [] and len(built) == 2 and len(forced) == 1
+    # No ABA on delete then re-create, and old failures cannot resurrect old rows.
+    q._record_durable_failure(old, "even later")
+    assert rebuild_queue.list_pending() == []
+    next_intent = rebuild_queue.mark_pending("u", "py")
+    assert next_intent.generation != generation
+    rebuild_queue.clear_pending("u", "py", generation)
+    assert rebuild_queue.list_pending()[0]["generation"] == next_intent.generation
+
+
+def test_one_terminal_failure_not_three_internal_attempts(isolated_db, monkeypatch):
+    from backend import embedding_tasks as et, indexer
+
+    q = _queue_without_workers(monkeypatch)
+    monkeypatch.setattr(et, "_queue_circuit_breaker", et.EmbeddingCircuitBreaker())
+    attempts = []
+
+    def fail(*a, **kw):
+        attempts.append(1)
+        raise ValueError("bad input")
+
+    monkeypatch.setattr(indexer, "build_topic_index", fail)
+    monkeypatch.setattr(q, "_spawn_retry", lambda *a: None)
+    assert et.try_schedule_index_rebuild("py", "u").submitted
+    task = q._queue.get_nowait()
+    for expected in [0, 0, 1]:
+        asyncio.run(q._execute_task(task))
+        debt = rebuild_queue.list_pending()[0]
+        assert debt["attempts"] == expected
+    assert len(attempts) == 3 and "bad input" in debt["last_error"]
+    for _ in range(rebuild_queue.MAX_ATTEMPTS - 1):
+        rebuild_queue.record_failure("u", "py", "bad", generation=debt["generation"])
+    _queue_without_workers(monkeypatch)
+    assert et.try_schedule_index_rebuild("py", "u", passive=True).reason == "retry_exhausted"
+    assert rebuild_queue.requeue_pending()["requeued"] == 0
+    assert et.try_schedule_index_rebuild("py", "u").submitted
+    fresh = rebuild_queue.list_pending()[0]
+    assert fresh["generation"] != debt["generation"] and fresh["attempts"] == 0
+    assert fresh["last_error"] == "" and fresh["status"] == "pending"
+
+
+def test_upgrade_legacy_pending_rebuilds_preserves_data_and_exhaustion(isolated_db):
+    conn = database.get_db()
+    conn.execute("DROP TABLE pending_index_rebuilds")  # isolated legacy database fixture only
+    conn.execute("""CREATE TABLE pending_index_rebuilds (user_id TEXT,topic TEXT,reason TEXT,status TEXT,
+        attempts INTEGER,last_error TEXT,created_at REAL,updated_at REAL,PRIMARY KEY(user_id,topic))""")
+    conn.executemany("INSERT INTO pending_index_rebuilds VALUES ('u',?,'upload','pending',?,'error',1,2)",
+                     [("active", 2), ("exhausted", rebuild_queue.MAX_ATTEMPTS)])
+    conn.commit()
+    rebuild_queue.ensure_tables()
+    rebuild_queue.ensure_tables()
+    active, exhausted = sorted(rebuild_queue.list_pending(), key=lambda r: r["topic"])
+    assert (active["attempts"], active["generation"], active["force_invalidate"]) == (2, "legacy", 0)
+    assert exhausted["status"] == "failed" and exhausted["reason"] == "upload"
 
 
 # ── retention ──

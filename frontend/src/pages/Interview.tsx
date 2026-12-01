@@ -9,6 +9,7 @@ import {
   endInterview,
   getReferenceAnswer,
   getInterviewSession,
+  saveDrillProgress,
   type RAGEvalMetrics,
 } from "../api/interview";
 import { Button } from "@/components/ui/button";
@@ -28,13 +29,19 @@ import { ResumeInterviewStage } from "../features/interview/ResumeInterviewStage
 
 export default function Interview() {
   const { sessionId } = useParams<{ sessionId: string }>();
+  // React Router reuses the route when just :sessionId changes. Never reuse
+  // another session's answers, reconciliation flag, timers, or one-shot intent.
+  return sessionId ? <InterviewSession key={sessionId} sessionId={sessionId} /> : null;
+}
+
+function InterviewSession({ sessionId }: { sessionId: string }) {
   const location = useLocation();
   const navigate = useNavigate();
   const resumeRequestRef = useRef<AbortController | null>(null);
 
-  const initData: Record<string, any> = (location.state as Record<string, any>) || {};
+  const [initData] = useState<Record<string, any>>(() => location.state || {});
   const [restoredMeta, setRestoredMeta] = useState<Record<string, any> | null>(null);
-  const effectiveInit: Record<string, any> = initData.mode ? initData : restoredMeta || {};
+  const effectiveInit: Record<string, any> = restoredMeta ?? initData;
   const isBatchMode = effectiveInit.mode === "topic_drill" || effectiveInit.mode === "jd_prep";
   const isJobPrep = effectiveInit.mode === "jd_prep";
 
@@ -65,38 +72,39 @@ export default function Interview() {
 
   const hasLocalResumeContent = initData.mode === "resume" && !!initData.message;
   const [restoring, setRestoring] = useState<boolean>(
-    (!initData.mode || initData.mode === "resume") && !hasLocalResumeContent
+    !hasLocalResumeContent
   );
   const [backgroundSyncing, setBackgroundSyncing] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [resumeRestoreWarning, setResumeRestoreWarning] = useState<string | null>(null);
   const [restoreAttempt, setRestoreAttempt] = useState(0);
+  const [batchReconciled, setBatchReconciled] = useState(false);
+  const mounted = useRef(false);
 
   useLearningActivity(
     sessionId,
     "training",
-    !restoring && !finished && !submitting && !reviewing && !sending && !hintLoading
+    !restoring && !restoreError && (!isBatchMode || batchReconciled) && !finished && !submitting && !reviewing && !sending && !hintLoading
   );
 
   const autoEvalDoneRef = useRef(false);
   const sendingRef = useRef(false);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
       resumeRequestRef.current?.abort();
-    },
-    []
-  );
+    };
+  }, []);
 
   const draftKey = sessionId ? `drill:draft:${sessionId}` : null;
   const resumePendingKey = sessionId ? `resume:pending:${sessionId}` : null;
   const resumeDraftKey = sessionId ? `resume:draft:${sessionId}` : null;
 
-  const { saveStatus, lastSavedAt, persistNow, disableAndClearDraft } = useBatchDraftSync({
-    isBatchMode,
+  const { saveStatus, lastSavedAt, persistNow, disableAndClearDraft, acceptRestored } = useBatchDraftSync({
+    enabled: isBatchMode && batchReconciled && !finished,
     sessionId,
-    restoring,
-    finished,
     draftKey,
     currentIndex,
     answers,
@@ -105,7 +113,7 @@ export default function Interview() {
 
   const resumeDraftRestoredRef = useRef(false);
   useEffect(() => {
-    if (isBatchMode || !resumeDraftKey || resumeDraftRestoredRef.current) return;
+    if (effectiveInit.mode !== "resume" || !resumeDraftKey || resumeDraftRestoredRef.current) return;
     resumeDraftRestoredRef.current = true;
     try {
       const raw = safeStorageGet(resumeDraftKey);
@@ -113,10 +121,10 @@ export default function Interview() {
     } catch {
       /* storage unavailable */
     }
-  }, [resumeDraftKey, isBatchMode]);
+  }, [resumeDraftKey, effectiveInit.mode]);
 
   useEffect(() => {
-    if (isBatchMode || !resumeDraftKey || finished) return;
+    if (effectiveInit.mode !== "resume" || !resumeDraftKey || finished) return;
     const timer = window.setTimeout(() => {
       try {
         if (input) safeStorageSet(resumeDraftKey, input);
@@ -126,30 +134,37 @@ export default function Interview() {
       }
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [input, isBatchMode, resumeDraftKey, finished]);
+  }, [input, effectiveInit.mode, resumeDraftKey, finished]);
 
   useEffect(() => {
-    if ((initData.mode && initData.mode !== "resume") || !sessionId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setBatchReconciled(false);
     if (hasLocalResumeContent) setBackgroundSyncing(true);
     else setRestoring(true);
     setRestoreError(null);
 
-    getInterviewSession(sessionId)
-      .then((sess: any) => {
+    getInterviewSession(sessionId, signal)
+      .then(async (sess: any) => {
+        if (signal.aborted) return;
+        if (!sess?.mode || (sess.session_id && sess.session_id !== sessionId)) throw new Error("无法核对当前面试会话");
         setResumeRestoreWarning(null);
         setResumeSendError(null);
         setFailedResumeMessage("");
         const meta = sess.meta || {};
         const prog = meta.progress || {};
+        const sessionIsBatch = sess.mode === "topic_drill" || sess.mode === "jd_prep";
         setRestoredMeta({
           mode: sess.mode,
           topic: sess.topic,
           questions: sess.questions || [],
           company: meta.company,
           position: meta.position,
+          hasReview: Boolean(sess.review),
           meta,
         });
-        if (sess.questions?.length) setQuestions(sess.questions);
+        if (sessionIsBatch) setQuestions(sess.questions || []);
+        if (sess.review) setFinished(true);
         if (sess.mode === "resume") {
           const resumeState = sess.resume_state || {};
           if (resumeState.recoverable === false && !sess.review) {
@@ -160,13 +175,50 @@ export default function Interview() {
             setFinished(true);
           }
         }
-        if (prog.partial_answers) setAnswers({ ...prog.partial_answers });
-        if (typeof prog.current_index === "number") setCurrentIndex(prog.current_index);
-        if (prog.hints) setHints({ ...prog.hints });
+        const restoredAnswers: Record<string | number, string> = { ...(prog.partial_answers || {}) };
+        let restoredIndex = typeof prog.current_index === "number" ? prog.current_index : 0;
+        let restoredHints = { ...(prog.hints || {}) };
+        let localDraft: any = null;
+        if (sessionIsBatch && !sess.review && draftKey) {
+          const raw = safeStorageGet(draftKey);
+          try {
+            if (raw) localDraft = JSON.parse(raw);
+          } catch (e) {
+            console.warn("localStorage draft restore failed:", e);
+          }
+          if (localDraft && typeof localDraft === "object") {
+            // Preserve each non-empty offline answer; server progress may be
+            // older because the last autosave was interrupted by a disconnect.
+            for (const [questionId, answer] of Object.entries(localDraft.partial_answers || {})) {
+              if (typeof answer === "string" && answer.trim()) restoredAnswers[questionId] = answer;
+            }
+            if (typeof localDraft.current_index === "number") {
+              restoredIndex = Math.max(restoredIndex, localDraft.current_index);
+            }
+            restoredHints = { ...restoredHints, ...(localDraft.hints || {}) };
+            try {
+              await saveDrillProgress(sessionId, {
+                current_index: restoredIndex,
+                partial_answers: restoredAnswers,
+                hints: restoredHints,
+              });
+              if (signal.aborted) return;
+              if (safeStorageGet(draftKey) === raw) safeStorageRemove(draftKey);
+            } catch {
+              throw new Error("未能同步离线答案，本地草稿已保留。请重新加载后继续。");
+            }
+          }
+        }
+        setAnswers(restoredAnswers);
+        setCurrentIndex(restoredIndex);
+        setHints(restoredHints);
+        if (sessionIsBatch && sess.questions?.length) {
+          acceptRestored({ current_index: restoredIndex, partial_answers: restoredAnswers, hints: restoredHints });
+          setBatchReconciled(true);
+        }
 
-        const restoredAnswers = prog.partial_answers || {};
         const qList = sess.questions || [];
-        const idx = prog.current_index ?? 0;
+        const idx = restoredIndex;
         const qid = qList[idx]?.id;
         if (qid != null && restoredAnswers[String(qid)]) {
           setDrillInput(restoredAnswers[String(qid)]);
@@ -214,29 +266,9 @@ export default function Interview() {
           setMessages(transcript);
         }
 
-        const backendHasProgress = prog && (prog.partial_answers || prog.current_index != null);
-        if (!backendHasProgress && draftKey) {
-          try {
-            const raw = safeStorageGet(draftKey);
-            if (raw) {
-              const local = JSON.parse(raw);
-              if (local.partial_answers && Object.keys(local.partial_answers).length) {
-                setAnswers({ ...local.partial_answers });
-                const localIdx = typeof local.current_index === "number" ? local.current_index : 0;
-                if (typeof local.current_index === "number") setCurrentIndex(local.current_index);
-                const localQid = qList[localIdx]?.id;
-                if (localQid != null && local.partial_answers[String(localQid)]) {
-                  setDrillInput(local.partial_answers[String(localQid)]);
-                }
-                toast.info("已从本地缓存恢复未同步的草稿");
-              }
-            }
-          } catch (e) {
-            console.warn("localStorage fallback restore failed:", e);
-          }
-        }
       })
       .catch((err: unknown) => {
+        if (signal.aborted) return;
         const message = err instanceof Error ? err.message : "无法加载会话";
         if (initData.mode === "resume" && initData.message) {
           setResumeRestoreWarning(`会话同步暂时失败：${message}`);
@@ -256,10 +288,12 @@ export default function Interview() {
         }
       })
       .finally(() => {
+        if (signal.aborted) return;
         setRestoring(false);
         setBackgroundSyncing(false);
       });
-  }, [sessionId, initData.mode, initData.message, draftKey, resumePendingKey, restoreAttempt, hasLocalResumeContent]);
+    return () => controller.abort();
+  }, [sessionId, initData.mode, initData.message, draftKey, resumePendingKey, restoreAttempt, hasLocalResumeContent, acceptRestored]);
 
   const handleDrillInputChange = (value: string) => {
     setDrillInput(value);
@@ -346,7 +380,8 @@ export default function Interview() {
   };
 
   const handleEndBatch = async () => {
-    if (!sessionId) return;
+    if (!batchReconciled || submitting) return;
+    if (restoredMeta?.hasReview) { navigate(`/review/${sessionId}`, { replace: true }); return; }
     setShowEndConfirm(false);
     setSubmitting(true);
     setEvalProgress("");
@@ -363,8 +398,10 @@ export default function Interview() {
           ragMetrics = m;
         },
       });
+      if (!mounted.current) return;
       disableAndClearDraft();
       navigate(`/review/${sessionId}`, {
+        replace: true,
         state: {
           review: data.review,
           scores: data.scores,
@@ -387,14 +424,16 @@ export default function Interview() {
   };
 
   useEffect(() => {
-    if (restoring || submitting || evalError || finished) return;
+    if (!batchReconciled || restoring || submitting || evalError) return;
     if (questions.length === 0) return;
     if (!(location.state as Record<string, any> | null)?.autoEvaluate) return;
     if (autoEvalDoneRef.current) return;
     autoEvalDoneRef.current = true;
+    if (finished) { navigate(`/review/${sessionId}`, { replace: true }); return; }
+    navigate(location.pathname, { replace: true, state: null });
     void handleEndBatch();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [restoring, submitting, evalError, finished, questions.length]);
+  }, [batchReconciled, restoring, submitting, evalError, finished, questions.length, navigate, location.pathname, location.state, sessionId]);
 
   const handleSend = async () => {
     const text = input.trim();

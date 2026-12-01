@@ -9,6 +9,7 @@ export interface CoreFileEditorProps {
   filename: string;
   savedContent: string;
   initialDraft: string | undefined;
+  conflict: boolean;
   saving: string | null;
   onSync: (filename: string, value: string) => void;
   onSave: (filename: string, content: string) => void;
@@ -19,6 +20,7 @@ export const CoreFileEditor = memo(function CoreFileEditor({
   filename,
   savedContent,
   initialDraft,
+  conflict,
   saving,
   onSync,
   onSave,
@@ -122,7 +124,7 @@ export const CoreFileEditor = memo(function CoreFileEditor({
             onSync(filename, draftRef.current);
             onSave(filename, draftRef.current);
           }}
-          disabled={!dirty || saving !== null}
+          disabled={!dirty || saving !== null || conflict}
         >
           {saving === filename ? (
             <>

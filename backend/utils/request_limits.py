@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -17,6 +18,7 @@ class RequestBodyLimitMiddleware:
         max_bytes: int,
         path_limits: dict[str, int] | None = None,
         path_limit_resolver: Callable[[str], int | None] | None = None,
+        pre_parse_guard: Callable[[Scope], AbstractAsyncContextManager[tuple[int, str] | None]] | None = None,
     ) -> None:
         self.app = app
         self.max_bytes = max(1, int(max_bytes))
@@ -28,6 +30,7 @@ class RequestBodyLimitMiddleware:
             for path, limit in (path_limits or {}).items()
         }
         self.path_limit_resolver = path_limit_resolver
+        self.pre_parse_guard = pre_parse_guard
 
     def _limit_for_scope(self, scope: Scope) -> int:
         path = scope.get("path", "")
@@ -47,11 +50,14 @@ class RequestBodyLimitMiddleware:
             return max(matches, key=lambda item: len(item[0]))[1]
         return self.max_bytes
 
-    async def _reject(self, send: Send) -> None:
-        body = json.dumps({"detail": "Request body too large"}).encode("utf-8")
+    async def _reject(
+        self, send: Send, status: int = 413,
+        detail: str = "Request body too large",
+    ) -> None:
+        body = json.dumps({"detail": detail}).encode("utf-8")
         await send({
             "type": "http.response.start",
-            "status": 413,
+            "status": status,
             "headers": [
                 (b"content-type", b"application/json"),
                 (b"content-length", str(len(body)).encode("ascii")),
@@ -64,6 +70,18 @@ class RequestBodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        # Hold any admission slot until the parser AND endpoint have finished;
+        # leaving this context also releases it on disconnect or parsing error.
+        if self.pre_parse_guard is not None:
+            async with self.pre_parse_guard(scope) as rejection:
+                if rejection:
+                    await self._reject(send, *rejection)
+                    return
+                await self._limited_request(scope, receive, send)
+        else:
+            await self._limited_request(scope, receive, send)
+
+    async def _limited_request(self, scope: Scope, receive: Receive, send: Send) -> None:
         limit = self._limit_for_scope(scope)
         headers = dict(scope.get("headers") or [])
         raw_length = headers.get(b"content-length")

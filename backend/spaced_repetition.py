@@ -102,25 +102,12 @@ def get_due_reviews(user_id: str, topic: str = None) -> list[dict]:
     return due
 
 
-def update_weak_point_sr(topic: str, point_text: str, score: float, user_id: str,
-                          difficulty: int = 3,
-                          operation_id: str | None = None,
-                          question_evidence: dict | list[dict] | None = None,
-                          point_id: str | None = None):
-    """Update spaced repetition state + per-WP mastery for matching weak points.
+def _point_key(text: str) -> str:
+    return " ".join(text.split()).casefold() if isinstance(text, str) else ""
 
-    Per-WP mastery uses EWMA so it tracks recent performance rather than
-    averaging over the entire history. The formula intentionally rewards
-    high-difficulty wins more than low-difficulty wins.
 
-    A question's `weak_point` hint can legitimately match multiple stored WPs
-    (e.g. evaluator reports "GIL" but the user has both "对 GIL 理解不深" and
-    "Python 并发模型理解薄弱"). We update **all** substring-matching WPs, not
-    just the first one — otherwise the second WP's mastery silently drifts
-    out of sync with the user's actual performance.
-    Auto-marks weak points as "improved" when they reach mastery threshold
-    (3+ consecutive passes with high scores).
-    """
+def _apply_point_observation(profile, wp, score, difficulty, operation_id, question_evidence, match_method):
+    """Apply one session's observation to ONE resolved point inside the profile lock."""
     from datetime import datetime
 
     # contribution ∈ [0, 100] — caps difficulty at 5 and score at 10.
@@ -128,85 +115,124 @@ def update_weak_point_sr(topic: str, point_text: str, score: float, user_id: str
     score_clamped = max(0.0, min(10.0, float(score)))
     contribution = (diff_clamped / 5.0) * (score_clamped / 10.0) * 100.0
 
-    needle = (point_text or "").lower().strip()
-    if not needle and not point_id:
-        return False
+    prev_sr = wp.get("sr", {})
+    new_sr = sm2_update(prev_sr, score)
+    # Graduation requires 3 *consecutive* scores >= 7. Legacy SR entries
+    # did not store consecutive_high. `repetitions` counts SM-2 passes
+    # (score >= 6), NOT high scores (>= 7), so it must NOT be used as the
+    # high-streak baseline — that would let a long run of mediocre passes
+    # graduate a weak point on its first real high score. Credit at most
+    # the single known last score so graduation still needs fresh highs.
+    prev_high = prev_sr.get("consecutive_high")
+    if prev_high is None:
+        # ``last_score`` may be present but None (init_sr_for_existing_points
+        # writes it that way): ``.get(..., 0)`` would return None, not 0.
+        last_score = prev_sr.get("last_score")
+        prev_high = 1 if last_score is not None and last_score >= 7 else 0
+    new_sr["consecutive_high"] = (int(prev_high) + 1) if score >= 7 else 0
+    wp["sr"] = new_sr
 
-    # Whole read-modify-write inside the per-user lock: SR state must not be
-    # clobbered by a concurrent profile writer holding an older snapshot.
-    matched = 0
-    duplicate = False
+    prev_mastery = wp.get("mastery")
+    if prev_mastery is None:
+        wp["mastery"] = round(contribution)
+    else:
+        wp["mastery"] = round(0.7 * float(prev_mastery) + 0.3 * contribution)
+    wp["attempts"] = int(wp.get("attempts", 0)) + 1
+    if question_evidence and operation_id and operation_id.startswith("session-sync:"):
+        from datetime import timezone
+        wp.setdefault("evidence", []).append({
+            "operation_id": operation_id, "source": "training", "mode": "topic_drill",
+            "session_id": operation_id.split(":", 2)[1],
+            "observed_at": datetime.now(timezone.utc).isoformat(), "point": wp["point"],
+            "rule_version": "sr-ewma-v1", "match_method": match_method,
+            "questions": question_evidence if isinstance(question_evidence,list) else [question_evidence],
+        })
+
+    if wp["sr"].get("consecutive_high", 0) >= 3:
+        wp["improved"] = True
+        wp["improved_at"] = datetime.now().isoformat()
+        wp["improved_reason"] = "spaced_repetition_mastery"
+        strong = profile.setdefault("strong_points", [])
+        marker = f"已掌握: {wp['point']}"
+        # Dedup: repeated graduations (or replayed history) must not pile
+        # up duplicate "已掌握" entries — matches memory.py's merge guard.
+        if not any(isinstance(sp, dict) and sp.get("point") == marker for sp in strong):
+            strong.append({
+                "point": marker,
+                "topic": wp.get("topic", ""),
+                "first_seen": datetime.now().isoformat(),
+            })
+
+
+def update_weak_point_sr(topic: str, point_text: str, score: float, user_id: str,
+                         difficulty: int = 3, operation_id: str | None = None,
+                         question_evidence: dict | list[dict] | None = None,
+                         point_id: str | None = None):
+    """Update a stable target, or one unique, exact active label on legacy calls."""
+    key = _point_key(point_text)
+    if not point_id and not key:
+        return False
+    applied = False
     with _profile_transaction(user_id) as profile:
         if _get_applied_operation(profile, operation_id) is not None:
-            duplicate = True
             raise ProfileTransactionAbort
-        matched = 0
-        for wp in profile.get("weak_points", []):
-            if not active_weak_point(wp):
-                continue
-            if topic and wp.get("topic") != topic:
-                continue
-            wp_text = (wp.get("point") or "").lower()
-            if not wp_text:
-                continue
-            matches = wp.get("id") == point_id if point_id else (needle in wp_text or wp_text in needle)
-            if not matches:
-                continue
-
-            prev_sr = wp.get("sr", {})
-            new_sr = sm2_update(prev_sr, score)
-            # Graduation requires 3 *consecutive* scores >= 7. Legacy SR entries
-            # did not store consecutive_high. `repetitions` counts SM-2 passes
-            # (score >= 6), NOT high scores (>= 7), so it must NOT be used as the
-            # high-streak baseline — that would let a long run of mediocre passes
-            # graduate a weak point on its first real high score. Credit at most
-            # the single known last score so graduation still needs fresh highs.
-            prev_high = prev_sr.get("consecutive_high")
-            if prev_high is None:
-                # ``last_score`` may be present but None (init_sr_for_existing_points
-                # writes it that way): ``.get(..., 0)`` would return None, not 0.
-                last_score = prev_sr.get("last_score")
-                prev_high = 1 if last_score is not None and last_score >= 7 else 0
-            new_sr["consecutive_high"] = (int(prev_high) + 1) if score >= 7 else 0
-            wp["sr"] = new_sr
-
-            prev_mastery = wp.get("mastery")
-            if prev_mastery is None:
-                wp["mastery"] = round(contribution)
-            else:
-                wp["mastery"] = round(0.7 * float(prev_mastery) + 0.3 * contribution)
-            wp["attempts"] = int(wp.get("attempts", 0)) + 1
-            if question_evidence and operation_id and operation_id.startswith("session-sync:"):
-                from datetime import timezone
-                wp.setdefault("evidence", []).append({
-                    "operation_id": operation_id, "source": "training", "mode": "topic_drill",
-                    "session_id": operation_id.split(":", 2)[1],
-                    "observed_at": datetime.now(timezone.utc).isoformat(), "point": wp["point"],
-                    "rule_version": "sr-ewma-v1", "match_method": "stable_id" if point_id else "substring",
-                    "questions": question_evidence if isinstance(question_evidence,list) else [question_evidence],
-                })
-
-            if wp["sr"].get("consecutive_high", 0) >= 3:
-                wp["improved"] = True
-                wp["improved_at"] = datetime.now().isoformat()
-                wp["improved_reason"] = "spaced_repetition_mastery"
-                strong = profile.setdefault("strong_points", [])
-                marker = f"已掌握: {wp['point']}"
-                # Dedup: repeated graduations (or replayed history) must not pile
-                # up duplicate "已掌握" entries — matches memory.py's merge guard.
-                if not any(isinstance(sp, dict) and sp.get("point") == marker for sp in strong):
-                    strong.append({
-                        "point": marker,
-                        "topic": wp.get("topic", ""),
-                        "first_seen": datetime.now().isoformat(),
-                    })
-            matched += 1
-
+        matches = [wp for wp in profile.get("weak_points", []) if isinstance(wp, dict)
+                   and active_weak_point(wp) and (not topic or wp.get("topic") == topic)
+                   and (wp.get("id") == point_id if point_id else _point_key(wp.get("point")) == key)]
+        if len(matches) == 1:
+            _apply_point_observation(profile, matches[0], score, difficulty, operation_id,
+                                     question_evidence, "stable_id" if point_id else "exact_text")
+            applied = True
+        if not applied and not operation_id:
+            raise ProfileTransactionAbort
         _record_applied_operation(profile, operation_id)
-        if not matched and not operation_id:
-            raise ProfileTransactionAbort  # nothing changed — skip the save
+    return applied
 
-    return not duplicate and matched > 0
+
+def apply_drill_session_sr(topic, user_id, session_id, evidence, legacy_operations):
+    """Publish at most one observation per stable point in a non-targeted drill.
+
+    The SQLite SR step can be retried after the profile file was published. All
+    point updates and the batch marker share a single atomic profile write.
+    """
+    from collections import Counter, defaultdict
+    from backend.memory_evidence import ensure_identities
+
+    if not evidence:
+        return
+    operation = f"session-sync:{session_id}:sr:batch"
+    with _profile_transaction(user_id) as profile:
+        if _get_applied_operation(profile, operation) is not None:
+            raise ProfileTransactionAbort
+        ensure_identities(profile, user_id)
+        by_label = defaultdict(list)
+        by_id = {}
+        for wp in profile.get("weak_points", []):
+            if isinstance(wp, dict) and active_weak_point(wp) and wp.get("topic") == topic:
+                by_label[_point_key(wp.get("point"))].append(wp)
+                by_id[wp["id"]] = wp
+        # When a pre-upgrade per-question sync got interrupted, it may already
+        # have credited multiple points via substring matching. Keep that credit
+        # without adding another observation to any possibly touched point.
+        old_labels = [label for op, label in legacy_operations if label and _get_applied_operation(profile, op) is not None]
+        legacy_labels = {_point_key(s) for s in old_labels}
+        question_counts = Counter(str(row["question_id"]) for row in evidence)
+        groups = defaultdict(list)
+        for row in evidence:
+            key = _point_key(row.get("weak_point"))
+            if row.get("weak_point_id"):
+                wp = by_id.get(row["weak_point_id"])  # deleted/disputed/replaced: no text fallback
+            else:
+                wp = by_label[key][0] if row["score"] <= 5 and key and len(by_label[key]) == 1 else None
+            if wp and question_counts[str(row["question_id"])] == 1 and not any(label in key or key in label for label in legacy_labels):
+                groups[wp["id"]].append(row)
+        for point_id, rows in groups.items():
+            wp = by_id[point_id]
+            score = sum(row["score"] for row in rows) / len(rows)
+            difficulty = round(sum(row.get("difficulty") or 3 for row in rows) / len(rows))
+            method = "stable_id" if all(r.get("weak_point_id") for r in rows) else "exact_text"
+            _apply_point_observation(profile, wp, score, difficulty, operation, rows, method)
+        _record_applied_operation(profile, operation)
 
 
 def init_sr_for_existing_points(user_id: str):

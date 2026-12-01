@@ -23,6 +23,13 @@ export function useIndexRebuildPolling({
   const lastNotifiedRef = useRef<Record<string, string>>({});
   const rebuildStatusRequestRef = useRef(0);
   const selectedRef = useRef<string | null>(selected);
+  const onTopicCompletedRef = useRef(onTopicCompleted);
+  const onAnyCompletedRef = useRef(onAnyCompleted);
+
+  // Knowledge.tsx creates these callbacks inline. Keep the latest callbacks
+  // without making the polling effect depend on their render-time identities.
+  onTopicCompletedRef.current = onTopicCompleted;
+  onAnyCompletedRef.current = onAnyCompleted;
 
   useEffect(() => {
     selectedRef.current = selected;
@@ -49,8 +56,8 @@ export function useIndexRebuildPolling({
           if (t.state === "completed") {
             toast.success(`${t.label} 完成（${t.file_count} 文件）`);
             const currentTopic = selectedRef.current;
-            if (currentTopic && t.topic === currentTopic) onTopicCompleted(currentTopic);
-            onAnyCompleted();
+            if (currentTopic && t.topic === currentTopic) onTopicCompletedRef.current(currentTopic);
+            onAnyCompletedRef.current();
           } else {
             toast.error(`${t.label} 失败：${t.error || "未知错误"}`);
           }
@@ -69,7 +76,7 @@ export function useIndexRebuildPolling({
     } catch {
       // network glitch — keep timer running
     }
-  }, [onAnyCompleted, onTopicCompleted]);
+  }, []);
 
   const startPolling = useCallback(() => {
     if (pollRef.current) return;

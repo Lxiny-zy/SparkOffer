@@ -199,8 +199,9 @@ async def _normalized_sse_stream(generator: AsyncGenerator[str, None]):
                     yield sse_done(terminal="success")
 
 
-def streaming_response(generator: AsyncGenerator[str, None]) -> StreamingResponse:
-    return StreamingResponse(
+def streaming_response(generator: AsyncGenerator[str, None], *,
+                       response_class=StreamingResponse) -> StreamingResponse:
+    return response_class(
         _normalized_sse_stream(generator),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Depends
 from backend.config import settings
 from backend.indexer import invalidate_resume_index, resume_index_mutation_lock
 from backend.auth import get_current_user
+from backend.utils.durable_task import finish_durable
 
 router = APIRouter(prefix="/api")
 _resume_replace_lock = asyncio.Lock()
@@ -65,14 +66,7 @@ def _promote_resume(
 
 async def _run_transaction_to_completion(func, *args):
     """Keep a filesystem transaction alive until its worker thread exits."""
-    task = asyncio.create_task(asyncio.to_thread(func, *args))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        try:
-            await task
-        finally:
-            raise
+    return await finish_durable(asyncio.to_thread(func, *args))
 
 
 @router.get("/resume/status")

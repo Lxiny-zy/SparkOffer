@@ -11,9 +11,10 @@ python -m backend.eval.controlled_generation backend/eval/fixtures/context_ablat
 python -m backend.eval.hybrid_experiment backend/eval/fixtures/hybrid.example.json --output backend/eval/reports/hybrid-plan.json
 ```
 
-Context ablation holds knowledge, question count, difficulty instructions and
-repair/calibration policy constant, randomizes the order within each repeat,
-and changes only profile/memory prompt blocks. A live run requires an explicit
+Context ablation v2 holds knowledge, question count, difficulty instructions
+and repair/calibration policy constant, randomizes the order within each repeat,
+and compares no memory, profile, episodic memory, consolidated dream memory,
+and both memory layers together. A live run requires an explicit
 `--channel ID --execute`; it freezes that channel and does not switch models.
 Results include final validated questions, latency, nullable reported usage,
 fixture/prompt hashes and Git identity. This measures prompt-context effects,

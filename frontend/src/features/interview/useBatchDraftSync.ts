@@ -1,25 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { saveDrillProgress, type DrillProgressPayload } from "../../api/interview";
-import { safeStorageRemove, safeStorageSet } from "@/lib/utils";
+import { safeStorageGet, safeStorageRemove, safeStorageSet } from "@/lib/utils";
 import type { HintState } from "./interviewStorage";
 
 export type SaveStatus = "idle" | "saving" | "saved" | "error";
 
-export function useBatchDraftSync({
-  isBatchMode,
-  sessionId,
-  restoring,
-  finished,
-  draftKey,
-  currentIndex,
-  answers,
-  hints,
-}: {
-  isBatchMode: boolean;
-  sessionId: string | undefined;
-  restoring: boolean;
-  finished: boolean;
+export function useBatchDraftSync({ enabled, sessionId, draftKey, currentIndex, answers, hints }: {
+  enabled: boolean;
+  sessionId: string;
   draftKey: string | null;
   currentIndex: number;
   answers: Record<string | number, string>;
@@ -27,129 +16,79 @@ export function useBatchDraftSync({
 }) {
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
-  const saveTimerRef = useRef<number | null>(null);
-  const saveErrorShownRef = useRef(false);
+  const errorShown = useRef(false);
+  const acknowledged = useRef<string | null>(null);
+  const lastWrite = useRef<{ body: string } | null>(null);
+  const snapshot = useRef<DrillProgressPayload | null>(null);
+  const saveTimer = useRef<number | undefined>(undefined);
 
-  const saveSnapshotRef = useRef<{ enabled: boolean; payload: DrillProgressPayload | null }>({
-    enabled: false,
-    payload: null,
-  });
+  const acceptRestored = useCallback((payload: DrillProgressPayload) => {
+    acknowledged.current = JSON.stringify(payload);
+  }, []);
 
-  useEffect(() => {
-    saveSnapshotRef.current = {
-      enabled: isBatchMode && !!sessionId && !restoring && !finished,
-      payload: { current_index: currentIndex, partial_answers: answers, hints },
-    };
-  }, [isBatchMode, sessionId, restoring, finished, currentIndex, answers, hints]);
-
-  useEffect(() => {
-    if (!isBatchMode || !sessionId || restoring || finished) return;
-    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(() => {
-      const payload = {
-        current_index: currentIndex,
-        partial_answers: answers,
-        hints,
-      };
-      if (draftKey) {
-        try {
-          safeStorageSet(draftKey, JSON.stringify({ ...payload, savedAt: Date.now() }));
-        } catch {
-          /* quota / private mode */
-        }
+  const save = useCallback((payload: DrillProgressPayload, keepalive = false) => {
+    // No baseline until the authoritative GET (and any offline merge) succeeds.
+    if (acknowledged.current === null || !draftKey) return;
+    const body = JSON.stringify(payload);
+    if (lastWrite.current ? lastWrite.current.body === body : acknowledged.current === body) return;
+    const write = { body };
+    lastWrite.current = write;
+    const rawDraft = JSON.stringify({ ...payload, savedAt: Date.now() });
+    safeStorageSet(draftKey, rawDraft);
+    setSaveStatus("saving");
+    void saveDrillProgress(sessionId, payload, { keepalive }).then(() => {
+      if (acknowledged.current === null) return;
+      acknowledged.current = body;
+      if (lastWrite.current !== write) return;
+      lastWrite.current = null;
+      setSaveStatus("saved");
+      setLastSavedAt(Date.now());
+      errorShown.current = false;
+      if (safeStorageGet(draftKey) === rawDraft) safeStorageRemove(draftKey);
+    }, () => {
+      if (lastWrite.current !== write) return;
+      lastWrite.current = null;
+      setSaveStatus("error");
+      if (!errorShown.current) {
+        errorShown.current = true;
+        toast.error("云端保存失败，已在本地缓存，恢复后会自动同步");
       }
-      setSaveStatus("saving");
-      saveDrillProgress(sessionId, payload)
-        .then(() => {
-          setSaveStatus("saved");
-          setLastSavedAt(Date.now());
-          saveErrorShownRef.current = false;
-          if (draftKey) safeStorageRemove(draftKey);
-        })
-        .catch((err: unknown) => {
-          console.warn("保存进度失败:", err);
-          setSaveStatus("error");
-          if (!saveErrorShownRef.current) {
-            saveErrorShownRef.current = true;
-            toast.error("云端保存失败，已在本地缓存，恢复后会自动同步");
-          }
-        });
-    }, 400);
-    return () => {
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    };
-  }, [currentIndex, answers, hints, sessionId, isBatchMode, restoring, finished, draftKey]);
-
-  const flushProgress = useCallback(() => {
-    const snap = saveSnapshotRef.current;
-    if (!snap.enabled || !snap.payload || !sessionId) return;
-    if (draftKey) {
-      try {
-        safeStorageSet(draftKey, JSON.stringify({ ...snap.payload, savedAt: Date.now() }));
-      } catch {
-        /* quota / private mode */
-      }
-    }
-    saveDrillProgress(sessionId, snap.payload, { keepalive: true }).catch(() => {
-      /* localStorage still holds it */
     });
-  }, [sessionId, draftKey]);
+  }, [draftKey, sessionId]);
 
   useEffect(() => {
-    const onVisibility = () => {
-      if (document.visibilityState === "hidden") flushProgress();
-    };
-    window.addEventListener("pagehide", flushProgress);
+    snapshot.current = enabled ? { current_index: currentIndex, partial_answers: answers, hints } : null;
+    const payload = snapshot.current;
+    if (!payload) return;
+    saveTimer.current = window.setTimeout(() => save(payload), 400);
+    return () => window.clearTimeout(saveTimer.current);
+  }, [enabled, currentIndex, answers, hints, save]);
+
+  useEffect(() => {
+    const flush = () => { if (snapshot.current) save(snapshot.current, true); };
+    const onVisibility = () => { if (document.visibilityState === "hidden") flush(); };
+    window.addEventListener("pagehide", flush);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      window.removeEventListener("pagehide", flushProgress);
+      window.removeEventListener("pagehide", flush);
       document.removeEventListener("visibilitychange", onVisibility);
-      flushProgress();
+      flush();
     };
-  }, [flushProgress]);
+  }, [save]);
 
-  const persistNow = useCallback(
-    (
-      idx: number,
-      answersObj: Record<string | number, string>,
-      hintsObj: Record<string | number, HintState>
-    ) => {
-      if (!isBatchMode || !sessionId || restoring || finished) return;
-      const payload = { current_index: idx, partial_answers: answersObj, hints: hintsObj };
-      if (draftKey) {
-        try {
-          safeStorageSet(draftKey, JSON.stringify({ ...payload, savedAt: Date.now() }));
-        } catch {
-          /* ignore */
-        }
-      }
-      setSaveStatus("saving");
-      saveDrillProgress(sessionId, payload)
-        .then(() => {
-          setSaveStatus("saved");
-          setLastSavedAt(Date.now());
-          saveErrorShownRef.current = false;
-          if (draftKey) safeStorageRemove(draftKey);
-        })
-        .catch(() => {
-          setSaveStatus("error");
-          if (!saveErrorShownRef.current) {
-            saveErrorShownRef.current = true;
-            toast.error("云端保存失败，已在本地缓存，恢复后会自动同步");
-          }
-        });
-    },
-    [isBatchMode, sessionId, restoring, finished, draftKey]
-  );
-
-  const disableAndClearDraft = useCallback(() => {
-    saveSnapshotRef.current.enabled = false;
-    if (saveTimerRef.current) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
+  const persistNow = (idx: number, partial_answers: DrillProgressPayload["partial_answers"], hints: DrillProgressPayload["hints"]) => {
+    if (enabled) {
+      snapshot.current = { current_index: idx, partial_answers, hints };
+      save(snapshot.current);
     }
-    if (draftKey) safeStorageRemove(draftKey);
-  }, [draftKey]);
+  };
 
-  return { saveStatus, lastSavedAt, persistNow, disableAndClearDraft };
+  const disableAndClearDraft = () => {
+    snapshot.current = null;
+    acknowledged.current = null;
+    lastWrite.current = null;
+    window.clearTimeout(saveTimer.current);
+    if (draftKey) safeStorageRemove(draftKey);
+  };
+  return { saveStatus, lastSavedAt, persistNow, disableAndClearDraft, acceptRestored };
 }

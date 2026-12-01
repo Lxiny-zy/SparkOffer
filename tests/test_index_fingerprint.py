@@ -109,14 +109,19 @@ def test_incremental_insert_serializes_with_invalidation(tmp_path, monkeypatch):
         storage_context = StorageContext()
 
         @staticmethod
-        def insert(_document):
-            insert_started.set()
-            allow_insert.wait(timeout=2)
+        def insert_nodes(_nodes):
+            return None
 
-    monkeypatch.setattr(indexer, "build_topic_index", lambda *_args: FakeIndex())
+    def pause_embedding(_nodes, _model, _progress):
+        insert_started.set()
+        allow_insert.wait(timeout=2)
+
+    monkeypatch.setattr(indexer, "build_topic_index", lambda *_args, **_kw: FakeIndex())
     monkeypatch.setattr(indexer, "_embedding_fingerprint", lambda: "stable")
     monkeypatch.setattr(indexer, "_cache_set", lambda *_args: True)
     monkeypatch.setattr(indexer, "_use_qdrant_kb", lambda: False)
+    monkeypatch.setattr(indexer, "get_embedding_for_index", lambda: object())
+    monkeypatch.setattr(indexer, "_embed_nodes_with_progress", pause_embedding)
     monkeypatch.setattr(
         type(indexer.settings),
         "user_index_cache_path",
@@ -300,12 +305,14 @@ def test_dirty_mark_prevents_older_build_from_revalidating_index(
 
     indexer.mark_topic_index_dirty("python", "user-1")
 
-    assert not indexer._fingerprint_path(cache_dir).exists()
+    assert indexer._load_embedding_fingerprint(cache_dir) == "stable"
+    assert not indexer._embedding_fingerprint_matches(cache_dir)
     assert not indexer._save_manifest_if_unchanged(
         cache_dir, source_dir, hashes, [".md"], "stable", 1,
         build_generation,
     )
-    assert not indexer._fingerprint_path(cache_dir).exists()
+    assert indexer._dirty_path(cache_dir).exists()
+    assert not indexer._embedding_fingerprint_matches(cache_dir)
 
 
 def test_memory_cache_rejects_changed_embedding_identity(monkeypatch):

@@ -47,6 +47,10 @@ class IndexNotReady(Exception):
     """
 
 
+class IndexBusy(IndexNotReady):
+    """Another writer already owns this topic; no additional rebuild is owed."""
+
+
 class IndexSnapshotChanged(RuntimeError):
     """The source files or embedding configuration changed during a build."""
 
@@ -194,7 +198,7 @@ def _cache_set(
     with _index_cache_lock:
         current_fingerprint = _embedding_fingerprint()
         fingerprint = expected_fingerprint or current_fingerprint
-        if fingerprint != current_fingerprint:
+        if fingerprint != current_fingerprint or _dirty_path(settings.user_index_cache_path(key[0]) / key[1]).exists():
             return False
         _index_cache[key] = (
             time.time() + _INDEX_CACHE_TTL, index, fingerprint,
@@ -347,11 +351,18 @@ def _discard_embedding_fingerprint(cache_dir: Path) -> None:
 
 
 def _embedding_fingerprint_matches(
-    cache_dir: Path, expected_fingerprint: str | None = None,
+    cache_dir: Path, expected_fingerprint: str | None = None, *, allow_dirty: bool = False,
 ) -> bool:
     persisted = _load_embedding_fingerprint(cache_dir)
     expected = expected_fingerprint or _embedding_fingerprint()
-    return bool(persisted) and persisted == expected
+    return bool(persisted) and persisted == expected and (allow_dirty or not _dirty_path(cache_dir).exists())
+
+
+def _dirty_path(cache_dir: Path) -> Path:
+    # Separate source staleness from the model identity of the vectors. An
+    # interrupted, potentially partial vector-store mutation has NO fingerprint;
+    # a plain source edit has a trusted baseline but must not be served yet.
+    return cache_dir / "_source_dirty"
 
 
 def _load_manifest(cache_dir: Path) -> dict[str, str]:
@@ -389,46 +400,31 @@ def _save_manifest_if_unchanged(
     expected_config_version: int,
     expected_dirty_generation: int | None = None,
 ) -> bool:
-    """Persist only the hashes corresponding to this build's source snapshot."""
+    """Publish the applied snapshot as a baseline; only serve it if still current."""
     if expected_dirty_generation is None:
         expected_dirty_generation = _get_index_dirty_generation(cache_dir)
     current_hashes = _compute_file_hashes(source_dir, required_exts)
-    current_fingerprint = _embedding_fingerprint()
-    if (
-        current_hashes != expected_hashes
-        or current_fingerprint != expected_fingerprint
-        or get_embedding_epoch() != expected_config_version
-        or _get_index_dirty_generation(cache_dir) != expected_dirty_generation
-    ):
-        logger.info(
-            "Source files changed during index build for %s; keeping the old "
-            "manifest so the queued follow-up detects the change",
-            cache_dir.name,
-        )
-        _discard_embedding_fingerprint(cache_dir)
-        return False
-    # Publish metadata while serialized with mark_topic_index_dirty().  A dirty
-    # mark either wins before this block (generation mismatch) or wins after it
-    # and removes the just-written fingerprint; it can never be overwritten.
+    marker = _dirty_path(cache_dir)
     with _index_dirty_lock:
-        if (
-            _index_dirty_generations.get(_dirty_cache_key(cache_dir), 0)
-            != expected_dirty_generation
-        ):
+        if _embedding_fingerprint() != expected_fingerprint or get_embedding_epoch() != expected_config_version:
             _discard_embedding_fingerprint(cache_dir)
             return False
+        # The caller has completed the vector-store write. Even if the source
+        # changed in the meantime, these hashes describe the bytes actually
+        # indexed, so the next worker can diff them rather than drop all vectors.
+        atomic_write_text(marker, "pending\n")
         _save_manifest(cache_dir, expected_hashes)
         _save_embedding_fingerprint(cache_dir, expected_fingerprint)
-    # Close the window between validation and the two atomic metadata writes.
-    if (
-        _compute_file_hashes(source_dir, required_exts) != expected_hashes
-        or _embedding_fingerprint() != expected_fingerprint
-        or get_embedding_epoch() != expected_config_version
-        or _get_index_dirty_generation(cache_dir) != expected_dirty_generation
-    ):
-        _discard_embedding_fingerprint(cache_dir)
+    if current_hashes != expected_hashes or _compute_file_hashes(source_dir, required_exts) != expected_hashes:
         return False
-    return True
+    with _index_dirty_lock:
+        if _embedding_fingerprint() != expected_fingerprint or get_embedding_epoch() != expected_config_version:
+            _discard_embedding_fingerprint(cache_dir)
+            return False
+        if _index_dirty_generations.get(_dirty_cache_key(cache_dir), 0) != expected_dirty_generation:
+            return False
+        marker.unlink(missing_ok=True)
+        return True
 
 
 def _diff_file_hashes(
@@ -634,6 +630,22 @@ def _current_embed_dim() -> int:
     return _embed_dim_cache
 
 
+def remember_embedding_dimension(dimension: int) -> None:
+    """Remember a dimension observed from a successful embedding call.
+
+    Failure fallbacks must never make a synchronous provider request from an
+    async path merely to construct a zero vector.
+    """
+    global _embed_dim_cache
+    if dimension > 0:
+        _embed_dim_cache = int(dimension)
+
+
+def cached_embedding_dimension() -> int | None:
+    """Return the known dimension without performing provider/network I/O."""
+    return _embed_dim_cache
+
+
 def reset_qdrant_state() -> None:
     """清空 Qdrant client / 健康标志 / 维度缓存，使配置变更（换 embedding 通道等）
     对知识库生效 —— 由 llm_provider.invalidate_singletons 调用。"""
@@ -798,6 +810,10 @@ def _embed_nodes_with_progress(nodes, embed_model, progress_cb=None) -> None:
         batch = nodes[i:i + window]
         texts = [n.get_content(metadata_mode=MetadataMode.EMBED) for n in batch]
         embeddings = embed_model.get_text_embedding_batch(texts)
+        if len(embeddings) != len(batch):
+            # Never publish a partially embedded batch (or let LlamaIndex fill
+            # the missing rows with a different query-time model).
+            raise RuntimeError("Index embedding provider returned an incomplete batch")
         for n, emb in zip(batch, embeddings):
             n.embedding = emb
         done += len(batch)
@@ -841,14 +857,15 @@ def _try_incremental_qdrant_update(
     changed/removed files' points via payload filter, re-embed only the changed
     files, and refresh the manifest. Returns ``None`` to signal that a full
     rebuild (delete_collection + re-embed everything) is required — no manifest
-    yet, embedding model changed, or an unexpected error mid-update.
+    yet, embedding model changed, or an independently confirmed empty store.
+    Operational errors propagate for a bounded retry; they do not justify deletion.
     """
     build_fingerprint = _embedding_fingerprint()
     build_config_version = get_embedding_epoch()
     build_dirty_generation = _get_index_dirty_generation(manifest_dir)
     old_hashes = _load_manifest(manifest_dir)
     if not old_hashes or not _embedding_fingerprint_matches(
-        manifest_dir, build_fingerprint,
+        manifest_dir, build_fingerprint, allow_dirty=True,
     ):
         return None  # no baseline (pre-manifest collection) → full rebuild once
 
@@ -861,17 +878,18 @@ def _try_incremental_qdrant_update(
 
         # Stale-manifest guard: manifest claims an established baseline but the
         # collection is empty (e.g. recreated Qdrant volume).
-        try:
-            if new_hashes and client.count(collection).count == 0:
-                logger.info(
-                    "Qdrant KB %s: collection empty but manifest present, full rebuild",
-                    collection,
-                )
-                return None
-        except Exception:
+        # A failed read is not evidence of an empty collection. Propagate it
+        # to the retry queue, never translate a transient error into deletion.
+        if new_hashes and client.count(collection).count == 0:
+            logger.info("Qdrant KB %s: collection empty but manifest present, full rebuild", collection)
             return None
 
         if not added and not modified and not deleted:
+            if _dirty_path(manifest_dir).exists() and not _save_manifest_if_unchanged(
+                manifest_dir, source_dir, new_hashes, required_exts,
+                build_fingerprint, build_config_version, build_dirty_generation,
+            ):
+                raise IndexSnapshotChanged(f"Source changed during no-op Qdrant rebuild: {collection}")
             if (
                 _compute_file_hashes(source_dir, required_exts) != new_hashes
                 or _embedding_fingerprint() != build_fingerprint
@@ -905,27 +923,17 @@ def _try_incremental_qdrant_update(
             len(files_to_embed), len(new_hashes) - len(files_to_embed),
         )
 
+        atomic_write_text(_dirty_path(manifest_dir), "pending\n")
+        new_nodes = _load_nodes_for_files(snapshot_dir, files_to_embed, metadata_source_dir=source_dir)
+        embed_model = get_embedding_for_index()
+        index = VectorStoreIndex.from_vector_store(vector_store, embed_model=embed_model)
+        # Prepare embeddings before any destructive operation. A provider
+        # outage leaves the collection and its incremental baseline intact.
+        _embed_nodes_with_progress(new_nodes, embed_model, progress_cb or (lambda *_: None))
         _discard_embedding_fingerprint(manifest_dir)
-        try:
-            _qdrant_delete_kb_points(
-                client, collection, files_to_remove, sources_to_purge,
-            )
-            new_nodes = _load_nodes_for_files(
-                snapshot_dir, files_to_embed, metadata_source_dir=source_dir,
-            )
-            embed_model = get_embedding_for_index()
-            index = VectorStoreIndex.from_vector_store(
-                vector_store, embed_model=embed_model,
-            )
-            if new_nodes:
-                _embed_nodes_with_progress(new_nodes, embed_model, progress_cb)
-                index.insert_nodes(new_nodes)
-        except Exception as exc:
-            logger.warning(
-                "Qdrant KB %s incremental update failed, falling back to full rebuild: %s",
-                collection, exc,
-            )
-            return None
+        _qdrant_delete_kb_points(client, collection, files_to_remove, sources_to_purge)
+        if new_nodes:
+            index.insert_nodes(new_nodes)
 
         if not _save_manifest_if_unchanged(
             manifest_dir, source_dir, new_hashes, required_exts,
@@ -957,6 +965,11 @@ def _build_or_load_qdrant_index(
     vector_store = _new_kb_vector_store(client, collection)
     exists = client.collection_exists(collection)
 
+    if exists and not force_rebuild and manifest_dir and _dirty_path(manifest_dir).exists():
+        if not build_if_missing:
+            raise IndexNotReady(f"qdrant index awaiting source reconciliation: {collection}")
+        force_rebuild = True
+
     if exists and not force_rebuild:
         current_fingerprint = _embedding_fingerprint()
         col_dim = _qdrant_collection_dim(client, collection)
@@ -976,14 +989,6 @@ def _build_or_load_qdrant_index(
                 "Qdrant KB '%s' embedding identity changed; rebuilding from source",
                 collection,
             )
-            if manifest_dir:
-                _discard_embedding_fingerprint(manifest_dir)
-            client.delete_collection(collection)
-            # Re-instantiate: the old instance cached _collection_initialized=True at
-            # construction, so its add() would skip create_collection and upload into
-            # the void (LlamaIndex QdrantVectorStore probes existence only in __init__).
-            vector_store = _new_kb_vector_store(client, collection)
-            exists = False
         else:
             return VectorStoreIndex.from_vector_store(vector_store)
 
@@ -998,10 +1003,6 @@ def _build_or_load_qdrant_index(
             )
             if index is not None:
                 return index
-        if manifest_dir:
-            _discard_embedding_fingerprint(manifest_dir)
-        client.delete_collection(collection)  # 全量重建前清空，避免重复 node
-        vector_store = _new_kb_vector_store(client, collection)  # 同上：刷新实例状态
 
     if not build_if_missing:
         raise IndexNotReady(f"qdrant collection missing: {collection}")
@@ -1015,7 +1016,7 @@ def _build_or_load_qdrant_index(
         if not allow_empty:
             raise FileNotFoundError(f"Knowledge directory not found: {source_dir}")
     if manifest_dir:
-        _discard_embedding_fingerprint(manifest_dir)
+        atomic_write_text(_dirty_path(manifest_dir), "pending\n")
 
     with _source_snapshot(source_dir, required_exts) as (
         snapshot_dir, expected_hashes,
@@ -1026,9 +1027,17 @@ def _build_or_load_qdrant_index(
         if not nodes and not allow_empty:
             raise ValueError(f"No documents found in {source_dir}")
 
-        storage_context = StorageContext.from_defaults(vector_store=vector_store)
         embed_model = get_embedding_for_index()
-        _embed_nodes_with_progress(nodes, embed_model, progress_cb)
+        _embed_nodes_with_progress(nodes, embed_model, progress_cb or (lambda *_: None))
+        if _embedding_fingerprint() != build_fingerprint or get_embedding_epoch() != build_config_version:
+            raise IndexSnapshotChanged(f"Embedding configuration changed before Qdrant publish: {collection}")
+        if manifest_dir:
+            _discard_embedding_fingerprint(manifest_dir)
+        if exists:
+            client.delete_collection(collection)
+            # The old adapter remembers collection_initialized even after a delete.
+            vector_store = _new_kb_vector_store(client, collection)
+        storage_context = StorageContext.from_defaults(vector_store=vector_store)
         index = VectorStoreIndex(
             nodes, storage_context=storage_context, embed_model=embed_model,
         )
@@ -1062,7 +1071,7 @@ def _try_incremental_local_update(
     build_dirty_generation = _get_index_dirty_generation(cache_dir)
     old_hashes = _load_manifest(cache_dir)
     if not old_hashes or not _embedding_fingerprint_matches(
-        cache_dir, build_fingerprint,
+        cache_dir, build_fingerprint, allow_dirty=True,
     ):
         return None  # no manifest → first time; full rebuild to establish baseline
 
@@ -1074,6 +1083,11 @@ def _try_incremental_local_update(
         )
 
         if not added and not modified and not deleted:
+            if _dirty_path(cache_dir).exists() and not _save_manifest_if_unchanged(
+                cache_dir, source_dir, new_hashes, required_exts,
+                build_fingerprint, build_config_version, build_dirty_generation,
+            ):
+                raise IndexSnapshotChanged(f"Source changed during no-op local rebuild: {cache_dir.name}")
             if (
                 _compute_file_hashes(source_dir, required_exts) != new_hashes
                 or _embedding_fingerprint() != build_fingerprint
@@ -1110,7 +1124,9 @@ def _try_incremental_local_update(
             logger.warning("Cannot load existing index for incremental update: %s", exc)
             return None
 
-        _discard_embedding_fingerprint(cache_dir)
+        # This is a private in-memory copy. Its persisted baseline is still
+        # intact until persist() below; an embed error must not discard it.
+        atomic_write_text(_dirty_path(cache_dir), "pending\n")
         if files_to_remove or sources_to_purge:
             try:
                 node_ids_to_delete = [
@@ -1153,13 +1169,11 @@ def _try_incremental_local_update(
                         "Incremental: inserted %d nodes from %d files",
                         len(new_nodes), len(files_to_add),
                     )
-            except Exception as exc:
-                logger.warning(
-                    "Incremental node insertion failed, falling back to full rebuild: %s",
-                    exc,
-                )
-                return None
+            except Exception:
+                logger.exception("Incremental node insertion failed; preserving baseline for %s", cache_dir.name)
+                raise
 
+        _discard_embedding_fingerprint(cache_dir)
         index.storage_context.persist(persist_dir=str(cache_dir))
         if not _save_manifest_if_unchanged(
             cache_dir, source_dir, new_hashes, required_exts,
@@ -1241,13 +1255,12 @@ def _build_or_load_local_index(
 def build_resume_index(user_id: str, force_rebuild: bool = False) -> VectorStoreIndex:
     """Build or load the resume index."""
     cache_key = (user_id, _RESUME_INDEX_ID)
-    cached = _cache_get(cache_key)
-    if cached is not None and not force_rebuild:
-        return cached
-
     build_lock = _get_build_lock(cache_key)
     with build_lock:
-        if not force_rebuild:
+        if force_rebuild:
+            with _index_cache_lock:
+                _index_cache.pop(cache_key, None)
+        else:
             cached = _cache_get(cache_key)
             if cached is not None:
                 return cached
@@ -1297,9 +1310,6 @@ def build_topic_index(topic: str, user_id: str, force_rebuild: bool = False,
     """
     index_id = _topic_index_id(topic)
     cache_key = (user_id, index_id)
-    cached = _cache_get(cache_key)
-    if cached is not None and not force_rebuild:
-        return cached
 
     # Serialize the actual build per (user, topic) so concurrent rebuild paths
     # don't corrupt the persisted index / Qdrant collection. A local strong ref
@@ -1309,11 +1319,16 @@ def build_topic_index(topic: str, user_id: str, force_rebuild: bool = False,
     # in-progress rebuild — treat "lock held" as "not ready yet".
     blocking = build_if_missing or force_rebuild
     if not build_lock.acquire(blocking=blocking):
-        raise IndexNotReady(f"index rebuild in progress: {topic}")
+        raise IndexBusy(f"index rebuild in progress: {topic}")
     try:
         # Double-check: a concurrent builder may have populated the cache while we
         # waited. Only short-circuit for non-forced loads.
-        if not force_rebuild:
+        if force_rebuild:
+            # A cached Qdrant index points at the live collection (not a
+            # snapshot). Don't let it survive a failed in-place rebuild.
+            with _index_cache_lock:
+                _index_cache.pop(cache_key, None)
+        else:
             cached = _cache_get(cache_key)
             if cached is not None:
                 return cached
@@ -1363,29 +1378,17 @@ def build_topic_index(topic: str, user_id: str, force_rebuild: bool = False,
 
 
 def topic_index_exists(topic: str, user_id: str) -> bool:
-    """True if a built index for (user, topic) can be loaded WITHOUT building it —
-    i.e. it's in the in-memory cache or persisted (local dir / Qdrant collection).
-
-    Lets the request path distinguish "retrieval returned nothing because the index
-    isn't built yet (rebuild scheduled)" from "index is fine, just no match", so the
-    drill timeline can show 「索引重建中」 instead of a silent empty result.
-    """
+    """Check the published store, not an old in-memory handle to a collection."""
     index_id = _topic_index_id(topic)
-    if _cache_get((user_id, index_id)) is not None:
-        return True
+    cache_dir = settings.user_index_cache_path(user_id) / index_id
+    if not _embedding_fingerprint_matches(cache_dir):
+        return False
     if _use_qdrant_kb():
         try:
-            cache_dir = settings.user_index_cache_path(user_id) / index_id
-            return (
-                _get_qdrant_client().collection_exists(
-                    _kb_collection_name(user_id, index_id)
-                )
-                and _embedding_fingerprint_matches(cache_dir)
-            )
+            return _get_qdrant_client().collection_exists(_kb_collection_name(user_id, index_id))
         except Exception:
             return False
-    cache_dir = settings.user_index_cache_path(user_id) / index_id
-    return cache_dir.exists() and _embedding_fingerprint_matches(cache_dir)
+    return True
 
 
 def topic_chunk_count(topic: str, user_id: str) -> int:
@@ -1576,7 +1579,7 @@ def mark_topic_index_dirty(topic: str, user_id: str) -> None:
     """Make a topic's persisted index unusable without deleting its baseline.
 
     Used when a requested rebuild cannot enter the bounded queue.  Keeping the
-    manifest/store allows diagnostics, while removing the fingerprint prevents
+    manifest/store and model identity allows an incremental rebuild. The dirty marker prevents
     retrieval from re-caching stale vectors.  A generation also rejects an older
     concurrent build that started before this mark.
     """
@@ -1591,7 +1594,7 @@ def mark_topic_index_dirty(topic: str, user_id: str) -> None:
         _index_dirty_generations[_dirty_cache_key(cache_dir)] = (
             _index_dirty_generation
         )
-        _discard_embedding_fingerprint(cache_dir)
+        atomic_write_text(_dirty_path(cache_dir), "pending\n")
     with _index_cache_lock:
         _index_cache.pop(cache_key, None)
 
@@ -1601,7 +1604,7 @@ def incremental_insert_to_index(topic: str, user_id: str, new_text: str, source:
 
     This leverages the existing cached index (memory or disk) and only embeds
     the new content, avoiding the expensive full-directory re-indexing.
-    Falls back to invalidation if the index doesn't exist yet.
+    If the baseline does not exist, the queue must recover from durable sources.
 
     ``source`` tags the node metadata ("auto_evolution" for drill writeback,
     "qa_ingest" for user-confirmed QA-card ingestion) so retrieval/eval can later
@@ -1614,11 +1617,25 @@ def incremental_insert_to_index(topic: str, user_id: str, new_text: str, source:
         with _get_build_lock(cache_key):
             build_fingerprint = _embedding_fingerprint()
             build_dirty_generation = _get_index_dirty_generation(cache_dir)
-            index = build_topic_index(topic, user_id)
+            # This task only appends to an established baseline. A cold/missing
+            # store must be reconciled once from the source file, which ALREADY
+            # includes this text; building it here and then appending duplicates it.
+            index = build_topic_index(topic, user_id, build_if_missing=False)
             doc = Document(
                 text=new_text, metadata={"source": source, "topic": topic},
             )
-            index.insert(doc)
+            # Use the index-specific model explicitly. ``index.insert`` reads
+            # LlamaIndex's query Settings model, which may be a different
+            # provider or dimension from the KB index model.
+            nodes = _build_nodes([doc])
+            # A storage error can follow a partially accepted batch. Replay
+            # must upsert the same nodes, rather than append duplicate UUIDs.
+            fragment_id = hashlib.sha256(new_text.encode("utf-8")).hexdigest()
+            for i, node in enumerate(nodes):
+                node.id_ = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([user_id, topic, source, fragment_id, i])))
+            embed_model = get_embedding_for_index()
+            _embed_nodes_with_progress(nodes, embed_model, lambda _done, _total: None)
+            index.insert_nodes(nodes)
             if (
                 _embedding_fingerprint() != build_fingerprint
                 or _get_index_dirty_generation(cache_dir)
@@ -1637,10 +1654,13 @@ def incremental_insert_to_index(topic: str, user_id: str, new_text: str, source:
             _touch_context_revision(topic, user_id)
         logger.info(f"Incremental insert to index: topic={topic}, user={user_id}, text_len={len(new_text)}")
     except Exception as e:
-        # If incremental insert fails (e.g. no index exists yet), fall back to invalidation
-        # The index will be fully rebuilt on next access
-        logger.warning(f"Incremental insert failed for {topic}, falling back to invalidation: {e}")
-        invalidate_topic_index(topic, user_id)
+        # Preserve the existing index and let the bounded embedding queue retry.
+        # Its terminal-failure path marks this index dirty and schedules a rebuild.
+        logger.warning(
+            "Incremental insert failed for %s/%s; propagating for retry: %s",
+            user_id, topic, e,
+        )
+        raise
 
 
 async def async_rebuild_topic_index(topic: str, user_id: str):
@@ -1770,7 +1790,7 @@ def _schedule_topic_rebuild(topic: str, user_id: str) -> None:
     """
     try:
         from backend.embedding_tasks import schedule_index_rebuild
-        schedule_index_rebuild(topic, user_id)
+        schedule_index_rebuild(topic, user_id, passive=True)
     except Exception as e:
         logger.warning("schedule background rebuild failed for %s/%s: %s", topic, user_id, e)
 
@@ -1790,6 +1810,8 @@ async def safe_retrieve_topic_context_with_scores(
             timeout=timeout,
             build_if_missing=build_if_missing,
         )
+    except IndexBusy:
+        return []  # a writer already owns the topic; no extra rebuild/SQLite write
     except IndexNotReady:
         logger.info("Index not built for topic=%s; degrading to empty + scheduling background rebuild", topic)
         _schedule_topic_rebuild(topic, user_id)
@@ -1819,6 +1841,8 @@ async def safe_retrieve_topic_context(
             timeout=timeout,
         )
         return chunks
+    except IndexBusy:
+        return []
     except IndexNotReady:
         logger.info("Index not built for topic=%s; degrading to empty + scheduling background rebuild", topic)
         _schedule_topic_rebuild(topic, user_id)

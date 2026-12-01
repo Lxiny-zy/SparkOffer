@@ -261,6 +261,9 @@ def init_all_tables():
     # sessions（新增 — 修复全表扫描）
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_created ON sessions(user_id, created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_topic ON sessions(user_id, topic)")
+    # Exact tenant/topic prefix and publication order for the bounded drill history.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_recent_drill_questions "
+                 "ON sessions(user_id, topic, created_at DESC, session_id DESC) WHERE mode = 'topic_drill'")
 
     # favorites
     conn.execute("CREATE INDEX IF NOT EXISTS idx_favorites_user ON favorites(user_id)")

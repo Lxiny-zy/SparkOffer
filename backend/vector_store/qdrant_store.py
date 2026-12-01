@@ -64,8 +64,13 @@ _NAMESPACE = uuid.UUID("a3f1e2d4-5b6c-7890-abcd-ef0123456789")
 _SCROLL_BATCH = 256
 
 
-def make_point_id(user_id: str, session_id: str | None, chunk_type: str, content: str) -> str:
+def make_point_id(user_id: str, session_id: str | None, chunk_type: str, content: str, *, topic=None, metadata=None) -> str:
     """确定性 point id。迁移脚本与运行时写入必须用同一函数以保持幂等。"""
+    if chunk_type == "weak_point" and (topic or metadata and (metadata.get("weak_point_id") or metadata.get("weak_point_binding"))):
+        import json
+        meta = metadata or {}
+        key = [user_id, session_id or "", chunk_type, topic or "", meta.get("weak_point_id"), meta.get("weak_point_binding"), None if meta.get("weak_point_id") else content]
+        return str(uuid.uuid5(_NAMESPACE, json.dumps(key, ensure_ascii=True)))
     return str(uuid.uuid5(_NAMESPACE, f"{user_id}|{session_id or ''}|{chunk_type}|{content}"))
 
 
@@ -212,7 +217,7 @@ class QdrantVectorStore(AbstractVectorStore):
             )
         points = [
             PointStruct(
-                id=make_point_id(user_id, r.session_id, r.chunk_type, r.content),
+                id=make_point_id(user_id, r.session_id, r.chunk_type, r.content, topic=r.topic, metadata=r.metadata),
                 vector=r.embedding.astype(np.float32).tolist(),
                 payload=self._payload(user_id, r),
             )
@@ -283,6 +288,7 @@ class QdrantVectorStore(AbstractVectorStore):
                 session_id=pl.get("session_id"),
                 score=float(p.score),
                 created_at=pl.get("created_at", ""),
+                metadata={k: pl[k] for k in ("weak_point_id", "weak_point_binding") if k in pl},
             ))
         return hits
 

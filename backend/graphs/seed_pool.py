@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Iterable
 
 from backend.config import settings
+from backend.utils.question_text import question_text_key
 
 logger = logging.getLogger("uvicorn")
 
@@ -78,11 +79,11 @@ def draft_from_seed_pool(
     Falls back to broad topic coverage if no seed targets the active WPs.
     """
     pool = _load_pool(topic)
-    if not pool:
+    if not pool or n <= 0:
         return []
 
     wp_set = {w.lower() for w in weak_points if w}
-    avoid_set = {q.lower()[:50] for q in avoid_recent if q}
+    avoid_set = {question_text_key(q) for q in avoid_recent}
 
     rng = random.Random(seed)
 
@@ -91,7 +92,8 @@ def draft_from_seed_pool(
     others: list[dict] = []
     for seed_q in pool:
         question = seed_q.get("question", "")
-        if not question or question.lower()[:50] in avoid_set:
+        key = question_text_key(question)
+        if not key or key in avoid_set:
             continue
         tags = {t.lower() for t in seed_q.get("weak_points", [])}
         if tags & wp_set:
@@ -101,7 +103,14 @@ def draft_from_seed_pool(
 
     rng.shuffle(targeted)
     rng.shuffle(others)
-    picked = (targeted + others)[:n]
+    picked = []
+    for row in targeted + others:
+        key = question_text_key(row["question"])
+        if key not in avoid_set:
+            picked.append(row)
+            avoid_set.add(key)
+        if len(picked) >= n:
+            break
 
     # Normalize the shape so downstream code can mix seed questions with
     # LLM-generated ones without special-casing.

@@ -20,6 +20,7 @@ from backend.routers import interview
 from backend.storage.sessions import (
     create_session,
     get_session,
+    recover_session_claims,
     mark_session_sync_step,
     mark_session_synced,
     release_session_sync_claim,
@@ -83,6 +84,235 @@ def test_session_sync_claim_is_one_time_until_marked_synced(isolated_db):
     assert "sync_claimed_at" not in synced["meta"]
     assert try_claim_session_sync("s1", user_id="u1") is None
 
+
+def test_startup_recovery_fences_process_local_claims_but_preserves_sync_progress(isolated_db):
+    database.init_all_tables()
+    create_session("startup-claims", "topic_drill", user_id="u1")
+    conn = database.get_db()
+    conn.execute(
+        "UPDATE sessions SET meta = ? WHERE session_id = ? AND user_id = ?",
+        (json.dumps({
+            "sync_claimed_at": "2026-11-29T10:00:00",
+            "sync_claim_token": "sync-old",
+            "sync_pending_at": "2026-11-29T09:59:00",
+            "sync_steps": {"profile": {"completed_at": "2026-11-29T09:59:30"}},
+            "evaluation_claimed_at": "2026-11-29T10:00:00",
+            "evaluation_claim_token": "eval-old",
+            "resume_turn_claimed_at": "2026-11-29T10:00:00",
+            "resume_turn_claim_token": "turn-old",
+        }), "startup-claims", "u1"),
+    )
+    conn.commit()
+
+    assert recover_session_claims() == 1
+    meta = get_session("startup-claims", user_id="u1")["meta"]
+
+    assert not {
+        "sync_claimed_at", "sync_claim_token",
+        "evaluation_claimed_at", "evaluation_claim_token",
+        "resume_turn_claimed_at", "resume_turn_claim_token",
+    } & meta.keys()
+    assert meta["sync_pending_at"] == "2026-11-29T09:59:00"
+    assert "profile" in meta["sync_steps"]
+
+
+def test_asgi_disconnect_waits_for_persistence_and_releases_eval_claim_once(monkeypatch):
+    """Drive Starlette's ASGI 2.3 disconnect listener, not just Task.cancel()."""
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        saving, disconnect, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        releasing, unblock_db = asyncio.Event(), threading.Event()
+        events = []
+
+        async def persist():
+            saving.set()
+            await finish.wait()
+            events.append("saved")
+
+        async def stream():
+            yield interview.sse_event({"type": "progress"})
+            await interview._finish_despite_cancellation(persist())
+
+        def release(*args, **kwargs):
+            loop.call_soon_threadsafe(releasing.set)
+            assert unblock_db.wait(4)
+            events.append(kwargs["claim_token"])
+
+        async def receive():
+            await saving.wait()
+            disconnect.set()
+            return {"type": "http.disconnect"}
+
+        async def send(_message):
+            pass
+
+        monkeypatch.setattr(interview, "release_session_evaluation_claim", release)
+        response = interview._evaluation_response(stream(), "s", "u", "released")
+        running = asyncio.create_task(response({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send))
+        try:
+            await asyncio.wait_for(disconnect.wait(), 2)
+            assert events == []
+            finish.set()
+            await asyncio.wait_for(releasing.wait(), 2)
+            assert events == ["saved"] and not running.done()
+        finally:
+            finish.set()
+            unblock_db.set()
+            await asyncio.wait_for(running, 3)
+        assert events == ["saved", "released"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failed_frame", ["http.response.start", "http.response.body"])
+def test_failed_asgi_send_closes_eval_body_and_releases_lease_once(monkeypatch, failed_frame):
+    from starlette.requests import ClientDisconnect
+
+    events = []
+
+    async def stream():
+        try:
+            events.append("entered")
+            yield interview.sse_event({"type": "progress"})
+        finally:
+            events.append("closed")
+
+    async def send(message):
+        if message["type"] == failed_frame:
+            raise OSError("closed test transport")
+
+    async def receive():
+        raise AssertionError("ASGI 2.4 disconnects on send")
+
+    monkeypatch.setattr(interview, "release_session_evaluation_claim",
+                        lambda *args, **kw: events.append(kw["claim_token"]))
+    response = interview._evaluation_response(stream(), "s", "u", "released")
+    with pytest.raises(ClientDisconnect):
+        asyncio.run(response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send))
+    assert events == (["entered", "closed", "released"] if failed_frame == "http.response.body" else ["released"])
+
+
+def test_cancel_during_evaluation_claim_acquisition_returns_the_orphan_token(monkeypatch):
+    async def scenario():
+        entered, finish = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        released = []
+
+        def claim(*args, **kw):
+            loop.call_soon_threadsafe(entered.set)
+            assert finish.wait(4)
+            return "interrupted-acquisition"
+
+        monkeypatch.setattr(interview, "try_claim_session_evaluation", claim)
+        monkeypatch.setattr(interview, "release_session_evaluation_claim",
+                            lambda *args, **kw: released.append(kw["claim_token"]))
+        task = asyncio.create_task(interview._try_claim_evaluation("session", "user"))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+        finally:
+            finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert released == ["interrupted-acquisition"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["topic_drill", "jd_prep"])
+@pytest.mark.parametrize("new_scores", [[None, None], [8, None], [0, 9]])
+def test_batch_reevaluation_publishes_answers_only_with_usable_report(isolated_db, monkeypatch, mode, new_scores):
+    from backend.storage.sessions import save_drill_answers, save_review
+
+    database.init_all_tables()
+    sid = "protected-review"
+    questions = [{"id": str(n), "question": f"Q{n}", "difficulty": 3} for n in (1, 2)]
+    def answers(label):
+        return [{"question_id": q["id"], "answer": label + q["id"]} for q in questions]
+
+    create_session(sid, mode, "topic", questions=questions, meta={"synced_at": "previous"}, user_id="u")
+    save_drill_answers(sid, answers("original"), user_id="u")
+    save_review(sid, "valid original review", [{"question_id": "1", "score": 7}], ["unchanged"], {"avg_score": 7}, user_id="u")
+    original = get_session(sid, user_id="u")
+
+    async def evaluate(*args):
+        yield interview.sse_event({"type": "eval_result", "data": {"scores": [
+            {"question_id": q["id"], "score": s} for q, s in zip(questions, new_scores)
+        ], "overall": {"summary": "candidate"}}})
+
+    monkeypatch.setattr(interview, "stream_evaluate_drill_answers", evaluate)
+    monkeypatch.setattr(interview, "stream_evaluate_job_prep_answers", evaluate)
+
+    async def run():
+        response = await interview.end_interview(sid, EndDrillRequest(answers=answers("replacement")), user_id="u")
+        # No mixed version while the replacement evaluation is outstanding.
+        before = get_session(sid, user_id="u")
+        assert before["transcript"] == original["transcript"] and before["review"] == original["review"]
+        return [json.loads(frame[6:]) async for frame in response.body_iterator]
+
+    frames = asyncio.run(run())
+    after = get_session(sid, user_id="u")
+    assert after["meta"] == original["meta"]
+    if None in new_scores:
+        for key in ("transcript", "scores", "review", "overall", "weak_points"):
+            assert after[key] == original[key]
+        assert any(frame["type"] == "error" and "已保留" in frame["message"] for frame in frames)
+        assert frames[-1]["terminal"] == "error" and not any(f["type"] == "complete" for f in frames)
+    else:
+        assert [row["content"] for row in after["transcript"] if row["role"] == "user"] == ["replacement1", "replacement2"]
+        assert [row["score"] for row in after["scores"]] == new_scores
+        assert after["review"] != original["review"] and frames[-1]["terminal"] == "success"
+
+
+@pytest.mark.parametrize("mode", ["topic_drill", "jd_prep"])
+def test_initial_degraded_batch_retains_answers_for_later_reevaluation(isolated_db, monkeypatch, mode):
+    database.init_all_tables()
+    sid = "first-attempt"
+    create_session(sid, mode, "topic", questions=[{"id": "1", "question": "Q1"}], user_id="u")
+
+    async def evaluate(*args):
+        yield interview.sse_event({"type": "eval_result", "data": {"scores": [], "overall": {"summary": "暂未评分"}}})
+
+    monkeypatch.setattr(interview, "stream_evaluate_drill_answers", evaluate)
+    monkeypatch.setattr(interview, "stream_evaluate_job_prep_answers", evaluate)
+    async def run():
+        response = await interview.end_interview(sid, EndDrillRequest(answers=[{"question_id": "1", "answer": "draft"}]), user_id="u")
+        assert get_session(sid, user_id="u")["transcript"][-1]["content"] == "draft"
+        return [json.loads(frame[6:]) async for frame in response.body_iterator]
+
+    assert any(f["type"] == "complete" for f in asyncio.run(run()))
+    stored = get_session(sid, user_id="u")
+    assert stored["scores"][0]["score"] is None and stored["review"] and "synced_at" not in stored["meta"]
+
+
+@pytest.mark.parametrize("report,partial", [("复盘报告生成失败，请重试。", False), ("半份报告", True), ("", False)])
+def test_failed_resume_reevaluation_preserves_original_before_any_side_effect(isolated_db, monkeypatch, report, partial):
+    from backend.storage.sessions import append_message, save_review
+
+    database.init_all_tables()
+    sid = "resume-failed-replacement"
+    create_session(sid, "resume", user_id="u")
+    append_message(sid, "assistant", "opening", user_id="u")
+    save_review(sid, "original", [{"score": 6}], ["original weakness"], {"avg_score": 6}, user_id="u")
+    original = get_session(sid, user_id="u")
+    graph = SimpleNamespace(get_state=lambda _config: SimpleNamespace(values={"messages": [AIMessage(content="opening")]}))
+    monkeypatch.setattr(interview, "_get_resume_graph", lambda *args: {"mode": InterviewMode.RESUME, "user_id": "u", "graph": graph, "config": {}})
+
+    async def incomplete(**kwargs):
+        yield interview.sse_event({"type": "review_result", "data": report, "partial": partial})
+
+    monkeypatch.setattr(interview, "stream_generate_review", incomplete)
+    async def run():
+        response = await interview.end_interview(sid, user_id="u")
+        return [json.loads(frame[6:]) async for frame in response.body_iterator]
+
+    frames = asyncio.run(run())
+    stored = get_session(sid, user_id="u")
+    assert frames[-1]["terminal"] == "error" and any("已保留" in f.get("message", "") for f in frames)
+    for key in ("scores", "review", "transcript", "overall", "meta", "weak_points"):
+        assert stored[key] == original[key]
 
 def test_sync_step_can_persist_reusable_result(isolated_db):
     database.init_all_tables()
@@ -377,7 +607,7 @@ def test_failed_knowledge_retry_skips_completed_profile_and_sr(isolated_db, monk
 
     monkeypatch.setattr(
         spaced_repetition,
-        "update_weak_point_sr",
+        "apply_drill_session_sr",
         lambda *args, **kwargs: calls.__setitem__("sr", calls["sr"] + 1),
     )
 
@@ -797,10 +1027,15 @@ class _BlockingResumeGraph:
         self.active = 0
         self.max_active = 0
         self._message = ""
+        self.messages = [AIMessage(content="opening")]
         self._guard = threading.Lock()
+
+    def get_state(self, _config):
+        return SimpleNamespace(values={"messages": list(self.messages)})
 
     def update_state(self, _config, state):
         self._message = state["messages"][0].content
+        self.messages.extend(state["messages"])
         self.calls.append(("update", self._message))
 
     def invoke(self, _state, _config):
@@ -814,16 +1049,18 @@ class _BlockingResumeGraph:
             assert self.release.wait(timeout=2)
         with self._guard:
             self.active -= 1
+        self.messages.append(AIMessage(content=f"reply:{message}"))
         return {
-            "messages": [
-                HumanMessage(content=message),
-                AIMessage(content=f"reply:{message}"),
-            ],
+            "messages": list(self.messages),
             "is_finished": False,
         }
 
 
 def _mock_resume_turn_storage(monkeypatch, batches):
+    monkeypatch.setattr(interview, "get_session", lambda *a, **kw: {
+        "mode": "resume", "meta": {}, "review": None,
+        "transcript": [{"role": "assistant", "content": "opening"}, *(row for batch in batches for row in batch)],
+    })
     monkeypatch.setattr(
         interview,
         "try_claim_resume_turn",
@@ -846,7 +1083,8 @@ def _mock_resume_turn_storage(monkeypatch, batches):
     )
 
 
-def test_resume_disconnect_waits_for_graph_and_transcript_commit(monkeypatch):
+@pytest.mark.parametrize("transport", ["repeated_asyncio_cancel", "starlette_disconnect", "starlette_send_failure"])
+def test_resume_disconnect_waits_for_graph_and_transcript_commit(monkeypatch, transport):
     graph = _BlockingResumeGraph()
     entry = {
         "graph": graph,
@@ -866,15 +1104,44 @@ def test_resume_disconnect_waits_for_graph_and_transcript_commit(monkeypatch):
         response = await interview.chat(
             ChatRequest(session_id="disconnect", message="first"), user_id="u1",
         )
+        if transport.startswith("starlette"):
+            from starlette.requests import ClientDisconnect
+            disconnect = asyncio.Event()
+
+            async def receive():
+                assert await asyncio.to_thread(graph.started.wait, 2)
+                disconnect.set()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                if transport == "starlette_send_failure" and message["type"] == "http.response.body":
+                    assert await asyncio.to_thread(graph.started.wait, 2)
+                    disconnect.set()
+                    raise OSError("closed transport")
+
+            spec = "2.4" if transport == "starlette_send_failure" else "2.3"
+            running = asyncio.create_task(response({"type": "http", "asgi": {"spec_version": spec}}, receive, send))
+            try:
+                await asyncio.wait_for(disconnect.wait(), 2)
+                assert not running.done() and not batches
+            finally:
+                graph.release.set()
+                if transport == "starlette_send_failure":
+                    with pytest.raises(ClientDisconnect):
+                        await asyncio.wait_for(running, 2)
+                else:
+                    await asyncio.wait_for(running, 2)
+            return
         iterator = response.body_iterator
         first_chunk = await iterator.__anext__()
         assert '"type": "progress"' in first_chunk
         assert await asyncio.to_thread(graph.started.wait, 1)
 
         next_chunk = asyncio.create_task(iterator.__anext__())
-        await asyncio.sleep(0.05)
-        next_chunk.cancel()
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.03)
+        for _ in range(3):
+            next_chunk.cancel()
+            await asyncio.sleep(0.02)
         assert not next_chunk.done()
         graph.release.set()
         with pytest.raises(asyncio.CancelledError):
@@ -981,7 +1248,10 @@ def test_cancelled_resume_turn_itself_keeps_lock_until_commit(monkeypatch):
         ))
         assert await asyncio.to_thread(graph.started.wait, 1)
         turn.cancel()
-        await asyncio.sleep(0.05)
+        for _ in range(3):
+            await asyncio.sleep(0.02)
+            if not turn.done():
+                turn.cancel()
         assert not turn.done()
         graph.release.set()
         with pytest.raises(asyncio.CancelledError):
@@ -1136,6 +1406,7 @@ def test_resume_review_failure_reuses_persisted_profile_step(monkeypatch):
             "meta": dict(stored["meta"]),
             "overall": dict(stored["overall"]),
             "review": stored["review"],
+            "transcript": [{"role": "assistant", "content": "question"}, {"role": "user", "content": "answer"}],
         },
     )
     def claim_evaluation(*args, **kwargs):
@@ -1274,6 +1545,7 @@ def test_resume_knowledge_retry_keeps_live_state_until_sync_completes(monkeypatc
             "meta": dict(stored["meta"]),
             "overall": dict(stored["overall"]),
             "review": stored["review"],
+            "transcript": [{"role": "assistant", "content": "question"}, {"role": "user", "content": "answer"}],
         },
     )
     def claim_evaluation(*args, **kwargs):
@@ -1327,6 +1599,8 @@ def test_resume_knowledge_retry_keeps_live_state_until_sync_completes(monkeypatc
     }
 
     async def update_profile(*args, **kwargs):
+        row, = kwargs["scores"]
+        assert (row["question"], row["answer"], row["score"], row["assessment"]) == ("question", "answer", 8, "good")
         calls["profile"] += 1
         return extraction
 
@@ -1334,12 +1608,14 @@ def test_resume_knowledge_retry_keeps_live_state_until_sync_completes(monkeypatc
         yield interview.sse_event({"type": "review_result", "data": "review"})
 
     def save(_session_id, review, _scores, _weak_points, *, overall, **kwargs):
+        assert _scores[0]["question"] == "question" and _scores[0]["score"] == 8
         calls["save"] += 1
         stored["review"] = review
         stored["overall"] = overall
         return True
 
     async def extract(*args, **kwargs):
+        assert args[1][0]["question"] == "question" and args[2] == ["answer"]
         calls["extract"] += 1
         return calls["extract"] > 1
 

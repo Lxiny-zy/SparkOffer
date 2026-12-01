@@ -72,11 +72,18 @@ class NumpyVectorStore(AbstractVectorStore):
             # point id on (user_id|session_id|chunk_type|content): delete any
             # existing row first so a re-indexed session doesn't accumulate
             # duplicate vectors here while the qdrant backend stays deduped.
-            conn.execute(
-                "DELETE FROM memory_vectors WHERE user_id = ? AND chunk_type = ? "
-                "AND content = ? AND COALESCE(session_id, '') = COALESCE(?, '')",
-                (user_id, r.chunk_type, r.content, r.session_id),
-            )
+            where = "user_id=? AND chunk_type=? AND COALESCE(session_id,'')=COALESCE(?,'')"
+            params = [user_id, r.chunk_type, r.session_id]
+            meta = r.metadata or {}
+            if r.chunk_type == "weak_point":
+                # Corrupt legacy metadata should neither break an unrelated
+                # write nor be claimed as a current bound record.
+                where += " AND COALESCE(topic,'')=COALESCE(?,'') AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.weak_point_id') END IS ? AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.weak_point_binding') END IS ?"
+                params.extend((r.topic, meta.get("weak_point_id"), meta.get("weak_point_binding")))
+            if r.chunk_type != "weak_point" or not meta.get("weak_point_id"):
+                where += " AND content=?"
+                params.append(r.content)
+            conn.execute(f"DELETE FROM memory_vectors WHERE {where}", params)
             conn.execute(
                 "INSERT INTO memory_vectors "
                 "(chunk_type, content, topic, session_id, metadata, embedding, user_id, created_at) "
@@ -115,7 +122,7 @@ class NumpyVectorStore(AbstractVectorStore):
         where_clause = " WHERE " + " AND ".join(where)
 
         rows = get_db().execute(
-            f"SELECT chunk_type, content, topic, session_id, embedding, created_at "
+            f"SELECT chunk_type, content, topic, session_id, embedding, created_at, metadata "
             f"FROM memory_vectors{where_clause}",
             params,
         ).fetchall()
@@ -143,6 +150,7 @@ class NumpyVectorStore(AbstractVectorStore):
             SearchHit(
                 content=r["content"], chunk_type=r["chunk_type"], topic=r["topic"],
                 session_id=r["session_id"], score=float(sims[i]), created_at=r["created_at"],
+                metadata=_read_metadata(r["metadata"]),
             )
             for i, (_, r) in enumerate(kept)
         ]
@@ -223,3 +231,13 @@ class NumpyVectorStore(AbstractVectorStore):
             (embedding_space,),
         ).fetchall()
         return [r["user_id"] for r in rows]
+
+
+def _read_metadata(raw):
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError):
+        value = None
+    return value if isinstance(value, dict) else {"weak_point_binding": "unresolved"}

@@ -76,7 +76,7 @@ def test_drill_preview_and_one_shared_repair_budget(monkeypatch, repair_valid):
     async def stream(*args):
         yield "token", raw
     monkeypatch.setattr(drill_pipeline, "iter_llm_stream", stream)
-    monkeypatch.setattr(pipeline, "_run_validators", lambda ctx: ([1], {1: "semantic"}, ["fail"]))
+    monkeypatch.setattr(pipeline, "_run_validators", lambda ctx: ([1], {1: "semantic"}, ["fail"], True))
     async def unexpected(*args):
         pytest.fail("A format repair must not trigger a second semantic repair")
     monkeypatch.setattr(pipeline, "_repair_partial", unexpected)

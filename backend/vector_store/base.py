@@ -81,6 +81,7 @@ class SearchHit:
     session_id: str | None
     score: float
     created_at: str
+    metadata: dict = field(default_factory=dict)
 
 
 class AbstractVectorStore(ABC):

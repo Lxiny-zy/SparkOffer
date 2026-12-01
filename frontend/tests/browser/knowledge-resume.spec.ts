@@ -160,3 +160,100 @@ test("聚合模式无简历时只提供上传入口，构建按钮不可用", as
   await expect(page.getByRole("button", { name: "构建索引" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "上传简历" })).toBeEnabled();
 });
+
+test("重建轮询在计时器重渲染期间保持稳定", async ({ page }) => {
+  let statusReads = 0;
+  await mock(page, async (route, path) => {
+    if (path === "/api/knowledge/rebuild-status") {
+      statusReads += 1;
+      await json(route, { tasks: [{
+        task_id: "rebuild:contract-user:redis",
+        topic: "redis",
+        label: "Redis index",
+        state: "running",
+        file_count: 1,
+        started_at: Date.now() / 1000,
+        progress_done: 0,
+        progress_total: 1,
+      }] });
+      return true;
+    }
+    return false;
+  });
+
+  await page.goto("/knowledge");
+  await page.waitForTimeout(1300); // allow the active-task clock to render at least once
+  expect(statusReads).toBeLessThanOrEqual(2); // mount read + immediate poll start only
+});
+
+test("知识草稿保留编辑时版本：服务端追加后核心文件和高频题库均不可用旧稿覆盖", async ({ page }) => {
+  let version = "v1";
+  const writes: {path: string; body: any}[] = [];
+  await mock(page, async (route, path) => {
+    if (path === "/api/topics") { await json(route, { redis: { name: "Redis", icon: "Brain" } }); return true; }
+    if (path.endsWith("/core")) { await json(route, { files: [{ filename: "notes.md", content_loaded: false, version }] }); return true; }
+    if (path.endsWith("/core/notes.md") || path.endsWith("/high_freq")) {
+      if (route.request().method() === "PUT") writes.push({ path, body: route.request().postDataJSON() });
+      await json(route, { content: `服务器知识 ${version}`, version }); return true;
+    }
+    if (path.endsWith("/stats")) { await json(route, { core_count: 1, high_freq_count: 0 }); return true; }
+    return false;
+  });
+  await page.goto("/knowledge");
+  await page.getByText("notes.md", { exact: true }).click();
+  await page.locator("textarea").fill("未同步的核心笔记");
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("draft:v2:contract-user:knowledge:core:redis") || "{}").value?.["notes.md"])).toEqual({ content: "未同步的核心笔记", baseVersion: "v1" });
+  await page.getByRole("button", { name: "高频题库", exact: true }).click();
+  await page.locator("textarea").fill("未同步的错题");
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("draft:v2:contract-user:knowledge:hf:redis") || "{}").value)).toEqual({ content: "未同步的错题", baseVersion: "v1" });
+  version = "v2"; // e.g. a drill's automatic writeback while the editor was closed
+  await page.reload();
+  await page.getByText("notes.md", { exact: true }).click();
+  await expect(page.locator("textarea")).toHaveValue("未同步的核心笔记");
+  await expect(page.getByRole("alert")).toContainText("服务器内容已更新");
+  await expect(page.getByRole("button", { name: "保存", exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "高频题库", exact: true }).click();
+  await expect(page.locator("textarea")).toHaveValue("未同步的错题");
+  await expect(page.getByRole("button", { name: "保存", exact: true })).toBeDisabled();
+  expect(writes).toHaveLength(0);
+  await page.getByRole("button", { name: "撤销修改" }).click();
+  await expect(page.locator("textarea")).toHaveValue("服务器知识 v2");
+  await page.locator("textarea").fill("服务器知识 v2 + 合并的错题");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect.poll(() => writes).toEqual([{ path: "/api/knowledge/redis/high_freq", body: { content: "服务器知识 v2 + 合并的错题", expected_version: "v2" } }]);
+});
+
+test("另一标签切换账户后不恢复前一用户或无主草稿，保存只使用当前编辑器的身份", async ({ page }) => {
+  const b = { ...user, id: "another-user", name: "另一个用户" };
+  const puts: {owner: string; body: any}[] = [];
+  await mock(page, async (route, path) => {
+    const owner = route.request().headers().authorization === "Bearer b-token" ? b : user;
+    if (path === "/api/auth/me") { await json(route, owner); return true; }
+    if (path === "/api/topics") { await json(route, { redis: { name: "Redis", icon: "Brain" } }); return true; }
+    if (path.endsWith("/high_freq")) {
+      if (route.request().method() === "PUT") puts.push({ owner: owner.id, body: route.request().postDataJSON() });
+      await json(route, { content: `服务器：${owner.id}`, version: "v1" }); return true;
+    }
+    return false;
+  });
+  await page.goto("/knowledge");
+  await page.getByRole("button", { name: "高频题库", exact: true }).click();
+  await expect(page.locator("textarea")).toHaveValue("服务器：contract-user");
+  await page.locator("textarea").fill("A 的私有草稿");
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("draft:v2:contract-user:knowledge:hf:redis"))).toContain("私有草稿");
+  const other = await page.context().newPage();
+  await other.goto("http://127.0.0.1:4188/version");
+  await other.evaluate(b => {
+    localStorage.setItem("knowledge:hf:redis", JSON.stringify({ value: "未归属的旧版草稿", savedAt: Date.now() }));
+    localStorage.setItem("user", JSON.stringify(b)); localStorage.setItem("token", "b-token");
+  }, b);
+  // Storage events must take the old editor off the screen, not silently switch
+  // the credential while leaving A's text in its textarea.
+  await expect(page.getByRole("button", {name: "核心知识库", exact: true})).toHaveAttribute("data-active", "true");
+  await page.getByRole("button", { name: "高频题库", exact: true }).click();
+  await expect(page.locator("textarea")).toHaveValue("服务器：another-user");
+  await page.locator("textarea").fill("B 的新内容");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect.poll(() => puts).toEqual([{ owner: b.id, body: {content: "B 的新内容", expected_version: "v1"} }]);
+  expect(await page.evaluate(() => localStorage.getItem("knowledge:hf:redis"))).toContain("未归属");
+});

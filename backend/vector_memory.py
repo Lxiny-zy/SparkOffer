@@ -13,6 +13,7 @@ from datetime import datetime
 import numpy as np
 
 from backend.llm_provider import get_embedding
+from backend.memory_evidence import WeakVectorView, active_weak_point
 from backend.vector_store import MemoryRecord, get_vector_store
 # 底层向量工具下沉到了 vector_store.base —— 在此 re-export，保持
 # graph.py / rag_retrieval.py 既有的 `from backend.vector_memory import ...` 不变。
@@ -49,10 +50,21 @@ def _zero_vec() -> np.ndarray:
     污染检索并触发下游混维度 cosine。改为从 indexer 探测当前维度；探测本身失败时
     再退回 1536，至少不抛异常。"""
     try:
-        from backend.indexer import _current_embed_dim
-        return np.zeros(_current_embed_dim(), dtype=np.float32)
-    except Exception:
-        return np.zeros(1536, dtype=np.float32)
+        from backend.indexer import cached_embedding_dimension
+        dimension = cached_embedding_dimension()
+    except ImportError:
+        dimension = None
+    return np.zeros(dimension or 1536, dtype=np.float32)
+
+
+def _remember_vector_dimension(vector) -> None:
+    """Persist the successfully observed model dimension in indexer state."""
+    try:
+        from backend.indexer import remember_embedding_dimension
+        remember_embedding_dimension(len(vector))
+    except ImportError:
+        # Keep vector embedding independent of indexer import availability.
+        pass
 
 
 def _space_of(embed_model) -> str:
@@ -96,6 +108,7 @@ async def _embed_with_space(text: str) -> tuple[np.ndarray, str | None]:
                 timeout=_EMBED_TIMEOUT_SECONDS,
             )
             cb.record_success(permit)
+            _remember_vector_dimension(vec)
             return np.array(vec, dtype=np.float32), space
         except asyncio.CancelledError:
             cb.release_probe(permit)
@@ -192,6 +205,8 @@ async def _embed_batch_chunk(texts: list[str], cb) -> list[tuple[np.ndarray, str
                 )
             converted = [(np.array(v, dtype=np.float32), space) for v in vecs]
             cb.record_success(permit)
+            if converted:
+                _remember_vector_dimension(converted[0])
             return converted
         except asyncio.CancelledError:
             cb.release_probe(permit)
@@ -314,6 +329,32 @@ def _time_decay(created_at: str) -> float:
 
 # ── Write ──
 
+def _weak_vector_chunks(user_id, topic, session_id, weak_points):
+    from backend.memory import _load_profile
+
+    if not weak_points:
+        return []
+    view = WeakVectorView(_load_profile(user_id), operation_id=session_id)
+    # The operation journal, not a model-provided id or wording, links an LLM
+    # merge's resulting canonical points to this durable training operation.
+    if committed := view.committed:
+        return [("weak_point", p["point"], p.get("topic"), session_id, {"weak_point_id": pid})
+                for pid, p in committed.items()]
+    chunks = []
+    for value in weak_points:
+        content = value.get("point") if isinstance(value, dict) else value
+        scope = (value.get("topic") or topic) if isinstance(value, dict) else topic
+        if not isinstance(content, str) or not content.strip():
+            continue
+        # Non-journal background jobs can only prove an unambiguous current
+        # same-topic exact match. A replay lacking journal evidence cannot
+        # attach the old operation to a new lifecycle using reused wording.
+        point = None if session_id and session_id.startswith("session-sync:") else view.resolve(content, scope, {})
+        meta = {"weak_point_id": point["id"]} if point else {"weak_point_binding": "unresolved"}
+        chunks.append(("weak_point", point["point"] if point else content, scope, session_id, meta))
+    return chunks
+
+
 async def index_session_memory(
     session_id: str | None,
     topic: str | None,
@@ -335,11 +376,8 @@ async def index_session_memory(
     if summary:
         chunks.append(("session_summary", summary, topic, session_id, {}))
 
-    for wp in weak_points:
-        point = wp.get("point", wp) if isinstance(wp, dict) else str(wp)
-        if point:
-            wp_topic = wp.get("topic", topic) if isinstance(wp, dict) else topic
-            chunks.append(("weak_point", point, wp_topic, session_id, {"topic": wp_topic}))
+    if weak_points:
+        chunks.extend(await asyncio.to_thread(_weak_vector_chunks, user_id, topic, session_id, weak_points))
 
     if insight_text:
         chunks.append(("insight", insight_text[:2000], topic, session_id, {}))
@@ -443,8 +481,7 @@ async def search_memory(
     # worker too, so a Qdrant init/connection error surfaces here and is caught below.
     def _search_and_rank() -> list[dict]:
         from backend.memory import _load_profile
-        from backend.memory_evidence import reviewed_memory_text
-        current_profile = _load_profile(user_id)
+        view = WeakVectorView(_load_profile(user_id))
         store = get_vector_store()
         # Rank only rows produced in the query's vector space. A same-dimension
         # model switch leaves old rows numerically comparable but semantically
@@ -454,20 +491,36 @@ async def search_memory(
             chunk_types=chunk_types, topic=topic, limit=MAX_VECTORS_PER_USER,
             embedding_space=query_space,
         )
-        results = [
-            {
-                "content": reviewed_memory_text(h.content, h.topic, current_profile),
+        results = []
+        for h in hits:
+            identity = {}
+            if h.chunk_type == "weak_point":
+                current = view.resolve(h.content, h.topic, getattr(h, "metadata", {}) or {})
+                if current is None:
+                    continue
+                content = current["point"]
+                identity["weak_point_id"] = current["id"]
+            else:
+                content = view.history_text(h.content, h.topic)
+            results.append({
+                **identity,
+                "content": content,
                 "chunk_type": h.chunk_type,
                 "topic": h.topic,
                 "session_id": h.session_id,
                 "score": h.score * _time_decay(h.created_at),
                 "created_at": h.created_at,
-            }
-            for h in hits
-        ]
-        results = [result for result in results if result["content"] is not None]
+            })
         results.sort(key=lambda x: x["score"], reverse=True)
-        return results[:top_k]
+        distinct = []
+        seen = set()
+        for result in results:
+            if (pid := result.get("weak_point_id")) is not None:
+                if pid in seen:
+                    continue
+                seen.add(pid)
+            distinct.append(result)
+        return distinct[:top_k]
 
     # Qdrant-only：向量后端不可用时记忆搜索优雅置空（无个性化召回），绝不崩调用方
     # （assistant / qa_arena）。写入路径走后台队列另有重试，不受此影响。
@@ -511,6 +564,8 @@ async def find_similar_weak_point(
     missing_slots: list[int] = []
 
     for i, wp in enumerate(existing_points):
+        if isinstance(wp, dict) and not active_weak_point(wp):
+            continue
         point_text = wp.get("point", "") if isinstance(wp, dict) else str(wp)
         if not point_text:
             continue
@@ -578,7 +633,7 @@ def rebuild_index_from_profile(user_id: str):
     # Filter the wp dicts FIRST, then derive texts — zipping filtered texts
     # against the unfiltered weak_points list misaligns topic/created_at/
     # metadata for every record after a skipped (empty-point) entry.
-    valid_wps = [wp for wp in weak_points if wp.get("point")]
+    valid_wps = [wp for wp in weak_points if isinstance(wp, dict) and wp.get("id") and wp.get("point") and active_weak_point(wp)]
     if not valid_wps:
         return
     texts = [wp["point"] for wp in valid_wps]
@@ -596,7 +651,7 @@ def rebuild_index_from_profile(user_id: str):
             session_id=None,
             embedding=np.array(vec, dtype=np.float32),
             created_at=wp.get("first_seen", now),
-            metadata={"topic": wp.get("topic", ""), "times_seen": wp.get("times_seen", 1)},
+            metadata={"weak_point_id": wp["id"], "times_seen": wp.get("times_seen", 1)},
             embedding_space=space,
         )
         for text, vec, wp in zip(texts, vectors, valid_wps)

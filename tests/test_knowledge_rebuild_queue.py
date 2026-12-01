@@ -301,6 +301,12 @@ def test_rejected_compatibility_rebuild_marks_persisted_index_dirty(
 
 def test_rejected_incremental_insert_marks_source_index_dirty(monkeypatch):
     class RejectingQueue:
+        is_stopping = False
+
+        @staticmethod
+        def get_status(_id):
+            return None
+
         @staticmethod
         def submit(*_args, **_kwargs):
             return False
@@ -317,6 +323,55 @@ def test_rejected_incremental_insert_marks_source_index_dirty(monkeypatch):
         "python", "user-1", "new source content",
     )
     assert marked == [("python", "user-1")]
+
+
+@pytest.mark.parametrize("failure", ["open", "callable", "retry_full", "shutdown"])
+def test_lost_incremental_work_records_rebuild_intent_in_every_terminal_path(monkeypatch, failure):
+    from backend.storage import rebuild_queue
+
+    marked = []
+    scheduled = []
+    monkeypatch.setattr(indexer, "mark_topic_index_dirty", lambda t, u: marked.append((t, u)))
+    # Real scheduler writes intent to the test DB, even if the rebuild is
+    # refused by a bounded queue. Never start a real rebuild here.
+    class QueueSink:
+        is_stopping = False
+        def get_status(self, _id): return None
+        def submit(self, task_id, *_args, **_kw):
+            scheduled.append(task_id)
+            return False
+
+    monkeypatch.setattr(embedding_tasks, "_task_queue", QueueSink())
+    breaker = EmbeddingCircuitBreaker(failure_threshold=1, recovery_timeout=60)
+    if failure == "open":
+        breaker.record_failure()
+    monkeypatch.setattr(embedding_tasks, "get_queue_circuit_breaker", lambda: breaker)
+    user, topic = "recover-u", failure
+    async def fail(): raise RuntimeError("temporary insert failure")
+
+    async def scenario():
+        queue = EmbeddingTaskQueue(max_workers=0, max_queue_size=1)
+        await queue.start()
+        try:
+            task_id = f"insert:{user}:{topic}:test"
+            assert queue.submit(task_id, fail, user_id=user, topic=topic, max_retries=0)
+            if failure in {"open", "callable"}:
+                task = queue._queue.get_nowait()
+                queue._queue.task_done()
+                await queue._execute_task(task)
+            elif failure == "retry_full":
+                task = queue._queue.get_nowait()
+                queue._queue.task_done()
+                queue.submit("unrelated", fail)
+                await queue._schedule_retry(task, 0)
+        finally:
+            await queue.stop()
+
+    asyncio.run(scenario())
+    assert marked == [(topic, user)]
+    assert scheduled == ([] if failure == "shutdown" else [f"rebuild:{user}:{topic}"])
+    assert any(row["user_id"] == user and row["topic"] == topic
+               for row in rebuild_queue.list_pending(status="pending"))
 
 
 def test_cancelled_half_open_probe_releases_admission():

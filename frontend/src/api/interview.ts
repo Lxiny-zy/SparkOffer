@@ -286,8 +286,8 @@ export async function getHistory(
   return res.json();
 }
 
-export async function getInterviewSession(sessionId: string): Promise<any> {
-  const res = await authFetch(`${API_BASE}/interview/session/${sessionId}`);
+export async function getInterviewSession(sessionId: string, signal?: AbortSignal): Promise<any> {
+  const res = await authFetch(`${API_BASE}/interview/session/${sessionId}`, { signal });
   if (!res.ok) throw new Error(await res.text());
   return res.json();
 }
@@ -298,22 +298,30 @@ export interface DrillProgressPayload {
   hints: Record<string | number, any>;
 }
 
-export async function saveDrillProgress(
+// A slow debounce POST must not arrive after a newer explicit save/flush in
+// the same tab, including when this session is immediately reopened.
+const progressWrites = new Map<string, Promise<void>>();
+
+export function saveDrillProgress(
   sessionId: string,
   payload: DrillProgressPayload,
   opts: { keepalive?: boolean } = {},
 ): Promise<void> {
-  const res = await authFetch(`${API_BASE}/interview/session/${sessionId}/progress`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    // keepalive lets the request survive page unload (pagehide / tab close),
-    // so the final flush isn't dropped when the user exits mid-drill.
-    keepalive: opts.keepalive,
-  });
-  // Surface backend failures (404/4xx) instead of silently resolving — the
-  // caller's catch keeps the localStorage fallback + shows the retry toast.
-  if (!res.ok) throw new Error(await res.text());
+  const write = async () => {
+    const res = await authFetch(`${API_BASE}/interview/session/${sessionId}/progress`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: opts.keepalive,
+    });
+    if (!res.ok) throw new Error(await res.text());
+  };
+  const previous = progressWrites.get(sessionId);
+  const next = previous ? previous.then(write, write) : write();
+  progressWrites.set(sessionId, next);
+  const release = () => { if (progressWrites.get(sessionId) === next) progressWrites.delete(sessionId); };
+  void next.then(release, release);
+  return next;
 }
 
 export async function deleteSession(sessionId: string): Promise<any> {
@@ -344,6 +352,22 @@ export async function getProfile(): Promise<Profile> {
   const res = await authFetch(`${API_BASE}/profile`);
   if (!res.ok) throw new Error(await res.text());
   return res.json();
+}
+
+export async function reviewTopicMemory(
+  topic: string,
+  memoryId: string,
+  input: { status: "accepted" | "disputed"; note: string; expected_claim: string },
+): Promise<void> {
+  const res = await authFetch(
+    `${API_BASE}/profile/topic-memories/${encodeURIComponent(topic)}/${encodeURIComponent(memoryId)}/review`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
+  );
+  if (!res.ok) throw new Error(await res.text());
 }
 
 export async function getDueReviews(topic?: string): Promise<DueReview[]> {

@@ -557,7 +557,8 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
                 lines.append(line)
 
         # Improved weak points
-        improved = [w for w in profile.get("weak_points", []) if w.get("improved")]
+        improved = [w for w in profile.get("weak_points", [])
+                    if w.get("improved") and w.get("review_status") != "disputed"]
         if improved:
             lines.append(f"\n已改善的薄弱点 ({len(improved)} 个):")
             for w in improved[:8]:
@@ -634,7 +635,9 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         profile = _load_profile(user_id)
         if not profile:
             return {"data": "还没有训练记录。"}
-        weak_points = profile.get("weak_points", [])
+        # "Include improved" asks for progress history, not conclusions the
+        # user rejected. Explicit correction history stays on the profile page.
+        weak_points = [w for w in profile.get("weak_points", []) if w.get("review_status") != "disputed"]
         topic = args.get("topic")
         include_improved = args.get("include_improved", False)
 
