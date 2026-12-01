@@ -1,0 +1,17 @@
+# Candidate replacement for the production docker-compose.override.yml.
+# For each release, use a checkout whose build inputs match its commit and run
+#   export SPARKOFFER_RELEASE_SHA="$(git rev-parse --verify HEAD)"
+# in the same shell as the Compose config, build and up commands. Do not set
+# this variable in .env: a forgotten export should stop a release, not reuse
+# yesterday's tag. The separate name avoids inheriting the old APP_GIT_SHA
+# from the server's .env; backend.env_file also reads that file at runtime.
+services:
+  backend:
+    image: "sparkoffer-backend:${SPARKOFFER_RELEASE_SHA:?export SPARKOFFER_RELEASE_SHA from the release checkout}"
+    build:
+      args:
+        APP_GIT_SHA: "${SPARKOFFER_RELEASE_SHA:?export SPARKOFFER_RELEASE_SHA from the release checkout}"
+    environment:
+      APP_GIT_SHA: "${SPARKOFFER_RELEASE_SHA:?export SPARKOFFER_RELEASE_SHA from the release checkout}"
+  frontend:
+    image: "sparkoffer-frontend:${SPARKOFFER_RELEASE_SHA:?export SPARKOFFER_RELEASE_SHA from the release checkout}"

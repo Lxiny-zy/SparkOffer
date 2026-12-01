@@ -134,6 +134,26 @@ ufw allow 443/tcp
 
 ## 部署命令
 
+### 生产发布：先核对镜像版本
+
+仓库提供 [发布覆盖层样例](deploy/compose.release.override.example.yml)。若现场已有 `docker-compose.override.yml`，先比对并保留其端口、卷和资源设置，只合并样例中的镜像标签和 `APP_GIT_SHA` 设置；**不要直接覆盖现场文件**。以下检查假设已完成合并，仅解析配置，不构建或启动容器：
+
+```bash
+# 仅在独立的、干净的发布检出中运行。不要用旧 HEAD 标记尚未提交的代码。
+(
+  set -eu
+  # 现场覆盖层单独审阅，不把这个未入库的运维文件当作应用源码。
+  dirty=$(git status --porcelain --untracked-files=normal -- . ':(exclude)docker-compose.override.yml')
+  test -z "$dirty" || { echo '发布目录有未提交改动'; exit 1; }
+  SPARKOFFER_RELEASE_SHA=$(git rev-parse --verify HEAD)
+  export SPARKOFFER_RELEASE_SHA
+  docker compose -f docker-compose.yml -f docker-compose.override.yml config -q
+  docker compose -f docker-compose.yml -f docker-compose.override.yml config --images
+)
+```
+
+前、后端镜像应分别以 `sparkoffer-frontend:<本次完整 SHA>`、`sparkoffer-backend:<本次完整 SHA>` 出现。实际构建和启动时须在同一发布检出中重新导出同一 SHA、使用同一组 `-f`；不要把 `SPARKOFFER_RELEASE_SHA` 写进 `.env`。上线后经实际入口读取 `/version` 核对 `git_sha`。仅看到容器健康或本地配置解析成功，不能证明运行的就是新版本。
+
 ### 首次部署（全量构建）
 
 ```bash
