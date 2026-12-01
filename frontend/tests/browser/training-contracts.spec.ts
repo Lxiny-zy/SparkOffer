@@ -435,7 +435,9 @@ test("活动时间不把空闲或后台页面计算为学习", async ({ page }) 
   expect(samples).toEqual([]);
   await page.evaluate(() => {
     document.hasFocus = () => true;
-    window.dispatchEvent(new Event("pointerdown"));
+    // Real pointer input has coordinates; the shared pointer FX listens to
+    // this same event and must not receive undefined positions in fake time.
+    window.dispatchEvent(new PointerEvent("pointerdown", { clientX: 20, clientY: 20, pointerType: "mouse" }));
   });
   await page.clock.runFor(25000);
   await expect.poll(() => samples.length).toBeGreaterThan(0);
@@ -455,7 +457,7 @@ test("模型容量只配置一次并保留密钥，供应商参数按需展开",
   let submitted: any;
   const errors = await mock(page, async (route, path) => {
     if (path === "/api/auth/me") { await json(route, { ...user, is_owner: true }); return true; }
-    if (path === "/api/settings/ai/channels") { await json(route, { llm: { channels: [stored], health: [], defaults: { context_window: 1000000, max_output_tokens: 128000, temperature: null } }, embedding: { channels: [], health: [] }, reranker: { channels: [], health: [] } }); return true; }
+    if (path === "/api/settings/ai/channels") { await json(route, { llm: { channels: [stored], health: [{ id: "primary", healthy: false, available: false, probing: true }], defaults: { context_window: 1000000, max_output_tokens: 128000, temperature: null } }, embedding: { channels: [], health: [] }, reranker: { channels: [], health: [] } }); return true; }
     if (path === "/api/settings/ai/channels/llm") { submitted = route.request().postDataJSON(); stored = submitted[0]; await json(route, { ok: true }); return true; }
     if (path === "/api/settings/ai/channels/health") { await json(route, { llm: [], embedding: [], reranker: [] }); return true; }
     if (path === "/api/settings/tuning") { await json(route, { values: { retrieval: { preset: "balanced" } }, presets: {} }); return true; }
@@ -468,19 +470,30 @@ test("模型容量只配置一次并保留密钥，供应商参数按需展开",
   });
   await page.goto("/settings");
   await expect(page.getByLabel("上下文容量（tokens）")).toHaveValue("200000");
+  await expect(page.getByTitle("正在探测恢复")).toBeVisible();
   await expect(page.getByText("Tier", { exact: true })).toHaveCount(0);
   await expect(page.getByText("默认上下文窗口（兜底）", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "采用 1M / 128K 能力配置" }).click();
   await page.getByText("供应商可选参数与能力", { exact: true }).click();
+  const wireCap = page.getByLabel("发送给供应商的输出上限（tokens，可留空）");
+  await expect(wireCap).toBeEmpty();
+  await wireCap.fill("4096");
   await page.getByLabel("Reasoning effort（可留空）").fill("adaptive");
   await page.getByRole("button", { name: "Save LLM Channels" }).click();
   await expect.poll(() => submitted?.[0]?.context_window).toBe(1000000);
   expect(submitted[0].max_output_tokens).toBe(128000);
+  expect(submitted[0].provider_max_tokens).toBe(4096);
   expect(submitted[0].reasoning_effort).toBe("adaptive");
   expect(submitted[0].keys).toEqual(["********"]);
   for (const key of ["tier", "timeout", "max_tokens"]) expect(submitted[0]).not.toHaveProperty(key);
   await page.reload();
   await expect(page.getByLabel("最大输出（tokens）")).toHaveValue("128000");
+  await page.getByText("供应商可选参数与能力", { exact: true }).click();
+  await expect(wireCap).toHaveValue("4096");
+  await wireCap.fill("");
+  await page.getByRole("button", { name: "Save LLM Channels" }).click();
+  await expect.poll(() => submitted?.[0]?.provider_max_tokens).toBe(null);
+  expect(submitted[0].max_output_tokens).toBe(128000);
   await page.getByLabel("上下文容量（tokens）").scrollIntoViewIfNeeded();
   await page.screenshot({ path: testInfo.outputPath("model-settings.png") });
   expect(errors).toEqual([]);

@@ -82,10 +82,26 @@ def test_channel_provider_parameters_are_not_task_overrides(monkeypatch):
     captured = {}
     monkeypatch.setattr(llm_provider, "ChatOpenAI", lambda **kwargs: captured.update(kwargs))
     monkeypatch.setattr(llm_provider, "_build_http_clients", lambda *a, **kw: (None, None))
-    llm_provider.ResilientChatModel()._make_llm({"model": "m", "max_output_tokens": 128000})
+    llm_provider.ResilientChatModel()._make_llm({"model": "m", "max_output_tokens": 128000, "provider_max_tokens": 128000})
     assert captured["max_tokens"] == 128000 and "temperature" not in captured and captured["extra_body"] is None
     llm_provider.ResilientChatModel()._make_llm({"model": "m", "reasoning_effort": "adaptive", "temperature": 0})
     assert captured["extra_body"] == {"reasoning_effort": "adaptive"} and captured["temperature"] == 0
+
+
+def test_default_declared_capacity_is_not_sent_as_provider_max_tokens(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(llm_provider, "ChatOpenAI", lambda **kwargs: captured.update(kwargs))
+    monkeypatch.setattr(llm_provider, "_build_http_clients", lambda *a, **kw: (None, None))
+    llm_provider.ResilientChatModel()._make_llm({"model": "m"})
+    assert "max_tokens" not in captured
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_channel_auth_and_model_errors_are_failover_eligible(status):
+    request = httpx.Request("POST", "https://provider.example/v1/chat")
+    response = httpx.Response(status, request=request)
+    error = httpx.HTTPStatusError("channel-specific failure", request=request, response=response)
+    assert not llm_provider._is_fatal_config_error(error)
 
 
 def test_long_qa_preserves_all_turns_images_and_complete_response(monkeypatch):

@@ -55,6 +55,7 @@ function SecretInput({ value, onChange, placeholder, id, ariaLabel = "API key" }
 
 function HealthDot({ health }: { health?: ChannelHealth }) {
   if (!health) return <span className="w-2.5 h-2.5 rounded-full bg-dim/30" />;
+  if (health.probing || (!health.healthy && health.available)) return <span className="w-2.5 h-2.5 rounded-full bg-orange" title={health.probing ? "正在探测恢复" : "等待恢复探测"} />;
   if (!health.healthy) return <span className="w-2.5 h-2.5 rounded-full bg-red animate-pulse" title="Cooldown" />;
   if (health.error_count > 0) return <span className="w-2.5 h-2.5 rounded-full bg-orange" title={`${health.error_count} errors`} />;
   return <span className="w-2.5 h-2.5 rounded-full bg-green" title="Healthy" />;
@@ -426,10 +427,14 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                       <Input id={fieldId("max-output")} type="number" min={1} step={1000} value={ch.max_output_tokens ?? modelDefaults.current.max_output_tokens} onChange={event => updateChannel(idx, { max_output_tokens: Number(event.target.value) })} className="h-8 text-sm" />
                     </div>
                   </div>
-                  <p className="text-[11px] text-dim">新模型默认 1M / 128K，按供应商实际能力填写。最大输出是容量上限，不是每次必须生成的长度。</p>
+                  <p className="text-[11px] text-dim">新模型默认 1M / 128K，按供应商实际能力填写。这两个容量用于本地预算，不作为请求参数发送。</p>
                   <Button type="button" variant="outline" size="sm" onClick={() => updateChannel(idx, { context_window: modelDefaults.current.context_window, max_output_tokens: modelDefaults.current.max_output_tokens })}>采用 1M / 128K 能力配置</Button>
                   <details className="space-y-3">
                     <summary className="cursor-pointer text-xs text-dim">供应商可选参数与能力</summary>
+                    <div className="mt-3">
+                      <Label htmlFor={fieldId("provider-max-tokens")} className="text-xs">发送给供应商的输出上限（tokens，可留空）</Label>
+                      <Input id={fieldId("provider-max-tokens")} type="number" min={1} max={ch.max_output_tokens} value={ch.provider_max_tokens ?? ""} placeholder="留空使用供应商默认值" onChange={event => updateChannel(idx, { provider_max_tokens: event.target.value === "" ? null : Number(event.target.value) })} className="h-8 text-sm" />
+                    </div>
                     <div className="grid grid-cols-2 gap-3 mt-3">
                       <div>
                         <Label htmlFor={fieldId("temperature")} className="text-xs">Temperature（可留空）</Label>

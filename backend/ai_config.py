@@ -113,7 +113,9 @@ def _migrate_flat_to_channels(data: dict) -> bool:
     """Convert old flat config to channels format. Returns True if migrated."""
     migrated = False
     for section, field_map in (
-        ("llm", {"api_base": "api_base", "api_key": "keys", "model": "model", "temperature": "temperature"}),
+        ("llm", {"api_base": "api_base", "api_key": "keys", "model": "model", "temperature": "temperature",
+                 "context_window": "context_window", "max_output_tokens": "max_output_tokens",
+                 "max_tokens": "max_tokens", "provider_max_tokens": "provider_max_tokens"}),
         ("embedding", {"backend": "backend", "api_base": "api_base", "api_key": "keys",
                        "api_model": "api_model", "local_model": "local_model", "local_path": "local_path"}),
     ):
@@ -163,6 +165,7 @@ def _env_llm_channel() -> dict | None:
     return {
         "id": "env-llm", "name": ".env", "api_base": base, "keys": [key],
         "model": model, "temperature": float(getattr(settings, "temperature", 0.7)),
+        "provider_max_tokens": getattr(settings, "llm_provider_max_tokens", None),
         "priority": 1, "enabled": True,
         **ModelLimits().as_dict(),
     }
@@ -196,9 +199,11 @@ def _env_reranker_channel() -> dict | None:
 
 def normalize_llm_channel(channel: dict, legacy_tuning=None) -> dict:
     """Read old settings without rewriting disk; explicit save uses v2 fields."""
-    from backend.model_limits import DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS
+    from backend.model_limits import DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, legacy_provider_limit
     value = dict(channel)
     old = legacy_tuning or {}
+    if "provider_max_tokens" not in value:
+        value["provider_max_tokens"] = legacy_provider_limit(value)
     value["context_window"] = int(value.get("context_window") or old.get("default_context_window") or DEFAULT_CONTEXT_WINDOW)
     value["max_output_tokens"] = int(value.get("max_output_tokens") or value.get("max_tokens") or old.get("max_output_tokens") or DEFAULT_MAX_OUTPUT_TOKENS)
     for key in ("max_tokens", "tier", "timeout"):

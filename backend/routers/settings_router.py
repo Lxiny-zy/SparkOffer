@@ -9,7 +9,7 @@ from backend.models import (
     TestChannelRequest, TuningConfig,
 )
 from backend.auth import require_owner
-from backend.model_limits import ModelLimits
+from backend.model_limits import provider_output_params
 from backend.routers.auth import client_ip
 from backend.storage.audit import log_event
 from backend.utils.outbound import (
@@ -255,7 +255,7 @@ async def test_channel(req: TestChannelRequest, user_id: str = Depends(require_o
                     **({"temperature": float(ch["temperature"])} if ch.get("temperature") is not None else {}),
                     http_async_client=http_client,
                     default_headers={"User-Agent": "curl/7.88.1"},
-                    max_tokens=ModelLimits.from_channel(ch).max_output_tokens,
+                    **provider_output_params(ch),
                     max_retries=0,
                     extra_body=extra_body,
                 )

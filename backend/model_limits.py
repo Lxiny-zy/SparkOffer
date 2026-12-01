@@ -8,6 +8,21 @@ DEFAULT_MAX_OUTPUT_TOKENS = 128_000
 REQUEST_HEADROOM = 2_000
 
 
+def legacy_provider_limit(channel: dict) -> int | None:
+    """Only the old *wire* field can imply an override, not a capacity/default."""
+    value = int(channel.get("max_tokens") or 0)
+    return value if value > 0 and value != DEFAULT_MAX_OUTPUT_TOKENS else None
+
+
+def provider_output_params(channel: dict) -> dict:
+    """Shared by actual requests and connection tests. Omission matters to strict APIs."""
+    limit = channel.get("provider_max_tokens") if "provider_max_tokens" in channel else legacy_provider_limit(channel)
+    if limit is None:
+        return {}
+    ModelLimits.from_channel(channel).input_budget(limit)
+    return {"max_tokens": int(limit)}
+
+
 @dataclass(frozen=True)
 class ModelLimits:
     context_window: int = DEFAULT_CONTEXT_WINDOW

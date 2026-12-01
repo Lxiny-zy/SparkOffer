@@ -10,6 +10,7 @@ export interface LLMChannel {
   temperature: number | null;
   reasoning_effort?: ReasoningEffort;
   max_output_tokens: number;
+  provider_max_tokens?: number | null;
   context_window: number;
   priority: number;
   enabled: boolean;
@@ -45,6 +46,8 @@ export interface ChannelHealth {
   id: string;
   name: string;
   healthy: boolean;
+  available?: boolean;
+  probing?: boolean;
   error_count: number;
   cooldown_until: number | null;
   current_key_index: number;

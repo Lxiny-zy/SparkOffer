@@ -4,6 +4,8 @@ from urllib.parse import urlsplit
 from pydantic import Field
 from pydantic_settings import BaseSettings
 
+from backend.model_limits import DEFAULT_MAX_OUTPUT_TOKENS
+
 
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
 _DEVELOPMENT_ENVS = {"dev", "development", "local", "test"}
@@ -33,6 +35,7 @@ class Settings(BaseSettings):
     api_key: str = ""
     model: str = ""
     temperature: float = 0.7
+    llm_provider_max_tokens: int | None = Field(default=None, gt=0, le=DEFAULT_MAX_OUTPUT_TOKENS)
     # Shared across concurrent requests in the single-worker deployment.
     ai_task_timeout_seconds: float = Field(default=600, ge=1, le=1800)
     llm_max_attempts: int = Field(default=4, ge=1, le=12)

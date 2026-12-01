@@ -11,7 +11,7 @@ import json
 import os
 from pathlib import Path
 
-from backend.model_limits import DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, ModelLimits
+from backend.model_limits import DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, ModelLimits, legacy_provider_limit
 
 
 def convert(config, modern_capacity=False):
@@ -24,6 +24,8 @@ def convert(config, modern_capacity=False):
     report = []
     for index, channel in enumerate(channels):
         previous = {key: channel.get(key) for key in ("context_window", "max_tokens", "max_output_tokens")}
+        if "provider_max_tokens" not in channel:
+            channel["provider_max_tokens"] = legacy_provider_limit(channel)
         channel["context_window"] = (max(int(channel.get("context_window") or 0), DEFAULT_CONTEXT_WINDOW) if modern_capacity
                                      else int(channel.get("context_window") or tuning.get("default_context_window") or DEFAULT_CONTEXT_WINDOW))
         channel["max_output_tokens"] = (max(int(channel.get("max_output_tokens") or channel.get("max_tokens") or 0), DEFAULT_MAX_OUTPUT_TOKENS) if modern_capacity

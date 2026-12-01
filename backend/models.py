@@ -248,6 +248,7 @@ class LLMChannelConfig(BaseModel):
     temperature: float | None = Field(default=None, ge=0, le=2)
     reasoning_effort: str = ""
     max_output_tokens: int = Field(default=DEFAULT_MAX_OUTPUT_TOKENS, gt=0, validation_alias=AliasChoices("max_output_tokens", "max_tokens"))
+    provider_max_tokens: int | None = Field(default=None, gt=0)
     context_window: int = Field(default=DEFAULT_CONTEXT_WINDOW, gt=0)
     priority: int = 1
     enabled: bool = True
@@ -258,6 +259,9 @@ class LLMChannelConfig(BaseModel):
     def normalize_legacy_capacity(cls, value):
         if isinstance(value, dict):
             value = dict(value)
+            if "provider_max_tokens" not in value and "max_tokens" in value:
+                from backend.model_limits import legacy_provider_limit
+                value["provider_max_tokens"] = legacy_provider_limit(value)
             if not value.get("context_window"):
                 value.pop("context_window", None)
             if not value.get("max_output_tokens") and not value.get("max_tokens"):
@@ -268,7 +272,10 @@ class LLMChannelConfig(BaseModel):
     @model_validator(mode="after")
     def validate_capacity(self):
         from backend.model_limits import ModelLimits
-        ModelLimits(self.context_window, self.max_output_tokens).input_budget()
+        limits = ModelLimits(self.context_window, self.max_output_tokens)
+        limits.input_budget()
+        if self.provider_max_tokens is not None:
+            limits.input_budget(self.provider_max_tokens)
         return self
 
 class EmbeddingChannelConfig(BaseModel):

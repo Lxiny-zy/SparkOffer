@@ -18,6 +18,7 @@ class ChannelState:
         "channel_id", "healthy", "error_count", "cooldown_until",
         "current_key_index", "probing", "probe_started",
         "active_probe_token",
+        "generation", "key_cooldowns",
     )
 
     def __init__(self, channel_id: str):
@@ -31,13 +32,16 @@ class ChannelState:
         # A probe may outlive its admission timeout.  Keep an opaque generation
         # token so a late completion cannot mutate a newer probe's state.
         self.active_probe_token: str | None = None
+        self.generation = uuid.uuid4().hex
+        # Numeric positions only; credentials never enter health or telemetry.
+        self.key_cooldowns: dict[int, float] = {}
 
-    def next_key(self, keys: list[str]) -> str:
-        if not keys:
-            return ""
-        key = keys[self.current_key_index % len(keys)]
-        self.current_key_index = (self.current_key_index + 1) % len(keys)
-        return key
+    def available_key_index(self, keys: list[str], now: float) -> int | None:
+        for offset in range(len(keys)):
+            index = (self.current_key_index + offset) % len(keys)
+            if self.key_cooldowns.get(index, 0.0) <= now:
+                return index
+        return None
 
     def _accept_probe_completion(self, probe_token: str | None) -> bool:
         """Validate and consume a probe lease, if the caller supplied one.
@@ -63,7 +67,9 @@ class ChannelState:
         self.probe_started = 0.0
         self.active_probe_token = None
 
-    def mark_error(self, probe_token: str | None = None) -> bool:
+    def mark_error(self, probe_token: str | None = None, generation: str | None = None) -> bool:
+        if generation is not None and generation != self.generation:
+            return False
         if not self._accept_probe_completion(probe_token):
             return False
         self.probing = False
@@ -79,8 +85,13 @@ class ChannelState:
             )
         return True
 
-    def mark_success(self, probe_token: str | None = None) -> bool:
-        if not self._accept_probe_completion(probe_token):
+    def mark_success(self, probe_token: str | None = None, generation: str | None = None) -> bool:
+        if generation is not None and generation != self.generation:
+            return False
+        # Success from any request using this channel configuration proves the
+        # channel is healthy. The probe token only fences failures: an expired
+        # HALF_OPEN probe may succeed after a newer lease has been issued.
+        if generation is None and not self._accept_probe_completion(probe_token):
             return False
         if self.error_count > 0:
             logger.info("Channel %s recovered", self.channel_id)
@@ -137,6 +148,7 @@ class ChannelManager:
                 if not ch.get("id"):
                     ch["id"] = uuid.uuid4().hex[:8]
             sorted_channels = sorted(channels, key=lambda c: c.get("priority", 1))
+            previous = {ch["id"]: ch for ch in self._channels.get(section, [])}
             self._channels[section] = sorted_channels
 
             old_states = self._states.get(section, {})
@@ -149,7 +161,12 @@ class ChannelManager:
                     # request is still in flight.  Do not let that request
                     # report against the newly loaded channel generation.
                     state.invalidate_probe()
-                    new_states[cid] = state
+                    state.generation = uuid.uuid4().hex
+                    # A replacement endpoint/credential set must not inherit
+                    # the old credential quarantine or its channel cooldown.
+                    new_states[cid] = ChannelState(cid) if section == "llm" and any(
+                        previous[cid].get(k) != ch.get(k) for k in ("keys", "api_base", "proxy", "model")
+                    ) else state
                 else:
                     new_states[cid] = ChannelState(cid)
             self._states[section] = new_states
@@ -167,36 +184,80 @@ class ChannelManager:
             if cid in exclude or not channel.get("enabled", True):
                 continue
             state = self._states.get(section, {}).get(cid)
+            keys = channel.get("keys") or []
+            index = state.available_key_index(keys, time.time()) if state and keys else None
+            if state and keys and index is None:
+                continue
             if state and not state.is_available():
                 continue
             resolved = dict(channel)
-            resolved["api_key"] = state.next_key(channel.get("keys", [])) if state else next(iter(channel.get("keys", [])), "")
+            resolved["api_key"] = keys[index] if index is not None else next(iter(keys), "")
+            if index is not None:
+                state.current_key_index = (index + 1) % len(keys)
+                resolved["_key_index"] = index
             if state and state.probe_token() is not None:
                 resolved["_probe_token"] = state.probe_token()
+            if state:
+                resolved["_generation"] = state.generation
             return resolved
         return None
+
+    def reject_llm_key(self, selected: dict) -> bool:
+        """Quarantine a 401/403 credential and indicate if a sibling can serve.
+
+        Called for selections with key provenance only. A stale failure neither
+        consumes a newer probe nor quarantines the replacement configuration.
+        """
+        with self._lock:
+            state = self._states.get("llm", {}).get(selected["id"])
+            if state is None or state.generation != selected.get("_generation"):
+                return False
+            if not state._accept_probe_completion(selected.get("_probe_token")):
+                return False
+            keys = selected["keys"]
+            now = time.time()
+            failed = keys[selected["_key_index"]]
+            for index, key in enumerate(keys):
+                if key == failed:
+                    state.key_cooldowns[index] = now + COOLDOWN_SECONDS
+            if state.available_key_index(keys, now) is not None:
+                return True
+            state.healthy = False
+            state.error_count += 1
+            state.cooldown_until = max(state.cooldown_until, min(state.key_cooldowns.values()))
+            return False
 
     def report_error(
         self,
         section: str,
         channel_id: str,
         probe_token: str | None = None,
+        generation: str | None = None,
     ):
         with self._lock:
             state = self._states.get(section, {}).get(channel_id)
             if state:
-                state.mark_error(probe_token)
+                state.mark_error(probe_token, generation)
 
     def report_success(
         self,
         section: str,
         channel_id: str,
         probe_token: str | None = None,
+        generation: str | None = None,
+        key_index: int | None = None,
     ):
         with self._lock:
             state = self._states.get(section, {}).get(channel_id)
-            if state:
-                state.mark_success(probe_token)
+            if state and state.mark_success(probe_token, generation) and key_index is not None and generation == state.generation:
+                # A slow, current-generation success also proves this specific
+                # credential works. It says nothing about quarantined siblings.
+                channel = next(ch for ch in self._channels[section] if ch["id"] == channel_id)
+                keys = channel.get("keys") or []
+                if 0 <= key_index < len(keys):
+                    for index in tuple(state.key_cooldowns):
+                        if keys[index] == keys[key_index]:
+                            state.key_cooldowns.pop(index)
 
     def release_probe(
         self,
@@ -220,11 +281,16 @@ class ChannelManager:
                 state = states.get(cid)
                 # Pure read: don't call is_available() here — it revives a
                 # cooled-down channel as a side effect. Compute availability inline.
-                available = (state.healthy or now >= state.cooldown_until) if state else True
+                probing = bool(state and state.probing and now - state.probe_started < PROBE_TIMEOUT_SECONDS)
+                available = (state.healthy or (now >= state.cooldown_until and not probing)) if state else True
+                keys = ch.get("keys") or []
+                keys_ready = not state or not keys or state.available_key_index(keys, now) is not None
                 result.append({
                     "id": cid,
                     "name": ch.get("name", ""),
-                    "healthy": available,
+                    "healthy": (state.healthy if state else True) and keys_ready,
+                    "available": available and keys_ready,
+                    "probing": probing,
                     "error_count": state.error_count if state else 0,
                     "cooldown_until": state.cooldown_until if state and not state.healthy else None,
                     "current_key_index": state.current_key_index if state else 0,
@@ -253,11 +319,14 @@ def get_channel(section: str) -> dict | None:
 def get_next_channel(section: str, exclude: set[str]) -> dict | None:
     return _manager.get_next_channel(section, exclude)
 
-def report_error(section: str, channel_id: str, probe_token: str | None = None):
-    _manager.report_error(section, channel_id, probe_token=probe_token)
+def report_error(section: str, channel_id: str, probe_token: str | None = None, generation: str | None = None):
+    _manager.report_error(section, channel_id, probe_token=probe_token, generation=generation)
 
-def report_success(section: str, channel_id: str, probe_token: str | None = None):
-    _manager.report_success(section, channel_id, probe_token=probe_token)
+def reject_llm_key(selected: dict) -> bool:
+    return _manager.reject_llm_key(selected)
+
+def report_success(section: str, channel_id: str, probe_token: str | None = None, generation: str | None = None, key_index: int | None = None):
+    _manager.report_success(section, channel_id, probe_token=probe_token, generation=generation, key_index=key_index)
 
 def release_probe(section: str, channel_id: str, probe_token: str | None):
     _manager.release_probe(section, channel_id, probe_token=probe_token)

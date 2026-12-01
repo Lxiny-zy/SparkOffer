@@ -44,6 +44,33 @@ def test_late_probe_completion_cannot_mutate_new_generation():
     assert state.active_probe_token is None
 
 
+def test_success_from_current_config_recovers_even_after_probe_lease_rotates():
+    manager, state = _manager_with_channel()
+    state.healthy = False
+    state.cooldown_until = 0.0
+    first = manager.get_channel("llm")
+    generation = first["_generation"]
+    state.probe_started = time.time() - channel_manager.PROBE_TIMEOUT_SECONDS - 1
+    second = manager.get_channel("llm")
+    assert second["_probe_token"] != first["_probe_token"]
+
+    manager.report_success("llm", "primary", first["_probe_token"], generation=generation)
+
+    assert state.healthy is True
+    assert state.active_probe_token is None
+
+
+def test_health_exposes_half_open_probe_state():
+    manager, state = _manager_with_channel()
+    state.healthy = False
+    state.cooldown_until = 0.0
+    manager.get_channel("llm")
+    health = manager.get_health("llm")[0]
+    assert health["healthy"] is False
+    assert health["available"] is False  # the one allowed probe is already in flight
+    assert health["probing"] is True
+
+
 def test_tokenless_report_cannot_complete_half_open_probe():
     manager, state = _manager_with_channel()
     state.healthy = False

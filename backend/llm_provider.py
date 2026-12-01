@@ -14,7 +14,7 @@ from backend.ai_runtime import CallBudget, AIDeadlineExceeded, AIQueueFull, admi
 from backend.context_assembler import ContextBudgetExceeded, validate_request
 from backend.llm_trace import attempt_trace
 from backend.config import settings
-from backend.model_limits import ModelLimits
+from backend.model_limits import ModelLimits, provider_output_params
 
 logger = logging.getLogger("uvicorn")
 
@@ -128,7 +128,7 @@ def _channel_timeout(channel: dict) -> httpx.Timeout:
 # Status codes that indicate a deterministic config/request error — failing over
 # to another channel won't help and would needlessly trip every channel's
 # cooldown. 429 (rate limit) is intentionally excluded: it IS worth failing over.
-_FATAL_STATUS_CODES = frozenset({400, 401, 403, 404, 422})
+_FATAL_STATUS_CODES = frozenset({400, 422})
 
 
 def _extract_status_code(exc: Exception) -> int | None:
@@ -162,7 +162,7 @@ def _redact_channel_error(exc: Exception, channel: dict) -> str:
 
 
 def _is_fatal_config_error(exc: Exception) -> bool:
-    """True for a deterministic 4xx (except 429) — don't fail over on these."""
+    """Request-shape errors are fatal; credentials and model routing are not."""
     return _extract_status_code(exc) in _FATAL_STATUS_CODES
 
 
@@ -306,6 +306,24 @@ def _release_unreported_probe(section: str, channel: dict) -> None:
 
 # ── ResilientChatModel — transparent failover wrapper ──
 
+def _record_llm_failure(exc: Exception, channel: dict, tried: set[str], rotated: set[str]) -> None:
+    """At most one alternate credential per channel/request, within CallBudget.
+
+    Only auth failures are credential scoped. A wrong model (404) or transport
+    failure should advance to a different endpoint, not burn every key there.
+    """
+    from backend.channel_manager import reject_llm_key, report_error
+    cid = channel["id"]
+    if _extract_status_code(exc) in {401, 403} and "_key_index" in channel:
+        has_sibling = reject_llm_key(channel)
+        if has_sibling and cid not in rotated:
+            rotated.add(cid)
+            return
+    else:
+        report_error("llm", cid, channel.get("_probe_token"), generation=channel.get("_generation"))
+    tried.add(cid)
+
+
 class ResilientChatModel:
     """Drop-in replacement for ChatOpenAI with multi-channel auto-failover."""
 
@@ -337,6 +355,7 @@ class ResilientChatModel:
             "id": "legacy", "name": "legacy", "model": get_effective("llm", "model"),
             "api_base": get_effective("llm", "api_base"), "api_key": get_effective("llm", "api_key"),
             "temperature": _resolve_temperature(get_effective("llm", "temperature")),
+            "provider_max_tokens": settings.llm_provider_max_tokens,
             **ModelLimits().as_dict(), "reasoning_effort": get_effective("llm", "reasoning_effort"),
         }
 
@@ -381,7 +400,7 @@ class ResilientChatModel:
             api_key=channel.get("api_key", ""),
             base_url=channel.get("api_base", ""),
             **({"temperature": float(channel["temperature"])} if channel.get("temperature") is not None else {}),
-            max_tokens=ModelLimits.from_channel(channel).max_output_tokens,
+            **provider_output_params(channel),
             max_retries=0,  # This wrapper alone owns retry/failover attempts.
             http_client=sync_c,
             http_async_client=async_c,
@@ -390,9 +409,10 @@ class ResilientChatModel:
         )
 
     def invoke(self, messages, **kwargs):
-        from backend.channel_manager import report_error, report_success
+        from backend.channel_manager import report_success
         budget = CallBudget.start()
         tried: set[str] = set()
+        rotated: set[str] = set()
         channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         while channel:
             probe_token = channel.get("_probe_token")
@@ -406,10 +426,7 @@ class ResilientChatModel:
                             return self._make_and_bind(channel).invoke(messages, **kwargs)
                         result = admission.run_sync(channel["id"], budget, execute)
                         trace.absorb(result)
-                    if probe_token is None:
-                        report_success("llm", channel["id"])
-                    else:
-                        report_success("llm", channel["id"], probe_token)
+                    report_success("llm", channel["id"], probe_token, generation=channel.get("_generation"), key_index=channel.get("_key_index"))
                     _record_usage(result, channel, "invoke", started)
                     return result
                 except (AIDeadlineExceeded, AIQueueFull, ContextBudgetExceeded):
@@ -433,19 +450,16 @@ class ResilientChatModel:
                         "LLM channel '%s' invoke failed: %s",
                         channel["name"], _redact_channel_error(e, channel),
                     )
-                    if probe_token is None:
-                        report_error("llm", channel["id"])
-                    else:
-                        report_error("llm", channel["id"], probe_token)
-                    tried.add(channel["id"])
+                    _record_llm_failure(e, channel, tried, rotated)
                     break
             channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         raise RuntimeError("All LLM channels exhausted")
 
     async def ainvoke(self, messages, **kwargs):
-        from backend.channel_manager import report_error, report_success
+        from backend.channel_manager import report_success
         budget = CallBudget.start()
         tried: set[str] = set()
+        rotated: set[str] = set()
         channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         while channel:
             probe_token = channel.get("_probe_token")
@@ -461,10 +475,7 @@ class ResilientChatModel:
                             trace.absorb(result)
                         finally:
                             admission.release(channel["id"], admitted_user)
-                    if probe_token is None:
-                        report_success("llm", channel["id"])
-                    else:
-                        report_success("llm", channel["id"], probe_token)
+                    report_success("llm", channel["id"], probe_token, generation=channel.get("_generation"), key_index=channel.get("_key_index"))
                     _record_usage(result, channel, "ainvoke", started)
                     return result
                 except (AIDeadlineExceeded, AIQueueFull, ContextBudgetExceeded, asyncio.CancelledError):
@@ -488,19 +499,16 @@ class ResilientChatModel:
                         "LLM channel '%s' ainvoke failed: %s",
                         channel["name"], _redact_channel_error(e, channel),
                     )
-                    if probe_token is None:
-                        report_error("llm", channel["id"])
-                    else:
-                        report_error("llm", channel["id"], probe_token)
-                    tried.add(channel["id"])
+                    _record_llm_failure(e, channel, tried, rotated)
                     break
             channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         raise RuntimeError("All LLM channels exhausted")
 
     async def astream(self, messages, **kwargs):
-        from backend.channel_manager import report_error, report_success
+        from backend.channel_manager import report_success
         budget = CallBudget.start()
         tried: set[str] = set()
+        rotated: set[str] = set()
         channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         while channel:
             probe_token = channel.get("_probe_token")
@@ -528,25 +536,18 @@ class ResilientChatModel:
                             await iterator.aclose()
                         if trace.usage:
                             _record_usage_fields(trace.usage, channel, "astream", started)
-                if probe_token is None:
-                    report_success("llm", channel["id"])
-                else:
-                    report_success("llm", channel["id"], probe_token)
+                report_success("llm", channel["id"], probe_token, generation=channel.get("_generation"), key_index=channel.get("_key_index"))
                 return
             except (AIDeadlineExceeded, AIQueueFull, ContextBudgetExceeded, asyncio.CancelledError, GeneratorExit):
                 _release_unreported_probe("llm", channel)
                 raise
             except Exception as exc:
                 _reraise_if_fatal(exc, channel)
-                if probe_token is None:
-                    report_error("llm", channel["id"])
-                else:
-                    report_error("llm", channel["id"], probe_token)
+                _record_llm_failure(exc, channel, tried, rotated)
                 if committed:
                     # Never append a second model's answer to already emitted text.
                     raise
                 logger.warning("LLM channel '%s' failed before first chunk: %s", channel["name"], _redact_channel_error(exc, channel))
-                tried.add(channel["id"])
                 channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         raise RuntimeError("All LLM channels exhausted")
 
