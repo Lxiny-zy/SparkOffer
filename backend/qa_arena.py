@@ -21,6 +21,7 @@ from backend.prompts.qa_arena import (
     SUMMARY_SYSTEM,
     SUMMARY_USER_TEMPLATE,
 )
+from backend.utils import request_context
 from backend.utils.sse_helpers import chunk_text as _chunk_text, chunk_reasoning as _chunk_reasoning, iter_chunks_with_idle
 
 logger = logging.getLogger("uvicorn")
@@ -55,9 +56,87 @@ _MIME_BY_EXT = {
 }
 MAX_IMAGE_BYTES = 6 * 1024 * 1024   # 6MB per image
 MAX_IMAGES_PER_MESSAGE = 4
+# One request carries at most one message's worth of full-size attachments.
+# Current-turn images have priority; historical turns are added newest-first
+# and only as complete groups. This caps decoded payload at 24 MiB (about
+# 32 MiB of retained base64 text), regardless of chat length.
+MAX_REQUEST_IMAGE_BYTES = MAX_IMAGE_BYTES * MAX_IMAGES_PER_MESSAGE
 MAX_IMAGE_BASE64_CHARS = 4 * ((MAX_IMAGE_BYTES + 2) // 3)
+MAX_USER_UPLOAD_BYTES = 128 * 1024 * 1024   # 128 MiB per-user total disk quota
+MAX_USER_UPLOAD_FILES = 500                 # 500 images per-user total count quota
 _DATA_URL_RE = re.compile(r"^data:(image/[\w.+-]+);base64,(.+)$", re.DOTALL)
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+_upload_quota_locks: dict[str, threading.Lock] = {}
+_upload_quota_locks_guard = threading.Lock()
+
+
+class QAUploadQuotaExceededError(ValueError):
+    """Raised when a user's qa_uploads directory exceeds its disk or file-count cap."""
+
+
+def _get_upload_quota_lock(user_id: str) -> threading.Lock:
+    with _upload_quota_locks_guard:
+        lock = _upload_quota_locks.get(user_id)
+        if lock is None:
+            lock = threading.Lock()
+            _upload_quota_locks[user_id] = lock
+        return lock
+
+
+def _user_qa_upload_usage(user_id: str) -> tuple[int, int]:
+    root = (settings.user_data_dir(user_id) / "qa_uploads").resolve()
+    if not root.exists():
+        return 0, 0
+    total_files = 0
+    total_bytes = 0
+    for item in root.rglob("*"):
+        try:
+            if item.is_file():
+                total_files += 1
+                total_bytes += item.stat().st_size
+        except OSError:
+            continue
+    return total_files, total_bytes
+
+
+def _enforce_upload_quota(existing_files: int, existing_bytes: int, add_files: int, add_bytes: int) -> None:
+    if add_files <= 0:
+        return
+    if existing_files + add_files > MAX_USER_UPLOAD_FILES:
+        raise QAUploadQuotaExceededError(
+            f"问答附图数量已达上限（单用户最多 {MAX_USER_UPLOAD_FILES} 张），请清理历史会话图片后再上传"
+        )
+    if existing_bytes + add_bytes > MAX_USER_UPLOAD_BYTES:
+        raise QAUploadQuotaExceededError(
+            f"问答附图存储空间不足（单用户上限 {MAX_USER_UPLOAD_BYTES // (1024 * 1024)} MiB），请清理历史会话图片后再上传"
+        )
+
+
+def check_user_upload_quota(user_id: str, data_urls: list[str] | None) -> None:
+    """Fast pre-check before starting an SSE stream so HTTP callers receive 413."""
+    if not data_urls:
+        return
+    add_files = 0
+    add_bytes = 0
+    for url in data_urls[:MAX_IMAGES_PER_MESSAGE]:
+        if not isinstance(url, str):
+            continue
+        m = _DATA_URL_RE.match(url)
+        if not m or m.group(1).lower() not in _IMAGE_EXT_BY_MIME:
+            continue
+        encoded = m.group(2)
+        if len(encoded) > MAX_IMAGE_BASE64_CHARS:
+            continue
+        est = _data_url_decoded_size(url)
+        if 0 < est <= MAX_IMAGE_BYTES:
+            add_files += 1
+            add_bytes += est
+    if add_files <= 0:
+        return
+    with _get_upload_quota_lock(user_id):
+        existing_files, existing_bytes = _user_qa_upload_usage(user_id)
+        _enforce_upload_quota(existing_files, existing_bytes, add_files, add_bytes)
 
 
 def _session_upload_dir(user_id: str, session_id: str) -> Path:
@@ -105,9 +184,11 @@ def save_uploaded_images(session_id: str, user_id: str, data_urls: list[str] | N
     """Decode base64 image data URLs, persist to disk, return the stored filenames.
 
     Silently skips entries that aren't a supported image data URL, fail to decode,
-    or exceed the size cap — a bad attachment never blocks the text turn.
+    or exceed the per-image size cap — a bad attachment never blocks the text turn.
+    Raises QAUploadQuotaExceededError (a ValueError) when the user's total upload
+    storage quota would be exceeded.
     """
-    saved: list[str] = []
+    decoded: list[tuple[str, bytes]] = []
     for url in (data_urls or [])[:MAX_IMAGES_PER_MESSAGE]:
         if not isinstance(url, str):
             continue
@@ -126,13 +207,29 @@ def save_uploaded_images(session_id: str, user_id: str, data_urls: list[str] | N
             continue
         if not raw or len(raw) > MAX_IMAGE_BYTES:
             continue
-        name = f"{uuid.uuid4().hex}.{ext}"
-        try:
-            (_qa_uploads_dir(user_id, session_id) / name).write_bytes(raw)
-        except OSError as e:
-            logger.warning("Failed to persist QA image %s: %s", name, e)
-            continue
-        saved.append(name)
+        decoded.append((ext, raw))
+
+    if not decoded:
+        return []
+
+    saved: list[str] = []
+    with _get_upload_quota_lock(user_id):
+        existing_files, existing_bytes = _user_qa_upload_usage(user_id)
+        _enforce_upload_quota(
+            existing_files,
+            existing_bytes,
+            len(decoded),
+            sum(len(raw) for _, raw in decoded),
+        )
+        target_dir = _qa_uploads_dir(user_id, session_id)
+        for ext, raw in decoded:
+            name = f"{uuid.uuid4().hex}.{ext}"
+            try:
+                (target_dir / name).write_bytes(raw)
+            except OSError as e:
+                logger.warning("Failed to persist QA image %s: %s", name, e)
+                continue
+            saved.append(name)
     return saved
 
 
@@ -149,16 +246,120 @@ def get_image_path(session_id: str, user_id: str, name: str) -> Path | None:
 
 
 def _image_data_url(session_id: str, user_id: str, name: str) -> str | None:
-    """Read a stored image and return it as a base64 data URL for the vision model."""
+    """Read a stored image with a race-safe byte cap and encode it for vision."""
     p = get_image_path(session_id, user_id, name)
     if not p:
         return None
     mime = _MIME_BY_EXT.get(p.suffix.lstrip(".").lower(), "image/png")
     try:
-        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        expected_size = p.stat().st_size
+        if expected_size <= 0 or expected_size > MAX_IMAGE_BYTES:
+            return None
+        # A bounded read is important even after stat(): an attacker or another
+        # writer could replace/grow the file between stat and read_bytes().
+        with p.open("rb") as stream:
+            raw = stream.read(MAX_IMAGE_BYTES + 1)
     except OSError:
         return None
+    if not raw or len(raw) != expected_size or len(raw) > MAX_IMAGE_BYTES:
+        return None
+    b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
+
+
+class QAImageUnavailableError(ValueError):
+    """A referenced image could not be sent without changing message meaning."""
+
+
+class QAImageBudgetError(ValueError):
+    """The current user message cannot fit the per-request image budget."""
+
+
+def _bounded_request_history(
+    history: list[dict],
+    prompt_images: list[str] | None,
+    session_id: str,
+    user_id: str,
+) -> tuple[list[dict], list[str], int, int]:
+    """Return a model-only history copy with a bounded image payload.
+
+    The original DB-backed messages are never edited. Selected images are read
+    and base64-encoded here (the caller runs this in a worker thread) so actual
+    bytes, not a prior stat-only estimate, enforce the request budget. Current-turn attachments
+    are all-or-nothing and take priority. Historical images are considered from
+    newest to oldest, with each user's complete image group kept or omitted as
+    a unit. Once a group does not fit, older groups are also omitted so image
+    context remains a contiguous recent suffix. The return values are
+    (history_copy_with_preloaded_data_urls, current_turn_data_urls,
+    budget_omitted_count, unavailable_count).
+    """
+    current_images = list(prompt_images or [])
+    current_data_urls = [_image_data_url(session_id, user_id, name) for name in current_images]
+    if any(url is None for url in current_data_urls):
+        raise QAImageUnavailableError("当前提问有图片无法读取，未向模型发送；请重新上传后重试")
+    current_bytes = sum(_data_url_decoded_size(url) for url in current_data_urls if url is not None)
+    if current_bytes > MAX_REQUEST_IMAGE_BYTES:
+        raise QAImageBudgetError(
+            f"当前提问的图片共 {current_bytes / (1024 * 1024):.1f} MiB，超过单次请求上限 "
+            f"{MAX_REQUEST_IMAGE_BYTES // (1024 * 1024)} MiB；请减少图片后重试"
+        )
+
+    remaining = MAX_REQUEST_IMAGE_BYTES - current_bytes
+    selected_by_index: dict[int, list[str]] = {}
+    budget_omitted = 0
+    unavailable = 0
+    historical_groups = [
+        (index, message.get("images"))
+        for index, message in enumerate(history)
+        if message.get("role") == "user" and isinstance(message.get("images"), list) and message["images"]
+    ]
+    stop_older_images = False
+    for index, names in reversed(historical_groups):
+        valid_names = [name for name in names if isinstance(name, str)]
+        if len(valid_names) != len(names):
+            unavailable += len(names)
+            continue
+        if not valid_names:
+            continue
+        if stop_older_images:
+            budget_omitted += len(valid_names)
+            continue
+        data_urls = [_image_data_url(session_id, user_id, name) for name in valid_names]
+        if any(url is None for url in data_urls):
+            unavailable += len(valid_names)
+            # Do not infer what a missing image contained. Continue to older
+            # groups; the user-facing notice records the unavailable count.
+            continue
+        group_bytes = sum(_data_url_decoded_size(url) for url in data_urls if url is not None)
+        if group_bytes > remaining:
+            budget_omitted += len(valid_names)
+            stop_older_images = True
+            continue
+        selected_by_index[index] = [url for url in data_urls if url is not None]
+        remaining -= group_bytes
+
+    model_history: list[dict] = []
+    for index, message in enumerate(history):
+        copied = dict(message)
+        names = message.get("images") if message.get("role") == "user" else None
+        if isinstance(names, list) and names:
+            selected = selected_by_index.get(index, [])
+            copied["images"] = selected
+            omitted = len(names) - len(selected)
+            if omitted:
+                note = (
+                    f"[系统说明：该历史消息的 {omitted} 张图片本次未发送给模型；"
+                    "不要推测图片内容。原会话记录未被删除。]"
+                )
+                copied["content"] = f"{copied.get('content', '')}\n\n{note}".strip()
+        model_history.append(copied)
+    return model_history, [url for url in current_data_urls if url is not None], budget_omitted, unavailable
+
+
+def _data_url_decoded_size(value: str) -> int:
+    encoded = value.split(",", 1)[1]
+    padding = len(encoded) - len(encoded.rstrip("="))
+    return max(0, (len(encoded) * 3 // 4) - padding)
 
 
 def _user_content(text: str, image_names: list[str] | None, session_id: str, user_id: str):
@@ -166,27 +367,53 @@ def _user_content(text: str, image_names: list[str] | None, session_id: str, use
 
     A plain string when there are no images (keeps the prompt-prefix cache
     friendly); otherwise an OpenAI-style multimodal parts list
-    ``[{type:text}, {type:image_url}, ...]``. Falls back to the text string if
-    every referenced image fails to load.
+    ``[{type:text}, {type:image_url}, ...]``. A missing referenced image is an
+    error rather than a silent text-only fallback, which could change meaning.
     """
     if not image_names:
         return text
     parts: list[dict] = []
     if text:
         parts.append({"type": "text", "text": text})
-    loaded = 0
     for name in image_names:
-        url = _image_data_url(session_id, user_id, name)
-        if url:
-            parts.append({"type": "image_url", "image_url": {"url": url}})
-            loaded += 1
-    if loaded == 0:
-        return text  # every image failed to load → fall back to text-only
+        # _bounded_request_history supplies already-validated data URLs. Keep
+        # the filename branch for other internal callers, but never reread
+        # selected image files on the async request path.
+        url = name if name.startswith("data:image/") else _image_data_url(session_id, user_id, name)
+        if not url:
+            raise QAImageUnavailableError("会话图片无法读取，未向模型发送；请重新上传后重试")
+        parts.append({"type": "image_url", "image_url": {"url": url}})
     if not text:
         # Image-only turn: a minimal neutral instruction so the model knows to read
         # the image, and so endpoints that reject a text-less content array accept it.
         parts.insert(0, {"type": "text", "text": "请看图片。"})
     return parts
+
+
+def _build_model_messages(
+    model_history: list[dict],
+    memory_ctx: str,
+    prompt: str,
+    prompt_image_urls: list[str],
+    session_id: str,
+    user_id: str,
+) -> list[dict]:
+    """Assemble preloaded multimodal messages away from the event loop."""
+    messages: list[dict] = [{"role": "system", "content": QA_ARENA_SYSTEM}]
+    for message in model_history:
+        content = (
+            _user_content(message["content"], message.get("images"), session_id, user_id)
+            if message["role"] == "user" and message.get("images")
+            else message["content"]
+        )
+        messages.append({"role": message["role"], "content": content})
+    if memory_ctx:
+        messages.append({"role": "system", "content": memory_ctx})
+    messages.append({
+        "role": "user",
+        "content": _user_content(prompt, prompt_image_urls, session_id, user_id),
+    })
+    return messages
 
 
 async def _build_memory_context(user_message: str, user_id: str) -> str:
@@ -263,136 +490,169 @@ async def _stream_chat_answer(
     front end can show progress and the SSE stream never goes byte-silent during a long
     reasoning phase (which a proxy would otherwise time out → blank reply).
     """
-    # Stage 1 — memory retrieval. Emit the marker first so the UI shows progress while the
-    # (possibly slow) vector search runs, instead of a frozen spinner.
-    yield _sse({"type": "stage", "stage": "memory", "message": "正在检索相关记忆…"})
-    memory_ctx = await _build_memory_context(prompt, user_id)
-
-    # Keep QA_ARENA_SYSTEM as a STABLE prefix so the channel's automatic prompt-prefix
-    # cache can hit across turns. Dynamic retrieved memory
-    # must NOT be concatenated onto the system message — that would change the prefix
-    # every turn and defeat caching. They go in as separate messages after the prefix.
-    lc_messages: list[dict] = [{"role": "system", "content": QA_ARENA_SYSTEM}]
-
-    # Preserve the whole conversation, including image-bearing user turns.
-    # The provider checks this complete request against a compatible model.
-    for message in history:
-        content = (_user_content(message["content"], message.get("images"), session_id, user_id)
-                   if message["role"] == "user" and message.get("images") else message["content"])
-        lc_messages.append({"role": message["role"], "content": content})
-
-    if memory_ctx:
-        lc_messages.append({"role": "system", "content": memory_ctx})
-
-    lc_messages.append({"role": "user", "content": _user_content(prompt, prompt_images, session_id, user_id)})
-
-    # Stage 2 — model call. A reasoning model can "think" for a long time before any visible
-    # answer token; we stream that thinking (see _chunk_reasoning) to keep the SSE connection
-    # alive past proxy idle timeouts AND to show the user progress.
-    yield _sse({"type": "stage", "stage": "thinking", "message": "正在思考…"})
-
-    content = ""
-    had_reasoning = False
-    answering = False
-    stream_error = False
     try:
-        llm = get_langchain_llm()
-        aiter = llm.astream(lc_messages).__aiter__()
-        async for _kind, chunk in iter_chunks_with_idle(aiter, IDLE_HEARTBEAT_SECONDS):
-            if _kind == "idle":
-                # No chunk for IDLE_HEARTBEAT_SECONDS — upstream is genuinely silent (deep
-                # reasoning with no streamed trace, or a stalled relay). Ping to keep the
-                # proxy from closing the idle connection; the read itself stays in flight.
-                yield _sse({"type": "ping"})
-                continue
-            reasoning = _chunk_reasoning(chunk)
-            if reasoning:
-                had_reasoning = True
-                yield _sse({"type": "reasoning", "content": reasoning})
-            token = _chunk_text(chunk)
-            if token:
-                if not answering:
-                    answering = True
-                    yield _sse({"type": "stage", "stage": "answering", "message": "正在作答…"})
-                content += token
-                yield _sse({"type": "token", "content": token})
-    except ContextBudgetExceeded as exc:
-        yield _sse({"type": "error", "message": str(exc)})
-        return
-    except Exception as e:
-        # astream can't fail over once the first chunk is out, so a mid-stream drop
-        # propagates here. Whatever streamed before the drop is preserved below.
-        logger.error("QA arena LLM call failed: %s", e)
-        stream_error = True
+        request_context.set_stage("prepare")
+        try:
+            model_history, prompt_image_urls, budget_omitted, unavailable_images = await asyncio.to_thread(
+                _bounded_request_history, history, prompt_images, session_id, user_id,
+            )
+        except (QAImageUnavailableError, QAImageBudgetError) as exc:
+            yield _sse({"type": "error", "message": str(exc)})
+            return
 
-    content = content.strip()
+        image_notice = ""
+        if budget_omitted or unavailable_images:
+            details = []
+            if budget_omitted:
+                details.append(f"{budget_omitted} 张因预算未发送")
+            if unavailable_images:
+                details.append(f"{unavailable_images} 张因文件不可用未发送")
+            image_notice = (
+                f"；本次模型请求图片上限 {MAX_REQUEST_IMAGE_BYTES // (1024 * 1024)} MiB，"
+                f"历史图片{', '.join(details)}；会话记录未被删除"
+            )
 
-    # Empty completion — channel cooldown/failover, content filter, a reasoning model
-    # that produced no visible answer, or a provider that streamed content in a field we
-    # don't read. The backend call "succeeded" yet there is nothing to show. Don't persist
-    # a blank turn or send a silent ``done`` (which renders an empty bubble): surface a
-    # retry so the user can regenerate — a fresh attempt / channel often succeeds. Mirrors
-    # the guard already on the summary path.
-    kept_note = "（原回答已保留）" if keep_previous_on_error else ""
-    if not content:
-        logger.warning(
-            "QA arena produced empty content for session %s (had_reasoning=%s, stream_error=%s)",
-            session_id, had_reasoning, stream_error,
-        )
-        msg = (
-            "模型只输出了思考过程、没有给出正文，请点击重新生成"
-            if had_reasoning
-            else "模型暂时无响应，请点击重新生成"
-        )
-        yield _sse({"type": "error", "message": msg + kept_note})
-        return
+        # Stage 1 — memory retrieval. Emit the marker first so the UI shows progress while the
+        # (possibly slow) vector search runs, instead of a frozen spinner.
+        request_context.set_stage("memory")
+        yield _sse({"type": "stage", "stage": "memory", "message": f"正在检索相关记忆…{image_notice}"})
+        memory_ctx = await _build_memory_context(prompt, user_id)
 
-    if stream_error and keep_previous_on_error:
-        # A partial regeneration must not replace a reply the user already had.
-        yield _sse({"type": "error", "message": "重新生成被中断" + kept_note})
-        return
+        # Keep QA_ARENA_SYSTEM as a STABLE prefix so the channel's automatic prompt-prefix
+        # cache can hit across turns. Dynamic retrieved memory
+        # must NOT be concatenated onto the system message — that would change the prefix
+        # every turn and defeat caching. They go in as separate messages after the prefix.
+        try:
+            # Preserve all user/assistant turns in a model-only copy. Disk reads and
+            # base64 payload assembly are not permitted to block the SSE event loop.
+            lc_messages = await asyncio.to_thread(
+                _build_model_messages,
+                model_history,
+                memory_ctx,
+                prompt,
+                prompt_image_urls,
+                session_id,
+                user_id,
+            )
+        except QAImageUnavailableError as exc:
+            yield _sse({"type": "error", "message": str(exc)})
+            return
 
-    # Persist whatever we got (full or partial) so a reload shows it and regenerate can
-    # cleanly replace it.
-    if replace_previous:
-        persisted = store.replace_last_assistant_message(
-            session_id,
-            user_id,
-            content,
-            expected_message_version=message_version,
-        )
-    else:
-        persisted = store.save_message(
-            session_id,
-            user_id,
-            "assistant",
-            content,
-            expected_message_version=message_version,
-        )
-    if not persisted:
-        yield _sse({
-            "type": "error",
-            "message": "会话已被清空或删除，当前回答未保存",
-        })
-        return
+        # Stage 2 — model call. A reasoning model can "think" for a long time before any visible
+        # answer token; we stream that thinking (see _chunk_reasoning) to keep the SSE connection
+        # alive past proxy idle timeouts AND to show the user progress.
+        request_context.set_stage("thinking")
+        yield _sse({"type": "stage", "stage": "thinking", "message": f"正在思考…{image_notice}"})
 
-    if stream_error:
-        yield _sse({"type": "error", "message": "回复被中断，可能不完整，请点击重新生成"})
-    else:
-        yield _sse({"type": "done"})
+        content = ""
+        had_reasoning = False
+        answering = False
+        stream_error = False
+        try:
+            llm = get_langchain_llm()
+            aiter = llm.astream(lc_messages).__aiter__()
+            async for _kind, chunk in iter_chunks_with_idle(aiter, IDLE_HEARTBEAT_SECONDS):
+                if _kind == "idle":
+                    # No chunk for IDLE_HEARTBEAT_SECONDS — upstream is genuinely silent (deep
+                    # reasoning with no streamed trace, or a stalled relay). Ping to keep the
+                    # proxy from closing the idle connection; the read itself stays in flight.
+                    yield _sse({"type": "ping"})
+                    continue
+                reasoning = _chunk_reasoning(chunk)
+                if reasoning:
+                    had_reasoning = True
+                    yield _sse({"type": "reasoning", "content": reasoning})
+                token = _chunk_text(chunk)
+                if token:
+                    if not answering:
+                        answering = True
+                        request_context.set_stage("answering")
+                        yield _sse({"type": "stage", "stage": "answering", "message": "正在作答…"})
+                    content += token
+                    yield _sse({"type": "token", "content": token})
+        except ContextBudgetExceeded as exc:
+            yield _sse({"type": "error", "message": str(exc)})
+            return
+        except Exception as e:
+            # astream can't fail over once the first chunk is out, so a mid-stream drop
+            # propagates here. Whatever streamed before the drop is preserved below.
+            logger.error("QA arena LLM call failed: %s", e)
+            stream_error = True
 
-    # Lightweight profile evolution: track QA activity for learning insights.
-    # Runs after the stream so it never blocks the response.
-    try:
-        from backend.memory import update_profile_realtime
-        update_profile_realtime(
-            mode="qa_arena",
-            topic=None,
-            user_id=user_id,
-            score_entry={"score": None, "question": prompt[:80]},
-        )
-    except Exception:
-        pass  # Non-critical, don't break the chat flow
+        content = content.strip()
+
+        # Empty completion — channel cooldown/failover, content filter, a reasoning model
+        # that produced no visible answer, or a provider that streamed content in a field we
+        # don't read. The backend call "succeeded" yet there is nothing to show. Don't persist
+        # a blank turn or send a silent ``done`` (which renders an empty bubble): surface a
+        # retry so the user can regenerate — a fresh attempt / channel often succeeds. Mirrors
+        # the guard already on the summary path.
+        kept_note = "（原回答已保留）" if keep_previous_on_error else ""
+        if not content:
+            logger.warning(
+                "QA arena produced empty content for session %s (had_reasoning=%s, stream_error=%s)",
+                session_id, had_reasoning, stream_error,
+            )
+            msg = (
+                "模型只输出了思考过程、没有给出正文，请点击重新生成"
+                if had_reasoning
+                else "模型暂时无响应，请点击重新生成"
+            )
+            yield _sse({"type": "error", "message": msg + kept_note})
+            return
+
+        if stream_error and keep_previous_on_error:
+            # A partial regeneration must not replace a reply the user already had.
+            yield _sse({"type": "error", "message": "重新生成被中断" + kept_note})
+            return
+
+        request_context.set_stage("persist")
+        # Persist whatever we got (full or partial) so a reload shows it and regenerate can
+        # cleanly replace it.
+        if replace_previous:
+            persisted = await asyncio.to_thread(
+                store.replace_last_assistant_message,
+                session_id,
+                user_id,
+                content,
+                expected_message_version=message_version,
+            )
+        else:
+            persisted = await asyncio.to_thread(
+                store.save_message,
+                session_id,
+                user_id,
+                "assistant",
+                content,
+                expected_message_version=message_version,
+            )
+        if not persisted:
+            yield _sse({
+                "type": "error",
+                "message": "会话已被清空或删除，当前回答未保存",
+            })
+            return
+
+        if stream_error:
+            yield _sse({"type": "error", "message": "回复被中断，可能不完整，请点击重新生成"})
+        else:
+            yield _sse({"type": "done"})
+
+        # Lightweight profile evolution: track QA activity for learning insights.
+        # Runs after the stream via to_thread so it never blocks the event loop.
+        try:
+            from backend.memory import update_profile_realtime
+            await asyncio.to_thread(
+                update_profile_realtime,
+                mode="qa_arena",
+                topic=None,
+                user_id=user_id,
+                score_entry={"score": None, "question": prompt[:80]},
+            )
+        except Exception:
+            pass  # Non-critical, don't break the chat flow
+    finally:
+        request_context.set_stage("")
 
 
 async def _stream_qa_chat_unlocked(
@@ -406,30 +666,40 @@ async def _stream_qa_chat_unlocked(
     """
     # Full history: the rolling-summary covered cursor indexes from message 0, and
     # the compression + token-budget layers below already bound what reaches the LLM.
-    message_version = store.get_message_version(session_id, user_id)
-    if message_version is None:
-        yield _sse({"type": "error", "message": "会话不存在"})
-        return
-    history = store.load_messages(session_id, user_id, limit=None)
-    image_names = save_uploaded_images(session_id, user_id, images)
-    if not store.save_message(
-        session_id,
-        user_id,
-        "user",
-        message,
-        images=image_names,
-        expected_message_version=message_version,
-    ):
-        delete_uploaded_images(session_id, user_id, image_names)
-        yield _sse({"type": "error", "message": "会话已被清空或删除"})
-        return
+    request_context.set_stage("prepare")
+    try:
+        message_version = await asyncio.to_thread(store.get_message_version, session_id, user_id)
+        if message_version is None:
+            yield _sse({"type": "error", "message": "会话不存在"})
+            return
+        history = await asyncio.to_thread(store.load_messages, session_id, user_id, None)
+        try:
+            image_names = await asyncio.to_thread(save_uploaded_images, session_id, user_id, images)
+        except QAUploadQuotaExceededError as exc:
+            yield _sse({"type": "error", "message": str(exc)})
+            return
+        saved_user_msg = await asyncio.to_thread(
+            store.save_message,
+            session_id,
+            user_id,
+            "user",
+            message,
+            images=image_names,
+            expected_message_version=message_version,
+        )
+        if not saved_user_msg:
+            await asyncio.to_thread(delete_uploaded_images, session_id, user_id, image_names)
+            yield _sse({"type": "error", "message": "会话已被清空或删除"})
+            return
 
-    # Auto-title on first user message
-    if not history:
-        title = message[:20].strip() or ("图片提问" if image_names else "新对话")
-        if len(message) > 20:
-            title += "..."
-        store.update_session_title(session_id, user_id, title)
+        # Auto-title on first user message
+        if not history:
+            title = message[:20].strip() or ("图片提问" if image_names else "新对话")
+            if len(message) > 20:
+                title += "..."
+            await asyncio.to_thread(store.update_session_title, session_id, user_id, title)
+    finally:
+        request_context.set_stage("")
 
     async for event in _stream_chat_answer(
         session_id,
@@ -464,14 +734,18 @@ async def _stream_qa_regenerate_unlocked(
     same context window as ``stream_qa_chat`` so the regenerated answer sees the same
     history — including any images attached to that last user turn.
     """
-    message_version = store.get_message_version(session_id, user_id)
-    if message_version is None:
-        yield _sse({"type": "error", "message": "会话不存在"})
-        return
-    messages = store.load_messages(session_id, user_id, limit=None)
-    if not store.message_version_is_current(session_id, user_id, message_version):
-        yield _sse({"type": "error", "message": "会话已被清空或删除"})
-        return
+    request_context.set_stage("prepare")
+    try:
+        message_version = await asyncio.to_thread(store.get_message_version, session_id, user_id)
+        if message_version is None:
+            yield _sse({"type": "error", "message": "会话不存在"})
+            return
+        messages = await asyncio.to_thread(store.load_messages, session_id, user_id, None)
+        if not await asyncio.to_thread(store.message_version_is_current, session_id, user_id, message_version):
+            yield _sse({"type": "error", "message": "会话已被清空或删除"})
+            return
+    finally:
+        request_context.set_stage("")
     had_previous = bool(messages) and messages[-1]["role"] == "assistant"
     if had_previous:
         messages = messages[:-1]
@@ -503,91 +777,101 @@ async def stream_qa_regenerate(
             yield event
 
 
-async def stream_generate_summary(
-    session_id: str, user_id: str,
-) -> AsyncGenerator[str, None]:
-    """Summarize the full conversation using the shared model configuration."""
-    message_version = store.get_message_version(session_id, user_id)
-    if message_version is None:
-        yield _sse({"type": "error", "message": "会话不存在"})
-        return
-    messages = store.load_messages(session_id, user_id, limit=None)
-    if len(messages) < 2:
-        yield f"data: {json.dumps({'type': 'error', 'message': '对话内容太少，无法生成总结'}, ensure_ascii=False)}\n\n"
-        return
-
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    yield f"data: {json.dumps({'type': 'progress', 'message': '正在分析对话内容...'}, ensure_ascii=False)}\n\n"
-
-    conversation = _format_conversation(messages)
-
-    prompt_text = SUMMARY_USER_TEMPLATE.format(conversation=conversation, date=today)
-
-    content = ""
-    try:
-        llm = get_langchain_llm()
-        aiter = llm.astream([
-            {"role": "system", "content": SUMMARY_SYSTEM},
-            {"role": "user", "content": prompt_text},
-        ]).__aiter__()
-        chars_since_heartbeat = 0
-        async for _kind, chunk in iter_chunks_with_idle(aiter, IDLE_HEARTBEAT_SECONDS):
-            if _kind == "idle":
-                yield f"data: {json.dumps({'type': 'ping'})}\n\n"
-                continue
-            token = _chunk_text(chunk)
-            if token:
-                content += token
-                chars_since_heartbeat += len(token)
-                if chars_since_heartbeat >= 200:
-                    yield f"data: {json.dumps({'type': 'progress', 'message': f'正在生成知识卡片... ({len(content)} 字)'}, ensure_ascii=False)}\n\n"
-                    chars_since_heartbeat = 0
-    except ContextBudgetExceeded as exc:
-        yield _sse({"type": "error", "message": str(exc)})
-        return
-    except Exception as e:
-        logger.error("Summary generation failed: %s", e)
-        yield f"data: {json.dumps({'type': 'error', 'message': '生成失败，请稍后重试'}, ensure_ascii=False)}\n\n"
-        return
-
-    content = content.strip()
-    if content.startswith("```"):
-        content = re.sub(r"^```\w*\n?", "", content)
-        content = re.sub(r"\n?```\s*$", "", content)
-
-    # Model occasionally returns an empty completion (transient channel cooldown/failover)
-    # without raising — don't persist a blank card or send an empty "complete"; surface a retry.
-    if not content:
-        logger.warning("Summary generation produced empty content for session %s", session_id)
-        yield f"data: {json.dumps({'type': 'error', 'message': '生成结果为空，请重试（模型可能临时无响应）'}, ensure_ascii=False)}\n\n"
-        return
-
-    topic = _extract_topic(content)
-    safe_topic = _sanitize_filename(topic)
-    # Session id in the filename so get_summary_file can resolve THIS session's
-    # card instead of whichever card was written most recently.
-    filename = f"{today}-{safe_topic}-{session_id}.md"
-
-    if not store.message_version_is_current(session_id, user_id, message_version):
-        yield _sse({"type": "error", "message": "会话已被清空或删除，总结未保存"})
-        return
-
+def _write_summary_file(user_id: str, filename: str, content: str) -> None:
     notes_dir = settings.base_dir / "data" / "qa_notes" / user_id
     notes_dir.mkdir(parents=True, exist_ok=True)
     (notes_dir / filename).write_text(content, encoding="utf-8")
 
-    try:
-        from backend.embedding_tasks import schedule_session_memory_index
-        schedule_session_memory_index(
-            session_id=session_id, topic=topic, summary=content[:4000],
-            weak_points=[], user_id=user_id, insight_text=content[:4000],
-        )
-    except Exception as e:
-        logger.warning("Failed to schedule QA summary indexing: %s", e)
 
-    result = {"content": content, "filename": filename, "topic": topic}
-    yield f"data: {json.dumps({'type': 'complete', 'data': result}, ensure_ascii=False)}\n\n"
-    yield f"data: {json.dumps({'type': 'done'})}\n\n"
+async def stream_generate_summary(
+    session_id: str, user_id: str,
+) -> AsyncGenerator[str, None]:
+    """Summarize the full conversation using the shared model configuration."""
+    try:
+        request_context.set_stage("summary_prepare")
+        message_version = await asyncio.to_thread(store.get_message_version, session_id, user_id)
+        if message_version is None:
+            yield _sse({"type": "error", "message": "会话不存在"})
+            return
+        messages = await asyncio.to_thread(store.load_messages, session_id, user_id, None)
+        if len(messages) < 2:
+            yield f"data: {json.dumps({'type': 'error', 'message': '对话内容太少，无法生成总结'}, ensure_ascii=False)}\n\n"
+            return
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        yield f"data: {json.dumps({'type': 'progress', 'message': '正在分析对话内容...'}, ensure_ascii=False)}\n\n"
+
+        conversation = _format_conversation(messages)
+
+        prompt_text = SUMMARY_USER_TEMPLATE.format(conversation=conversation, date=today)
+
+        request_context.set_stage("summary_generate")
+        content = ""
+        try:
+            llm = get_langchain_llm()
+            aiter = llm.astream([
+                {"role": "system", "content": SUMMARY_SYSTEM},
+                {"role": "user", "content": prompt_text},
+            ]).__aiter__()
+            chars_since_heartbeat = 0
+            async for _kind, chunk in iter_chunks_with_idle(aiter, IDLE_HEARTBEAT_SECONDS):
+                if _kind == "idle":
+                    yield f"data: {json.dumps({'type': 'ping'})}\n\n"
+                    continue
+                token = _chunk_text(chunk)
+                if token:
+                    content += token
+                    chars_since_heartbeat += len(token)
+                    if chars_since_heartbeat >= 200:
+                        yield f"data: {json.dumps({'type': 'progress', 'message': f'正在生成知识卡片... ({len(content)} 字)'}, ensure_ascii=False)}\n\n"
+                        chars_since_heartbeat = 0
+        except ContextBudgetExceeded as exc:
+            yield _sse({"type": "error", "message": str(exc)})
+            return
+        except Exception as e:
+            logger.error("Summary generation failed: %s", e)
+            yield f"data: {json.dumps({'type': 'error', 'message': '生成失败，请稍后重试'}, ensure_ascii=False)}\n\n"
+            return
+
+        content = content.strip()
+        if content.startswith("```"):
+            content = re.sub(r"^```\w*\n?", "", content)
+            content = re.sub(r"\n?```\s*$", "", content)
+
+        # Model occasionally returns an empty completion (transient channel cooldown/failover)
+        # without raising — don't persist a blank card or send an empty "complete"; surface a retry.
+        if not content:
+            logger.warning("Summary generation produced empty content for session %s", session_id)
+            yield f"data: {json.dumps({'type': 'error', 'message': '生成结果为空，请重试（模型可能临时无响应）'}, ensure_ascii=False)}\n\n"
+            return
+
+        request_context.set_stage("summary_persist")
+        topic = _extract_topic(content)
+        safe_topic = _sanitize_filename(topic)
+        # Session id in the filename so get_summary_file can resolve THIS session's
+        # card instead of whichever card was written most recently.
+        filename = f"{today}-{safe_topic}-{session_id}.md"
+
+        if not await asyncio.to_thread(store.message_version_is_current, session_id, user_id, message_version):
+            yield _sse({"type": "error", "message": "会话已被清空或删除，总结未保存"})
+            return
+
+        await asyncio.to_thread(_write_summary_file, user_id, filename, content)
+
+        try:
+            from backend.embedding_tasks import schedule_session_memory_index
+            schedule_session_memory_index(
+                session_id=session_id, topic=topic, summary=content[:4000],
+                weak_points=[], user_id=user_id, insight_text=content[:4000],
+            )
+        except Exception as e:
+            logger.warning("Failed to schedule QA summary indexing: %s", e)
+
+        result = {"content": content, "filename": filename, "topic": topic}
+        yield f"data: {json.dumps({'type': 'complete', 'data': result}, ensure_ascii=False)}\n\n"
+        yield f"data: {json.dumps({'type': 'done'})}\n\n"
+    finally:
+        request_context.set_stage("")
 
 
 def get_summary_file(session_id: str, user_id: str) -> tuple[str, str] | None:

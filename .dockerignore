@@ -39,6 +39,7 @@ data/seed_pool
 # by the backend directly (compose masks both with read-only tmpfs).
 data/qdrant
 data/redis
+/backups
 
 # ── Dev / docs / assets ──
 tests

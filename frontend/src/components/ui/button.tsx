@@ -11,7 +11,7 @@ const buttonVariants = cva(
         default:
           "btn-sheen bg-primary text-primary-foreground border border-primary hover:-translate-y-px hover:shadow-[3px_3px_0_0_var(--sig-fg)]",
         destructive:
-          "bg-red text-white border border-[color:var(--sig-danger)] hover:-translate-y-px hover:shadow-[3px_3px_0_0_var(--sig-fg)]",
+          "bg-red text-destructive-foreground border border-[color:var(--sig-danger)] hover:-translate-y-px hover:shadow-[3px_3px_0_0_var(--sig-fg)]",
         outline:
           "border border-[color:var(--sig-line-2)] bg-transparent text-text hover:border-[color:var(--sig-fg)] hover:bg-secondary",
         secondary:

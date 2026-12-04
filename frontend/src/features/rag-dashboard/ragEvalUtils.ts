@@ -8,17 +8,21 @@ import type {
 } from "@/api/ragEval";
 
 /** newer-half mean − older-half mean. records arrive DESC (newest first),
- *  so slice(0, halfIdx) is the recent half. Returns null when <2 records. */
+ *  so slice(0, halfIdx) is the recent half. Skips non-finite readings and
+ *  returns null when <2 valid readings exist. */
 export function halfMeanDelta(
   records: RAGMetricsRecord[],
-  pick: (r: RAGMetricsRecord) => number | null,
+  pick: (r: RAGMetricsRecord) => number | null | undefined,
 ): number | null {
-  if (records.length < 2) return null;
-  const halfIdx = Math.floor(records.length / 2);
-  const newer = records.slice(0, halfIdx);
-  const older = records.slice(halfIdx);
+  const valid = records
+    .map((r) => pick(r))
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  if (valid.length < 2) return null;
+  const halfIdx = Math.floor(valid.length / 2);
+  const newer = valid.slice(0, halfIdx);
+  const older = valid.slice(halfIdx);
   if (!newer.length || !older.length) return null;
-  const mean = (rs: RAGMetricsRecord[]) => rs.reduce((s, r) => s + (pick(r) ?? 0), 0) / rs.length;
+  const mean = (vs: number[]) => vs.reduce((s, v) => s + v, 0) / vs.length;
   return mean(newer) - mean(older);
 }
 

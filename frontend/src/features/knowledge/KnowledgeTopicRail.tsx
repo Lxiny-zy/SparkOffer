@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { Menu, Plus, X } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Loader2, Menu, Plus, X } from "lucide-react";
 import { getTopicIcon, ICON_OPTIONS } from "../../utils/topicIcons";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,7 @@ export interface KnowledgeTopicRailProps {
   topics: Record<string, TopicInfo>;
   selected: string | null;
   anyDirty: boolean;
+  deletingTopic?: string | null;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   onCloseSidebar: () => void;
@@ -24,6 +25,7 @@ export function KnowledgeTopicRail({
   topics,
   selected,
   anyDirty,
+  deletingTopic = null,
   sidebarOpen,
   onToggleSidebar,
   onCloseSidebar,
@@ -34,17 +36,39 @@ export function KnowledgeTopicRail({
   const [showAddTopic, setShowAddTopic] = useState(false);
   const [newTopicName, setNewTopicName] = useState("");
   const [newTopicIcon, setNewTopicIcon] = useState("FileText");
+  const [creatingTopic, setCreatingTopic] = useState(false);
+  const creatingTopicRef = useRef(false);
 
   const topicKeys = Object.keys(topics);
 
+  useEffect(() => {
+    if (!showAddTopic) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !creatingTopicRef.current) {
+        setShowAddTopic(false);
+        setNewTopicName("");
+        setNewTopicIcon("FileText");
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [showAddTopic]);
+
   const handleCreateSubmit = async () => {
     const name = newTopicName.trim();
-    if (!name) return;
-    const ok = await onCreateTopic(name, newTopicIcon);
-    if (ok) {
-      setNewTopicName("");
-      setNewTopicIcon("FileText");
-      setShowAddTopic(false);
+    if (!name || creatingTopic || creatingTopicRef.current) return;
+    creatingTopicRef.current = true;
+    setCreatingTopic(true);
+    try {
+      const ok = await onCreateTopic(name, newTopicIcon);
+      if (ok) {
+        setNewTopicName("");
+        setNewTopicIcon("FileText");
+        setShowAddTopic(false);
+      }
+    } finally {
+      creatingTopicRef.current = false;
+      setCreatingTopic(false);
     }
   };
 
@@ -110,7 +134,9 @@ export function KnowledgeTopicRail({
                   )}
                 </button>
                 <button
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-dim text-sm px-1.5 py-1 rounded opacity-0 group-hover:opacity-100 hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all cursor-pointer"
+                  type="button"
+                  disabled={deletingTopic === key}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-dim text-sm px-1.5 py-1 rounded opacity-0 group-hover:opacity-100 hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all cursor-pointer disabled:opacity-30 disabled:pointer-events-none"
                   title="删除领域"
                   onClick={() => onDeleteTopic(key)}
                 >
@@ -134,9 +160,21 @@ export function KnowledgeTopicRail({
         <div
           className="fixed inset-0 flex items-center justify-center z-50 animate-fade-in"
           style={{ background: "var(--sig-overlay)" }}
-          onClick={() => setShowAddTopic(false)}
+          onClick={() => {
+            if (!creatingTopic) {
+              setShowAddTopic(false);
+              setNewTopicName("");
+              setNewTopicIcon("FileText");
+            }
+          }}
         >
-          <Card className="w-[380px] max-w-[90vw] animate-bounce-in" onClick={(e: React.MouseEvent) => e.stopPropagation()}>
+          <Card
+            role="dialog"
+            aria-modal="true"
+            aria-label="新增训练领域"
+            className="w-[380px] max-w-[90vw] animate-bounce-in"
+            onClick={(e: React.MouseEvent) => e.stopPropagation()}
+          >
             <CardContent className="p-6 md:p-8">
               <div className="text-lg font-semibold mb-5">新增训练领域</div>
               <div className="mb-3.5 space-y-1.5">
@@ -144,9 +182,10 @@ export function KnowledgeTopicRail({
                 <Input
                   placeholder="Docker 容器化"
                   value={newTopicName}
+                  disabled={creatingTopic}
                   onChange={(e: React.ChangeEvent<HTMLInputElement>) => setNewTopicName(e.target.value)}
                   onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
-                    if (e.key === "Enter") void handleCreateSubmit();
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) void handleCreateSubmit();
                   }}
                   autoFocus
                 />
@@ -158,8 +197,9 @@ export function KnowledgeTopicRail({
                     <button
                       key={name}
                       type="button"
+                      disabled={creatingTopic}
                       className={cn(
-                        "w-9 h-9 rounded-md flex items-center justify-center transition-all cursor-pointer border",
+                        "w-9 h-9 rounded-md flex items-center justify-center transition-all cursor-pointer border disabled:opacity-50",
                         newTopicIcon === name
                           ? "bg-primary/20 text-primary border-primary"
                           : "bg-secondary text-dim border-transparent hover:text-text"
@@ -175,6 +215,7 @@ export function KnowledgeTopicRail({
               <div className="flex gap-2.5 justify-end mt-6">
                 <Button
                   variant="outline"
+                  disabled={creatingTopic}
                   onClick={() => {
                     setShowAddTopic(false);
                     setNewTopicName("");
@@ -183,8 +224,13 @@ export function KnowledgeTopicRail({
                 >
                   取消
                 </Button>
-                <Button variant="default" onClick={() => void handleCreateSubmit()} disabled={!newTopicName.trim()}>
-                  添加
+                <Button
+                  variant="default"
+                  onClick={() => void handleCreateSubmit()}
+                  disabled={!newTopicName.trim() || creatingTopic}
+                >
+                  {creatingTopic ? <Loader2 size={14} className="animate-spin" /> : null}
+                  {creatingTopic ? "添加中..." : "添加"}
                 </Button>
               </div>
             </CardContent>

@@ -7,8 +7,9 @@
 - 薄弱点去重的列表内 cosine 匹配（profile.json 仍是真相源，向量库当 embedding 缓存）。
 """
 import asyncio
+import contextvars
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 
 import numpy as np
 
@@ -262,9 +263,10 @@ def _run_async(coro):
         # The deadline covers the worst case (retries × per-call timeout +
         # backoff) so a successfully-degrading inner call isn't cut short.
         import concurrent.futures
+        ctx = contextvars.copy_context()
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            future = pool.submit(asyncio.run, coro)
+            future = pool.submit(ctx.run, asyncio.run, coro)
             deadline = (_MAX_EMBED_RETRIES + 1) * (_EMBED_TIMEOUT_SECONDS + _RETRY_BACKOFF_BASE ** _MAX_EMBED_RETRIES) + 5.0
             return future.result(timeout=deadline)
         finally:
@@ -319,10 +321,15 @@ def _time_decay(created_at: str) -> float:
     Blended as TIME_DECAY_WEIGHT * decay + (1 - TIME_DECAY_WEIGHT); with weight
     0.3 the oldest items retain ~70% weight (the design's max 30% reduction)."""
     try:
-        age = (datetime.now() - datetime.fromisoformat(created_at)).total_seconds() / 86400
+        dt = datetime.fromisoformat(created_at)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        age = (datetime.now(timezone.utc) - dt).total_seconds() / 86400
     except (ValueError, TypeError):
         return 1.0
-    decay = 0.5 ** (max(age, 0) / TIME_DECAY_HALF_LIFE)
+    decay = 0.5 ** (max(age, 0.0) / TIME_DECAY_HALF_LIFE)
     # Blend: score * (weight * decay + (1 - weight))
     return TIME_DECAY_WEIGHT * decay + (1 - TIME_DECAY_WEIGHT)
 
@@ -330,11 +337,13 @@ def _time_decay(created_at: str) -> float:
 # ── Write ──
 
 def _weak_vector_chunks(user_id, topic, session_id, weak_points):
-    from backend.memory import _load_profile
+    from backend.memory import _load_profile_with_history
 
     if not weak_points:
         return []
-    view = WeakVectorView(_load_profile(user_id), operation_id=session_id)
+    # Legacy/current aliases and operation identity may be older than the
+    # bounded profile.json projection, so vector binding always reads archive.
+    view = WeakVectorView(_load_profile_with_history(user_id), operation_id=session_id)
     # The operation journal, not a model-provided id or wording, links an LLM
     # merge's resulting canonical points to this durable training operation.
     if committed := view.committed:
@@ -430,7 +439,7 @@ async def index_session_memory(
             f"{reason} for {len(chunks)} chunks"
         )
 
-    now = datetime.now().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
     # embedding 失败/熔断时 _embed_batch 会返回全零兜底向量；这些零向量不能当正常
     # record 入库，否则脏行会污染后续检索（且可能是错误维度）。写库前过滤掉全零项。
     records = [
@@ -480,8 +489,8 @@ async def search_memory(
     # rows → keep them off the event loop. get_vector_store() is called inside the
     # worker too, so a Qdrant init/connection error surfaces here and is caught below.
     def _search_and_rank() -> list[dict]:
-        from backend.memory import _load_profile
-        view = WeakVectorView(_load_profile(user_id))
+        from backend.memory import _load_profile_with_history
+        view = WeakVectorView(_load_profile_with_history(user_id))
         store = get_vector_store()
         # Rank only rows produced in the query's vector space. A same-dimension
         # model switch leaves old rows numerically comparable but semantically
@@ -493,6 +502,8 @@ async def search_memory(
         )
         results = []
         for h in hits:
+            if h.score <= 0.0:
+                continue
             identity = {}
             if h.chunk_type == "weak_point":
                 current = view.resolve(h.content, h.topic, getattr(h, "metadata", {}) or {})
@@ -641,7 +652,7 @@ def rebuild_index_from_profile(user_id: str):
     embed_model = get_embedding()
     space = _space_of(embed_model)
     vectors = embed_model.get_text_embedding_batch(texts)
-    now = datetime.now().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
 
     records = [
         MemoryRecord(
@@ -650,11 +661,12 @@ def rebuild_index_from_profile(user_id: str):
             topic=wp.get("topic"),
             session_id=None,
             embedding=np.array(vec, dtype=np.float32),
-            created_at=wp.get("first_seen", now),
+            created_at=wp.get("first_seen") or now,
             metadata={"weak_point_id": wp["id"], "times_seen": wp.get("times_seen", 1)},
             embedding_space=space,
         )
         for text, vec, wp in zip(texts, vectors, valid_wps)
     ]
     store.add(user_id, records)
+    store.cleanup_oldest(user_id, MAX_VECTORS_PER_USER)
     logger.info(f"Rebuilt {len(records)} weak_point vectors for user {user_id}.")

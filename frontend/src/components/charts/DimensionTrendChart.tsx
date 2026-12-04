@@ -1,9 +1,23 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ResponsiveContainer, LineChart, Line, XAxis, YAxis,
   CartesianGrid, Tooltip,
 } from "recharts";
 import { ScoreHistoryEntry } from "../../types/api";
+
+function useReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(
+    () => typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches),
+  );
+  useEffect(() => {
+    const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (!mq) return;
+    const onChange = () => setReduced(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return reduced;
+}
 
 const DIMENSIONS: Record<string, { label: string; color: string }> = {
   technical_depth: { label: "技术深度", color: "var(--sig-chart-1)" },
@@ -29,6 +43,7 @@ export default function DimensionTrendChart({ history }: DimensionTrendChartProp
   // Store opt-outs so dimensions that arrive after the first render are
   // visible by default without synchronizing derived state in an effect.
   const [hidden, setHidden] = useState<Set<string>>(() => new Set());
+  const reducedMotion = useReducedMotion();
 
   if (entries.length < 2) return null;
 
@@ -56,14 +71,28 @@ export default function DimensionTrendChart({ history }: DimensionTrendChartProp
           return (
             <button
               key={dim}
+              type="button"
+              aria-pressed={active}
               onClick={() => toggle(dim)}
-              className={`text-xs px-2.5 py-1 rounded border transition-all cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded border transition-all cursor-pointer ${
                 active
-                  ? "border-transparent text-white"
-                  : "border-border text-dim bg-transparent opacity-50"
+                  ? "text-foreground font-medium"
+                  : "border-border text-dim bg-transparent opacity-55 hover:opacity-80"
               }`}
-              style={active ? { backgroundColor: info.color } : {}}
+              style={
+                active
+                  ? {
+                      borderColor: `color-mix(in srgb, ${info.color} 55%, transparent)`,
+                      backgroundColor: `color-mix(in srgb, ${info.color} 14%, var(--card))`,
+                    }
+                  : undefined
+              }
             >
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ backgroundColor: info.color }}
+                aria-hidden="true"
+              />
               {info.label}
             </button>
           );
@@ -87,10 +116,12 @@ export default function DimensionTrendChart({ history }: DimensionTrendChartProp
           <Tooltip
             contentStyle={{
               backgroundColor: "var(--card)",
+              color: "var(--foreground)",
               border: "1px solid var(--border)",
               borderRadius: "8px",
               fontSize: "12px",
             }}
+            labelStyle={{ color: "var(--muted-foreground)" }}
             formatter={(value: number, name: string) => [
               value,
               DIMENSIONS[name]?.label || name,
@@ -108,7 +139,7 @@ export default function DimensionTrendChart({ history }: DimensionTrendChartProp
                 dot={{ r: 3, fill: DIMENSIONS[dim].color, stroke: "var(--card)", strokeWidth: 2 }}
                 activeDot={{ r: 5 }}
                 connectNulls
-                isAnimationActive={true}
+                isAnimationActive={!reducedMotion}
                 animationDuration={600}
               />
             ))}

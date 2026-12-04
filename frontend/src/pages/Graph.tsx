@@ -11,9 +11,58 @@ import type { TopicInfo } from "../types/api";
 
 const SIMILARITY_THRESHOLD = 0.65;
 
-// Single source of truth for score colors (theme-aware sig tokens).
+// Single source of truth for DOM score colors (theme-aware sig tokens).
 function scoreToColor(score: number): string {
   return getScoreBand(score).color;
+}
+
+interface GraphPalette {
+  success: string;
+  accent: string;
+  warning: string;
+  danger: string;
+  fg: string;
+  line2: string;
+}
+
+function readGraphPalette(): GraphPalette {
+  const isDark = typeof document !== "undefined" && document.documentElement.classList.contains("dark");
+  const defaults: GraphPalette = isDark
+    ? {
+        success: "#6BBF6E",
+        accent: "#8B6CFF",
+        warning: "#E0A030",
+        danger: "#FF6B5E",
+        fg: "#F4F4F2",
+        line2: "rgba(255, 255, 255, 0.22)",
+      }
+    : {
+        success: "#2E7D32",
+        accent: "#6D3BFF",
+        warning: "#B26A00",
+        danger: "#C8362B",
+        fg: "#0B0B0D",
+        line2: "rgba(11, 11, 13, 0.22)",
+      };
+  if (typeof window === "undefined") return defaults;
+  const cs = getComputedStyle(document.documentElement);
+  const pick = (token: string, fallback: string) => cs.getPropertyValue(token).trim() || fallback;
+  return {
+    success: pick("--sig-success", defaults.success),
+    accent: pick("--sig-accent", defaults.accent),
+    warning: pick("--sig-warning", defaults.warning),
+    danger: pick("--sig-danger", defaults.danger),
+    fg: pick("--sig-fg", defaults.fg),
+    line2: pick("--sig-line-2", defaults.line2),
+  };
+}
+
+function scoreToCanvasColor(score: number | null | undefined, palette: GraphPalette): string {
+  if (score == null || !Number.isFinite(score)) return palette.line2;
+  if (score >= 8) return palette.success;
+  if (score >= 6) return palette.accent;
+  if (score >= 4) return palette.warning;
+  return palette.danger;
 }
 
 export default function Graph() {
@@ -29,9 +78,41 @@ export default function Graph() {
   const hoveredNodeRef = useRef<any>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const fgRef = useRef<any>(null);
+  const paletteRef = useRef<GraphPalette>(readGraphPalette());
+  const reducedMotionRef = useRef<boolean>(
+    typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches),
+  );
   const loadGenerationRef = useRef(0);
   const zoomTimerRef = useRef<number | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number }>({ width: 800, height: 500 });
+
+  const repaintCanvas = useCallback(() => {
+    fgRef.current?.refresh?.();
+    const z = fgRef.current?.zoom?.();
+    if (typeof z === "number" && Number.isFinite(z)) {
+      fgRef.current.zoom(z, 0);
+    }
+  }, []);
+
+  useEffect(() => {
+    paletteRef.current = readGraphPalette();
+    const observer = new MutationObserver(() => {
+      paletteRef.current = readGraphPalette();
+      repaintCanvas();
+    });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+
+    const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const onMotionChange = () => {
+      if (mq) reducedMotionRef.current = mq.matches;
+    };
+    mq?.addEventListener("change", onMotionChange);
+
+    return () => {
+      observer.disconnect();
+      mq?.removeEventListener("change", onMotionChange);
+    };
+  }, [repaintCanvas]);
 
   useEffect(() => {
     getTopics().then(setTopics).catch(() => {});
@@ -59,7 +140,10 @@ export default function Graph() {
       if (generation !== loadGenerationRef.current) return;
       setGraphData(data);
       if (zoomTimerRef.current) window.clearTimeout(zoomTimerRef.current);
-      zoomTimerRef.current = window.setTimeout(() => fgRef.current?.zoomToFit(400, 40), 300);
+      zoomTimerRef.current = window.setTimeout(
+        () => fgRef.current?.zoomToFit(reducedMotionRef.current ? 0 : 400, 40),
+        300,
+      );
     } catch {
       if (generation !== loadGenerationRef.current) return;
       setGraphData({ nodes: [], links: [] });
@@ -92,9 +176,9 @@ export default function Graph() {
   const paintNode = useCallback((node: any, ctx: CanvasRenderingContext2D) => {
     const isHovered = hoveredNodeRef.current === node;
     const r = 5 + (node.difficulty || 3) * 1.2;
-    const color = scoreToColor(node.score);
-    const isLight = !document.documentElement.classList.contains("dark");
-    const textColor = isLight ? "#18181B" : "#FAFAF9";
+    const palette = paletteRef.current;
+    const color = scoreToCanvasColor(node.score, palette);
+    const textColor = palette.fg;
 
     if (isHovered) {
       ctx.shadowColor = color;
@@ -114,7 +198,7 @@ export default function Graph() {
     }
 
     const label = node.focus_area || node.question.slice(0, 20);
-    ctx.font = `${isHovered ? 12 : 10}px DM Sans, sans-serif`;
+    ctx.font = `${isHovered ? 12 : 10}px Inter, "Noto Sans SC", sans-serif`;
     ctx.textAlign = "center";
     ctx.fillStyle = textColor;
     ctx.globalAlpha = isHovered ? 1 : 0.7;
@@ -125,8 +209,8 @@ export default function Graph() {
   const handleNodeHover = useCallback((node: any) => {
     hoveredNodeRef.current = node;
     setHoveredNode(node);          // drives the tooltip overlay
-    fgRef.current?.refresh?.();    // repaint canvas highlight without a prop change
-  }, []);
+    repaintCanvas();               // repaint canvas highlight without a prop change
+  }, [repaintCanvas]);
 
   // The canvas is intentionally a visual enhancement. Keep the same selected
   // node state available to the keyboard-friendly list below the graph.
@@ -134,17 +218,21 @@ export default function Graph() {
     setTappedNode(node);
     setHoveredNode(null);
     hoveredNodeRef.current = node;
-    fgRef.current?.refresh?.();
-  }, []);
+    repaintCanvas();
+  }, [repaintCanvas]);
 
   const paintLink = useCallback((link: any, ctx: CanvasRenderingContext2D) => {
-    const alpha = Math.max(0.08, (link.similarity - SIMILARITY_THRESHOLD) * 3);
-    ctx.strokeStyle = `rgba(161, 161, 170, ${alpha})`;
-    ctx.lineWidth = 0.5 + link.similarity * 1.5;
+    const sim = Number.isFinite(link.similarity) ? link.similarity : SIMILARITY_THRESHOLD;
+    const weight = Math.min(1, Math.max(0.35, (sim - SIMILARITY_THRESHOLD) * 2.5 + 0.35));
+    ctx.save();
+    ctx.globalAlpha = weight;
+    ctx.strokeStyle = paletteRef.current.line2;
+    ctx.lineWidth = 0.5 + sim * 1.5;
     ctx.beginPath();
     ctx.moveTo(link.source.x, link.source.y);
     ctx.lineTo(link.target.x, link.target.y);
     ctx.stroke();
+    ctx.restore();
   }, []);
 
   const topicEntries = Object.entries(topics);
@@ -260,7 +348,7 @@ export default function Graph() {
                 role="region"
                 aria-live="polite"
                 aria-label="当前节点详情"
-                className="absolute top-3 right-3 bg-secondary border border-border rounded-lg px-4 py-3 max-w-[280px] text-sm pointer-events-none animate-fade-in z-10 shadow-lg"
+                className="absolute top-3 right-3 bg-card border border-border rounded-lg px-4 py-3 max-w-[280px] text-sm pointer-events-none animate-fade-in z-10 shadow-lg"
               >
                 <h2 className="sr-only">当前节点详情</h2>
                 <div className="font-medium text-text leading-snug mb-2">{activeNode.question}</div>

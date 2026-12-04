@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import weakref
 from pathlib import Path
 
 from backend.config import settings
@@ -15,13 +16,23 @@ from backend.utils.files import (
 
 logger = logging.getLogger("uvicorn")
 
-# Serializes all read-modify-write append operations on knowledge / high-freq
-# files. These run as fire-and-forget background coroutines (drill writeback, QA
-# ingest, high-freq collection) that may overlap; without this, two "read full
-# file → append → write back" cycles could interleave and silently drop one
-# side's append (lost update). Combined with atomic_write_text, every append is
-# both crash-safe and race-safe. Writes are infrequent, so one global lock is fine.
-_writeback_lock = asyncio.Lock()
+# Serializes read-modify-write append operations on knowledge / high-freq files
+# per user (with OS-level exclusive_file_lock per file underneath). Sharding by
+# user_id prevents one user's slow disk flush from stalling another user's tasks.
+_writeback_lock: asyncio.Lock | None = None
+_writeback_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
+def _get_writeback_lock(user_id: str = "", path: Path | None = None) -> asyncio.Lock:
+    if _writeback_lock is not None:
+        return _writeback_lock
+    key = user_id or (str(path.resolve(strict=False)) if path is not None else "__global__")
+    lock = _writeback_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _writeback_locks[key] = lock
+    return lock
+
 
 def _append_sync(path: Path, block: str, marker: str = "") -> bool:
     """Read-dedup-write atomically. Return whether a new block was appended."""
@@ -33,9 +44,10 @@ def _append_sync(path: Path, block: str, marker: str = "") -> bool:
         return True
 
 
-async def _append_atomic(path: Path, block: str, marker: str = "") -> bool:
+async def _append_atomic(path: Path, block: str, marker: str = "", *, user_id: str = "") -> bool:
     """Append ``block`` to ``path`` race-safe (lock) + crash-safe (atomic) + off-loop."""
-    async with _writeback_lock:
+    lock = _get_writeback_lock(user_id, path)
+    async with lock:
         return await asyncio.to_thread(_append_sync, path, block, marker)
 
 
@@ -48,10 +60,11 @@ def _marker_exists_sync(path: Path, marker: str) -> bool:
         )
 
 
-async def _marker_exists(path: Path, marker: str) -> bool:
+async def _marker_exists(path: Path, marker: str, *, user_id: str = "") -> bool:
     if not marker:
         return False
-    async with _writeback_lock:
+    lock = _get_writeback_lock(user_id, path)
+    async with lock:
         return await asyncio.to_thread(_marker_exists_sync, path, marker)
 
 
@@ -96,7 +109,7 @@ async def extract_and_writeback(
 
         target = topics / "自动沉淀.md"
         operation_marker = _operation_marker(operation_id)
-        if await _marker_exists(target, operation_marker):
+        if await _marker_exists(target, operation_marker, user_id=user_id):
             # The append may have committed before its incremental index task
             # was queued. Make the source file authoritative on recovery.
             from backend.indexer import mark_topic_index_dirty
@@ -117,7 +130,7 @@ async def extract_and_writeback(
             f"{operation_marker}\n\n"
         )
         appended = await _append_atomic(
-            target, header + extracted + "\n", operation_marker,
+            target, header + extracted + "\n", operation_marker, user_id=user_id,
         )
         if not appended:
             from backend.indexer import mark_topic_index_dirty
@@ -161,7 +174,7 @@ async def collect_high_freq(
         high_freq_dir = settings.user_high_freq_path(user_id)
         filepath = high_freq_dir / f"{topic}.md"
         operation_marker = _operation_marker(operation_id)
-        if await _marker_exists(filepath, operation_marker):
+        if await _marker_exists(filepath, operation_marker, user_id=user_id):
             return True
 
         from datetime import datetime
@@ -173,7 +186,7 @@ async def collect_high_freq(
             lines.append(f"\n## Q: {q}\n得分: {score}\n评估: {assessment}\n---")
 
         appended = await _append_atomic(
-            filepath, "\n".join(lines) + "\n", operation_marker,
+            filepath, "\n".join(lines) + "\n", operation_marker, user_id=user_id,
         )
         if not appended:
             return True
@@ -355,7 +368,8 @@ async def ingest_qa_card_to_knowledge(
             atomic_write_text(target, existing + header + cleaned + "\n")
             return True
 
-    async with _writeback_lock:
+    write_lock = _get_writeback_lock(user_id, target)
+    async with write_lock:
         appended = await asyncio.to_thread(_dedup_append)
     if not appended:
         # A prior worker may have crashed after the durable append but before

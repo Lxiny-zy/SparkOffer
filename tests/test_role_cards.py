@@ -74,6 +74,13 @@ def _knowledge_training(depth: str):
     return produce
 
 
+def _resume_card_prompt(depth: str):
+    def produce() -> str:
+        from backend.prompts.resume_card_index import build_resume_card_prompt
+        return build_resume_card_prompt(depth, "[]", 4, "后端工程师")
+    return produce
+
+
 # ── Inline call sites: run the real code with fakes, capture outgoing messages ──
 
 def _review_messages() -> str:
@@ -286,6 +293,12 @@ PRODUCERS = {
     "knowledge_training.build_knowledge_training_prompt(understand)": _knowledge_training("understand"),
     "knowledge_training.build_knowledge_training_prompt(interview_expression)": _knowledge_training("interview_expression"),
     "knowledge_training.build_knowledge_training_prompt(unknown)": _knowledge_training("no-such-depth"),
+    # resume_prep_analyst / binding_verifier / gap_knowledge_writer
+    "resume_card_index.RESUME_ANALYSIS_SYSTEM": _const("backend.prompts.resume_card_index", "RESUME_ANALYSIS_SYSTEM"),
+    "resume_card_index.BINDING_VERIFY_SYSTEM": _const("backend.prompts.resume_card_index", "BINDING_VERIFY_SYSTEM"),
+    "resume_card_index.GAP_KNOWLEDGE_SYSTEM": _const("backend.prompts.resume_card_index", "GAP_KNOWLEDGE_SYSTEM"),
+    "resume_card_index.RESUME_CARD_GUIDANCE": _const("backend.prompts.resume_card_index", "RESUME_CARD_GUIDANCE"),
+    "resume_card_index.build_resume_card_prompt(understand)": _resume_card_prompt("understand"),
     # knowledge_extractor / qa_topic_classifier / qa_knowledge_cleaner
     "knowledge_evolution.KNOWLEDGE_EXTRACT_PROMPT": _const("backend.prompts.knowledge_evolution", "KNOWLEDGE_EXTRACT_PROMPT"),
     "knowledge.QA_TOPIC_CLASSIFY_PROMPT": _const("backend.prompts.knowledge", "QA_TOPIC_CLASSIFY_PROMPT"),
@@ -323,9 +336,9 @@ EXPECTED_SHA256 = {
     "graphs.job_prep.preview.messages": "79e0bcf98a62d4988fc5ae5df723d76fe10398cf9358789a6525e462dd27e4bf",
     "graphs.job_prep.questions.messages": "c3f82864c8f6c23f13d6e06962452c406a490d169fe2a20ca44132aab320b291",
     "graphs.job_prep.eval.messages": "6b8e72471a9b50f4da66dd31ed0ed093ad19817b4d62f21963642b015f86df1b",
-    "assistant.ASSISTANT_SYSTEM_PROMPT": "ebad7e052cbe23f8e0cc5ea377bf6f82483ae5f7a3468ac749cefaba4195a530",
+    "assistant.ASSISTANT_SYSTEM_PROMPT": "e566c03a7ce59f4763c759ccebf576073bfcd6e124745d58f425f12c2d711ec6",
     "assistant.ASSISTANT_SUMMARY_PROMPT": "d16b535b2be6e2cb92935c061b045e2b66174036b23a9ff1442465bd01ac3bf7",
-    "assistant.dynamic_system.messages": "a10fc6505e069f8c1bd0887eb13c9a808ba32b04a7d61525261dcdcbaeb37343",
+    "assistant.dynamic_system.messages": "1d048817c479f38798e8367b6dcd4585bf3d99b8e87c27382d82d5881ba9dec2",
     "qa_arena.QA_ARENA_SYSTEM": "0beb68d9a9c328f8c6ff237d5f6155bb151281656b5a96701af98c0e16ed6bbe",
     "qa_arena.SUMMARY_SYSTEM": "cfde7f8e5075298d0fb7fed45080dd5b2eb7d310e0d47abc92a538755179a066",
     "qa_arena.SUMMARY_USER_TEMPLATE": "29c62d3e15f71664003438ccdc8fa233e9b5ddab7527c90aab724763859234a4",
@@ -340,6 +353,11 @@ EXPECTED_SHA256 = {
     "knowledge_training.build_knowledge_training_prompt(understand)": "f03ebcbfe5dbba1053a36867a11daaeb95324a705ca6d908189e167c80c53626",
     "knowledge_training.build_knowledge_training_prompt(interview_expression)": "253d48bd79fe4ca800047951d90b9957141f3ed7ce1c7a46125a49d68beb6cd7",
     "knowledge_training.build_knowledge_training_prompt(unknown)": "f03ebcbfe5dbba1053a36867a11daaeb95324a705ca6d908189e167c80c53626",
+    "resume_card_index.RESUME_ANALYSIS_SYSTEM": "6fc23d159d8350236c7128aecda790ac7fc8d11ed4e41958f21490fda9103a5d",
+    "resume_card_index.BINDING_VERIFY_SYSTEM": "8ffe8c8def3485a59d6d91783d0e21208c56b1c707a3c4c75aecc1576e36104f",
+    "resume_card_index.GAP_KNOWLEDGE_SYSTEM": "e9916f4dd049ebffdf8c07718b42e0c0dbdeb81e3f71c4b8de6719369497d4e3",
+    "resume_card_index.RESUME_CARD_GUIDANCE": "9bfb9ba5fdeb7d71daff5cf784fdfd1d4ef2d0c8e3d199cec03a446fdef6e7d9",
+    "resume_card_index.build_resume_card_prompt(understand)": "f809819df9b27e50fa3978a455a38d1f13b56a0b37e4f4fd33d4470d34832e63",
     "knowledge_evolution.KNOWLEDGE_EXTRACT_PROMPT": "312a5fe7ad0363c9ad1c07289d9a3847c1c78eb9a156bb516c16c8535b130ff8",
     "knowledge.QA_TOPIC_CLASSIFY_PROMPT": "2ab4f5c0fe154f70f666ee337f1dea020bd47e1d3c7bfaf16d15b3168e75bc48",
     "knowledge.QA_KNOWLEDGE_CLEAN_PROMPT": "d4064f3523f67fb2ab86ce85ea7714a945ed03d846eaf952b6a5adc671dba918",
@@ -409,17 +427,52 @@ def test_prompt_bytes_unchanged(name):
 _EDITABLE_ROLE_IDS = (
     "review_mentor", "jd_prep_analyst", "jd_question_generator", "jd_evaluator",
     "assistant_xiaoyu", "qa_arena_expert", "qa_note_summarizer", "algorithm_solver",
-    "algorithm_tutor", "knowledge_card_generator", "knowledge_extractor",
+    "algorithm_tutor", "knowledge_card_generator", "resume_prep_analyst",
+    "binding_verifier", "gap_knowledge_writer", "knowledge_extractor",
     "qa_topic_classifier", "qa_knowledge_cleaner", "core_knowledge_generator",
     "artifact_format_repairer", "rag_golden_synthesizer", "rag_eval_judge",
     "rag_candidate_answerer", "question_quality_judge", "eval_baseline_question_generator",
 )
+
+_LOCKED_ROLE_MIRRORS: dict[str, tuple[str, str]] = {
+    "resume_interviewer": ("backend.prompts.interviewer", "RESUME_INTERVIEWER_SYSTEM"),
+    "drill_question_generator": ("backend.prompts.interviewer", "DRILL_QUESTION_GEN_PROMPT"),
+    "drill_cold_start_interviewer": ("backend.prompts.interviewer", "COLD_START_DRILL_PROMPT"),
+    "drill_question_repairer": ("backend.prompts.interviewer", "DRILL_REPAIR_PROMPT"),
+    "drill_evaluator": ("backend.prompts.interviewer", "DRILL_BATCH_EVAL_PROMPT"),
+    "reference_answer_writer": ("backend.prompts.interviewer", "REFERENCE_ANSWER_PROMPT"),
+    "hint_coach": ("backend.prompts.interviewer", "HINT_PROMPT"),
+    "profile_update_engine": ("backend.prompts.interviewer", "PROFILE_UPDATE_PROMPT"),
+    "interview_insight_extractor": ("backend.prompts.memory", "EXTRACT_PROMPT"),
+    "memory_dreamer": ("backend.prompts.memory", "DREAM_MEMORY_PROMPT"),
+    "topic_retrospective_coach": ("backend.prompts.interviewer", "TOPIC_RETROSPECTIVE_PROMPT"),
+    "rag_context_precision_judge": ("backend.prompts.rag_eval", "CONTEXT_PRECISION_PROMPT"),
+    "rag_faithfulness_judge": ("backend.prompts.rag_eval", "FAITHFULNESS_PROMPT"),
+    "rag_answer_relevancy_judge": ("backend.prompts.rag_eval", "ANSWER_RELEVANCY_PROMPT"),
+    "rag_answer_correctness_judge": ("backend.prompts.rag_eval", "ANSWER_CORRECTNESS_PROMPT"),
+    "controlled_question_generator": ("backend.prompts.evaluation", "CONTROLLED_QUESTION_PROMPT"),
+}
 
 
 @pytest.mark.parametrize("role_id", _EDITABLE_ROLE_IDS)
 def test_editable_identity_appears_in_a_guarded_prompt(role_id):
     identity = get_role(role_id).identity
     assert any(identity in _produced(name) for name in PRODUCERS)
+
+
+def test_every_role_card_is_either_editable_or_locked_mirror():
+    editable = set(_EDITABLE_ROLE_IDS)
+    locked = set(_LOCKED_ROLE_MIRRORS)
+    assert editable.isdisjoint(locked)
+    assert editable | locked == set(ROLE_CARDS)
+
+
+@pytest.mark.parametrize("role_id", sorted(_LOCKED_ROLE_MIRRORS))
+def test_locked_role_identity_mirrors_inline_prompt(role_id):
+    import importlib
+    module_name, attr = _LOCKED_ROLE_MIRRORS[role_id]
+    prompt_text = getattr(importlib.import_module(module_name), attr)
+    assert get_role(role_id).identity in prompt_text
 
 
 def test_artifact_repair_system_matches_call_site():
@@ -459,3 +512,157 @@ def test_core_knowledge_builder_matches_original_inline_text():
         "- 保持简洁实用，面向面试准备场景\n"
         "- 直接输出 Markdown 内容，不要包裹在代码块中"
     )
+
+
+# ── Workgroup C contract guards (5/15 sizing, assistant routes, validators, fencing, formatting) ──
+
+def test_sized_drill_prompt_preserves_10_bytes_and_replaces_all_size_tokens_for_5_and_15():
+    from backend.prompts.interviewer import (
+        COLD_START_DRILL_PROMPT,
+        DRILL_QUESTION_GEN_PROMPT,
+        DRILL_REPAIR_PROMPT,
+        sized_drill_prompt,
+        sized_drill_repair_prompt,
+    )
+
+    assert sized_drill_prompt(10) == DRILL_QUESTION_GEN_PROMPT
+    assert sized_drill_prompt(10, cold=True) == COLD_START_DRILL_PROMPT
+    assert sized_drill_repair_prompt(10) == DRILL_REPAIR_PROMPT
+
+    for count, per_level in ((5, 1), (15, 3)):
+        warm = sized_drill_prompt(count)
+        assert f"{count} 道题" in warm
+        assert f"`id`：1 到 {count} 整数" in warm
+        assert f"Slot 1..{count}" in warm
+        assert "10" not in warm
+
+        cold = sized_drill_prompt(count, cold=True)
+        assert f"出 {count} 道" in cold
+        assert f"通过这 {count} 题" in cold
+        assert f"{count} 题难度梯度均匀分布：1/5 难度 × {per_level} 题" in cold
+        assert f"输出 JSON 数组（{count} 题）" in cold
+        assert "10" not in cold
+
+        repair = sized_drill_repair_prompt(count)
+        assert f"原 {count} 题" in repair
+        assert "10" not in repair
+
+
+def test_assistant_navigate_enum_and_system_prompt_include_all_core_routes():
+    from backend.assistant import TOOLS
+    from backend.prompts.assistant import ASSISTANT_SYSTEM_PROMPT
+
+    nav_enum = set(TOOLS[0]["function"]["parameters"]["properties"]["path"]["enum"])
+    required = {
+        "/", "/workspace", "/training", "/qa-arena",
+        "/knowledge-training", "/rag-dashboard", "/settings",
+        "/profile", "/history", "/knowledge", "/graph",
+        "/favorites", "/algorithm", "/algorithm/collection", "/job-prep",
+    }
+    assert required.issubset(nav_enum)
+    for route in ("/workspace", "/training", "/qa-arena", "/knowledge-training", "/rag-dashboard", "/settings"):
+        assert f"`{route}`" in ASSISTANT_SYSTEM_PROMPT
+    assert "欢迎主页" in ASSISTANT_SYSTEM_PROMPT
+
+
+def test_weak_point_validator_deduplicates_and_difficulty_validator_handles_default_difficulty():
+    from backend.graphs.validators.base import ValidationContext
+    from backend.graphs.validators.difficulty_distribution import DifficultyDistributionValidator
+    from backend.graphs.validators.weak_point_coverage import WeakPointCoverageValidator
+
+    wp_ctx = ValidationContext(topic="python", user_id="u1", weak_points=["GIL"] * 5)
+    questions = [
+        {"id": 1, "question": "Explain how GIL affects CPU-bound threads"},
+        {"id": 2, "question": "How does asyncio schedule coroutines?"},
+    ]
+    res = WeakPointCoverageValidator().validate(questions, wp_ctx)
+    assert res.ok is True
+
+    diff_ctx = ValidationContext(
+        topic="python", user_id="u1",
+        target_difficulty_distribution={1: 1, 2: 1, 3: 1, 4: 1, 5: 1},
+    )
+    # Omit explicit "difficulty" so every question defaults to bucket 3.
+    uniform_default_qs = [{"id": i, "question": f"Q{i}"} for i in range(1, 6)]
+    diff_res = DifficultyDistributionValidator().validate(uniform_default_qs, diff_ctx)
+    assert diff_res.ok is False
+    assert diff_res.bad_ids == [1, 2, 3]
+
+
+def test_finalize_marks_degraded_when_validator_fails_with_empty_bad_ids(monkeypatch):
+    import json
+    from backend.graphs import drill_pipeline
+    from backend.graphs.validators import ValidationResult
+
+    class EmptyBadIdsFailValidator:
+        name = "custom_fail"
+
+        def validate(self, _questions, _ctx):
+            return ValidationResult(ok=False, bad_ids=[], summary="distribution off")
+
+    pipeline = drill_pipeline.DrillPipeline("python", "u1", question_count=5)
+    pipeline.questions = [{"id": i, "question": f"Question {i}", "difficulty": 3} for i in range(1, 6)]
+    pipeline.ctx = {"all_weak": ["GIL"], "drill_ctx": {}}
+    saved = {}
+    monkeypatch.setattr(drill_pipeline, "DEFAULT_VALIDATORS", [EmptyBadIdsFailValidator()])
+    monkeypatch.setattr("backend.graphs.difficulty_anchors.calibrate_difficulties", lambda *a: (0, 5))
+    monkeypatch.setattr(drill_pipeline, "create_session", lambda *a, **k: saved.update(k))
+    monkeypatch.setattr(drill_pipeline, "save_live", lambda *a, **k: None)
+
+    async def run():
+        return [json.loads(e[6:]) async for e in pipeline._stage_finalize()]
+
+    asyncio.run(run())
+    assert saved["meta"]["question_quality"]["status"] == "degraded"
+
+
+def test_clear_history_fences_pending_action_ghost_receipt(tmp_path, monkeypatch):
+    from backend.storage import assistant_actions, assistant_chats, database
+    from backend.storage.sessions import create_session
+
+    old_conn = getattr(database._local, "conn", None)
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "fence.db")
+    database._local.conn = None
+    database.init_all_tables()
+    try:
+        action_id = assistant_actions.create_action("u1", "topic_drill", "python")
+        create_session("s1", "topic_drill", "python", questions=[{"id": 1}], user_id="u1")
+        assistant_chats.clear_history("u1")
+        receipt = assistant_actions.record_result(action_id, "u1", True, "s1")
+        assert receipt["status"] == "cleared"
+        assert assistant_chats.load_history("u1") == []
+    finally:
+        database.get_db().close()
+        database._local.conn = old_conn
+
+
+def test_null_scores_never_render_as_none_slash_10():
+    from backend.formatters import format_drill_review, format_job_prep_review
+    from backend.graphs.review import _build_review_messages
+    from backend.models import InterviewMode
+
+    drill_md = format_drill_review(
+        [{"id": 1, "question": "What is GIL?", "focus_area": "GIL"}],
+        [{"question_id": 1, "answer": "A mutex"}],
+        [{"question_id": 1, "score": None, "assessment": "评估失败"}],
+        {"avg_score": None, "summary": "出错"},
+    )
+    assert "None/10" not in drill_md
+    assert "平均分: -/10" in drill_md
+    assert "— -/10" in drill_md
+
+    jp_md = format_job_prep_review(
+        [{"id": 1, "question": "What is RAG?", "category": "技术", "focus_area": "RAG"}],
+        [{"question_id": 1, "answer": "Retrieval"}],
+        [{"question_id": 1, "score": None}],
+        {"avg_score": None, "summary": "出错"},
+        {"position": "Agent"},
+    )
+    assert "None/10" not in jp_md
+    assert "平均分: -/10" in jp_md
+
+    msgs = _build_review_messages(
+        InterviewMode.TOPIC_DRILL, [],
+        scores=[{"question": "Q1", "score": None, "assessment": "评估失败"}],
+    )
+    assert "None/10" not in msgs[0].content

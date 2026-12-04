@@ -241,10 +241,16 @@ async def build_resume_index(user_id: str = Depends(get_current_user)):
     The build is detached: disconnecting stops this stream, not the build.
     Calling again while a build runs re-attaches and replays its progress.
     """
-    if resume_index_jobs.current_job(user_id) is None:
+    running = resume_index_jobs.current_job(user_id)
+    if running is not None and running.kind != "build":
+        raise HTTPException(409, "知识库缺口正在补写中，请等待补写完成后再重建索引")
+    if running is None:
         if await asyncio.to_thread(rci.find_resume_pdf, user_id) is None:
             raise HTTPException(400, "还没有上传简历，请先上传 PDF 简历")
-    job = await resume_index_jobs.start_build(user_id)
+    try:
+        job = await resume_index_jobs.start_build(user_id)
+    except resume_index_jobs.ResumeIndexConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     return streaming_response(_follow_job(job, "已开始构建简历知识索引…"))
 
 
@@ -272,16 +278,23 @@ async def supplement_resume_gaps(
     """AI-write notes for knowledge-base gaps into the 简历补充知识 topic and bind them.
 
     Same detached-job semantics and SSE shape as ``/resume-index/build``; if
-    any job is already running for the user this attaches to it instead.
+    a supplement job is already running for the user this attaches to it instead.
     """
     point_ids = body.point_ids if body else None
-    if resume_index_jobs.current_job(user_id) is None:
+    running = resume_index_jobs.current_job(user_id)
+    if running is not None and running.kind != "supplement":
+        raise HTTPException(409, "简历知识索引正在构建中，请等待构建完成后再补写缺口")
+    if running is None:
         row = await asyncio.to_thread(index_store.get_index_row, user_id)
+        row = await asyncio.to_thread(resume_index_jobs.reconcile_status, user_id, row)
         if not row or not row["index"]:
             raise HTTPException(400, "还没有简历知识索引，请先构建索引")
         if not rci.select_gap_points(row["index"], point_ids):
             raise HTTPException(400, "没有需要补写的知识库缺口")
-    job = await resume_index_jobs.start_supplement(user_id, point_ids)
+    try:
+        job = await resume_index_jobs.start_supplement(user_id, point_ids)
+    except resume_index_jobs.ResumeIndexConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     return streaming_response(_follow_job(job, "已开始补写知识库缺口…"))
 
 
@@ -295,6 +308,7 @@ async def generate_resume_cards(
             yield sse_event({"type": "error", "message": "未知训练深度"})
             return
         row = await asyncio.to_thread(index_store.get_index_row, user_id)
+        row = await asyncio.to_thread(resume_index_jobs.reconcile_status, user_id, row)
         index = row["index"] if row else None
         if not index:
             yield sse_event({"type": "error", "message": "还没有简历知识索引，请先上传简历并构建索引"})
@@ -304,19 +318,46 @@ async def generate_resume_cards(
         stats = await asyncio.to_thread(resume_point_stats, user_id)
         covered = await asyncio.to_thread(covered_section_keys_all, user_id)
         names = await asyncio.to_thread(rci.topic_names, user_id)
+        try:
+            # Use one live source snapshot for legacy-key disambiguation,
+            # planning and final section resolution. A second disk read here
+            # could observe a different set of chunks and invalidate that proof.
+            live_sections = await asyncio.to_thread(rci.collect_all_sections, user_id)
+        except Exception as exc:
+            logger.error("Resume card section loading failed (%s)", type(exc).__name__)
+            yield sse_event({"type": "error", "message": "知识片段暂时不可用，请稍后重试"})
+            return
+        index, _ambiguous_bindings = rci.prepare_index_for_live_sections(index, live_sections)
+        covered = rci.normalize_coverage_keys(covered, live_sections)
+        live_keys = {rci.section_key(section) for section in live_sections}
+        scoped_bindings = any(
+            point.get("bindings")
+            for anchor, point in rci.iter_points(index)
+            if (body.anchor_id is None or anchor.get("id") == body.anchor_id)
+            and (body.point_id is None or point.get("id") == body.point_id)
+        )
         picks, effective_seed = rci.plan_batch(
             index, count=body.count, point_stats=stats, covered=covered,
             anchor_id=body.anchor_id, point_id=body.point_id, seed=body.seed,
+            live_section_keys=live_keys,
         )
         if not picks:
             scope = "所选范围内" if body.anchor_id or body.point_id else "简历"
+            if scoped_bindings:
+                yield sse_event({
+                    "type": "error",
+                    "message": f"{scope}索引绑定的知识库章节已变化或无法唯一识别，请重建简历索引",
+                })
+                return
             yield sse_event({
                 "type": "error",
                 "message": f"{scope}知识点还没有对应的知识库内容，请先补充知识库后重建索引",
             })
             return
         try:
-            sections, owner = await asyncio.to_thread(rci.resolve_batch_sections, user_id, picks)
+            sections, owner = await asyncio.to_thread(
+                rci.resolve_batch_sections, user_id, picks, live_sections=live_sections,
+            )
         except Exception as exc:
             logger.error("Resume card section loading failed (%s)", type(exc).__name__)
             yield sse_event({"type": "error", "message": "知识片段暂时不可用，请稍后重试"})

@@ -2,12 +2,12 @@
 
 
 def resolve_target(user_id, point_id, topic):
-    from backend.memory import _load_profile
+    from backend.memory import _load_profile_with_history
 
     point = next(
         (
             p
-            for p in _load_profile(user_id).get("weak_points", [])
+            for p in _load_profile_with_history(user_id).get("weak_points", [])
             if p.get("id") == point_id
         ),
         None,

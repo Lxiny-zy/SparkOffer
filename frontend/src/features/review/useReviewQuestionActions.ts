@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { toast } from "sonner";
 import { addFavorite, getReferenceAnswer } from "../../api/interview";
 import type { Question, Score } from "../../types/api";
 
@@ -17,11 +18,15 @@ export function useReviewQuestionActions({
 }) {
   const scopeKey = sessionId || "__empty__";
   const [scopedRefAnswers, setScopedRefAnswers] = useState<Record<string, Record<string, string>>>({});
+  const [scopedRefErrors, setScopedRefErrors] = useState<Record<string, Record<string, string>>>({});
   const [refLoading, setRefLoading] = useState<Record<string, boolean>>({});
   const [scopedFavorited, setScopedFavorited] = useState<Record<string, Record<string | number, boolean>>>({});
   const [favLoading, setFavLoading] = useState<Record<string | number, boolean>>({});
+  const refInFlightRef = useRef<Set<string>>(new Set());
+  const favInFlightRef = useRef<Set<string>>(new Set());
 
   const localRefAnswers = scopedRefAnswers[scopeKey] || {};
+  const refErrors = scopedRefErrors[scopeKey] || {};
   const favorited = scopedFavorited[scopeKey] || {};
   const refAnswers: Record<string, string> = {
     ...(cachedRefAnswers || {}),
@@ -29,8 +34,17 @@ export function useReviewQuestionActions({
   };
 
   const handleRefAnswer = async (qId: number | string, questionText: string, force: boolean = false) => {
-    if (!sessionId || (refAnswers[qId] && !force)) return;
+    const lockKey = `${scopeKey}:${qId}`;
+    if (!sessionId || refInFlightRef.current.has(lockKey) || (refAnswers[qId] && !force)) return;
+    refInFlightRef.current.add(lockKey);
     setRefLoading((p) => ({ ...p, [qId]: true }));
+    setScopedRefErrors((p) => {
+      const current = p[scopeKey];
+      if (!current || !(qId in current)) return p;
+      const next = { ...current };
+      delete next[qId];
+      return { ...p, [scopeKey]: next };
+    });
     try {
       const data = await getReferenceAnswer(topic || "", questionText, sessionId, qId, force);
       setScopedRefAnswers((p) => ({
@@ -39,16 +53,21 @@ export function useReviewQuestionActions({
       }));
     } catch (e: unknown) {
       const message = e instanceof Error ? e.message : "请求失败";
-      setScopedRefAnswers((p) => ({
+      setScopedRefErrors((p) => ({
         ...p,
-        [scopeKey]: { ...(p[scopeKey] || {}), [qId]: "生成失败: " + message },
+        [scopeKey]: { ...(p[scopeKey] || {}), [qId]: message },
       }));
+      toast.error("参考答案生成失败: " + message);
+    } finally {
+      refInFlightRef.current.delete(lockKey);
+      setRefLoading((p) => ({ ...p, [qId]: false }));
     }
-    setRefLoading((p) => ({ ...p, [qId]: false }));
   };
 
   const handleFavorite = async (q: Question, s: Partial<Score> | undefined) => {
-    if (!sessionId || favorited[q.id]) return;
+    const lockKey = `${scopeKey}:${q.id}`;
+    if (!sessionId || favorited[q.id] || favInFlightRef.current.has(lockKey)) return;
+    favInFlightRef.current.add(lockKey);
     setFavLoading((p) => ({ ...p, [q.id]: true }));
     try {
       await addFavorite({
@@ -66,10 +85,13 @@ export function useReviewQuestionActions({
         [scopeKey]: { ...(p[scopeKey] || {}), [q.id]: true },
       }));
     } catch (e: unknown) {
-      console.error("收藏失败:", e);
+      const message = e instanceof Error ? e.message : "请稍后重试";
+      toast.error("收藏失败: " + message);
+    } finally {
+      favInFlightRef.current.delete(lockKey);
+      setFavLoading((p) => ({ ...p, [q.id]: false }));
     }
-    setFavLoading((p) => ({ ...p, [q.id]: false }));
   };
 
-  return { refAnswers, refLoading, handleRefAnswer, favorited, favLoading, handleFavorite };
+  return { refAnswers, refErrors, refLoading, handleRefAnswer, favorited, favLoading, handleFavorite };
 }

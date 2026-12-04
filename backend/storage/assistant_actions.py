@@ -23,6 +23,15 @@ def create_action(user_id: str, mode: str, topic: str | None) -> str:
     return action_id
 
 
+def clear_pending(conn, user_id: str) -> None:
+    """Cancel unfinished pending actions when chat history is cleared."""
+    conn.execute(
+        "UPDATE assistant_actions SET status='cleared', completed_at=CURRENT_TIMESTAMP "
+        "WHERE user_id=? AND status='pending'",
+        (user_id,),
+    )
+
+
 def record_result(action_id: str, user_id: str, succeeded: bool, session_id: str | None) -> dict:
     """Verify owner/mode/topic/readiness and commit a receipt exactly once.
 
@@ -39,6 +48,13 @@ def record_result(action_id: str, user_id: str, succeeded: bool, session_id: str
         ).fetchone()
         if row is None:
             raise LookupError("Action not found")
+        if row["status"] in {"cleared", "cancelled"}:
+            return {
+                "status": row["status"],
+                "session_id": row["session_id"],
+                "message": "对话历史已清空，不再写入执行回执。",
+                "reused": True,
+            }
         status = "succeeded" if succeeded else "failed"
         session_id = session_id if succeeded else None
         run = conn.execute("SELECT session_id,status FROM ai_runs WHERE user_id=? AND request_key=?", (user_id, f"action:{action_id}")).fetchone()

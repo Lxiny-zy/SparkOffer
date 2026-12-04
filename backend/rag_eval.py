@@ -54,6 +54,7 @@ from backend.prompts.rag_eval import (
     ANSWER_CORRECTNESS_PROMPT,
 )
 from backend.prompts._common import JSON_OUTPUT_DISCIPLINE
+from backend.utils.error_store import redact_secrets
 
 logger = logging.getLogger("uvicorn")
 
@@ -117,11 +118,11 @@ class QuestionResult:
     hit: int
     trivial_hit: bool
     loo_hit: int            # leave-one-out 泛化命中：剔除源 chunk 后答案是否仍被覆盖
-    context_precision: float
+    context_precision: float | None
     context_recall: float | None
-    faithfulness: float
-    answer_relevancy: float
-    answer_correctness: float
+    faithfulness: float | None
+    answer_relevancy: float | None
+    answer_correctness: float | None
     match_method: str       # "identity" | "cosine" | "miss"
     gold_source: str
     retrieval_status: str = "ok"
@@ -169,11 +170,11 @@ class EvalSummary:
     hit_at_k: float
     hit_at_k_strict: float
     mrr: float
-    context_precision: float
+    context_precision: float | None
     context_recall: float | None
-    faithfulness: float
-    answer_relevancy: float
-    answer_correctness: float
+    faithfulness: float | None
+    answer_relevancy: float | None
+    answer_correctness: float | None
     n_questions: int
     error_count: int
     ndcg_at_k: float | None = None
@@ -419,7 +420,7 @@ async def _precision_embedding(gold: GoldItem, retrieved: list) -> float | None:
 
 async def _precision_llm(
     gold: GoldItem, retrieved: list, sem: asyncio.Semaphore,
-) -> tuple[float, int, int]:
+) -> tuple[float | None, int, int]:
     if not retrieved:
         return 0.0, 0, 0
     llm = get_langchain_llm()
@@ -436,6 +437,8 @@ async def _precision_llm(
 
     flags = await asyncio.gather(*[_judge(c) for c in retrieved])
     observed = sum(flag is not None for flag in flags)
+    if observed == 0:
+        return None, 0, len(flags)
     scored = [flag if flag is not None else 0.0 for flag in flags]
     return _average_precision(scored, 0.5), observed, len(flags)
 
@@ -591,15 +594,15 @@ async def evaluate_question(
             hit=0,
             trivial_hit=False,
             loo_hit=0,
-            context_precision=0.0,
+            context_precision=None,
             context_recall=None,
-            faithfulness=0.0,
-            answer_relevancy=0.0,
-            answer_correctness=0.0,
+            faithfulness=None,
+            answer_relevancy=None,
+            answer_correctness=None,
             match_method="infra_error",
             gold_source=gold_source,
             retrieval_status=outcome.status,
-            retrieval_error=outcome.error_code or outcome.error,
+            retrieval_error=outcome.error_code or redact_secrets(outcome.error),
             retrieval_latency_ms=outcome.latency_ms,
             generation_success=False,
             metric_observation_success=False,
@@ -621,7 +624,7 @@ async def evaluate_question(
         )
     else:
         precision_raw = await _precision_embedding(gold, retrieved)
-        precision = precision_raw if precision_raw is not None else 0.0
+        precision = precision_raw
         precision_judge_successes = 0
         precision_judge_attempts = 0
         metric_observation_success = precision_raw is not None
@@ -648,9 +651,9 @@ async def evaluate_question(
         loo_hit=loo_hit,
         context_precision=precision,
         context_recall=recall,
-        faithfulness=faith if faith is not None else 0.0,
-        answer_relevancy=relevancy if relevancy is not None else 0.0,
-        answer_correctness=correctness if correctness is not None else 0.0,
+        faithfulness=faith,
+        answer_relevancy=relevancy,
+        answer_correctness=correctness,
         match_method=match_method,
         gold_source=gold_source,
         retrieval_status=outcome.status,
@@ -716,7 +719,10 @@ def _aggregate(
             metric_observation_rate=None,
         )
 
-    recalls = [r.context_recall for r in results if r.context_recall is not None]
+    def _observed_mean(vals: list) -> float | None:
+        observed = [v for v in vals if v is not None]
+        return _mean(observed) if observed else None
+
     # hit_at_k_strict = leave-one-out 泛化命中率：剔除 gold 自身源 chunk 后，答案是否
     # 仍被其它片段覆盖。比裸 hit@k 更接近真实泛化检索（裸 hit@k 含自命中送分）。
     latencies = [r.retrieval_latency_ms for r in results]
@@ -725,11 +731,11 @@ def _aggregate(
         hit_at_k=_mean([r.hit for r in results]),
         hit_at_k_strict=_mean([r.loo_hit for r in results]),
         mrr=_mean([(1.0 / r.rank if r.rank else 0.0) for r in results]),
-        context_precision=_mean([r.context_precision for r in results]),
-        context_recall=(_mean(recalls) if recalls else None),
-        faithfulness=_mean([r.faithfulness for r in results]),
-        answer_relevancy=_mean([r.answer_relevancy for r in results]),
-        answer_correctness=_mean([r.answer_correctness for r in results]),
+        context_precision=_observed_mean([r.context_precision for r in results]),
+        context_recall=_observed_mean([r.context_recall for r in results]),
+        faithfulness=_observed_mean([r.faithfulness for r in results]),
+        answer_relevancy=_observed_mean([r.answer_relevancy for r in results]),
+        answer_correctness=_observed_mean([r.answer_correctness for r in results]),
         n_questions=total,
         error_count=total_errors,
         evaluated_questions=measured,
@@ -1001,6 +1007,6 @@ async def run_eval(
         logger.exception("rag_eval run failed")
         job["status"] = "failed"
         job["phase"] = "failed"
-        job["error"] = str(e)[:300]
+        job["error"] = redact_secrets(str(e))[:300]
         job["updated_at"] = time.time()
         await _persist_failure(job["error"])

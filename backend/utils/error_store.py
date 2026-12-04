@@ -20,13 +20,48 @@ the call site knowing this module exists.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 import traceback
 from collections import deque
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 
 from backend.utils import request_context
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # URL userinfo credentials: https://user:pass@host or redis://:pass@host
+    (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@]*:[^/\s@]+)@"), r"\1[REDACTED]@"),
+    # Authorization Bearer tokens
+    (
+        re.compile(
+            r"(?i)\b(Bearer\s+)(?!token(?:\s|$|[.,;:!?\)\]'\"`]))[A-Za-z0-9._~+/=-]{4,}"
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Vendor sk-... API keys (OpenAI / Anthropic / DeepSeek / DashScope / SiliconFlow)
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b"), "sk-[REDACTED]"),
+    # URL query parameters ?api_key=... / ?key=... / &key=...
+    (re.compile(r"(?i)([?&](?:api[_-]?key|key)=)([^&\s'\"<>]+)"), r"\1[REDACTED]"),
+    # Inline api_key=... or api_key: "..."
+    (
+        re.compile(r"(?i)\b(api[_-]?key\s*[=:]\s*['\"]?)([^'\"&\s,;)\]}]+)"),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def redact_secrets(text: object) -> str:
+    """Scrub common inline credentials from log messages and exception strings."""
+    if text is None:
+        return ""
+    value = text if isinstance(text, str) else str(text)
+    if not value:
+        return ""
+    for pattern, replacement in _SECRET_PATTERNS:
+        value = pattern.sub(replacement, value)
+    return value
 
 # Per-field caps. A traceback tail is far more useful than a traceback head (the
 # innermost frame is where it broke), and 2 KB comfortably covers the last ~20
@@ -59,7 +94,9 @@ class ErrorRecord:
         out = asdict(self)
         # ISO timestamp alongside the epoch value: the UI renders one and sorts
         # on the other.
-        out["ts_iso"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.ts))
+        out["ts_iso"] = datetime.fromtimestamp(
+            self.ts, tz=timezone.utc
+        ).isoformat(timespec="milliseconds")
         return out
 
 
@@ -82,6 +119,7 @@ def _traceback_tail(exc_info) -> tuple[str, str]:
         formatted = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
     except Exception:
         return error_type, ""
+    formatted = redact_secrets(formatted)
     # Keep the TAIL: the innermost frames plus the exception line.
     if len(formatted) > _MAX_TRACEBACK_CHARS:
         formatted = "…(truncated)\n" + formatted[-_MAX_TRACEBACK_CHARS:]
@@ -119,7 +157,7 @@ class ErrorStore:
                 ts=time.time(),
                 level=level,
                 logger_name=logger_name,
-                message=_clip(message, _MAX_MESSAGE_CHARS),
+                message=_clip(redact_secrets(message), _MAX_MESSAGE_CHARS),
                 request_id=ctx.get("request_id", ""),
                 user_id=ctx.get("user_id", ""),
                 route=ctx.get("route", ""),

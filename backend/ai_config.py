@@ -35,6 +35,10 @@ SECRET_MASK = "********"
 _KEY_SLOT_MASK = re.compile(r"^\*{8}#(\d{1,4})$")
 
 
+class MaskedCredentialEndpointChange(ValueError):
+    """Raised when saving would silently move a stored key to another target."""
+
+
 def is_secret_mask(value: object) -> bool:
     return isinstance(value, str) and (value == SECRET_MASK or _KEY_SLOT_MASK.match(value) is not None)
 
@@ -216,13 +220,28 @@ def _env_reranker_channel() -> dict | None:
 
 def normalize_llm_channel(channel: dict, legacy_tuning=None) -> dict:
     """Read old settings without rewriting disk; explicit save uses v2 fields."""
-    from backend.model_limits import DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, legacy_provider_limit
+    from backend.model_limits import (
+        DEFAULT_CONTEXT_WINDOW,
+        default_max_output_tokens,
+        legacy_provider_limit,
+    )
     value = dict(channel)
     old = legacy_tuning or {}
     if "provider_max_tokens" not in value:
         value["provider_max_tokens"] = legacy_provider_limit(value)
-    value["context_window"] = int(value.get("context_window") or old.get("default_context_window") or DEFAULT_CONTEXT_WINDOW)
-    value["max_output_tokens"] = int(value.get("max_output_tokens") or value.get("max_tokens") or old.get("max_output_tokens") or DEFAULT_MAX_OUTPUT_TOKENS)
+    explicit_cw = value.get("context_window")
+    context_window = int(explicit_cw or old.get("default_context_window") or DEFAULT_CONTEXT_WINDOW)
+    explicit_out = value.get("max_output_tokens") or value.get("max_tokens")
+    if explicit_out:
+        max_output_tokens = int(explicit_out)
+    elif explicit_cw:
+        max_output_tokens = default_max_output_tokens(context_window)
+    elif old.get("max_output_tokens"):
+        max_output_tokens = int(old["max_output_tokens"])
+    else:
+        max_output_tokens = default_max_output_tokens(context_window)
+    value["context_window"] = context_window
+    value["max_output_tokens"] = max_output_tokens
     for key in ("max_tokens", "tier", "timeout"):
         value.pop(key, None)
     return value
@@ -277,6 +296,42 @@ def save_channels(channels_config: dict):
                 old = old_by_id.get(str(ch.get("id")), {})
                 incoming_keys = ch.get("keys")
                 old_keys = old.get("keys") if isinstance(old, dict) else []
+                if isinstance(old, dict):
+                    # A masked provider key is meaningful only for the exact
+                    # upstream and proxy it was configured with. Treat missing
+                    # and empty legacy values equivalently, but restore
+                    # redacted URL userinfo before comparing round-trips.
+                    old_base = old.get("api_base") or ""
+                    old_proxy = old.get("proxy") or ""
+                    new_base = _restore_masked_url(ch.get("api_base"), old_base) or ""
+                    new_proxy = _restore_masked_url(ch.get("proxy"), old_proxy) or ""
+                    target_changed = new_base != old_base or new_proxy != old_proxy
+                    masked_key_reused = False
+                    if isinstance(incoming_keys, list):
+                        old_list = old_keys if isinstance(old_keys, list) else []
+                        for idx, key in enumerate(incoming_keys):
+                            slot = key_mask_slot(key)
+                            if slot is None and is_secret_mask(key):
+                                slot = idx  # bare mask from an older client: positional
+                            if (
+                                slot is not None
+                                and 0 <= slot < len(old_list)
+                                and old_list[slot] not in (None, "")
+                            ):
+                                masked_key_reused = True
+                                break
+                    # Some pre-multi-channel or hand-authored configs retain
+                    # a scalar credential field instead of ``keys``. Apply
+                    # the same target binding to those masked round-trips.
+                    for field in ("api_key", "token", "password", "secret"):
+                        if is_secret_mask(ch.get(field)) and old.get(field) not in (None, ""):
+                            masked_key_reused = True
+                            break
+                    if target_changed and masked_key_reused:
+                        raise MaskedCredentialEndpointChange(
+                            "API base or proxy changed while retaining a masked API key; "
+                            "enter a new key or remove the old key explicitly"
+                        )
                 if isinstance(incoming_keys, list):
                     old_list = old_keys if isinstance(old_keys, list) else []
                     kept = []

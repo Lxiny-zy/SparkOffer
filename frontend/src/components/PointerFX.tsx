@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { pointer } from "@/lib/pointer";
 
 /**
@@ -22,13 +22,35 @@ const clamp = (v: number, max: number) => Math.max(-max, Math.min(max, v));
 
 export default function PointerFX() {
   const glowRef = useRef<HTMLDivElement>(null);
+  const [enabled, setEnabled] = useState(() => {
+    if (typeof window === "undefined") return false;
+    return (
+      window.matchMedia("(pointer: fine)").matches &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
+  });
 
   useEffect(() => {
-    const fine = window.matchMedia("(pointer: fine)").matches;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (!fine || reduced) return;
+    const fineMq = window.matchMedia("(pointer: fine)");
+    const reducedMq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const sync = () => setEnabled(fineMq.matches && !reducedMq.matches);
+    sync();
+    fineMq.addEventListener("change", sync);
+    reducedMq.addEventListener("change", sync);
+    return () => {
+      fineMq.removeEventListener("change", sync);
+      reducedMq.removeEventListener("change", sync);
+    };
+  }, []);
 
+  useEffect(() => {
     const glow = glowRef.current;
+    if (!enabled) {
+      pointer.active = false;
+      glow?.classList.remove("is-active", "is-interactive", "is-pressed");
+      return;
+    }
+
     let rafId = 0;
     let running = false;
     let x = -9999;
@@ -150,9 +172,9 @@ export default function PointerFX() {
       window.removeEventListener("pointerup", onUp);
       document.removeEventListener("pointerleave", hide);
       window.removeEventListener("blur", hide);
-      pointer.active = false;
+      hide();
     };
-  }, []);
+  }, [enabled]);
 
   return <div ref={glowRef} className="cursor-glow" aria-hidden="true" />;
 }

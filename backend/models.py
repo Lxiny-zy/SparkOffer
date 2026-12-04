@@ -204,6 +204,9 @@ class LoginRequest(BaseModel):
 class UpdateProfileRequest(BaseModel):
     name: str | None = Field(default=None, max_length=50)
     email: str | None = Field(default=None, max_length=320)
+    # Only required when the email actually changes. Kept optional so existing
+    # name-only profile updates remain backward compatible.
+    current_password: str | None = Field(default=None, min_length=1, max_length=1024)
 
 
 class ChangePasswordRequest(BaseModel):

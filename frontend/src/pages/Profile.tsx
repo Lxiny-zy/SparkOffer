@@ -1,6 +1,6 @@
-﻿import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import { ChevronRight, TrendingUp, Download, BarChart3, Target, Brain } from "lucide-react";
+import { ChevronRight, TrendingUp, Download, BarChart3, Target, Brain, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { getProfile, exportProfile } from "../api/interview";
 import { Button } from "@/components/ui/button";
@@ -58,6 +58,8 @@ function CollapsibleList({ items, limit, renderItem }: CollapsibleListProps) {
 export default function Profile() {
   const [profile, setProfile] = useState<ProfileType | null>(null);
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const exportingRef = useRef(false);
   const navigate = useNavigate();
 
   const loadProfile = useCallback(() => {
@@ -132,7 +134,11 @@ export default function Profile() {
           variant="outline"
           size="sm"
           className="gap-1.5"
+          disabled={exporting}
           onClick={async () => {
+            if (exportingRef.current) return;
+            exportingRef.current = true;
+            setExporting(true);
             try {
               const { markdown, filename } = await exportProfile();
               const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
@@ -144,11 +150,14 @@ export default function Profile() {
               URL.revokeObjectURL(url);
             } catch (err: any) {
               toast.error("导出失败: " + err.message);
+            } finally {
+              exportingRef.current = false;
+              setExporting(false);
             }
           }}
         >
-          <Download size={14} />
-          导出画像
+          {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+          {exporting ? "导出中..." : "导出画像"}
         </Button>
       </div>
       <div className="text-sm text-dim mb-8 animate-fade-in-up">
@@ -330,11 +339,11 @@ export default function Profile() {
                       <WeakPointEvidence point={w} onChanged={loadProfile} />
                     </div>
                     {w.topic && (
-                      <Link to={`/knowledge-training?topic=${encodeURIComponent(w.topic)}`}>
-                        <Button variant="outline" size="sm" className="shrink-0 h-8 text-xs">
+                      <Button asChild variant="outline" size="sm" className="shrink-0 h-8 text-xs">
+                        <Link to={`/knowledge-training?topic=${encodeURIComponent(w.topic)}`}>
                           <Brain size={12} /> 去训练
-                        </Button>
-                      </Link>
+                        </Link>
+                      </Button>
                     )}
                   </CardContent>
                 </Card>

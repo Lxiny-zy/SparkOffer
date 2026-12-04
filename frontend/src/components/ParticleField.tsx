@@ -32,7 +32,8 @@ export default function ParticleField({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let reduced = motionQuery.matches;
     const motes: Mote[] = [];
     let raf = 0;
     let last = 0;
@@ -176,11 +177,26 @@ export default function ParticleField({
     }, { threshold: 0.01 });
     inViewObserver.observe(canvas);
 
+    const onMotionChange = () => {
+      reduced = motionQuery.matches;
+      if (reduced) {
+        stop();
+        px = 0;
+        py = 0;
+        if (pageVisible && inViewport) draw(0);
+      } else {
+        last = 0;
+        schedule();
+      }
+    };
+    motionQuery.addEventListener("change", onMotionChange);
+
     return () => {
       stop();
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       window.removeEventListener("resize", onResize);
       document.removeEventListener("visibilitychange", onVisibility);
+      motionQuery.removeEventListener("change", onMotionChange);
       themeObserver.disconnect();
       inViewObserver.disconnect();
     };

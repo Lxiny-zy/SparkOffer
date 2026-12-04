@@ -6,7 +6,7 @@ import { MetricInfoTooltip } from "@/components/MetricInfoTooltip";
 import type { RAGRetrievalMetrics } from "@/api/interview";
 
 interface RAGMetricsPanelProps {
-  metrics: RAGRetrievalMetrics;
+  metrics: RAGRetrievalMetrics & { from_cache?: boolean };
 }
 
 const METRIC_KEYS: (keyof Pick<RAGRetrievalMetrics, "relevance" | "coverage" | "diversity">)[] = [
@@ -28,7 +28,17 @@ export function RAGMetricsPanel({ metrics }: RAGMetricsPanelProps) {
   return (
     <div className="rounded-md border border-border/60 bg-muted/30 p-3 space-y-2">
       <div className="flex items-center justify-between text-xs">
-        <span className="font-medium text-muted-fg">RAG 检索质量</span>
+        <div className="flex items-center gap-2">
+          <span className="font-medium text-muted-fg">RAG 检索质量</span>
+          {metrics.from_cache && (
+            <span
+              className="sig-badge text-[10px] py-0.5 px-1.5"
+              title="本次检索命中上下文缓存，指标沿用缓存源检索结果"
+            >
+              缓存复用
+            </span>
+          )}
+        </div>
         {chunks.length > 0 && (
           <button
             onClick={() => setExpanded(!expanded)}
@@ -78,7 +88,7 @@ export function RAGMetricsPanel({ metrics }: RAGMetricsPanelProps) {
               key={i}
               className="flex items-center gap-2 text-[11px] px-2 py-1 rounded bg-card/40 border border-border/30"
             >
-              <span className={cn("font-mono tabular-nums shrink-0 w-12 text-right", metricColorClass(chunk.score))}>
+              <span className={cn("font-mono tabular-nums shrink-0 w-12 text-right", metricColorClass(chunk.score, "relevance"))}>
                 {fmtPct01(chunk.score)}
               </span>
               <FileText size={11} className="text-muted-fg shrink-0" />

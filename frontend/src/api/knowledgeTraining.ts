@@ -158,23 +158,25 @@ interface KnowledgeTrainingCallbacks {
 
 export async function getKnowledgeTrainingAvailability(): Promise<KnowledgeTrainingAvailability> {
   const res = await authFetch(`${API_BASE}/knowledge-training/availability`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 export async function generateKnowledgeTrainingCards(
   payload: KnowledgeTrainingCardsPayload,
   callbacks?: KnowledgeTrainingCallbacks,
+  externalSignal?: AbortSignal,
 ): Promise<KnowledgeTrainingCardsResult> {
-  return streamCardGeneration("/knowledge-training/cards", payload, payload.seed, callbacks);
+  return streamCardGeneration("/knowledge-training/cards", payload, payload.seed, callbacks, externalSignal);
 }
 
 /** Aggregated mode: generate cards from the resume knowledge index. */
 export async function generateResumeCards(
   payload: ResumeCardsPayload,
   callbacks?: KnowledgeTrainingCallbacks,
+  externalSignal?: AbortSignal,
 ): Promise<KnowledgeTrainingCardsResult> {
-  return streamCardGeneration("/knowledge-training/resume-cards", payload, payload.seed, callbacks);
+  return streamCardGeneration("/knowledge-training/resume-cards", payload, payload.seed, callbacks, externalSignal);
 }
 
 async function streamCardGeneration(
@@ -182,6 +184,7 @@ async function streamCardGeneration(
   payload: object,
   seed: string | undefined,
   callbacks?: KnowledgeTrainingCallbacks,
+  externalSignal?: AbortSignal,
 ): Promise<KnowledgeTrainingCardsResult> {
   return withSSETimeout(async (signal) => {
     const res = await authFetch(`${API_BASE}${path}`, {
@@ -190,7 +193,7 @@ async function streamCardGeneration(
       body: JSON.stringify(payload),
       signal,
     });
-    if (!res.ok) throw new Error(await res.text());
+    if (!res.ok) throw await readApiError(res);
 
     const streamedCards: KnowledgeTrainingCard[] = [];
     let result: KnowledgeTrainingCardsResult | null = null;
@@ -218,12 +221,12 @@ async function streamCardGeneration(
       return { cards: streamedCards, total: streamedCards.length, seed: seed || "" };
     }
     throw new Error("训练卡片生成失败：未收到结果");
-  });
+  }, undefined, externalSignal);
 }
 
 export async function getResumeIndex(): Promise<ResumeIndexState> {
   const res = await authFetch(`${API_BASE}/knowledge-training/resume-index`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -300,13 +303,14 @@ async function followResumeIndexJob<T = unknown>(
 export async function getDueKnowledgeCards(
   topic?: string,
   origin?: CardOrigin,
+  signal?: AbortSignal,
 ): Promise<{ cards: KnowledgeTrainingCard[]; total: number }> {
   const params = new URLSearchParams();
   if (topic) params.set("topic", topic);
   if (origin) params.set("origin", origin);
   const qs = params.toString() ? `?${params.toString()}` : "";
-  const res = await authFetch(`${API_BASE}/knowledge-training/due${qs}`);
-  if (!res.ok) throw new Error(await res.text());
+  const res = await authFetch(`${API_BASE}/knowledge-training/due${qs}`, { signal });
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -314,14 +318,15 @@ export async function getSavedKnowledgeCards(
   topic?: string,
   familiarity?: Familiarity,
   origin?: CardOrigin,
+  signal?: AbortSignal,
 ): Promise<{ items: KnowledgeTrainingCard[]; total: number }> {
   const params = new URLSearchParams();
   if (topic) params.set("topic", topic);
   if (familiarity) params.set("familiarity", familiarity);
   if (origin) params.set("origin", origin);
   const qs = params.toString() ? `?${params.toString()}` : "";
-  const res = await authFetch(`${API_BASE}/knowledge-training/cards/saved${qs}`);
-  if (!res.ok) throw new Error(await res.text());
+  const res = await authFetch(`${API_BASE}/knowledge-training/cards/saved${qs}`, { signal });
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -334,6 +339,6 @@ export async function reviewKnowledgeCard(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ card_id: cardId, familiarity }),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }

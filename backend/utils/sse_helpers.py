@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from backend.ai_runtime import AIDeadlineExceeded, task_remaining
+from backend.ai_runtime import AIDeadlineExceeded, AIQueueFull, task_remaining
 from backend.context_assembler import ContextBudgetExceeded
 from collections.abc import AsyncGenerator, Awaitable
 from typing import Any, Callable
@@ -169,7 +169,7 @@ async def _normalized_sse_stream(generator: AsyncGenerator[str, None]):
         pending_complete = None
         pending_done = None
         saw_done = False
-        if isinstance(exc, (AIDeadlineExceeded, ContextBudgetExceeded)):
+        if isinstance(exc, (AIDeadlineExceeded, ContextBudgetExceeded, AIQueueFull)):
             pending_error = sse_error(str(exc))
     finally:
         await generator.aclose()
@@ -462,6 +462,12 @@ async def stream_llm_sse(
                         }),
                     )
                     chars_since_heartbeat = 0
+    except (ContextBudgetExceeded, AIDeadlineExceeded, AIQueueFull) as e:
+        msg = str(e) or "AI 服务暂时不可用，请稍后重试"
+        logger.warning("stream_llm_sse bounded/rejected (%s): %s", type(e).__name__, msg)
+        yield ("sse", sse_event({"type": "error", "message": msg}))
+        yield ("error", msg)
+        return
     except Exception as e:
         logger.error("stream_llm_sse failed (%s)", type(e).__name__)
         yield ("sse", sse_event({"type": "error", "message": "AI 服务暂时不可用，请稍后重试"}))

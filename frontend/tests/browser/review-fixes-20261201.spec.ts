@@ -75,3 +75,41 @@ test("问答重新生成失败时恢复显示原回答", async ({ page }) => {
   await expect(page.getByText("原来的完整回答")).toBeVisible();
   await expect(page.getByText("半截新")).toHaveCount(0);
 });
+
+test("历史图片因单次预算省略时在回答结束后仍保留可见提示", async ({ page }) => {
+  await signIn(page);
+  const session = { id: "qa-1", title: "会话", created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z" };
+  await page.route("**/*", async route => {
+    const url = new URL(route.request().url());
+    if (url.hostname !== "127.0.0.1") return route.abort();
+    const path = url.pathname;
+    if (!path.startsWith("/api/") && path !== "/version") return route.continue();
+    if (path === "/api/qa-arena/sessions/qa-1/chat") {
+      const frames = [
+        { type: "stage", stage: "memory", message: "正在检索相关记忆…；本次模型请求图片上限 24 MiB，历史图片 5 张因预算未发送；会话记录未被删除" },
+        { type: "stage", stage: "thinking", message: "正在思考…" },
+        { type: "stage", stage: "answering", message: "正在作答…" },
+        { type: "token", content: "测试回答" },
+        { type: "done", terminal: "success" },
+      ];
+      return route.fulfill({
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+        body: frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join(""),
+      });
+    }
+    let data: unknown = {};
+    if (path === "/api/auth/me") data = owner;
+    if (path === "/api/topics") data = [];
+    if (path === "/api/qa-arena/sessions") data = { sessions: [session], total: 1 };
+    if (path === "/api/qa-arena/sessions/qa-1/messages") data = { messages: [] };
+    return route.fulfill({ json: data });
+  });
+  await page.goto("/qa-arena");
+  await page.getByRole("textbox", { name: "输入问题" }).fill("继续刚才的话题");
+  await page.getByRole("button", { name: "发送问题" }).click();
+  const notice = page.getByRole("status").filter({ hasText: "5 张因预算未发送" });
+  await expect(notice).toContainText("会话记录未被删除");
+  await expect(page.getByText("测试回答")).toBeVisible();
+  await expect(notice).toBeVisible();
+});

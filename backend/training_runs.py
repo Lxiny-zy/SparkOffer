@@ -1,5 +1,6 @@
 """Detached, bounded training workers; browser disconnects only stop observation."""
 import asyncio
+import contextlib
 import contextvars
 import json
 import logging
@@ -19,16 +20,23 @@ def current_claim():
     return _CLAIM.get()
 
 
+def is_active(run_id: str) -> bool:
+    existing = _tasks.get(run_id)
+    return existing is not None and not existing.done()
+
+
 def launch(run_id, user_id):
-    if run_id in _tasks:
+    existing = _tasks.get(run_id)
+    if existing is not None and not existing.done():
         return
     # A queued job gets its own budget when admitted, not the observer's
     # nearly-expired deadline. Capture only correlation, never request leases.
-    origin = request_context.get_request_id()
+    origin = request_context.get_request_id() or request_context.new_request_id()
     task = asyncio.create_task(execute(run_id, user_id, origin), context=contextvars.Context())
     _tasks[run_id] = task
     def finished(done):
-        _tasks.pop(run_id, None)
+        if _tasks.get(run_id) is done:
+            _tasks.pop(run_id, None)
         if not done.cancelled() and done.exception():
             logger.error("Training worker stopped: %s", type(done.exception()).__name__)
     task.add_done_callback(finished)
@@ -43,7 +51,10 @@ async def execute(run_id, user_id, origin=""):
         if not token:
             return
         claim_context = _CLAIM.set((run_id, user_id, token))
-        context = request_context.bind(run_id=run_id, user_id=user_id, request_id=origin, stage="", session_id="")
+        req_id = origin or request_context.new_request_id()
+        context = request_context.bind(
+            run_id=run_id, user_id=user_id, request_id=req_id, stage="bg:training_run", session_id="",
+        )
         deadline = bind_deadline(settings.ai_task_timeout_seconds)
         result = None
         error = None
@@ -53,18 +64,19 @@ async def execute(run_id, user_id, origin=""):
                 if isinstance(response, dict):
                     result = response
                 else:
-                    async for frame in response.body_iterator:
-                        if isinstance(frame, bytes):
-                            frame = frame.decode()
-                        if not frame.startswith("data: "):
-                            continue
-                        event = json.loads(frame[6:])
-                        if event.get("type") not in {"ping", "token", "content", "reasoning"}:
-                            await asyncio.to_thread(ai_runs.append_event, run_id, user_id, token, event)
-                        if event.get("type") == "complete":
-                            result = event.get("data")
-                        if event.get("type") == "error":
-                            error = event.get("message", "训练准备失败")
+                    async with contextlib.aclosing(response.body_iterator) as body_iter:
+                        async for frame in body_iter:
+                            if isinstance(frame, bytes):
+                                frame = frame.decode()
+                            if not frame.startswith("data: "):
+                                continue
+                            event = json.loads(frame[6:])
+                            if event.get("type") not in {"ping", "token", "content", "reasoning"}:
+                                await asyncio.to_thread(ai_runs.append_event, run_id, user_id, token, event)
+                            if event.get("type") == "complete":
+                                result = event.get("data")
+                            if event.get("type") == "error":
+                                error = event.get("message", "训练准备失败")
                 if error or not result:
                     raise RuntimeError("generation did not complete")
         except asyncio.CancelledError:
@@ -75,7 +87,20 @@ async def execute(run_id, user_id, origin=""):
             logger.warning("Training run %s failed (%s)", run_id, type(exc).__name__)
             await asyncio.to_thread(ai_runs.finish, run_id, user_id, token, error=error or "训练准备未完成，请检查训练记录后重试。")
         else:
-            finished = await asyncio.to_thread(ai_runs.finish, run_id, user_id, token, result=result)
+            try:
+                finished = await asyncio.to_thread(ai_runs.finish, run_id, user_id, token, result=result)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Training run %s result commit failed (%s)", run_id, type(exc).__name__)
+                await asyncio.to_thread(
+                    ai_runs.finish,
+                    run_id,
+                    user_id,
+                    token,
+                    error="训练结果保存未完成，请检查训练记录后重试。",
+                )
+                finished = False
             if finished and run["request_key"].startswith("action:"):
                 from backend.storage.assistant_actions import record_result
                 try:

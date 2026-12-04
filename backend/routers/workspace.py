@@ -1,5 +1,6 @@
 """Job targets and the daily training workspace."""
 import asyncio
+import contextlib
 import json
 from datetime import date
 from typing import Literal
@@ -11,6 +12,7 @@ from backend.auth import get_current_user
 from backend.indexer import load_topics
 from backend.memory import get_profile
 from backend.storage import workspace as store
+from backend.utils.durable_task import finish_durable
 from backend.utils.sse_helpers import streaming_response, sse_event
 from backend.workspace import recommend_tasks
 
@@ -198,8 +200,9 @@ async def start_task(task_id: str, user_id: str = Depends(get_current_user)):
                     use_resume=target["use_resume"], preview_data=target.get("preview"),
                 )
                 response = await build_job_prep_response(request, user_id, task_claim=(task_id, token), session_meta=meta)
-                async for event in response.body_iterator:
-                    yield event
+                async with contextlib.aclosing(response.body_iterator) as events:
+                    async for event in events:
+                        yield event
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -207,6 +210,6 @@ async def start_task(task_id: str, user_id: str = Depends(get_current_user)):
             logging.getLogger("uvicorn").exception("Daily task generation failed")
             yield sse_event({"type": "error", "message": "训练生成失败，请刷新任务后重试。"})
         finally:
-            await asyncio.to_thread(store.release_task, user_id, task_id, token)
+            await finish_durable(asyncio.to_thread(store.release_task, user_id, task_id, token))
 
     return streaming_response(generate())

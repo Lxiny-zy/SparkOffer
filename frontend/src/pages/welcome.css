@@ -1,3 +1,5 @@
+@layer components {
+
 .welcome-page { position: relative; background: var(--sig-bg); isolation: isolate; }
 .welcome-glow {
   position: absolute; inset: 0 0 auto 0; height: 560px; z-index: -1; pointer-events: none; overflow: hidden;
@@ -113,4 +115,6 @@
 @media (prefers-reduced-motion: reduce) {
   .welcome-hero-copy, .welcome-mascot, .welcome-spotlight, .welcome-mode { animation: none; }
   .welcome-mode, .welcome-spotlight, .welcome-mode:hover, .welcome-spotlight:hover { transition: none; transform: none; }
+}
+
 }

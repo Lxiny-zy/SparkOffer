@@ -256,12 +256,13 @@ def export_user_profile(user_id: str = Depends(get_current_user)):
     ]
 
     stats = profile.get("stats", {})
+    raw_overall_avg = stats.get("avg_score")
     lines.append("## 训练统计")
     lines.append(f"- 总训练次数: {stats.get('total_sessions', 0)}")
     lines.append(f"- 简历面试: {stats.get('resume_sessions', 0)} 次")
     lines.append(f"- 专项训练: {stats.get('drill_sessions', 0)} 次")
     lines.append(f"- JD 备面: {stats.get('job_prep_sessions', 0)} 次")
-    lines.append(f"- 综合均分: {stats.get('avg_score', '-')}")
+    lines.append(f"- 综合均分: {raw_overall_avg if raw_overall_avg is not None else '-'}")
     lines.append("")
 
     mastery = profile.get("topic_mastery", {})
@@ -333,12 +334,23 @@ def export_user_profile(user_id: str = Depends(get_current_user)):
 
     history = stats.get("score_history", [])
     if history:
+        mode_labels = {
+            "resume": "简历面试",
+            "topic_drill": "专项训练",
+            "jd_prep": "JD 备面",
+            "job_prep": "JD 备面",
+        }
         lines.append("## 得分历史")
         lines.append("| 日期 | 模式 | 领域 | 得分 |")
         lines.append("|------|------|------|------|")
         for h in history[-20:]:
-            topic_key = h.get("topic", "-")
-            lines.append(f"| {h.get('date', '?')[:10]} | {h.get('mode', '?')} | {names.get(topic_key, topic_key)} | {h.get('avg_score', '?')} |")
+            topic_key = h.get("topic") or "-"
+            topic_label = "-" if topic_key == "-" else names.get(topic_key, topic_key)
+            raw_mode = h.get("mode") or "-"
+            mode_label = mode_labels.get(raw_mode, raw_mode)
+            raw_avg = h.get("avg_score")
+            avg_label = raw_avg if raw_avg is not None else "-"
+            lines.append(f"| {(h.get('date') or '?')[:10]} | {mode_label} | {topic_label} | {avg_label} |")
         lines.append("")
 
     return {"markdown": "\n".join(lines), "filename": f"sparkoffer-profile-{_dt.now().strftime('%Y%m%d')}.md"}
@@ -424,8 +436,9 @@ def generate_retrospective(topic: str, user_id: str = Depends(get_current_user))
                 line += f" — {sc['assessment']}"
             score_lines.append(line)
 
+        total_questions = len(s.get("questions") or []) or 10
         history_lines.append(
-            f"### {date} (答题 {len(valid_scores)}/10, 平均 "
+            f"### {date} (答题 {len(valid_scores)}/{total_questions}, 平均 "
             f"{avg if avg is not None else '无'}/10)\n"
             f"{summary_part}\n"
             + ("\n".join(score_lines) + "\n" if score_lines else "")

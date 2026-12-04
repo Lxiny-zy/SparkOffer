@@ -184,27 +184,79 @@ def record_review(*, user_id: str, card_id: str, familiarity: str) -> dict | Non
         raise
 
 
-def covered_section_keys(user_id: str, topic: str) -> set[tuple[str, str]]:
-    """(filename, header_path) of sections already turned into cards for this topic.
-    The generator uses this to steer sampling toward un-carded knowledge."""
+def _coverage_refs(
+    source_refs: str | None,
+    source_file: str | None,
+    source_header: str | None,
+) -> list[tuple[str, str, str | None]]:
+    """Read source coverage, retaining compatibility with pre-section-id rows."""
+    try:
+        refs = json.loads(source_refs or "[]")
+    except (TypeError, ValueError):
+        refs = []
+    out: list[tuple[str, str, str | None]] = []
+    if isinstance(refs, list):
+        for ref in refs:
+            if not isinstance(ref, dict):
+                continue
+            filename = str(ref.get("filename") or "").strip()
+            header = str(ref.get("header_path") or "").strip()
+            if filename and header:
+                section_id = str(ref.get("section_id") or "").strip() or None
+                key = (filename, header, section_id)
+                if key not in out:
+                    out.append(key)
+    if not out:
+        filename = str(source_file or "").strip()
+        header = str(source_header or "").strip()
+        if filename or header:
+            out.append((filename, header, None))
+    return out
+
+
+def covered_section_keys(user_id: str, topic: str) -> set[tuple[str, ...]]:
+    """Coverage keys for one topic: exact IDs for new cards, old path pairs otherwise.
+
+    Old records are intentionally interpreted by filename/header_path. Because
+    they have no section identity, a legacy covered pair covers that old path;
+    new records remain distinguishable by their section_id.
+    """
     conn = get_db()
     rows = conn.execute(
-        "SELECT source_file, source_header FROM knowledge_cards WHERE user_id = ? AND topic = ?",
+        "SELECT source_file, source_header, source_refs FROM knowledge_cards "
+        "WHERE user_id = ? AND topic = ?",
         (user_id, topic),
     ).fetchall()
-    return {(r["source_file"] or "", r["source_header"] or "") for r in rows}
+    keys: set[tuple[str, ...]] = set()
+    for row in rows:
+        for filename, header, section_id in _coverage_refs(
+            row["source_refs"], row["source_file"], row["source_header"],
+        ):
+            key = (filename, header, section_id) if section_id else (filename, header)
+            keys.add(key)
+    return keys
 
 
-def covered_section_keys_all(user_id: str) -> set[tuple[str, str, str]]:
-    """(topic, filename, header_path) of every carded section, across topics.
-    Resume-aggregated generation spans topics, so its coverage key has to
-    include the topic (two topics may both contain a ``README.md > 概述``)."""
+def covered_section_keys_all(user_id: str) -> set[tuple[str, ...]]:
+    """Coverage across topics, exact by section ID for new cards.
+
+    Legacy records continue to yield (topic, filename, header_path); new ones
+    yield that triple plus section_id so duplicate headings do not collapse.
+    """
     conn = get_db()
     rows = conn.execute(
-        "SELECT topic, source_file, source_header FROM knowledge_cards WHERE user_id = ?",
+        "SELECT topic, source_file, source_header, source_refs FROM knowledge_cards WHERE user_id = ?",
         (user_id,),
     ).fetchall()
-    return {(r["topic"], r["source_file"] or "", r["source_header"] or "") for r in rows}
+    keys: set[tuple[str, ...]] = set()
+    for row in rows:
+        topic = row["topic"] or ""
+        for filename, header, section_id in _coverage_refs(
+            row["source_refs"], row["source_file"], row["source_header"],
+        ):
+            base = (topic, filename, header)
+            keys.add((*base, section_id) if section_id else base)
+    return keys
 
 
 def resume_point_stats(user_id: str) -> dict[str, dict[str, int]]:

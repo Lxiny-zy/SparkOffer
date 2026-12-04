@@ -1,9 +1,24 @@
+import { useEffect, useState } from "react";
 import {
   ResponsiveContainer, RadarChart, Radar, PolarGrid,
   PolarAngleAxis, PolarRadiusAxis, Tooltip,
 } from "recharts";
 import { ArrowRight } from "lucide-react";
 import { TopicMastery } from "../../types/api";
+
+function useReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(
+    () => typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches),
+  );
+  useEffect(() => {
+    const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (!mq) return;
+    const onChange = () => setReduced(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return reduced;
+}
 
 interface CustomTooltipProps {
   active?: boolean;
@@ -38,6 +53,7 @@ interface TopicRadarChartProps {
 }
 
 export default function TopicRadarChart({ mastery, previousMastery }: TopicRadarChartProps) {
+  const reducedMotion = useReducedMotion();
   if (!mastery || Object.keys(mastery).length === 0) return null;
 
   const data = Object.entries(mastery).map(([topic, info]) => ({
@@ -93,7 +109,7 @@ export default function TopicRadarChart({ mastery, previousMastery }: TopicRadar
             fill="none"
             strokeWidth={1.5}
             strokeDasharray="4 3"
-            isAnimationActive={true}
+            isAnimationActive={!reducedMotion}
             animationDuration={600}
           />
         )}
@@ -102,7 +118,7 @@ export default function TopicRadarChart({ mastery, previousMastery }: TopicRadar
           stroke="var(--primary)"
           fill="url(#radarGradient)"
           strokeWidth={2.5}
-          isAnimationActive={true}
+          isAnimationActive={!reducedMotion}
           animationDuration={800}
           dot={{ r: 3, fill: "var(--primary)", stroke: "var(--card)", strokeWidth: 2 }}
         />

@@ -1,4 +1,4 @@
-import React, { RefObject, useRef } from "react";
+import React, { RefObject, useEffect, useRef } from "react";
 import { AlertCircle, BookPlus, CheckCircle2, Download, ImagePlus, Loader2, Send, Square, X } from "lucide-react";
 import { Markdown } from "../../components/ChatBubble";
 import { downloadMarkdown, type QASummaryResult } from "../../api/qa_arena";
@@ -171,9 +171,28 @@ export function ArenaSummaryDrawer({
   onIngestKnowledge: () => void;
   onClose: () => void;
 }) {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !ingesting) {
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onClose, ingesting]);
+
   return (
-    <div className="fixed inset-0 z-50 flex justify-end" style={{ background: "var(--sig-overlay)" }} onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex justify-end"
+      style={{ background: "var(--sig-overlay)" }}
+      onClick={() => {
+        if (!ingesting) onClose();
+      }}
+    >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="知识卡片预览"
         className="w-full max-w-2xl bg-bg h-full overflow-y-auto shadow-2xl animate-slide-in-right flex flex-col border-l border-border"
         onClick={(e) => e.stopPropagation()}
       >

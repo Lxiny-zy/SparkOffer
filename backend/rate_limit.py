@@ -1,9 +1,13 @@
-"""In-memory sliding-window rate limiter for the auth endpoints.
+"""Bounded in-memory sliding-window utility for transient callers.
 
-Per-process only (matches the single-worker deployment). Two usage patterns:
-  - attempt-based (register): check_and_record() counts every call.
-  - reservation-based (login): reserve_many() counts in-flight requests and
-    failures; successful requests release their exact reservation token.
+Authentication endpoints use :mod:`backend.storage.auth_rate_limit_store` so
+their budgets persist across process restarts. This module remains as a generic
+in-memory helper for short-lived use cases and tests.
+
+Two usage patterns:
+  - attempt-based: check_and_record() counts every call.
+  - reservation-based: reserve_many() counts in-flight requests and failures;
+    successful requests release their exact reservation token.
 """
 import threading
 import time

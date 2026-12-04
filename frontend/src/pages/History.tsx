@@ -30,6 +30,8 @@ export default function History() {
   const [topicFilter, setTopicFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState<"completed" | "in_progress">("completed");
   const [topics, setTopics] = useState<{ key: string; name: string }[]>([]);
+  const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set());
+  const deletingRef = useRef<Set<string>>(new Set());
   const filterGenerationRef = useRef(0);
 
   useEffect(() => { getInterviewTopics().then(setTopics).catch(() => {}); }, []);
@@ -56,8 +58,6 @@ export default function History() {
   }, [modeFilter, topicFilter, statusFilter]);
 
   useEffect(() => {
-    // Fetching the current server-side filter is this effect's external synchronization.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchSessions(true);
   }, [fetchSessions]);
 
@@ -70,7 +70,10 @@ export default function History() {
 
   const handleDelete = async (e: React.MouseEvent, sessionId: string) => {
     e.stopPropagation();
+    if (deletingRef.current.has(sessionId)) return;
     if (!window.confirm("确定要删除这条记录吗？")) return;
+    deletingRef.current.add(sessionId);
+    setDeletingIds((prev) => new Set(prev).add(sessionId));
     try {
       await deleteSession(sessionId);
       setSessions((prev) => prev.filter((s) => s.session_id !== sessionId));
@@ -78,6 +81,13 @@ export default function History() {
       toast.success("记录已删除");
     } catch (err: any) {
       toast.error("删除失败: " + err.message);
+    } finally {
+      deletingRef.current.delete(sessionId);
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(sessionId);
+        return next;
+      });
     }
   };
 
@@ -241,6 +251,7 @@ export default function History() {
                           <Button
                             variant="outline"
                             size="sm"
+                            disabled={deletingIds.has(s.session_id)}
                             className="h-8 sm:h-7 px-2.5 sm:px-2 text-[11px] gap-1"
                             style={{
                               borderColor: "color-mix(in srgb, var(--sig-warning) 42%, transparent)",
@@ -256,10 +267,12 @@ export default function History() {
                           </Button>
                         )}
                         <button
-                          className="p-1.5 rounded-md text-dim sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all cursor-pointer"
+                          type="button"
+                          disabled={deletingIds.has(s.session_id)}
+                          className="p-1.5 rounded-md text-dim sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all cursor-pointer disabled:opacity-30 disabled:pointer-events-none"
                           title="删除"
                           aria-label={`删除记录 ${title}`}
-                          onClick={(e) => handleDelete(e, s.session_id)}
+                          onClick={(e) => void handleDelete(e, s.session_id)}
                         >
                           <X size={14} />
                         </button>

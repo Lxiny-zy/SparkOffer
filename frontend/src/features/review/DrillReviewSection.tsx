@@ -37,7 +37,7 @@ function RAGQualityBadge({
   label: string;
   metricKey?: string;
 }) {
-  if (value == null) return null;
+  if (value == null || !Number.isFinite(value)) return null;
   const pct = Math.round(value);
   const color = metricColorVar(value / 100, metricKey);
   const badge = (
@@ -107,9 +107,9 @@ export function DrillReviewSection({
         <div className="mb-4 animate-fade-in">
           <div className="sig-kicker mb-2">RAG 质量</div>
           <div className="grid grid-cols-3 gap-2">
-            <RAGQualityBadge label="忠实度" value={ragEvalMetrics.faithfulness} metricKey="faithfulness" />
+            <RAGQualityBadge label="忠实度" value={ragEvalMetrics.faithfulness} metricKey="online_faithfulness" />
             <RAGQualityBadge label="切题度" value={ragEvalMetrics.answer_relevance} metricKey="answer_relevance" />
-            <RAGQualityBadge label="综合质量" value={ragEvalMetrics.answer_correctness} metricKey="answer_correctness" />
+            <RAGQualityBadge label="综合质量" value={ragEvalMetrics.answer_correctness} metricKey="online_answer_correctness" />
           </div>
         </div>
       )}
@@ -195,8 +195,8 @@ export function DrillReviewSection({
                               variant="outline"
                               className="font-mono text-[10px] gap-1"
                               style={{
-                                borderColor: metricColorVar(pq.faithfulness / 10, "faithfulness"),
-                                color: metricColorVar(pq.faithfulness / 10, "faithfulness"),
+                                borderColor: metricColorVar(pq.faithfulness / 10, "online_faithfulness"),
+                                color: metricColorVar(pq.faithfulness / 10, "online_faithfulness"),
                               }}
                             >
                               忠实 {pq.faithfulness}/10

@@ -8,6 +8,7 @@ from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from backend.llm_provider import get_langchain_llm
 from backend.prompts.reviewer import REVIEW_SYSTEM
 from backend.models import InterviewMode
+from backend.utils.request_context import set_stage
 from backend.utils.sse_helpers import iter_llm_stream
 from backend.utils.safe_logging import log_content_failure
 
@@ -41,7 +42,8 @@ def _build_review_messages(
     if mode == InterviewMode.TOPIC_DRILL:
         if scores:
             score_summary = "\n".join(
-                f"- Q: {s.get('question', '?')} → {s.get('score', '?')}/10 ({s.get('assessment', '')})"
+                f"- Q: {s.get('question') if s.get('question') is not None else '?'} → "
+                f"{s['score'] if s.get('score') is not None else '-'}/10 ({s.get('assessment') or ''})"
                 for s in scores
             )
             extra += f"\n## 各题评分记录\n{score_summary}\n"
@@ -54,9 +56,10 @@ def _build_review_messages(
     if mode == InterviewMode.RESUME and eval_history:
         eval_lines = []
         for e in eval_history:
-            score = e.get("score", "?")
-            brief = e.get("brief", "")
-            phase = e.get("phase", "")
+            raw_score = e.get("score")
+            score = raw_score if raw_score is not None else "-"
+            brief = e.get("brief") or ""
+            phase = e.get("phase") or ""
             eval_lines.append(f"- [{phase}] {score}/10 — {brief}")
         scored = [e["score"] for e in eval_history if isinstance(e.get("score"), (int, float))]
         avg = round(sum(scored) / len(scored), 1) if scored else None
@@ -102,35 +105,39 @@ async def stream_generate_review(
     eval_history: list[dict] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Stream SSE heartbeats while generating review, yield final review text."""
-    lc_messages = _build_review_messages(
-        mode, messages, scores, weak_points, topic, eval_history,
-    )
-
-    llm = get_langchain_llm()
-
-    review_text = ""
-    chars_since_heartbeat = 0
-    stream_error = False
     try:
-        async for kind, delta in iter_llm_stream(llm, lc_messages):
-            if kind == "idle":
-                yield f"data: {json.dumps({'type': 'ping'})}\n\n"
-            elif kind == "reasoning":
-                # Thinking phase — keep the SSE stream alive (a reasoning model would
-                # otherwise sit byte-silent here until the proxy times out the connection).
-                yield f"data: {json.dumps({'type': 'eval_progress', 'message': '正在生成复盘报告...（思考中）'}, ensure_ascii=False)}\n\n"
-            elif kind == "token":
-                review_text += delta
-                chars_since_heartbeat += len(delta)
-                if chars_since_heartbeat >= 200:
-                    chars_since_heartbeat = 0
-                    yield f"data: {json.dumps({'type': 'eval_progress', 'message': '正在生成复盘报告...'}, ensure_ascii=False)}\n\n"
-    except Exception as e:
-        log_content_failure(_logger, "Review streaming failed", exc=e)
-        stream_error = True
-        if not review_text:
-            review_text = "复盘报告生成失败，请重试。"
+        set_stage("review:generate")
+        lc_messages = _build_review_messages(
+            mode, messages, scores, weak_points, topic, eval_history,
+        )
 
-    # Mid-stream drop with partial text → flag it so the front end can mark it incomplete.
-    partial = stream_error and bool(review_text) and review_text != "复盘报告生成失败，请重试。"
-    yield f"data: {json.dumps({'type': 'review_result', 'data': review_text, 'partial': partial}, ensure_ascii=False)}\n\n"
+        llm = get_langchain_llm()
+
+        review_text = ""
+        chars_since_heartbeat = 0
+        stream_error = False
+        try:
+            async for kind, delta in iter_llm_stream(llm, lc_messages):
+                if kind == "idle":
+                    yield f"data: {json.dumps({'type': 'ping'})}\n\n"
+                elif kind == "reasoning":
+                    # Thinking phase — keep the SSE stream alive (a reasoning model would
+                    # otherwise sit byte-silent here until the proxy times out the connection).
+                    yield f"data: {json.dumps({'type': 'eval_progress', 'message': '正在生成复盘报告...（思考中）'}, ensure_ascii=False)}\n\n"
+                elif kind == "token":
+                    review_text += delta
+                    chars_since_heartbeat += len(delta)
+                    if chars_since_heartbeat >= 200:
+                        chars_since_heartbeat = 0
+                        yield f"data: {json.dumps({'type': 'eval_progress', 'message': '正在生成复盘报告...'}, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            log_content_failure(_logger, "Review streaming failed", exc=e)
+            stream_error = True
+            if not review_text:
+                review_text = "复盘报告生成失败，请重试。"
+
+        # Mid-stream drop with partial text → flag it so the front end can mark it incomplete.
+        partial = stream_error and bool(review_text) and review_text != "复盘报告生成失败，请重试。"
+        yield f"data: {json.dumps({'type': 'review_result', 'data': review_text, 'partial': partial}, ensure_ascii=False)}\n\n"
+    finally:
+        set_stage("")

@@ -11,12 +11,10 @@ import hashlib
 import json
 import logging
 import math
-import os
 import re
-import tempfile
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from langchain_core.messages import SystemMessage, HumanMessage
@@ -28,6 +26,14 @@ from backend.utils.files import (
     atomic_write_text,
     exclusive_file_lock,
     file_mutation_lock_path,
+)
+from backend.storage.profile_history_archive import (
+    DISPUTED_OBSERVATIONS,
+    archive_profile_history,
+    compact_profile_history,
+    load_profile_history,
+    merge_profile_history,
+    publish_profile_history_batch,
 )
 
 logger = logging.getLogger("uvicorn")
@@ -42,6 +48,7 @@ _profile_locks_lock = threading.Lock()
 _PROFILE_OPERATIONS_KEY = "_applied_operations"
 _PROFILE_OPERATIONS_LIMIT = 512
 _PROFILE_OPERATION_PRUNE_GRACE = timedelta(days=1)
+_PROFILE_HISTORY_BATCH_KEY = "_profile_history_batch"
 
 
 def _get_profile_lock(user_id: str) -> threading.Lock:
@@ -96,7 +103,7 @@ DEFAULT_PROFILE = {
         "resume_sessions": 0,
         "drill_sessions": 0,
         "job_prep_sessions": 0,
-        "avg_score": 0,
+        "avg_score": None,
         "score_history": [],  # [{date, mode, topic, avg_score}]
     },
 }
@@ -127,6 +134,23 @@ def _load_profile_unlocked(user_id: str) -> dict:
     return copy.deepcopy(DEFAULT_PROFILE)
 
 
+def _load_profile_with_history_unlocked(user_id: str) -> dict:
+    """Load the JSON projection plus every archived weak-point history row.
+
+    The current JSON arrays are merged by event identity and exact payload, so
+    hand-edited/new projection entries remain visible until the next durable
+    archive write. The archived copy is never allowed to erase a JSON addition.
+    """
+    profile = _load_profile_unlocked(user_id)
+    batch_id = profile.get(_PROFILE_HISTORY_BATCH_KEY)
+    archived = load_profile_history(user_id, published_batch_id=batch_id)
+    # A token in the atomically replaced profile is proof that the batch was
+    # published even if the process died before its finalize update.
+    if batch_id:
+        publish_profile_history_batch(user_id, batch_id)
+    return merge_profile_history(profile, archived)
+
+
 def _load_profile(user_id: str) -> dict:
     """Load user profile with file lock protection.
 
@@ -139,28 +163,59 @@ def _load_profile(user_id: str) -> dict:
         return _load_profile_unlocked(user_id)
 
 
+def _load_profile_with_history(user_id: str) -> dict:
+    """Read the complete evidence view for alias/idempotency consumers."""
+    # Keep the JSON generation stable while selecting its archive view. A plain
+    # atomic file read followed by a DB read could straddle a concurrent writer
+    # and pair an old JSON projection with rows published by a newer generation.
+    lock = _get_profile_lock(user_id)
+    with lock, exclusive_file_lock(file_mutation_lock_path(_profile_path(user_id))):
+        return _load_profile_with_history_unlocked(user_id)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _utc_now_iso() -> str:
+    return _utc_now().isoformat()
+
+
+def _parse_utc_iso(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise TypeError("expected ISO timestamp string")
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _save_profile_unlocked(profile: dict, user_id: str):
     ensure_identities(profile, user_id)
     path = _profile_path(user_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    profile["updated_at"] = datetime.now().isoformat()
-    data = json.dumps(profile, ensure_ascii=False, indent=2)
-
-    # Atomic write: write to temp file in same directory, then rename
-    fd, tmp_path = tempfile.mkstemp(
-        dir=str(path.parent), suffix=".tmp", prefix=".profile_"
+    profile["updated_at"] = _utc_now_iso()
+    # Finalize the batch attested by the current JSON before replacing its
+    # token. Then stage a fresh durable archive batch, write its token together
+    # with the compact projection, and finally mark it published. If JSON
+    # replacement fails, staged rows are hidden; if finalize fails after the
+    # replace, the new token makes them readable on the next load.
+    previous_batch = profile.get(_PROFILE_HISTORY_BATCH_KEY)
+    if previous_batch:
+        publish_profile_history_batch(user_id, previous_batch)
+    batch_id = archive_profile_history(
+        user_id, profile, previous_batch_id=previous_batch,
     )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(data)
-        os.replace(tmp_path, str(path))
-    except Exception:
-        # Clean up temp file on failure
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    if batch_id:
+        profile[_PROFILE_HISTORY_BATCH_KEY] = batch_id
+    else:
+        profile.pop(_PROFILE_HISTORY_BATCH_KEY, None)
+    compact = compact_profile_history(profile)
+    data = json.dumps(compact, ensure_ascii=False, indent=2)
+
+    atomic_write_text(path, data)
+    if batch_id and batch_id != previous_batch:
+        publish_profile_history_batch(user_id, batch_id)
 
 
 def _save_profile(profile: dict, user_id: str):
@@ -173,7 +228,12 @@ def _save_profile(profile: dict, user_id: str):
     lock = _get_profile_lock(user_id)
     with lock:
         with exclusive_file_lock(file_mutation_lock_path(_profile_path(user_id))):
-            _save_profile_unlocked(profile, user_id)
+            batch_id = profile.get(_PROFILE_HISTORY_BATCH_KEY)
+            archived = load_profile_history(user_id, published_batch_id=batch_id)
+            if batch_id:
+                publish_profile_history_batch(user_id, batch_id)
+            full = merge_profile_history(profile, archived)
+            _save_profile_unlocked(full, user_id)
 
 
 class ProfileTransactionAbort(Exception):
@@ -193,7 +253,7 @@ def profile_transaction(user_id: str):
     lock = _get_profile_lock(user_id)
     with lock:
         with exclusive_file_lock(file_mutation_lock_path(_profile_path(user_id))):
-            profile = _load_profile_unlocked(user_id)
+            profile = _load_profile_with_history_unlocked(user_id)
             try:
                 yield profile
             except ProfileTransactionAbort:
@@ -227,7 +287,7 @@ def _record_applied_operation(
         profile[_PROFILE_OPERATIONS_KEY] = operations
     # Re-inserting moves a retried record to the newest end of the bounded map.
     operations.pop(operation_id, None)
-    record = {"applied_at": datetime.now().isoformat()}
+    record = {"applied_at": _utc_now_iso()}
     if result is not None:
         record["result"] = copy.deepcopy(result)
     operations[operation_id] = record
@@ -238,7 +298,7 @@ def _prune_confirmed_operations(operations: dict) -> None:
     """Bound old confirmed records without ever evicting recovery markers."""
     if len(operations) <= _PROFILE_OPERATIONS_LIMIT:
         return
-    cutoff = datetime.now() - _PROFILE_OPERATION_PRUNE_GRACE
+    cutoff = _utc_now() - _PROFILE_OPERATION_PRUNE_GRACE
     for operation_id, record in list(operations.items()):
         if len(operations) <= _PROFILE_OPERATIONS_LIMIT:
             break
@@ -248,8 +308,8 @@ def _prune_confirmed_operations(operations: dict) -> None:
         if not isinstance(confirmed_at, str):
             continue
         try:
-            confirmed_time = datetime.fromisoformat(confirmed_at)
-        except ValueError:
+            confirmed_time = _parse_utc_iso(confirmed_at)
+        except (ValueError, TypeError):
             continue
         if confirmed_time <= cutoff:
             operations.pop(operation_id, None)
@@ -259,7 +319,7 @@ def confirm_profile_session_operations(user_id: str, session_id: str) -> int:
     """Mark target records GC-eligible only after the session is fully synced."""
     prefix = f"session-sync:{session_id}:"
     confirmed = 0
-    now = datetime.now().isoformat()
+    now = _utc_now_iso()
     with profile_transaction(user_id) as profile:
         operations = profile.get(_PROFILE_OPERATIONS_KEY)
         if not isinstance(operations, dict):
@@ -305,6 +365,14 @@ def _finite_number(value):
             return None
         return number if math.isfinite(number) else None
     return None
+
+
+def _clamp(number: int | float, low: float, high: float) -> int | float:
+    if number < low:
+        return low
+    if number > high:
+        return high
+    return number
 
 
 def _clean_text(value) -> str:
@@ -366,7 +434,7 @@ def _normalize_mastery(value) -> dict:
                 if number is None:
                     clean.pop(key, None)
                 else:
-                    clean[key] = number
+                    clean[key] = _clamp(number, 0.0, 100.0) if key == "score" else number
         if "notes" in clean:
             notes = _clean_text(clean["notes"])
             if notes:
@@ -417,7 +485,7 @@ def _normalize_dimension_scores(value) -> dict:
             continue
         number = _finite_number(score)
         if number is not None:
-            result[key] = number
+            result[key] = _clamp(number, 0.0, 10.0)
     return result
 
 
@@ -451,7 +519,8 @@ def _normalize_extraction(value, topic: str | None = None) -> dict:
     if "dimension_scores" in source:
         result["dimension_scores"] = _normalize_dimension_scores(source.get("dimension_scores"))
     if "avg_score" in source:
-        result["avg_score"] = _finite_number(source.get("avg_score"))
+        avg = _finite_number(source.get("avg_score"))
+        result["avg_score"] = _clamp(avg, 0.0, 10.0) if avg is not None else None
     return result
 
 
@@ -555,7 +624,7 @@ def _save_insight(mode: str, topic: str | None, summary: str, raw_extraction: di
                 if marker in existing:
                     return False
 
-        now = datetime.now()
+        now = _utc_now()
         path = ins_dir / f"{now:%Y-%m-%d}.md"
         existing = (
             path.read_text(encoding="utf-8", errors="replace")
@@ -648,6 +717,7 @@ def get_profile(user_id: str) -> dict:
     # The operation journal is an internal recovery detail and should not be
     # rendered by profile APIs or included in assistant context.
     profile.pop(_PROFILE_OPERATIONS_KEY, None)
+    profile.pop(_PROFILE_HISTORY_BATCH_KEY, None)
     return profile
 
 
@@ -714,13 +784,15 @@ def update_profile_realtime(
     weak_point: str | None = None,
 ):
     """Lightweight per-answer profile update — no LLM call, just save the data."""
-    now = datetime.now().isoformat()
+    now = _utc_now_iso()
 
     # Resolve the semantic match against a snapshot BEFORE taking the lock — the
     # embedding call can take seconds and must not stall other profile writers.
     # Failure here must not lose the score entry below, so degrade to "no match"
     # (worst case: a near-duplicate weak point gets appended).
-    snapshot = _load_profile(user_id) if weak_point else {}
+    # This read also participates in dispute-alias and slow-decision fencing;
+    # those decisions must see archived reviews, not only the hot JSON window.
+    snapshot = _load_profile_with_history(user_id) if weak_point else {}
     match_ref = None
     if weak_point:
         from backend.vector_memory import find_similar_weak_point_sync
@@ -736,13 +808,15 @@ def update_profile_realtime(
     with profile_transaction(user_id) as profile:
         # Record score
         before_points = snapshot_evidence_points(profile)
-        if score_entry and score_entry.get("score") is not None:
+        raw_entry_score = _finite_number(score_entry.get("score")) if score_entry else None
+        if score_entry and raw_entry_score is not None:
+            clamped_entry_score = _clamp(raw_entry_score, 0.0, 10.0)
             history = profile.setdefault("stats", {}).setdefault("score_history", [])
             history.append({
                 "date": now[:10],
                 "mode": mode,
                 "topic": topic,
-                "avg_score": score_entry["score"],
+                "avg_score": clamped_entry_score,
                 "question": score_entry.get("question", "")[:80],
                 "assessment": score_entry.get("assessment", ""),
             })
@@ -798,8 +872,16 @@ def get_profile_summary(user_id: str) -> str:
         parts.append(f"已完成 {stats['total_sessions']} 次模拟面试")
 
     if profile.get("topic_mastery"):
+        def _fmt_mastery(v: object) -> object:
+            if not isinstance(v, dict):
+                return "-"
+            val = v.get("score")
+            if val is None and v.get("level") is not None:
+                val = v.get("level") * 20
+            return val if val is not None else "-"
+
         mastery = ", ".join(
-            f"{t}: {v.get('score', v.get('level', 0) * 20)}/100"
+            f"{t}: {_fmt_mastery(v)}/100"
             for t, v in profile["topic_mastery"].items()
         )
         parts.append(f"掌握度: {mastery}")
@@ -945,7 +1027,7 @@ def _handle_inactive_observation(profile, snapshot, text, topic, now, source, ev
         if not isinstance(row, dict) or row.get("skipped") or row.get("topic") != topic:
             continue
         score, qid = row.get("score"), row.get("question_id")
-        if (not isinstance(score, (float, int)) or isinstance(score, bool) or not 0 <= score <= 5
+        if (not isinstance(score, (float, int)) or isinstance(score, bool) or not 0 <= score < 6
                 or type(qid) not in (str, int) or not str(qid).strip() or _weak_key(row.get("weak_point")) != _weak_key(text)):
             continue
         if row.get("weak_point_id") and row["weak_point_id"] != point["id"]:
@@ -961,7 +1043,7 @@ def _handle_inactive_observation(profile, snapshot, text, topic, now, source, ev
     if point.get("review_status") == "disputed":
         # A new scored occurrence is evidence, not permission to undo the user's
         # decision. Keep it separate from the immutable point and its counters.
-        history = profile.setdefault("disputed_point_observations", {}).setdefault(point["id"], [])
+        history = profile.setdefault(DISPUTED_OBSERVATIONS, {}).setdefault(point["id"], [])
         if not any(h.get("session_id") == source for h in history):
             history.append({"session_id": source, "questions": rows, "observed_at": now})
         return True
@@ -974,7 +1056,7 @@ def _handle_inactive_observation(profile, snapshot, text, topic, now, source, ev
     point.setdefault("lifecycle_history", []).append(transition)
     point.update(improved=False, times_seen=point.get("times_seen", 1) + 1, last_seen=now,
                  sr={"interval_days": 1, "ease_factor": old_sr.get("ease_factor", 2.5), "repetitions": 0,
-                     "consecutive_high": 0, "last_score": min(r["score"] for r in rows), "next_review": now[:10]})
+                     "consecutive_high": 0, "last_score": min(r["score"] for r in rows), "next_review": date.today().isoformat()})
     marker = f"已掌握: {point['point']}"
     if transition["improved_reason"] == "spaced_repetition_mastery":
         prior = [p for p in profile.get("strong_points", []) if isinstance(p, dict)
@@ -1154,11 +1236,20 @@ def _update_mastery(profile: dict, topic: str | None, mastery_data: dict, now: s
         if not isinstance(data, dict):
             continue
         existing = profile.setdefault("topic_mastery", {}).setdefault(t, {})
-        new_score = data.get("score")
+        new_score = _finite_number(data.get("score"))
         if new_score is not None:
+            new_score = _clamp(new_score, 0.0, 100.0)
             # Backward compat: convert old Lv1-5 to 0-100
-            old_score = existing.get("score", existing.get("level", 0) * 20)
-            merged = round(old_score * (1 - session_weight) + new_score * session_weight, 1)
+            old_raw = _finite_number(existing.get("score"))
+            if old_raw is None:
+                old_level = _finite_number(existing.get("level"))
+                old_raw = (old_level * 20) if old_level is not None else 0.0
+            old_score = _clamp(old_raw, 0.0, 100.0)
+            merged = _clamp(
+                round(old_score * (1 - session_weight) + new_score * session_weight, 1),
+                0.0,
+                100.0,
+            )
             existing["score"] = merged
             existing.pop("level", None)
         if data.get("notes"):
@@ -1215,6 +1306,7 @@ def _update_stats(
     # "is not None", not truthiness: a 0-score session must still be recorded
     # and pull the averages down instead of being silently skipped.
     if avg_score is not None:
+        avg_score = _clamp(avg_score, 0.0, 10.0)
         history = stats.setdefault("score_history", [])
         entry = {"date": now[:10], "mode": mode, "topic": topic, "avg_score": avg_score}
         if dimension_scores:
@@ -1276,6 +1368,8 @@ async def llm_update_profile(
         fields=("new_strengths", "new_gaps"),
     )
     avg_score = _finite_number(avg_score)
+    if avg_score is not None:
+        avg_score = _clamp(avg_score, 0.0, 10.0)
     dimension_scores = _normalize_dimension_scores(dimension_scores)
     session_weight = _finite_number(session_weight)
     if session_weight is None:
@@ -1298,9 +1392,12 @@ async def llm_update_profile(
     # Snapshot for prompt formatting + index remapping. The LLM call below can
     # take tens of seconds; the profile is re-read fresh inside the transaction
     # so concurrent realtime updates landing meanwhile aren't overwritten.
-    snapshot = _load_profile(user_id)
+    # _inactive_exact and _same_review_state depend on the complete dispute
+    # alias/review history while the LLM call is outside the profile lock.
+    snapshot = await asyncio.to_thread(_load_profile_with_history, user_id)
     if _get_applied_operation(snapshot, operation_id) is not None:
-        artifact_summary, artifact_weak, artifact_strong = _operation_artifact_payload(
+        artifact_summary, artifact_weak, artifact_strong = await asyncio.to_thread(
+            _operation_artifact_payload,
             user_id,
             operation_id,
             topic,
@@ -1318,7 +1415,7 @@ async def llm_update_profile(
             operation_id=operation_id,
         )
         return False
-    now = datetime.now().isoformat()
+    now = _utc_now_iso()
 
     # ── LLM-based update for weak/strong points (slow part — OUTSIDE the lock) ──
     # Inactive labels never enter the model's action space, even as proposed
@@ -1382,48 +1479,53 @@ async def llm_update_profile(
                 snapshot, editable_facts, topic, user_id,
             )
 
-    # ── Apply everything to a FRESH profile under the lock (fast, no awaits) ──
-    applied = False
-    with profile_transaction(user_id) as profile:
-        # Another worker may finish while this one waits on the LLM. This check
-        # and the marker write are protected by the same profile transaction.
-        if _get_applied_operation(profile, operation_id) is not None:
-            raise ProfileTransactionAbort
-        before_points = snapshot_evidence_points(profile)
-        source = (operation_id.split(":", 2)[1] if operation_id and operation_id.startswith("session-sync:") else None)
-        evidence = question_evidence or []
-        signals = {(_point_topic(p, topic), _weak_key(_point_text(p))) for p in new_weak_points}
-        signals.update((e["topic"], _weak_key(e.get("weak_point"))) for e in evidence
-                       if isinstance(e, dict) and isinstance(e.get("topic"), str) and e.get("weak_point"))
-        guarded = {(t, text) for t, text in signals if _handle_inactive_observation(
-            profile, snapshot, text, t, now, source, evidence)}
-        allowed_adds = {(_point_topic(p, topic), _weak_key(_point_text(p))) for p in editable_facts} - guarded
-        if ops is not None:
-            source_texts = {(_point_topic(p, topic), _weak_key(_point_text(p))): _point_text(p) for p in editable_facts}
-            _apply_memory_ops(profile, ops, topic, now, snapshot_points,
-                              {t for t, _ in allowed_adds}, strong_scopes, allowed_adds, source_texts)
-        elif resolved_fallback is not None:
-            current_fallback = [(p, ref, t) for p, ref, t in resolved_fallback if (t, _weak_key(p)) in allowed_adds]
-            _apply_deterministic_update(profile, current_fallback, new_strong_points, topic, now)
-        record_observations(profile, before_points, user_id, operation_id, mode, now, question_evidence or ())
+    # ── Apply everything to a FRESH profile under the lock (fast, off event loop) ──
+    def _commit_profile_update() -> bool:
+        committed = False
+        with profile_transaction(user_id) as profile:
+            # Another worker may finish while this one waits on the LLM. This check
+            # and the marker write are protected by the same profile transaction.
+            if _get_applied_operation(profile, operation_id) is not None:
+                raise ProfileTransactionAbort
+            before_points = snapshot_evidence_points(profile)
+            source = (operation_id.split(":", 2)[1] if operation_id and operation_id.startswith("session-sync:") else None)
+            evidence = question_evidence or []
+            signals = {(_point_topic(p, topic), _weak_key(_point_text(p))) for p in new_weak_points}
+            signals.update((e["topic"], _weak_key(e.get("weak_point"))) for e in evidence
+                           if isinstance(e, dict) and isinstance(e.get("topic"), str) and e.get("weak_point"))
+            guarded = {(t, text) for t, text in signals if _handle_inactive_observation(
+                profile, snapshot, text, t, now, source, evidence)}
+            allowed_adds = {(_point_topic(p, topic), _weak_key(_point_text(p))) for p in editable_facts} - guarded
+            if ops is not None:
+                source_texts = {(_point_topic(p, topic), _weak_key(_point_text(p))): _point_text(p) for p in editable_facts}
+                _apply_memory_ops(profile, ops, topic, now, snapshot_points,
+                                  {t for t, _ in allowed_adds}, strong_scopes, allowed_adds, source_texts)
+            elif resolved_fallback is not None:
+                current_fallback = [(p, ref, t) for p, ref, t in resolved_fallback if (t, _weak_key(p)) in allowed_adds]
+                _apply_deterministic_update(profile, current_fallback, new_strong_points, topic, now)
+            record_observations(profile, before_points, user_id, operation_id, mode, now, question_evidence or ())
 
-        # Snapshot current mastery for frontend comparison overlay
-        current_mastery = profile.get("topic_mastery", {})
-        if current_mastery:
-            profile["previous_topic_mastery"] = copy.deepcopy(current_mastery)
+            # Snapshot current mastery for frontend comparison overlay
+            current_mastery = profile.get("topic_mastery", {})
+            if current_mastery:
+                profile["previous_topic_mastery"] = copy.deepcopy(current_mastery)
 
-        # Deterministic updates for mastery / communication / thinking / stats
-        _update_mastery(profile, topic, topic_mastery, now, session_weight)
-        _update_communication(profile, communication)
-        _update_thinking_patterns(profile, thinking_patterns)
-        _update_stats(profile, mode, topic, avg_score, now, answer_count, dimension_scores)
-        _record_applied_operation(
-            profile, operation_id, result=operation_result,
-        )
-        applied = True
+            # Deterministic updates for mastery / communication / thinking / stats
+            _update_mastery(profile, topic, topic_mastery, now, session_weight)
+            _update_communication(profile, communication)
+            _update_thinking_patterns(profile, thinking_patterns)
+            _update_stats(profile, mode, topic, avg_score, now, answer_count, dimension_scores)
+            _record_applied_operation(
+                profile, operation_id, result=operation_result,
+            )
+            committed = True
+        return committed
+
+    applied = await asyncio.to_thread(_commit_profile_update)
 
     if not applied:
-        artifact_summary, artifact_weak, artifact_strong = _operation_artifact_payload(
+        artifact_summary, artifact_weak, artifact_strong = await asyncio.to_thread(
+            _operation_artifact_payload,
             user_id,
             operation_id,
             topic,
@@ -1463,12 +1565,12 @@ async def update_profile_after_interview(
     operation_id: str | None = None,
 ) -> dict:
     """Mem0-style two-stage pipeline: Extract → Update."""
-    profile = _load_profile(user_id)
+    profile = await asyncio.to_thread(_load_profile, user_id)
     operation = _get_applied_operation(profile, operation_id)
     if operation is not None:
         # Re-read through the journal helper so this branch and the
         # llm_update_profile race-loser branches share winner semantics.
-        result = _profile_operation_result(user_id, operation_id)
+        result = await asyncio.to_thread(_profile_operation_result, user_id, operation_id)
         extraction = _normalize_extraction(result, topic)
         await _ensure_profile_artifacts(
             mode=mode,
@@ -1494,7 +1596,7 @@ async def update_profile_after_interview(
     score_text = ""
     if scores:
         score_text = "\n".join(
-            f"- Q: {s.get('question', '?')} → {s.get('score', '?')}/10 ({s.get('assessment', '')})"
+            f"- Q: {s.get('question', '?')} → {s.get('score') if s.get('score') is not None else '-'}/10 ({s.get('assessment', '')})"
             for s in scores
         )
 
@@ -1553,7 +1655,7 @@ async def update_profile_after_interview(
     )
 
     if not applied and operation_id:
-        stored_result = _profile_operation_result(user_id, operation_id)
+        stored_result = await asyncio.to_thread(_profile_operation_result, user_id, operation_id)
         if stored_result is not None:
             return _normalize_extraction(stored_result, topic)
 

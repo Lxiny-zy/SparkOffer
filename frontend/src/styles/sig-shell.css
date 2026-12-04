@@ -2,6 +2,8 @@
    sig Shell, Dense Workspace Kit & Public Editorial Surfaces
    ═══════════════════════════════════════════════════════════ */
 
+@layer components {
+
 .sig-app-shell {
   position: relative;
   isolation: isolate;
@@ -24,7 +26,7 @@
 .sig-page {
   position: relative;
   isolation: isolate;
-  animation: sig-page-enter 0.48s var(--sig-ease-out) both;
+  animation: sig-page-enter 0.48s var(--sig-ease-out) backwards;
 }
 
 .sig-page::before {
@@ -506,4 +508,6 @@
   .sig-workspace-tab::after,
   .sig-workspace-row,
   .sig-workspace-tab { transition: none !important; }
+}
+
 }

@@ -35,6 +35,50 @@ export interface OnlineRagMetricsSectionProps {
   onOpenSessionReview: (sessionId: string) => void;
 }
 
+function splitTopicKeys(raw?: string | null): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function formatTopicLabel(raw: string | null | undefined, topics: Record<string, any>): string {
+  const keys = splitTopicKeys(raw);
+  if (keys.length === 0) return "--";
+  return keys
+    .map((k) => (k === "jd_prep" ? "JD 备面" : topics[k]?.name || k))
+    .join(" / ");
+}
+
+function QualityDistTooltip({
+  active,
+  payload,
+  label,
+}: {
+  active?: boolean;
+  payload?: any[];
+  label?: string;
+}) {
+  if (!active || !payload?.length) return null;
+  return (
+    <div className="bg-popover text-popover-foreground border border-border rounded-md px-3 py-2 text-xs shadow-lg">
+      <div className="font-medium mb-1">{label}</div>
+      <div className="space-y-0.5 font-mono tabular-nums">
+        {payload.map((entry: any) => (
+          <div key={entry.dataKey} className="flex items-center justify-between gap-3">
+            <span className="flex items-center gap-1.5 text-muted-fg">
+              <span className="w-2 h-2 rounded-xs shrink-0" style={{ backgroundColor: entry.color }} />
+              {entry.name}
+            </span>
+            <span className="font-semibold text-foreground">{entry.value ?? 0}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function OnlineRagMetricsSection({
   records,
   selectedTopic,
@@ -43,16 +87,16 @@ export function OnlineRagMetricsSection({
 }: OnlineRagMetricsSectionProps) {
   const filtered = useMemo(() => {
     if (!selectedTopic) return records;
-    return records.filter((r) => r.topic === selectedTopic);
+    return records.filter((r) => splitTopicKeys(r.topic).includes(selectedTopic));
   }, [records, selectedTopic]);
 
   const retrievalRecords = useMemo(
-    () => filtered.filter((r) => r.stage === "question_gen" && r.relevance != null),
+    () => filtered.filter((r) => r.stage === "question_gen" && r.relevance != null && Number.isFinite(r.relevance)),
     [filtered],
   );
 
   const evalRecords = useMemo(
-    () => filtered.filter((r) => r.stage === "answer_eval" && r.faithfulness != null),
+    () => filtered.filter((r) => r.stage === "answer_eval" && r.faithfulness != null && Number.isFinite(r.faithfulness)),
     [filtered],
   );
 
@@ -71,12 +115,12 @@ export function OnlineRagMetricsSection({
       [...retrievalRecords].reverse().map((r, i) => ({
         index: i,
         date: r.created_at?.slice(0, 10) || "",
-        topic: r.topic,
+        topic: formatTopicLabel(r.topic, topics),
         relevance: r.relevance,
         coverage: r.coverage,
         diversity: r.diversity,
       })),
-    [retrievalRecords],
+    [retrievalRecords, topics],
   );
 
   // User-answer grounding trend: scores the user's submitted answer against
@@ -86,43 +130,56 @@ export function OnlineRagMetricsSection({
       [...evalRecords].reverse().map((r, i) => ({
         index: i,
         date: r.created_at?.slice(0, 10) || "",
-        topic: r.topic,
+        topic: formatTopicLabel(r.topic, topics),
         faithfulness: r.faithfulness,
         answer_relevance: r.answer_relevance,
         correctness: r.answer_correctness,
       })),
-    [evalRecords],
+    [evalRecords, topics],
   );
 
   const radarData = useMemo(() => {
     const byTopic: Record<string, number[]> = {};
     for (const r of retrievalRecords) {
-      if (!byTopic[r.topic]) byTopic[r.topic] = [];
-      if (r.relevance != null) byTopic[r.topic].push(r.relevance);
+      if (r.relevance == null || !Number.isFinite(r.relevance)) continue;
+      const keys = splitTopicKeys(r.topic);
+      const targets = selectedTopic ? keys.filter((k) => k === selectedTopic) : (keys.length ? keys : ["unknown"]);
+      for (const k of targets) {
+        if (!byTopic[k]) byTopic[k] = [];
+        byTopic[k].push(r.relevance);
+      }
     }
     return Object.entries(byTopic).map(([topic, vals]) => ({
-      topic: topics[topic]?.name || topic,
+      topic: topic === "jd_prep" ? "JD 备面" : topics[topic]?.name || topic,
       relevance: Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 100),
     }));
-  }, [retrievalRecords, topics]);
+  }, [retrievalRecords, selectedTopic, topics]);
 
-  // Buckets follow METRIC_SPEC.relevance (normal starts at 0.45, excellent >= 0.7).
+  const relSpec = METRIC_SPEC.relevance;
+  const relNormMinPct = Math.round(relSpec.normal[0] * 100);
+  const relExcPct = Math.round(relSpec.excellent * 100);
+
+  // Buckets follow METRIC_SPEC.relevance.
   const qualityDist = useMemo(() => {
     const spec = METRIC_SPEC.relevance;
     const byTopic: Record<string, { excellent: number; good: number; fair: number; poor: number }> = {};
     for (const r of retrievalRecords) {
-      if (!byTopic[r.topic]) byTopic[r.topic] = { excellent: 0, good: 0, fair: 0, poor: 0 };
       const v = r.relevance ?? 0;
-      if (v >= spec.excellent) byTopic[r.topic].excellent++;
-      else if (v >= spec.normal[0]) byTopic[r.topic].good++;
-      else if (v >= 0.3) byTopic[r.topic].fair++;
-      else byTopic[r.topic].poor++;
+      const keys = splitTopicKeys(r.topic);
+      const targets = selectedTopic ? keys.filter((k) => k === selectedTopic) : (keys.length ? keys : ["unknown"]);
+      for (const k of targets) {
+        if (!byTopic[k]) byTopic[k] = { excellent: 0, good: 0, fair: 0, poor: 0 };
+        if (v >= spec.excellent) byTopic[k].excellent++;
+        else if (v >= spec.normal[0]) byTopic[k].good++;
+        else if (v >= 0.3) byTopic[k].fair++;
+        else byTopic[k].poor++;
+      }
     }
     return Object.entries(byTopic).map(([topic, d]) => ({
-      topic: topics[topic]?.name || topic,
+      topic: topic === "jd_prep" ? "JD 备面" : topics[topic]?.name || topic,
       ...d,
     }));
-  }, [retrievalRecords, topics]);
+  }, [retrievalRecords, selectedTopic, topics]);
 
   const recentSessions = useMemo(() => {
     const map: Record<string, { retrieval?: RAGMetricsRecord; eval?: RAGMetricsRecord }> = {};
@@ -170,7 +227,7 @@ export function OnlineRagMetricsSection({
               label="平均作答依据一致性"
               value={avgFaithfulness}
               delta={faithfulnessDelta}
-              metricKey="faithfulness"
+              metricKey="online_faithfulness"
             />
             <div className="rounded-md border border-border bg-card px-4 py-3 text-center">
               <div className="text-[11px] text-muted-fg mb-1">检索 Sessions</div>
@@ -246,11 +303,11 @@ export function OnlineRagMetricsSection({
                       <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
                       <XAxis dataKey="topic" tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} />
                       <YAxis tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} />
-                      <Tooltip />
+                      <Tooltip content={<QualityDistTooltip />} cursor={{ fill: "var(--muted)" }} />
                       <Legend wrapperStyle={{ fontSize: 10 }} iconSize={8} />
-                      <Bar dataKey="excellent" stackId="a" fill="var(--green)" name="优秀 (≥70%)" radius={[0, 0, 0, 0]} />
-                      <Bar dataKey="good" stackId="a" fill="var(--sig-chart-2)" name="正常 (45-70%)" />
-                      <Bar dataKey="fair" stackId="a" fill="var(--warning)" name="偏低 (30-45%)" />
+                      <Bar dataKey="excellent" stackId="a" fill="var(--green)" name={`优秀 (≥${relExcPct}%)`} radius={[0, 0, 0, 0]} />
+                      <Bar dataKey="good" stackId="a" fill="var(--sig-chart-2)" name={`正常 (${relNormMinPct}-${relExcPct}%)`} />
+                      <Bar dataKey="fair" stackId="a" fill="var(--warning)" name={`偏低 (30-${relNormMinPct}%)`} />
                       <Bar dataKey="poor" stackId="a" fill="var(--red)" name="差 (<30%)" radius={[4, 4, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
@@ -317,13 +374,20 @@ export function OnlineRagMetricsSection({
                       {recentSessions.map(({ session_id, retrieval, eval: evalR }) => (
                         <tr key={session_id} className="border-b border-border/50 hover:bg-muted/30 transition-colors">
                           <td className="py-2 px-2 sig-num text-[11px] text-muted-fg">
-                            {session_id.slice(0, 8)}
+                            <div className="inline-flex items-center gap-1.5 flex-wrap">
+                              <span>{session_id.slice(0, 8)}</span>
+                              {Boolean(retrieval?.detail?.from_cache) && (
+                                <span
+                                  className="sig-badge text-[10px] py-0.5 px-1.5"
+                                  title="本次检索命中上下文缓存，指标沿用缓存源检索结果"
+                                >
+                                  缓存复用
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-2 px-2">
-                            {topics[retrieval?.topic || evalR?.topic || ""]?.name
-                              || retrieval?.topic
-                              || evalR?.topic
-                              || "--"}
+                            {formatTopicLabel(retrieval?.topic || evalR?.topic, topics)}
                           </td>
                           <td className="py-2 px-2 text-center">
                             <MetricPill value={retrieval?.relevance} metricKey="relevance" />
@@ -335,7 +399,7 @@ export function OnlineRagMetricsSection({
                             <MetricPill value={retrieval?.diversity} metricKey="diversity" />
                           </td>
                           <td className="py-2 px-2 text-center">
-                            <MetricPill value={evalR?.faithfulness} metricKey="faithfulness" />
+                            <MetricPill value={evalR?.faithfulness} metricKey="online_faithfulness" />
                           </td>
                           <td className="py-2 px-2 text-center">
                             <MetricPill value={evalR?.answer_relevance} metricKey="answer_relevance" />

@@ -67,7 +67,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
   const [evalProgress, setEvalProgress] = useState("");
   const [evalError, setEvalError] = useState<string | null>(null);
   const [hints, setHints] = useState<Record<string | number, HintState>>({});
-  const [hintLoading, setHintLoading] = useState(false);
+  const [hintLoadingMap, setHintLoadingMap] = useState<Record<string | number, boolean>>({});
   const [showEndConfirm, setShowEndConfirm] = useState(false);
 
   const hasLocalResumeContent = initData.mode === "resume" && !!initData.message;
@@ -80,23 +80,43 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
   const [restoreAttempt, setRestoreAttempt] = useState(0);
   const [batchReconciled, setBatchReconciled] = useState(false);
   const mounted = useRef(false);
+  const anyHintLoading = Object.values(hintLoadingMap).some(Boolean);
 
   useLearningActivity(
     sessionId,
     "training",
-    !restoring && !restoreError && (!isBatchMode || batchReconciled) && !finished && !submitting && !reviewing && !sending && !hintLoading
+    !restoring && !restoreError && (!isBatchMode || batchReconciled) && !finished && !submitting && !reviewing && !sending && !anyHintLoading
   );
 
   const autoEvalDoneRef = useRef(false);
   const sendingRef = useRef(false);
+  const endingRef = useRef(false);
+  const endAbortRef = useRef<AbortController | null>(null);
+  const hintInFlightRef = useRef<Set<string | number>>(new Set());
+  const hintAbortMapRef = useRef<Map<string | number, AbortController>>(new Map());
 
   useEffect(() => {
     mounted.current = true;
+    const hintControllers = hintAbortMapRef.current;
     return () => {
       mounted.current = false;
       resumeRequestRef.current?.abort();
+      endAbortRef.current?.abort();
+      hintControllers.forEach((ctrl) => ctrl.abort());
+      hintControllers.clear();
     };
   }, []);
+
+  useEffect(() => {
+    if (!showEndConfirm) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !reviewing && !submitting) {
+        setShowEndConfirm(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [showEndConfirm, reviewing, submitting]);
 
   const draftKey = sessionId ? `drill:draft:${sessionId}` : null;
   const resumePendingKey = sessionId ? `resume:pending:${sessionId}` : null;
@@ -355,8 +375,9 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
   };
 
   const handleHint = async () => {
-    if (!currentQ || hintLoading || !sessionId) return;
+    if (!currentQ || !sessionId) return;
     const qid = currentQ.id;
+    if (hintInFlightRef.current.has(qid)) return;
     const current: HintState = hints[qid] || { stage: "none" };
     const nextMode = current.stage === "none" ? "hint" : "full";
     if (current.stage === "full") return;
@@ -364,28 +385,58 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
       setHints((p) => ({ ...p, [qid]: { ...p[qid], stage: nextMode } as HintState }));
       return;
     }
-    setHintLoading(true);
+    hintInFlightRef.current.add(qid);
+    setHintLoadingMap((p) => ({ ...p, [qid]: true }));
+    hintAbortMapRef.current.get(qid)?.abort();
+    const controller = new AbortController();
+    hintAbortMapRef.current.set(qid, controller);
     try {
       const topic = effectiveInit.topic || "";
-      const data = await getReferenceAnswer(topic, currentQ.question, sessionId, qid, false, nextMode);
+      const data = await getReferenceAnswer(
+        topic,
+        currentQ.question,
+        sessionId,
+        qid,
+        false,
+        nextMode,
+        undefined,
+        controller.signal,
+      );
+      if (!mounted.current || controller.signal.aborted) return;
       setHints((p) => ({
         ...p,
         [qid]: { ...p[qid], [nextMode]: data.reference_answer, stage: nextMode } as HintState,
       }));
-    } catch {
-      toast.error(nextMode === "hint" ? "提示获取失败，请重试" : "参考答案获取失败，请重试");
+    } catch (err: any) {
+      if (mounted.current && !controller.signal.aborted && err?.name !== "AbortError") {
+        toast.error(nextMode === "hint" ? "提示获取失败，请重试" : "参考答案获取失败，请重试");
+      }
     } finally {
-      setHintLoading(false);
+      hintInFlightRef.current.delete(qid);
+      if (hintAbortMapRef.current.get(qid) === controller) {
+        hintAbortMapRef.current.delete(qid);
+      }
+      if (mounted.current) {
+        setHintLoadingMap((p) => {
+          const next = { ...p };
+          delete next[qid];
+          return next;
+        });
+      }
     }
   };
 
   const handleEndBatch = async () => {
-    if (!batchReconciled || submitting) return;
+    if (!batchReconciled || submitting || endingRef.current) return;
     if (restoredMeta?.hasReview) { navigate(`/review/${sessionId}`, { replace: true }); return; }
+    endingRef.current = true;
     setShowEndConfirm(false);
     setSubmitting(true);
     setEvalProgress("");
     setEvalError(null);
+    endAbortRef.current?.abort();
+    const controller = new AbortController();
+    endAbortRef.current = controller;
     try {
       const answerList = questions.map((q) => ({
         question_id: q.id,
@@ -393,12 +444,14 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
       }));
       let ragMetrics: RAGEvalMetrics | null = null;
       const data = await endInterview(sessionId, answerList, {
-        onProgress: (msg) => setEvalProgress(msg),
+        onProgress: (msg) => {
+          if (mounted.current && !controller.signal.aborted) setEvalProgress(msg);
+        },
         onRAGMetrics: (m) => {
           ragMetrics = m;
         },
-      });
-      if (!mounted.current) return;
+      }, controller.signal);
+      if (!mounted.current || controller.signal.aborted) return;
       disableAndClearDraft();
       navigate(`/review/${sessionId}`, {
         replace: true,
@@ -416,10 +469,13 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
           ragEvalMetrics: ragMetrics,
         },
       });
-    } catch (err: unknown) {
+    } catch (err: any) {
+      if (controller.signal.aborted || err?.name === "AbortError" || !mounted.current) return;
       setEvalError(err instanceof Error ? err.message : "评估失败，请重试");
     } finally {
-      setSubmitting(false);
+      if (endAbortRef.current === controller) endAbortRef.current = null;
+      endingRef.current = false;
+      if (mounted.current) setSubmitting(false);
     }
   };
 
@@ -437,7 +493,20 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
 
   const handleSend = async () => {
     const text = input.trim();
-    if (!sessionId || !text || sending || resumeRestoreWarning) return;
+    if (
+      !sessionId ||
+      !text ||
+      sending ||
+      sendingRef.current ||
+      reviewing ||
+      endingRef.current ||
+      withdrawing ||
+      finished ||
+      !!resumeSendError ||
+      !!resumeRestoreWarning
+    ) {
+      return;
+    }
     writeResumePendingTurn(resumePendingKey, text, messages.length);
     setMessages((prev) => [...prev, { role: "user", content: text }]);
     setInput("");
@@ -446,6 +515,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
     sendingRef.current = true;
     setSendProgress("");
     setResumeSendError(null);
+    resumeRequestRef.current?.abort();
     const controller = new AbortController();
     resumeRequestRef.current = controller;
     try {
@@ -481,8 +551,12 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
     if (
       !sessionId ||
       sending ||
+      sendingRef.current ||
       resumeRequestRef.current ||
       reviewing ||
+      endingRef.current ||
+      withdrawing ||
+      finished ||
       resumeRestoreWarning ||
       !message ||
       (!isRecovery && (lastAssistant?.role !== "assistant" || lastUser?.role !== "user"))
@@ -492,6 +566,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
     setSending(true);
     sendingRef.current = true;
     setSendProgress(isRecovery ? "正在恢复上一轮回复..." : "正在重新生成上一轮回复...");
+    resumeRequestRef.current?.abort();
     const controller = new AbortController();
     resumeRequestRef.current = controller;
     try {
@@ -554,15 +629,33 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
   };
 
   const handleEndResume = async () => {
-    if (!sessionId || sending || resumeSendError || resumeRestoreWarning) return;
+    if (
+      !sessionId ||
+      sending ||
+      sendingRef.current ||
+      reviewing ||
+      endingRef.current ||
+      withdrawing ||
+      resumeSendError ||
+      resumeRestoreWarning
+    ) {
+      return;
+    }
+    endingRef.current = true;
     setShowEndConfirm(false);
     setReviewing(true);
     setEvalProgress("");
     setResumeEvalError(null);
+    endAbortRef.current?.abort();
+    const controller = new AbortController();
+    endAbortRef.current = controller;
     try {
       const data = await endInterview(sessionId, null, {
-        onProgress: (msg) => setEvalProgress(msg),
-      });
+        onProgress: (msg) => {
+          if (mounted.current && !controller.signal.aborted) setEvalProgress(msg);
+        },
+      }, controller.signal);
+      if (!mounted.current || controller.signal.aborted) return;
       navigate(`/review/${sessionId}`, {
         state: {
           review: data.review,
@@ -572,10 +665,13 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
           avg_score: data.avg_score,
         },
       });
-    } catch (err: unknown) {
+    } catch (err: any) {
+      if (controller.signal.aborted || err?.name === "AbortError" || !mounted.current) return;
       setResumeEvalError(err instanceof Error ? err.message : "复盘生成失败，请重试");
     } finally {
-      setReviewing(false);
+      if (endAbortRef.current === controller) endAbortRef.current = null;
+      endingRef.current = false;
+      if (mounted.current) setReviewing(false);
     }
   };
 
@@ -644,7 +740,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
           answers={answers}
           drillInput={drillInput}
           hints={hints}
-          hintLoading={hintLoading}
+          hintLoading={currentQ ? !!hintLoadingMap[currentQ.id] : false}
           submitting={submitting}
           finished={finished}
           restoring={restoring}
@@ -689,8 +785,19 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
       )}
 
       {showEndConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "var(--sig-overlay)" }}>
-          <Card className="w-full max-w-sm mx-4 animate-fade-in">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center"
+          style={{ background: "var(--sig-overlay)" }}
+          onClick={() => {
+            if (!reviewing && !submitting) setShowEndConfirm(false);
+          }}
+        >
+          <Card
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-sm mx-4 animate-fade-in"
+            onClick={(e) => e.stopPropagation()}
+          >
             <CardContent className="p-5 text-center space-y-4">
               <h3 className="text-lg font-semibold">
                 {isBatchMode ? (isJobPrep ? "确定结束备面？" : "确定结束训练？") : "确定结束面试？"}
@@ -701,13 +808,17 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
                   : "结束后将生成面试复盘报告。"}
               </p>
               <div className="flex justify-center gap-3 pt-2">
-                <Button variant="outline" onClick={() => setShowEndConfirm(false)}>
+                <Button variant="outline" onClick={() => setShowEndConfirm(false)} disabled={reviewing || submitting}>
                   继续答题
                 </Button>
                 <Button
                   variant="destructive"
                   onClick={() => void (isBatchMode ? handleEndBatch() : handleEndResume())}
-                  disabled={!isBatchMode && (sending || !!resumeSendError || !!resumeRestoreWarning)}
+                  disabled={
+                    reviewing ||
+                    submitting ||
+                    (!isBatchMode && (sending || withdrawing || !!resumeSendError || !!resumeRestoreWarning))
+                  }
                 >
                   确认结束
                 </Button>

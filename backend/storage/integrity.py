@@ -45,6 +45,8 @@ _USER_SCOPED_TABLES = (
     "knowledge_cards",
     "pending_index_rebuilds",
     "resume_card_indexes",
+    "profile_history_archive",
+    "profile_history_archive_batches",
 )
 
 _PRIMARY_KEY_FALLBACKS = {

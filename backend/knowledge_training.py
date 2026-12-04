@@ -55,6 +55,31 @@ class KnowledgeSection:
     # the request); set when one batch mixes sections from several topics, as
     # resume-aggregated generation does, so each card is filed under its source.
     topic: str = ""
+    # Set by the complete topic collector, not by the possibly sampled batch.
+    # This keeps card IDs stable even when duplicate-path sections are sampled
+    # in different requests.
+    duplicate_ref: bool = False
+
+    @property
+    def section_id(self) -> str:
+        """Stable, non-display identity for this exact source section.
+
+        A header is useful presentation text but is not unique: Markdown allows
+        repeated headings in a file. Include the source coordinates and content
+        in the digest so those sections remain distinct without changing the
+        user-visible header path.
+        """
+        identity = json.dumps(
+            [
+                self.topic.strip(),
+                self.filename.strip().replace("\\", "/"),
+                self.header_path.strip(),
+                self.content,
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
 @dataclass
@@ -286,6 +311,12 @@ def collect_topic_sections(user_id: str, topic: str, mode: str = "random") -> li
     selected = trainable or deduped
     for section in selected:
         section.topic = topic
+    counts: dict[tuple[str, str], int] = {}
+    for section in selected:
+        key = _section_ref_key(section)
+        counts[key] = counts.get(key, 0) + 1
+    for section in selected:
+        section.duplicate_ref = counts[_section_ref_key(section)] > 1
     return selected
 
 
@@ -295,7 +326,7 @@ def sample_topic_sections(
     count: int,
     mode: str = "random",
     seed: str | None = None,
-    exclude_section_keys: set[tuple[str, str]] | None = None,
+    exclude_section_keys: set[tuple[str, ...]] | None = None,
 ) -> tuple[list[KnowledgeSection], str]:
     if mode not in SUPPORTED_MODES:
         raise ValueError("当前版本仅支持随机知识点和高频考点模式")
@@ -308,12 +339,15 @@ def sample_topic_sections(
     # turned into cards yet, so each round covers new ground. Only fall back to
     # already-carded sections when there aren't enough fresh ones.
     if exclude_section_keys:
-        uncovered = [s for s in sections if _section_ref_key(s) not in exclude_section_keys]
+        uncovered = [
+            s for s in sections
+            if not _section_is_covered(s, exclude_section_keys)
+        ]
         if len(uncovered) >= count:
             sampled = _coherent_section_sample(uncovered, count, rnd)
             return sampled, seed_value
         if uncovered:
-            covered = [s for s in sections if _section_ref_key(s) in exclude_section_keys]
+            covered = [s for s in sections if s not in uncovered]
             fill = _coherent_section_sample(covered, count - len(uncovered), rnd)
             return (_coherent_section_sample(uncovered, len(uncovered), rnd) + fill)[:count], seed_value
         # Everything is already covered → allow re-coverage (review-by-regeneration).
@@ -422,12 +456,66 @@ def _section_ref_key(section: KnowledgeSection) -> tuple[str, str]:
     return (section.filename.strip(), section.header_path.strip())
 
 
+def _section_identity_key(section: KnowledgeSection) -> tuple[str, str, str]:
+    return (section.filename.strip(), section.header_path.strip(), section.section_id)
+
+
+def _section_is_covered(section: KnowledgeSection, covered: set[tuple[str, ...]]) -> bool:
+    if _section_identity_key(section) in covered:
+        return True
+    # Older cards have only filename/header. That path can stand for a source
+    # section only when the current collector says the path is unique.
+    return not section.duplicate_ref and _section_ref_key(section) in covered
+
+
 def _ref_key(filename: str, header_path: str) -> tuple[str, str]:
     return (filename.strip(), header_path.strip())
 
 
-def _section_by_ref(sections: list[KnowledgeSection]) -> dict[tuple[str, str], KnowledgeSection]:
-    return {_section_ref_key(section): section for section in sections}
+def _sections_by_ref(
+    sections: list[KnowledgeSection],
+) -> dict[tuple[str, str], list[KnowledgeSection]]:
+    by_ref: dict[tuple[str, str], list[KnowledgeSection]] = {}
+    for section in sections:
+        by_ref.setdefault(_section_ref_key(section), []).append(section)
+    return by_ref
+
+
+def _section_by_identity(
+    ref: dict[str, Any],
+    sections: list[KnowledgeSection],
+    by_ref: dict[tuple[str, str], list[KnowledgeSection]] | None = None,
+) -> KnowledgeSection | None:
+    """Resolve a source ref only when its identity is exact or unambiguous.
+
+    Old card/index payloads contain filename + header_path only. They remain
+    compatible when that legacy pair identifies exactly one current section;
+    repeated headings must carry section_id or they are not attributed.
+    """
+    filename = _coerce_text(ref.get("filename"))
+    header_path = _coerce_text(ref.get("header_path"))
+    if not filename or not header_path:
+        return None
+    pair = _ref_key(filename, header_path)
+    candidates = (by_ref or _sections_by_ref(sections)).get(pair, [])
+    section_id = _coerce_text(ref.get("section_id"))
+    if section_id:
+        matches = [section for section in candidates if section.section_id == section_id]
+    else:
+        matches = (
+            candidates
+            if len(candidates) == 1 and not candidates[0].duplicate_ref
+            else []
+        )
+    return matches[0] if len(matches) == 1 else None
+
+
+def _source_ref_for(section: KnowledgeSection) -> dict[str, str]:
+    return {
+        "filename": section.filename,
+        "header_path": section.header_path,
+        "section_id": section.section_id,
+    }
 
 
 def _source_index_section(value: Any, sections: list[KnowledgeSection]) -> KnowledgeSection | None:
@@ -444,7 +532,7 @@ def _fallback_section(
     item: dict[str, Any],
     positional: KnowledgeSection,
     sections: list[KnowledgeSection],
-) -> tuple[KnowledgeSection, bool]:
+) -> tuple[KnowledgeSection | None, bool]:
     """
     Resolve the authoritative source section for a card.
 
@@ -456,17 +544,29 @@ def _fallback_section(
     if indexed:
         return indexed, True
 
-    by_ref = _section_by_ref(sections)
+    by_ref = _sections_by_ref(sections)
     raw_refs = item.get("source_refs")
     if isinstance(raw_refs, list):
+        saw_ambiguous_legacy_ref = False
+        saw_unresolvable_exact_ref = False
         for ref in raw_refs:
             if not isinstance(ref, dict):
                 continue
-            filename = _coerce_text(ref.get("filename"))
-            header_path = _coerce_text(ref.get("header_path"))
-            section = by_ref.get(_ref_key(filename, header_path))
+            section = _section_by_identity(ref, sections, by_ref)
             if section:
                 return section, False
+            if _coerce_text(ref.get("section_id")):
+                saw_unresolvable_exact_ref = True
+            else:
+                pair = _ref_key(_coerce_text(ref.get("filename")), _coerce_text(ref.get("header_path")))
+                matches = by_ref.get(pair, [])
+                if pair[0] and (len(matches) > 1 or any(section.duplicate_ref for section in matches)):
+                    saw_ambiguous_legacy_ref = True
+        if saw_ambiguous_legacy_ref or saw_unresolvable_exact_ref:
+            # Falling back to position would silently attach a card to a
+            # different copy; an invalid explicit identity is not permission
+            # to guess either.
+            return None, False
     return positional, False
 
 
@@ -543,21 +643,21 @@ def _normalize_source_refs(
                          (set when fallback came from source_index)
     """
     if prefer_fallback:
-        return [{"filename": fallback.filename, "header_path": fallback.header_path}]
+        return [_source_ref_for(fallback)]
 
     refs: list[dict[str, str]] = []
-    by_ref = _section_by_ref(sections)
+    by_ref = _sections_by_ref(sections)
     if isinstance(value, list):
         for ref in value:
             if not isinstance(ref, dict):
                 continue
-            filename = _coerce_text(ref.get("filename"))
-            header_path = _coerce_text(ref.get("header_path"))
-            key = _ref_key(filename, header_path)
-            if key in by_ref:
-                refs.append({"filename": filename, "header_path": header_path})
+            section = _section_by_identity(ref, sections, by_ref)
+            if section:
+                normalized = _source_ref_for(section)
+                if normalized not in refs:
+                    refs.append(normalized)
     if not refs:
-        refs.append({"filename": fallback.filename, "header_path": fallback.header_path})
+        refs.append(_source_ref_for(fallback))
     return refs[:3]
 
 
@@ -569,11 +669,18 @@ def normalize_training_cards(
 ) -> list[dict[str, Any]]:
     if not sections:
         return []
+    # Collectors set this for aggregated batches. Single-topic sections also
+    # receive it here before their source identities are serialized.
+    for section in sections:
+        if not section.topic:
+            section.topic = topic
     parsed = _parse_llm_cards(raw)
     cards: list[KnowledgeTrainingCard] = []
     for i, item in enumerate(parsed):
         positional = sections[min(i, len(sections) - 1)]
         fallback, from_index = _fallback_section(item, positional, sections)
+        if fallback is None:
+            continue
         title = _coerce_text(item.get("title"))[:120]
         knowledge = _format_knowledge(item.get("knowledge"))
         example = _coerce_text(item.get("example"))
@@ -595,9 +702,17 @@ def normalize_training_cards(
             item.get("source_refs"), fallback, sections, prefer_fallback=from_index
         )
         card_topic = fallback.topic or topic
-        card_hash = hashlib.sha1(
-            f"{card_topic}|{title}|{source_refs[0]['filename']}|{source_refs[0].get('header_path', '')}".encode("utf-8")
-        ).hexdigest()[:12]
+        first_ref = source_refs[0]
+        card_seed = f"{card_topic}|{title}|{first_ref['filename']}|{first_ref.get('header_path', '')}"
+        # Preserve existing IDs for ordinary unique headings. When headings are
+        # duplicated, include the exact section identity to prevent distinct
+        # source sections with the same title/path from colliding.
+        if fallback.duplicate_ref or sum(
+            1 for section in sections
+            if _section_ref_key(section) == _ref_key(first_ref["filename"], first_ref.get("header_path", ""))
+        ) > 1:
+            card_seed += f"|{first_ref['section_id']}"
+        card_hash = hashlib.sha1(card_seed.encode("utf-8")).hexdigest()[:12]
         cards.append(KnowledgeTrainingCard(
             id=f"kt-{card_hash}",
             topic=card_topic,

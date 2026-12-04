@@ -1,4 +1,4 @@
-import { API_BASE, authHeaders, handleStreamUnauthorized, iterSSEFrames } from "./client";
+import { API_BASE, authHeaders, handleStreamUnauthorized, iterSSEFrames, readApiError } from "./client";
 import { SSETerminalError, withSSETimeoutGen } from "./sse";
 import type { ChatMessage } from "../types/api";
 
@@ -43,10 +43,14 @@ export async function fetchAssistantHistory(): Promise<ChatMessage[]> {
  * Clear all assistant chat history for the current user.
  */
 export async function clearAssistantHistory(): Promise<void> {
-  await fetch(`${API_BASE}/assistant/history`, {
+  const res = await fetch(`${API_BASE}/assistant/history`, {
     method: "DELETE",
     headers: authHeaders(),
   });
+  if (handleStreamUnauthorized(res)) {
+    throw new Error("登录已过期，请重新登录");
+  }
+  if (!res.ok) throw await readApiError(res);
 }
 
 /**
@@ -79,7 +83,7 @@ export function streamAssistantChat(message: string, signal?: AbortSignal): Asyn
     }
 
     if (!res.ok) {
-      throw new Error(`Assistant error: ${res.status}`);
+      throw await readApiError(res);
     }
 
     let sawDone = false;

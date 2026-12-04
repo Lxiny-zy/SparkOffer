@@ -168,7 +168,7 @@ export default function FloatingAssistant() {
                   <Loader2 size={14} className="animate-spin text-primary" />
                   <span>正在唤醒小鱼学姐…</span>
                 </div>
-                <button onClick={closePanel} className="sig-iconbtn w-7 h-7" aria-label="Close assistant">
+                <button type="button" onClick={closePanel} className="sig-iconbtn w-7 h-7" aria-label="Close assistant">
                   <X size={14} />
                 </button>
               </div>
@@ -184,6 +184,7 @@ export default function FloatingAssistant() {
         const peekBottom = Math.max(0, Math.min(vh - 80, btnPos.y + 16));
         return (
           <button
+            type="button"
             onClick={handlePeekClick}
             onMouseEnter={() => setIsPeekHovered(true)}
             onMouseLeave={() => setIsPeekHovered(false)}
@@ -224,6 +225,7 @@ export default function FloatingAssistant() {
 
       {!isOpen && !effectivePeeking && (
         <button
+          type="button"
           onClick={handleButtonClick}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
@@ -248,6 +250,7 @@ export default function FloatingAssistant() {
               : "right 0.25s cubic-bezier(0.2,0,0,1), bottom 0.25s cubic-bezier(0.2,0,0,1), box-shadow 0.2s, transform 0.2s, border-color 0.2s",
             touchAction: "none",
           }}
+          aria-label="Open assistant"
           title="拖动我或点我聊聊～（拖到右边缘会收起为偷看状态）"
         >
           <CatAvatar

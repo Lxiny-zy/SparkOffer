@@ -32,6 +32,24 @@ def _observe_qa_ingest_task(task: asyncio.Task) -> None:
         logger.error("Detached QA knowledge ingestion failed: %s", error)
 
 
+async def stop(timeout: float = 10.0) -> None:
+    """Drain or cancel detached QA knowledge ingestion tasks during shutdown."""
+    tasks = tuple(_qa_ingest_tasks)
+    if not tasks:
+        return
+    done, pending = await asyncio.wait(tasks, timeout=max(0.1, timeout))
+    for task in pending:
+        if not task.done():
+            task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    _qa_ingest_tasks.difference_update(done)
+    _qa_ingest_tasks.difference_update(pending)
+
+
+stop_qa_ingest_tasks = stop
+
+
 class QASessionCreateRequest(BaseModel):
     title: str = Field(default="新对话", max_length=200)
 
@@ -127,8 +145,17 @@ def chat(
         raise HTTPException(400, "消息不能为空")
     if not store.get_session(session_id, user_id):
         raise HTTPException(404, "会话不存在")
+    from backend.qa_arena import (
+        QAUploadQuotaExceededError,
+        check_user_upload_quota,
+        stream_qa_chat,
+    )
+    if images:
+        try:
+            check_user_upload_quota(user_id, images)
+        except QAUploadQuotaExceededError as exc:
+            raise HTTPException(413, str(exc)) from exc
 
-    from backend.qa_arena import stream_qa_chat
     return streaming_response(stream_qa_chat(session_id, message, user_id, images))
 
 
@@ -193,13 +220,13 @@ async def ingest_knowledge(
     取 body.content（前端传当前预览的卡片）；为空时回退读已保存的总结文件。
     分类 + 事实化清洗 + 写入用户知识库 + 增量嵌入，返回 {ok, topic, reason}。
     """
-    if not store.get_session(session_id, user_id):
+    if not await asyncio.to_thread(store.get_session, session_id, user_id):
         raise HTTPException(404, "会话不存在")
 
     content = (body.content if body else "").strip()
     if not content:
         from backend.qa_arena import get_summary_file
-        saved = get_summary_file(session_id, user_id)
+        saved = await asyncio.to_thread(get_summary_file, session_id, user_id)
         if saved:
             content = saved[0]
     if not content:
@@ -212,7 +239,8 @@ async def ingest_knowledge(
     idempotency_marker = hashlib.sha256(
         f"{user_id}\0{session_id}\0{idempotency_key}".encode("utf-8")
     ).hexdigest()
-    claim, cached, claim_token = store.claim_ingest_request(
+    claim, cached, claim_token = await asyncio.to_thread(
+        store.claim_ingest_request,
         session_id,
         user_id,
         idempotency_key,
@@ -238,7 +266,8 @@ async def ingest_knowledge(
         while True:
             await asyncio.sleep(30)
             try:
-                renewed = store.renew_ingest_request(
+                renewed = await asyncio.to_thread(
+                    store.renew_ingest_request,
                     session_id,
                     user_id,
                     idempotency_key,
@@ -261,9 +290,10 @@ async def ingest_knowledge(
     async def execute_claimed_ingest() -> dict:
         renewal_task = asyncio.create_task(renew_claim())
 
-        def abandon_failed_claim() -> None:
+        async def abandon_failed_claim() -> None:
             try:
-                store.abandon_ingest_request(
+                await asyncio.to_thread(
+                    store.abandon_ingest_request,
                     session_id,
                     user_id,
                     idempotency_key,
@@ -290,12 +320,13 @@ async def ingest_knowledge(
                 # during shutdown, so releasing here could admit a duplicate.
                 raise
             except Exception:
-                abandon_failed_claim()
+                await abandon_failed_claim()
                 raise
 
             if result.get("ok"):
                 try:
-                    completed = store.complete_ingest_request(
+                    completed = await asyncio.to_thread(
+                        store.complete_ingest_request,
                         session_id,
                         user_id,
                         idempotency_key,
@@ -304,7 +335,7 @@ async def ingest_knowledge(
                         result,
                     )
                 except Exception:
-                    abandon_failed_claim()
+                    await abandon_failed_claim()
                     raise
                 if not completed:
                     raise HTTPException(
@@ -313,7 +344,8 @@ async def ingest_knowledge(
                     )
             else:
                 try:
-                    store.release_ingest_request(
+                    await asyncio.to_thread(
+                        store.release_ingest_request,
                         session_id,
                         user_id,
                         idempotency_key,
@@ -321,7 +353,7 @@ async def ingest_knowledge(
                         claim_token,
                     )
                 except Exception:
-                    abandon_failed_claim()
+                    await abandon_failed_claim()
                     raise
             return result
         finally:

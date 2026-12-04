@@ -25,20 +25,20 @@ export const METRIC_SPEC: Record<string, MetricSpec> = {
     compares: "检索片段 ↔ 查询（薄弱点）",
     how: "每条查询取与片段的最高余弦，再求平均",
     normal: [0.45, 0.65],
-    excellent: 0.7,
+    excellent: 0.65,
   },
   coverage: {
     label: "覆盖度",
     compares: "每条查询（薄弱点）↔ 是否有达标片段",
     how: "最高余弦 ≥ 0.5 的查询占比；衡量是否每个薄弱点都召回到料（广度）",
-    normal: [0.6, 0.9],
+    normal: [0.6, 0.85],
     excellent: 0.85,
   },
   diversity: {
     label: "多样性",
     compares: "片段两两之间",
     how: "1 − 片段间平均余弦；低 = 检索坍缩成近重复段",
-    normal: [0.3, 0.6],
+    normal: [0.3, 0.5],
     excellent: 0.5,
   },
   // ── RAGAS 基准：ground-truth 离线评测 ──
@@ -112,18 +112,32 @@ export const METRIC_SPEC: Record<string, MetricSpec> = {
     normal: [0.95, 1],
     excellent: 0.99,
   },
-  // 生成侧（Review 页 0-100 展示，复用 faithfulness/relevancy 语义）
+  // ── 在线训练作答侧（非 ground-truth，来自面试评估 LLM 0-10 评分归一）──
+  online_faithfulness: {
+    label: "依据一致性",
+    compares: "候选人回答 ↔ 检索参考知识",
+    how: "LLM 评分：候选人回答与参考知识的一致程度（0-10 评分归一，非离线拆断言评测）",
+    normal: [0.6, 0.85],
+    excellent: 0.85,
+  },
   answer_relevance: {
     label: "切题度",
-    compares: "回答 ↔ 问题",
-    how: "LLM 评分：回答是否直接切题（0-10 归一）",
+    compares: "候选人回答 ↔ 问题",
+    how: "LLM 评分：回答是否直接切题（0-10 评分归一）",
+    normal: [0.6, 0.85],
+    excellent: 0.85,
+  },
+  online_answer_correctness: {
+    label: "综合依据质量",
+    compares: "忠实度与切题度组合（无 ground-truth 参考答案）",
+    how: "0.4 × 忠实度 + 0.6 × 切题度 线性加权，无 ground-truth 参考答案",
     normal: [0.6, 0.85],
     excellent: 0.85,
   },
 };
 
 export function fmtPct01(v: number | null | undefined): string {
-  if (v == null) return "--";
+  if (v == null || !Number.isFinite(v)) return "--";
   return `${Math.round(v * 100)}%`;
 }
 
@@ -142,20 +156,23 @@ function metricTier(v: number, metricKey?: string): "good" | "fair" | "poor" {
 }
 
 /** CSS-variable color, for `style={{ color }}` call sites. */
-export function metricColorVar(v: number, metricKey?: string): string {
+export function metricColorVar(v: number | null | undefined, metricKey?: string): string {
+  if (v == null || !Number.isFinite(v)) return "var(--muted-foreground)";
   const tier = metricTier(v, metricKey);
   return tier === "good" ? "var(--green)" : tier === "fair" ? "var(--warning)" : "var(--red)";
 }
 
 /** Tailwind text-color class. Token utilities (text-green/text-orange/text-red)
  *  — NOT the native *-500 scale, which ignores the sig theme. */
-export function metricColorClass(v: number, metricKey?: string): string {
+export function metricColorClass(v: number | null | undefined, metricKey?: string): string {
+  if (v == null || !Number.isFinite(v)) return "text-muted-fg";
   const tier = metricTier(v, metricKey);
   return tier === "good" ? "text-green" : tier === "fair" ? "text-orange" : "text-red";
 }
 
 /** Tailwind background class, for progress-bar fills. */
-export function metricBarClass(v: number, metricKey?: string): string {
+export function metricBarClass(v: number | null | undefined, metricKey?: string): string {
+  if (v == null || !Number.isFinite(v)) return "bg-muted";
   const tier = metricTier(v, metricKey);
   return tier === "good" ? "bg-green" : tier === "fair" ? "bg-orange" : "bg-red";
 }
@@ -163,7 +180,7 @@ export function metricBarClass(v: number, metricKey?: string): string {
 /** Qualitative label (优秀/正常/偏低) so a healthy-but-low cosine (e.g. relevance
  *  0.5) reads as "正常" instead of looking like a bad 50%. */
 export function metricTierLabel(v: number | null | undefined, metricKey?: string): string {
-  if (v == null) return "—";
+  if (v == null || !Number.isFinite(v)) return "—";
   const tier = metricTier(v, metricKey);
   return tier === "good" ? "优秀" : tier === "fair" ? "正常" : "偏低";
 }
@@ -172,9 +189,9 @@ export function metricTierLabel(v: number | null | undefined, metricKey?: string
  *  Maps the value onto [0, excellent] so a "normal" reading fills most of the bar
  *  rather than looking half-empty. Falls back to the raw value with no spec. */
 export function metricBarPct(v: number | null | undefined, metricKey?: string): string {
-  if (v == null) return "0%";
+  if (v == null || !Number.isFinite(v)) return "0%";
   const spec = metricKey ? METRIC_SPEC[metricKey] : undefined;
-  const ceil = spec ? spec.excellent : 1;
+  const ceil = spec && spec.excellent > 0 ? spec.excellent : 1;
   const pct = Math.max(0, Math.min(100, Math.round((v / ceil) * 100)));
   return `${pct}%`;
 }

@@ -18,9 +18,10 @@ from __future__ import annotations
 import json
 import logging
 import time
+from datetime import datetime, timezone
 
 from backend.utils import request_context
-from backend.utils.error_store import ErrorCaptureHandler
+from backend.utils.error_store import ErrorCaptureHandler, redact_secrets
 
 # Attributes present on every LogRecord. Anything outside this set was passed by
 # a call site via `extra={...}` and is worth forwarding into the JSON payload.
@@ -52,10 +53,12 @@ class JsonLogFormatter(logging.Formatter):
             # A bad %-format in a log call must not take down the request that
             # emitted it; surface the raw template instead.
             message = str(record.msg)
+        message = redact_secrets(message)
 
         payload: dict = {
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(record.created))
-            + f".{int(record.msecs):03d}",
+            "ts": datetime.fromtimestamp(
+                record.created, tz=timezone.utc
+            ).isoformat(timespec="milliseconds"),
             "level": record.levelname,
             "logger": record.name,
             "msg": _clip(message, _MAX_JSON_MESSAGE_CHARS),
@@ -65,16 +68,18 @@ class JsonLogFormatter(logging.Formatter):
         if record.exc_info:
             exc_type = record.exc_info[0]
             payload["error_type"] = getattr(exc_type, "__name__", str(exc_type))
-            payload["traceback"] = _clip(self.formatException(record.exc_info), 4000)
+            payload["traceback"] = _clip(
+                redact_secrets(self.formatException(record.exc_info)), 4000
+            )
 
         for key, value in record.__dict__.items():
             if key in _STANDARD_ATTRS or key.startswith("_") or key in payload:
                 continue
             try:
                 json.dumps(value)
-                payload[key] = value
+                payload[key] = redact_secrets(value) if isinstance(value, str) else value
             except (TypeError, ValueError):
-                payload[key] = repr(value)[:200]
+                payload[key] = redact_secrets(repr(value))[:200]
 
         try:
             return json.dumps(payload, ensure_ascii=False)
@@ -88,6 +93,8 @@ class JsonLogFormatter(logging.Formatter):
 
 class ContextTextFormatter(logging.Formatter):
     """Human-readable format with the request id inlined."""
+
+    converter = time.gmtime
 
     def __init__(self):
         super().__init__(
@@ -105,7 +112,7 @@ class ContextTextFormatter(logging.Formatter):
         # Assigned onto the record because the fmt string references it; the
         # attribute is per-record so concurrent formatting cannot cross-talk.
         record.ctx = f"[{' '.join(parts)}] " if parts else ""
-        return super().format(record)
+        return redact_secrets(super().format(record))
 
 
 def resolve_log_format(configured: str, is_development: bool) -> str:

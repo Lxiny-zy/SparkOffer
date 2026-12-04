@@ -43,6 +43,7 @@ export default function QAArena() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [streamStage, setStreamStage] = useState("");
+  const [imageContextNotice, setImageContextNotice] = useState("");
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [summaryProgress, setSummaryProgress] = useState("");
   const [summaryResult, setSummaryResult] = useState<QASummaryResult | null>(null);
@@ -193,6 +194,7 @@ export default function QAArena() {
       setIngestResult(null);
       setSessionLoadError(null);
       setStreamError(null);
+      setImageContextNotice("");
       setInput("");
       try {
         const msgs = await loadQAMessages(id);
@@ -285,6 +287,7 @@ export default function QAArena() {
       revokeMessageObjectUrls();
       discardAttachments();
       setMessages([]);
+      setImageContextNotice("");
       setInput("");
       setIngesting(false);
       setSessionLoadError(null);
@@ -456,7 +459,14 @@ export default function QAArena() {
           assistantReasoning += event.content;
           scheduleFlush();
         } else if (event.type === "stage") {
-          if (streamGenerationRef.current === streamGeneration) setStreamStage(event.message || "");
+          if (streamGenerationRef.current === streamGeneration) {
+            const message = event.message || "";
+            setStreamStage(message);
+            const noticeStart = message.indexOf("；本次模型请求图片上限");
+            if (noticeStart >= 0) {
+              setImageContextNotice(`图片上下文提示：${message.slice(noticeStart + 1)}`);
+            }
+          }
         } else if (event.type === "error") {
           errMsg = event.message || "生成失败，请点击重新生成";
           break;
@@ -593,6 +603,7 @@ export default function QAArena() {
 
     cancelSummaryWork();
     cancelIngestWork();
+    setImageContextNotice("");
     setSummaryResult(null);
     setSummarySessionId(null);
     setShowSummary(false);
@@ -636,6 +647,7 @@ export default function QAArena() {
     const previousReply = lastMessage?.role === "assistant" && lastMessage.content ? lastMessage : undefined;
     cancelSummaryWork();
     cancelIngestWork();
+    setImageContextNotice("");
     setSummaryResult(null);
     setSummarySessionId(null);
     setShowSummary(false);
@@ -675,6 +687,7 @@ export default function QAArena() {
     setSummarySessionId(null);
     setShowSummary(false);
     setIngestResult(null);
+    setImageContextNotice("");
     try {
       await clearQAMessages(sid);
       if (sessionLoadGenerationRef.current === requestGeneration && activeIdRef.current === sid) {
@@ -924,6 +937,7 @@ export default function QAArena() {
               messages={messages}
               isStreaming={isStreaming}
               streamStage={streamStage}
+              imageContextNotice={imageContextNotice}
               sessionLoading={sessionLoading}
               onRegenerate={() => void handleRegenerate()}
             />

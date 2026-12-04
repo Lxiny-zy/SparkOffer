@@ -5,7 +5,7 @@
 - 答错了 → 间隔重置到 1 天
 - 每次出题时优先出"到期需要复习"的知识点
 """
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from contextlib import contextmanager
 
 from backend.memory_evidence import active_weak_point
@@ -108,15 +108,13 @@ def _point_key(text: str) -> str:
 
 def _apply_point_observation(profile, wp, score, difficulty, operation_id, question_evidence, match_method):
     """Apply one session's observation to ONE resolved point inside the profile lock."""
-    from datetime import datetime
-
     # contribution ∈ [0, 100] — caps difficulty at 5 and score at 10.
     diff_clamped = max(1, min(5, int(difficulty)))
     score_clamped = max(0.0, min(10.0, float(score)))
     contribution = (diff_clamped / 5.0) * (score_clamped / 10.0) * 100.0
 
     prev_sr = wp.get("sr", {})
-    new_sr = sm2_update(prev_sr, score)
+    new_sr = sm2_update(prev_sr, score_clamped)
     # Graduation requires 3 *consecutive* scores >= 7. Legacy SR entries
     # did not store consecutive_high. `repetitions` counts SM-2 passes
     # (score >= 6), NOT high scores (>= 7), so it must NOT be used as the
@@ -129,7 +127,7 @@ def _apply_point_observation(profile, wp, score, difficulty, operation_id, quest
         # writes it that way): ``.get(..., 0)`` would return None, not 0.
         last_score = prev_sr.get("last_score")
         prev_high = 1 if last_score is not None and last_score >= 7 else 0
-    new_sr["consecutive_high"] = (int(prev_high) + 1) if score >= 7 else 0
+    new_sr["consecutive_high"] = (int(prev_high) + 1) if score_clamped >= 7 else 0
     wp["sr"] = new_sr
 
     prev_mastery = wp.get("mastery")
@@ -138,19 +136,19 @@ def _apply_point_observation(profile, wp, score, difficulty, operation_id, quest
     else:
         wp["mastery"] = round(0.7 * float(prev_mastery) + 0.3 * contribution)
     wp["attempts"] = int(wp.get("attempts", 0)) + 1
+    now_iso = datetime.now(timezone.utc).isoformat()
     if question_evidence and operation_id and operation_id.startswith("session-sync:"):
-        from datetime import timezone
         wp.setdefault("evidence", []).append({
             "operation_id": operation_id, "source": "training", "mode": "topic_drill",
             "session_id": operation_id.split(":", 2)[1],
-            "observed_at": datetime.now(timezone.utc).isoformat(), "point": wp["point"],
+            "observed_at": now_iso, "point": wp["point"],
             "rule_version": "sr-ewma-v1", "match_method": match_method,
             "questions": question_evidence if isinstance(question_evidence,list) else [question_evidence],
         })
 
     if wp["sr"].get("consecutive_high", 0) >= 3:
         wp["improved"] = True
-        wp["improved_at"] = datetime.now().isoformat()
+        wp["improved_at"] = now_iso
         wp["improved_reason"] = "spaced_repetition_mastery"
         strong = profile.setdefault("strong_points", [])
         marker = f"已掌握: {wp['point']}"
@@ -160,7 +158,7 @@ def _apply_point_observation(profile, wp, score, difficulty, operation_id, quest
             strong.append({
                 "point": marker,
                 "topic": wp.get("topic", ""),
-                "first_seen": datetime.now().isoformat(),
+                "first_seen": now_iso,
             })
 
 
@@ -223,7 +221,8 @@ def apply_drill_session_sr(topic, user_id, session_id, evidence, legacy_operatio
             if row.get("weak_point_id"):
                 wp = by_id.get(row["weak_point_id"])  # deleted/disputed/replaced: no text fallback
             else:
-                wp = by_label[key][0] if row["score"] <= 5 and key and len(by_label[key]) == 1 else None
+                row_score = max(0.0, min(10.0, float(row["score"])))
+                wp = by_label[key][0] if row_score < 6 and key and len(by_label[key]) == 1 else None
             if wp and question_counts[str(row["question_id"])] == 1 and not any(label in key or key in label for label in legacy_labels):
                 groups[wp["id"]].append(row)
         for point_id, rows in groups.items():

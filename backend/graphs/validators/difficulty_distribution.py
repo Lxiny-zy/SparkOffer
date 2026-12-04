@@ -51,9 +51,10 @@ class DifficultyDistributionValidator:
             for q in questions:
                 if len(bad_ids) >= MAX_BAD_QUESTIONS or n_to_remove <= 0:
                     break
-                if q.get("difficulty") == d and q.get("id") not in bad_ids:
-                    bad_ids.append(q["id"])
-                    reasons[q["id"]] = (
+                qid = q.get("id")
+                if qid is not None and self._bucket(q.get("difficulty", 3)) == d and qid not in bad_ids:
+                    bad_ids.append(qid)
+                    reasons[qid] = (
                         f"难度集中：当前难度 {d}/5 出现 {count_for_d} 次，超出策略上限。请把这题改成更稀缺的难度档（参考整批分布）。"
                     )
                     n_to_remove -= 1
@@ -66,13 +67,17 @@ class DifficultyDistributionValidator:
         )
 
     @staticmethod
-    def _distribution(values: list) -> dict[int, int]:
+    def _bucket(v) -> int:
+        try:
+            return max(1, min(5, int(v)))
+        except (TypeError, ValueError):
+            return 3
+
+    @classmethod
+    def _distribution(cls, values: list) -> dict[int, int]:
         dist: dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
         for v in values:
-            try:
-                d = max(1, min(5, int(v)))
-            except (TypeError, ValueError):
-                d = 3
+            d = cls._bucket(v)
             dist[d] = dist.get(d, 0) + 1
         return dist
 

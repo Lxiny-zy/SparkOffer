@@ -11,7 +11,7 @@ import type {
 
 export async function getTopics(): Promise<any> {
   const res = await authFetch(`${API_BASE}/topics`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -21,13 +21,13 @@ export async function createTopic(name: string, icon: string = "FileText"): Prom
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name, icon }),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 export async function deleteTopic(key: string): Promise<any> {
   const res = await authFetch(`${API_BASE}/topics/${encodeURIComponent(key)}`, { method: "DELETE" });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -35,7 +35,7 @@ export async function deleteTopic(key: string): Promise<any> {
 
 export async function getResumeStatus(): Promise<any> {
   const res = await authFetch(`${API_BASE}/resume/status`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -46,16 +46,22 @@ export async function uploadResume(file: File): Promise<any> {
     method: "POST",
     body: form,
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
-export async function startInterview(mode: string, topic: string | null = null, callbacks?: SSECallbacks, actionId?: string): Promise<InterviewStartResponse> {
+export async function startInterview(
+  mode: string,
+  topic: string | null = null,
+  callbacks?: SSECallbacks,
+  actionId?: string,
+  externalSignal?: AbortSignal,
+): Promise<InterviewStartResponse> {
   return fetchSSE<InterviewStartResponse>(`${API_BASE}/interview/start`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ mode, topic, request_key: crypto.randomUUID(), action_id: actionId }),
-  }, callbacks);
+  }, callbacks, externalSignal);
 }
 
 interface StreamCallbacks extends GenerationCallbacks {
@@ -72,7 +78,7 @@ export async function startInterviewStream(mode: string, topic: string | null, c
       body: JSON.stringify({ mode, topic, request_key: crypto.randomUUID(), question_count: questionCount, ...target }),
       signal,
     });
-    if (!res.ok) throw new Error(await res.text());
+    if (!res.ok) throw await readApiError(res);
 
     let result: GenerationResult | null = null;
     let quality: QuestionQuality | undefined;
@@ -186,6 +192,7 @@ export async function endInterview(
   sessionId: string,
   answers: any[] | null = null,
   callbacks?: EndInterviewCallbacks,
+  externalSignal?: AbortSignal,
 ): Promise<EndInterviewResponse> {
   const options: RequestInit = { method: "POST" };
   if (answers) {
@@ -197,7 +204,7 @@ export async function endInterview(
       ...options,
       signal,
     });
-    if (!res.ok) throw new Error(await res.text());
+    if (!res.ok) throw await readApiError(res);
 
     const contentType = res.headers.get("content-type") || "";
     if (!contentType.includes("text/event-stream")) {
@@ -229,12 +236,12 @@ export async function endInterview(
     if (!sawDone) throw new SSETerminalError("评估连接提前关闭，未收到完成事件，请重试");
     if (result === null) throw new Error("评估流结束但未收到结果");
     return result;
-  });
+  }, undefined, externalSignal);
 }
 
 export async function getReview(sessionId: string): Promise<any> {
   const res = await authFetch(`${API_BASE}/interview/review/${sessionId}`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -251,7 +258,7 @@ export async function syncSession(
   claimed_at?: string;
 }> {
   const res = await authFetch(`${API_BASE}/interview/sync/${sessionId}`, { method: "POST" });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -263,12 +270,13 @@ export async function getReferenceAnswer(
   force: boolean = false,
   mode: string = "full",
   callbacks?: SSECallbacks,
+  signal?: AbortSignal,
 ): Promise<any> {
   return fetchSSE(`${API_BASE}/interview/reference-answer`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ topic, question, session_id: sessionId, question_id: questionId, force, mode }),
-  }, callbacks);
+  }, callbacks, signal);
 }
 
 export async function getHistory(
@@ -282,13 +290,13 @@ export async function getHistory(
   if (mode) params.set("mode", mode);
   if (topic) params.set("topic", topic);
   const res = await authFetch(`${API_BASE}/interview/history?${params}`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 export async function getInterviewSession(sessionId: string, signal?: AbortSignal): Promise<any> {
   const res = await authFetch(`${API_BASE}/interview/session/${sessionId}`, { signal });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -314,7 +322,7 @@ export function saveDrillProgress(
       body: JSON.stringify(payload),
       keepalive: opts.keepalive,
     });
-    if (!res.ok) throw new Error(await res.text());
+    if (!res.ok) throw await readApiError(res);
   };
   const previous = progressWrites.get(sessionId);
   const next = previous ? previous.then(write, write) : write();
@@ -328,13 +336,13 @@ export async function deleteSession(sessionId: string): Promise<any> {
   const res = await authFetch(`${API_BASE}/interview/session/${sessionId}`, {
     method: "DELETE",
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 export async function getInterviewTopics(): Promise<any> {
   const res = await authFetch(`${API_BASE}/interview/topics`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -342,7 +350,7 @@ export async function getInterviewTopics(): Promise<any> {
 
 export async function getGraphData(topic: string): Promise<any> {
   const res = await authFetch(`${API_BASE}/graph/${topic}`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -350,7 +358,7 @@ export async function getGraphData(topic: string): Promise<any> {
 
 export async function getProfile(): Promise<Profile> {
   const res = await authFetch(`${API_BASE}/profile`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -367,7 +375,7 @@ export async function reviewTopicMemory(
       body: JSON.stringify(input),
     },
   );
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
 }
 
 export async function getDueReviews(topic?: string): Promise<DueReview[]> {
@@ -375,25 +383,25 @@ export async function getDueReviews(topic?: string): Promise<DueReview[]> {
     ? `${API_BASE}/profile/due-reviews?topic=${encodeURIComponent(topic)}`
     : `${API_BASE}/profile/due-reviews`;
   const res = await authFetch(url);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 export async function exportProfile(): Promise<any> {
   const res = await authFetch(`${API_BASE}/profile/export`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
-export async function getTopicRetrospective(topic: string, callbacks?: SSECallbacks): Promise<any> {
+export async function getTopicRetrospective(topic: string, callbacks?: SSECallbacks, signal?: AbortSignal): Promise<any> {
   return fetchSSE(`${API_BASE}/profile/topic/${topic}/retrospective`, {
     method: "POST",
-  }, callbacks);
+  }, callbacks, signal);
 }
 
 export async function getTopicHistory(topic: string): Promise<any> {
   const res = await authFetch(`${API_BASE}/profile/topic/${topic}/history`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -401,7 +409,7 @@ export async function getTopicHistory(topic: string): Promise<any> {
 
 export async function getCoreKnowledge(topic: string): Promise<any> {
   const res = await authFetch(`${API_BASE}/knowledge/${encodeURIComponent(topic)}/core`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -410,7 +418,7 @@ export async function getCoreKnowledgeFile(topic: string, filename: string): Pro
   const res = await authFetch(
     `${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeURIComponent(filename)}`,
   );
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -425,7 +433,7 @@ export async function updateCoreKnowledge(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content, expected_version: expectedVersion }),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -438,7 +446,7 @@ export async function deleteCoreKnowledge(
     method: "DELETE",
     headers: expectedVersion ? { "If-Match": expectedVersion } : undefined,
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -448,7 +456,7 @@ export async function createCoreKnowledge(topic: string, filename: string, conte
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ filename, content }),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -459,14 +467,14 @@ export async function uploadCoreKnowledgeFiles(topic: string, files: File[]): Pr
     method: "POST",
     body: form,
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
-export async function generateKnowledge(topic: string, callbacks?: SSECallbacks): Promise<any> {
+export async function generateKnowledge(topic: string, callbacks?: SSECallbacks, signal?: AbortSignal): Promise<any> {
   return fetchSSE(`${API_BASE}/knowledge/${encodeURIComponent(topic)}/generate`, {
     method: "POST",
-  }, callbacks);
+  }, callbacks, signal);
 }
 
 export interface RebuildTaskSubmission {
@@ -507,27 +515,27 @@ export async function rebuildTopicIndex(topic: string, force = false): Promise<R
   const res = await authFetch(`${API_BASE}/knowledge/${encodeURIComponent(topic)}/rebuild${query}`, {
     method: "POST",
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 /** Submit rebuilds for all topics. Returns immediately with the list of task_ids. */
 export async function rebuildAllIndices(): Promise<RebuildAllSubmission> {
   const res = await authFetch(`${API_BASE}/knowledge/rebuild-all`, { method: "POST" });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 /** Fetch all rebuild task statuses for the current user (newest first). */
 export async function getRebuildStatus(): Promise<{ tasks: RebuildTaskStatus[] }> {
   const res = await authFetch(`${API_BASE}/knowledge/rebuild-status`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 export async function getHighFreq(topic: string): Promise<any> {
   const res = await authFetch(`${API_BASE}/knowledge/${encodeURIComponent(topic)}/high_freq`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -541,7 +549,7 @@ export async function updateHighFreq(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content, expected_version: expectedVersion }),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -560,7 +568,7 @@ export interface KnowledgeStats {
 
 export async function getKnowledgeStats(topic: string): Promise<KnowledgeStats> {
   const res = await authFetch(`${API_BASE}/knowledge/${encodeURIComponent(topic)}/stats`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -571,7 +579,7 @@ export interface ChunkCounts {
 
 export async function getChunkCounts(): Promise<ChunkCounts> {
   const res = await authFetch(`${API_BASE}/knowledge/chunk-counts`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -583,7 +591,7 @@ export async function addFavorite(data: any): Promise<any> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -605,7 +613,7 @@ export async function getFavorites(params: FavoritesParams = {}): Promise<any> {
   if (params.limit) qs.set("limit", String(params.limit));
   if (params.offset) qs.set("offset", String(params.offset));
   const res = await authFetch(`${API_BASE}/favorites?${qs}`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -615,7 +623,7 @@ export async function updateFavorite(id: string, data: any): Promise<any> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -623,13 +631,13 @@ export async function deleteFavorite(id: string): Promise<any> {
   const res = await authFetch(`${API_BASE}/favorites/${id}`, {
     method: "DELETE",
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 export async function getFavoriteTags(): Promise<any> {
   const res = await authFetch(`${API_BASE}/favorites/tags`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -639,7 +647,7 @@ export async function exportFavorites(format: string, ids: string[] | null = nul
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ format, ids, topic }),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res;
 }
 
@@ -667,7 +675,7 @@ export async function saveAlgorithmCard(sessionId: string, title: string, diffic
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ session_id: sessionId, title, difficulty, tags, note }),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -691,13 +699,13 @@ export async function getAlgorithmCards(params: AlgorithmCardsParams = {}): Prom
   if (params.limit) qs.set("limit", String(params.limit));
   if (params.offset) qs.set("offset", String(params.offset));
   const res = await authFetch(`${API_BASE}/algorithm/cards?${qs}`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 export async function getAlgorithmCard(id: string): Promise<any> {
   const res = await authFetch(`${API_BASE}/algorithm/cards/${id}`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -707,7 +715,7 @@ export async function updateAlgorithmCard(id: string, data: any): Promise<any> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -715,13 +723,13 @@ export async function deleteAlgorithmCard(id: string): Promise<any> {
   const res = await authFetch(`${API_BASE}/algorithm/cards/${id}`, {
     method: "DELETE",
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 export async function getAlgorithmTags(): Promise<any> {
   const res = await authFetch(`${API_BASE}/algorithm/tags`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -731,7 +739,7 @@ export async function exportAlgorithmCards(format: string, ids: string[] | null 
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ format, ids, difficulty }),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res;
 }
 
@@ -773,12 +781,12 @@ export async function getRAGMetrics(params: {
   if (params.limit) qs.set("limit", String(params.limit));
   if (params.offset) qs.set("offset", String(params.offset));
   const res = await authFetch(`${API_BASE}/interview/rag-metrics?${qs}`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 export async function getSessionRAGMetrics(sessionId: string): Promise<RAGMetricsRecord[]> {
   const res = await authFetch(`${API_BASE}/interview/rag-metrics/${sessionId}`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { ShieldCheck, Users, RefreshCw, Loader2, Crown, EyeOff } from "lucide-react";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -51,27 +51,42 @@ export default function AdminAuditPanel() {
   const [eventFilter, setEventFilter] = useState("");
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
+  const loadGenerationRef = useRef(0);
 
   const load = useCallback(async (filter: string, offset: number) => {
+    const generation = ++loadGenerationRef.current;
     setLoading(true);
     try {
       const data = await getAuditLogs({ event: filter || undefined, limit: PAGE_SIZE, offset });
-      setTotal(data.total);
+      if (generation !== loadGenerationRef.current) return;
+      setTotal(data.total ?? 0);
       setEvents(data.events || []);
-      setItems((prev) => (offset === 0 ? data.items : [...prev, ...data.items]));
+      const nextItems = Array.isArray(data.items) ? data.items : [];
+      setItems((prev) => (offset === 0 ? nextItems : [...prev, ...nextItems]));
     } catch { /* 403 etc — silent */ } finally {
-      setLoading(false);
+      if (generation === loadGenerationRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    load(eventFilter, 0);
+    void load(eventFilter, 0);
+    return () => {
+      loadGenerationRef.current += 1;
+    };
   }, [eventFilter, load]);
 
   // User list is filter-independent — fetch once on mount, not on every
   // event-filter change (it used to ride along in the effect above).
   useEffect(() => {
-    getAdminUsers().then((d) => setUsers(d.users || [])).catch(() => {});
+    let cancelled = false;
+    getAdminUsers()
+      .then((d) => {
+        if (!cancelled) setUsers(d.users || []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   return (

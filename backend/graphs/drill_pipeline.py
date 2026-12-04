@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import AsyncGenerator
 
@@ -39,7 +40,11 @@ from backend.config import settings
 from backend.ai_config import get_retrieval_setting
 from backend.live_store import drill_sessions, save_live
 from backend.memory import get_profile_summary_for_drill, get_topic_context_for_drill, _load_profile
-from backend.prompts.interviewer import DRILL_REPAIR_PROMPT, recent_drill_history_block
+from backend.prompts.interviewer import (
+    DRILL_REPAIR_PROMPT,
+    recent_drill_history_block,
+    sized_drill_repair_prompt,
+)
 from backend.prompts.strategies import allocate_slots, render_strategy_block, difficulty_range_for_plan, SR_SLOT_CONFIRMATION
 from backend.redis_cache import get_cache
 from backend.spaced_repetition import get_due_reviews, init_sr_for_existing_points
@@ -112,55 +117,56 @@ class DrillPipeline:
 
     async def run(self) -> AsyncGenerator[str, None]:
         set_session_id(self.session_id)
-        for stage in STAGE_NAMES:
-            t0 = time.perf_counter()
-            # Bind the stage onto the request context so every log line, captured
-            # error and LLM cost row emitted inside the stage carries it. The SSE
-            # timeline already showed the user WHICH stage was slow; this makes the
-            # same question answerable from the server side, which is the half that
-            # matters when a stage fails in production.
-            #
-            # set_stage rather than the stage() context manager: holding a contextvar
-            # token across a yield is a fragile shape — if a resumption ever happens
-            # in a different context (a different task driving the generator), reset
-            # raises "token created in a different Context". StreamingResponse
-            # currently iterates within one task, so the CM would work today; a plain
-            # set has no token to invalidate and so does not depend on that detail.
-            # The loop overwrites it per stage and clears it on exit.
-            set_stage(stage)
-            yield _stage_event(stage, "start")
-            try:
-                handler = getattr(self, f"_stage_{stage}")
-                async for event in handler():
-                    yield event
-            except asyncio.CancelledError:
+        try:
+            for stage in STAGE_NAMES:
+                t0 = time.perf_counter()
+                # Bind the stage onto the request context so every log line, captured
+                # error and LLM cost row emitted inside the stage carries it. The SSE
+                # timeline already showed the user WHICH stage was slow; this makes the
+                # same question answerable from the server side, which is the half that
+                # matters when a stage fails in production.
+                #
+                # set_stage rather than the stage() context manager: holding a contextvar
+                # token across a yield is a fragile shape — if a resumption ever happens
+                # in a different context (a different task driving the generator), reset
+                # raises "token created in a different Context". StreamingResponse
+                # currently iterates within one task, so the CM would work today; a plain
+                # set has no token to invalidate and so does not depend on that detail.
+                # The loop overwrites it per stage and clears it on exit.
+                set_stage(stage)
+                yield _stage_event(stage, "start")
+                try:
+                    handler = getattr(self, f"_stage_{stage}")
+                    async for event in handler():
+                        yield event
+                except asyncio.CancelledError:
+                    duration_ms = (time.perf_counter() - t0) * 1000.0
+                    logger.warning(
+                        "DrillPipeline client disconnected during stage=%s after %.0fms",
+                        stage, duration_ms,
+                    )
+                    raise
+                except Exception as exc:
+                    duration_ms = (time.perf_counter() - t0) * 1000.0
+                    logger.exception(
+                        "DrillPipeline stage=%s failed (%s)", stage, type(exc).__name__,
+                    )
+                    yield _stage_event(
+                        stage, "error", duration_ms=duration_ms, detail="stage failed",
+                    )
+                    yield sse_event({
+                        "type": "error",
+                        "message": f"{STAGE_LABELS.get(stage, stage)}失败，请稍后重试",
+                    })
+                    return
                 duration_ms = (time.perf_counter() - t0) * 1000.0
-                logger.warning(
-                    "DrillPipeline client disconnected during stage=%s after %.0fms",
-                    stage, duration_ms,
-                )
-                raise
-            except Exception as exc:
-                duration_ms = (time.perf_counter() - t0) * 1000.0
-                logger.exception(
-                    "DrillPipeline stage=%s failed (%s)", stage, type(exc).__name__,
-                )
-                yield _stage_event(
-                    stage, "error", duration_ms=duration_ms, detail="stage failed",
-                )
-                yield sse_event({
-                    "type": "error",
-                    "message": f"{STAGE_LABELS.get(stage, stage)}失败，请稍后重试",
-                })
-                return
-            duration_ms = (time.perf_counter() - t0) * 1000.0
-            extra = {}
-            if stage == "retrieve":
-                extra = self._rag_metrics_payload()
-            yield _stage_event(stage, "ok", duration_ms=duration_ms, detail=self._stage_detail(stage), **extra)
-        # All stages done: stop attributing later log lines on this request to the
-        # last stage that happened to run.
-        set_stage("")
+                extra = {}
+                if stage == "retrieve":
+                    extra = self._rag_metrics_payload()
+                yield _stage_event(stage, "ok", duration_ms=duration_ms, detail=self._stage_detail(stage), **extra)
+        finally:
+            # Always clear stage on completion, error return, or client disconnect.
+            set_stage("")
 
     # ── stage_detail: short string summarizing what the stage produced ──
 
@@ -237,7 +243,7 @@ class DrillPipeline:
         # hood. That sync network call must be offloaded — calling it inline here
         # would block the event loop for the whole round-trip (no SSE heartbeats
         # could flush meanwhile).
-        init_sr_for_existing_points(self.user_id)
+        await asyncio.to_thread(init_sr_for_existing_points, self.user_id)
         topic_display = _get_topic_display(self.user_id)
         topic_name = topic_display.get(self.topic, self.topic)
 
@@ -352,7 +358,7 @@ class DrillPipeline:
         # Empty result + no built index = the retrieve path hit IndexNotReady and
         # scheduled a background rebuild. Flag it so the timeline shows 「索引重建中」
         # rather than a silent empty retrieval; cleared implicitly once built.
-        if not chunks and not topic_index_exists(self.topic, self.user_id):
+        if not chunks and not await asyncio.to_thread(topic_index_exists, self.topic, self.user_id):
             self.ctx["index_not_ready"] = True
 
         # Cache TTL 1h — long enough to span a multi-drill sitting but short
@@ -437,6 +443,7 @@ class DrillPipeline:
                 "coverage": m.get("coverage"),
                 "diversity": m.get("diversity"),
                 "chunk_details": m.get("chunk_details", []),
+                "from_cache": bool(m.get("from_cache")),
             }
         }
 
@@ -692,12 +699,15 @@ class DrillPipeline:
             return
 
         plan = self.ctx.get("plan")
+        raw_wps = (
+            [s.weak_point for s in (plan.slots if plan else []) if s.weak_point]
+            or self.ctx.get("all_weak", [])
+        )
         ctx = ValidationContext(
             topic=self.topic,
             user_id=self.user_id,
             target_difficulty_distribution=(plan.difficulty_distribution() if plan else None),
-            weak_points=[s.weak_point for s in (plan.slots if plan else []) if s.weak_point]
-                        or self.ctx.get("all_weak", []),
+            weak_points=list(dict.fromkeys(wp for wp in raw_wps if wp)),
             recent_questions=self.ctx.get("drill_ctx", {}).get("recent_questions", []),
         )
 
@@ -757,9 +767,16 @@ class DrillPipeline:
                     yield value
                 else:
                     repaired = value
+        except TimeoutError as exc:
+            logger.warning("Repair pass timed out (%s)", type(exc).__name__)
+            if type(exc) is TimeoutError and re.fullmatch(r"operation exceeded [0-9.eE+-]+s", str(exc)):
+                self.ctx["repair_outcome"] = f"failed: {exc}"
+            else:
+                self.ctx["repair_outcome"] = "failed: 局部修复未完成，已保留可用题目"
+            return
         except Exception as exc:
-            logger.warning("Repair pass failed: %s", exc)
-            self.ctx["repair_outcome"] = f"failed: {exc}"
+            logger.warning("Repair pass failed (%s)", type(exc).__name__)
+            self.ctx["repair_outcome"] = "failed: 局部修复未完成，已保留可用题目"
             return
 
         if repaired is None:
@@ -829,7 +846,7 @@ class DrillPipeline:
         drill_ctx = self.ctx["drill_ctx"]
         weak_lines = "\n".join(f"- {w}" for w in self.ctx.get("all_weak", [])[:8]) or "暂无"
 
-        prompt = DRILL_REPAIR_PROMPT.format(
+        prompt = sized_drill_repair_prompt(self.question_count).format(
             topic_name=self.ctx["topic_name"],
             original_questions=original_q_text,
             bad_questions="\n".join(bad_lines),
@@ -890,11 +907,14 @@ class DrillPipeline:
             quality = {"status": "not_applicable", "reason": "cold_start"}
         else:
             plan = self.ctx.get("plan")
+            raw_wps = (
+                [s.weak_point for s in (plan.slots if plan else []) if s.weak_point]
+                or self.ctx.get("all_weak", [])
+            )
             validation_ctx = ValidationContext(
                 topic=self.topic, user_id=self.user_id,
                 target_difficulty_distribution=(plan.difficulty_distribution() if plan else None),
-                weak_points=[s.weak_point for s in (plan.slots if plan else []) if s.weak_point]
-                            or self.ctx.get("all_weak", []),
+                weak_points=list(dict.fromkeys(wp for wp in raw_wps if wp)),
                 recent_questions=self.ctx.get("drill_ctx", {}).get("recent_questions", []),
             )
             final_validation = None
@@ -910,8 +930,9 @@ class DrillPipeline:
                     else:
                         final_validation = value
                 bad_ids, reasons, summaries, checked = final_validation or ([], {}, [], False)
+                all_ok = not any("=fail(" in s or s == "fail" for s in summaries)
                 quality = {
-                    "status": "passed" if checked and not bad_ids else "degraded",
+                    "status": "passed" if checked and all_ok and not bad_ids else "degraded",
                     "bad_ids": bad_ids, "checks": summaries,
                     "reason": "validation_incomplete" if not checked else "",
                 }
@@ -939,7 +960,8 @@ class DrillPipeline:
                     bindings[str(i)] = {"weak_point_id": slot.weak_point_id, "point": slot.weak_point}
             if bindings:
                 final_meta["sr_question_targets"] = bindings
-        create_session(
+        await asyncio.to_thread(
+            create_session,
             self.session_id, self.mode, self.topic,
             questions=self.questions, user_id=self.user_id,
             meta=final_meta,
@@ -952,7 +974,8 @@ class DrillPipeline:
             try:
                 from backend.storage.rag_metrics_store import save_rag_metrics
                 m = stats.rag_metrics
-                save_rag_metrics(
+                await asyncio.to_thread(
+                    save_rag_metrics,
                     self.session_id, self.user_id, self.topic, "question_gen",
                     relevance=m.get("relevance"),
                     coverage=m.get("coverage"),

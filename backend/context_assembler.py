@@ -57,7 +57,18 @@ def validate_request(messages, channel: dict, *, tools=(), output_tokens: int | 
     from backend.model_limits import ModelLimits
     limits = ModelLimits.from_channel(channel)
     window = limits.context_window
-    reserve = limits.max_output_tokens if output_tokens is None else output_tokens
+    if output_tokens is None:
+        reserve = limits.max_output_tokens
+        raw_provider_limit = channel.get("provider_max_tokens")
+        if raw_provider_limit is not None and not isinstance(raw_provider_limit, bool):
+            try:
+                parsed_provider_limit = int(raw_provider_limit)
+            except (TypeError, ValueError):
+                parsed_provider_limit = 0
+            if parsed_provider_limit > 0:
+                reserve = min(reserve, parsed_provider_limit)
+    else:
+        reserve = output_tokens
     try:
         budget = limits.input_budget(reserve)
     except ValueError as exc:

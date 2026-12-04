@@ -6,22 +6,25 @@
 """
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import json
 import logging
 import time
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Depends, Header, Query
 from pydantic import BaseModel, Field
 from typing import Annotated, Literal
 
 from backend.indexer import load_topics
-from backend.auth import get_current_user
+from backend.auth import get_current_user, is_owner
 from backend.live_store import rag_eval_jobs
 from backend.rag_eval import run_eval
 from backend.storage import rag_eval_store
+from backend.utils import request_context
+from backend.utils.error_store import redact_secrets
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger("uvicorn")
@@ -43,6 +46,91 @@ _START_LEASE_DURATION_SECONDS = 120
 _START_LEASE_RENEWAL_GUARD_SECONDS = 30
 _START_LEASE_MIN_RETRY_SECONDS = 0.01
 _BENCHMARK_CANCEL_WAIT_SECONDS = 5
+_PUBLIC_EVAL_FAILURE_MESSAGE = "RAG 评测执行失败，请稍后重试"
+
+
+def _public_eval_error(raw_error: str | None, *, owner: bool) -> str | None:
+    if not raw_error:
+        return raw_error
+    if owner:
+        return redact_secrets(raw_error)[:300]
+    if raw_error == "无法从该主题知识库合成评测集（知识库为空或文档过短）" or raw_error.startswith("固定评测集中没有"):
+        return raw_error
+    return _PUBLIC_EVAL_FAILURE_MESSAGE
+
+
+def _public_eval_detail(detail: object, *, owner: bool):
+    if not isinstance(detail, dict):
+        return detail
+    if owner:
+        return detail
+    sanitized = dict(detail)
+    for list_key in ("questions", "bundles"):
+        rows = sanitized.get(list_key)
+        if isinstance(rows, list):
+            clean_rows = []
+            for row in rows:
+                if isinstance(row, dict) and row.get("error"):
+                    copied = dict(row)
+                    copied["error"] = "检索执行失败"
+                    clean_rows.append(copied)
+                else:
+                    clean_rows.append(row)
+            sanitized[list_key] = clean_rows
+    return sanitized
+
+
+def recover_rag_eval_leases() -> int:
+    """Expire orphaned process-local RAG eval start leases left by a prior run."""
+    from backend.storage.database import get_db
+
+    conn = get_db()
+    now_text = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "UPDATE rag_eval_start_requests "
+        "SET claim_token = lower(hex(randomblob(16))), "
+        "    lease_expires_at = ?, "
+        "    updated_at = ? "
+        "WHERE lease_expires_at > ? "
+        "   OR julianday(lease_expires_at) > julianday(?)",
+        (now_text, now_text, now_text, now_text),
+    )
+    conn.commit()
+    return int(cur.rowcount or 0)
+
+
+async def stop() -> None:
+    """Cancel and await in-flight RAG evaluation tasks on shutdown."""
+    tasks = tuple(_eval_tasks)
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _eval_tasks.clear()
+    _inflight.clear()
+
+
+async def _run_isolated_eval_job(
+    awaitable,
+    durable_claim: tuple[str, str, str, str, str] | None,
+    *,
+    origin_request_id: str,
+    user_id: str,
+    job_id: str,
+    eval_kind: str,
+) -> None:
+    tokens = request_context.bind(
+        request_id=origin_request_id,
+        user_id=user_id,
+        run_id=job_id,
+        route="",
+        stage=f"bg:rag_eval:{eval_kind}",
+    )
+    try:
+        await _run_with_global_slot(awaitable, durable_claim)
+    finally:
+        request_context.unbind(tokens)
 
 
 def _start_lease_time() -> float:
@@ -479,8 +567,8 @@ def _pending_status_from_mapping(mapping: dict) -> dict:
     }
 
 
-def _public_job(job: dict) -> dict:
-    """对外暴露的进度视图（剔除 user_id 等内部键）。"""
+def _public_job(job: dict, *, owner: bool = False) -> dict:
+    """对外暴露的进度视图（剔除 user_id 等内部键，并对非 owner 脱敏错误详情）。"""
     return {
         "job_id": job.get("job_id"),
         "topic": job.get("topic"),
@@ -494,9 +582,9 @@ def _public_job(job: dict) -> dict:
         "retrieval_mode": job.get("retrieval_mode", "atomic_dense"),
         "seed": job.get("seed", 42),
         "estimated_llm_calls": job.get("estimated_llm_calls", 0),
-        "error": job.get("error"),
+        "error": _public_eval_error(job.get("error"), owner=owner),
         "summary": job.get("summary"),
-        "detail": job.get("detail"),
+        "detail": _public_eval_detail(job.get("detail"), owner=owner),
         "manifest": job.get("manifest"),
         "run_id": job.get("run_id"),
         "started_at": job.get("started_at"),
@@ -720,22 +808,28 @@ async def start_rag_eval(
     rag_eval_jobs[job_id] = job
     _inflight[key] = job_id
 
+    origin = request_context.get_request_id() or request_context.new_request_id()
     if req.eval_kind == "frozen_retrieval":
         from backend.eval.rag_benchmark import run_frozen_benchmark
-        task = asyncio.create_task(_run_with_global_slot(
-            run_frozen_benchmark(
-                job, req.topic, user_id, n, k, req.retrieval_mode, req.seed,
-            ),
-            durable_claim,
-        ))
+        coro = run_frozen_benchmark(
+            job, req.topic, user_id, n, k, req.retrieval_mode, req.seed,
+        )
     else:
-        task = asyncio.create_task(_run_with_global_slot(
-            run_eval(
-                job, req.topic, user_id, n, k, judge_mode,
-                req.retrieval_mode, req.seed,
-            ),
+        coro = run_eval(
+            job, req.topic, user_id, n, k, judge_mode,
+            req.retrieval_mode, req.seed,
+        )
+    task = asyncio.create_task(
+        _run_isolated_eval_job(
+            coro,
             durable_claim,
-        ))
+            origin_request_id=origin,
+            user_id=user_id,
+            job_id=job_id,
+            eval_kind=req.eval_kind,
+        ),
+        context=contextvars.Context(),
+    )
     _eval_tasks.add(task)
     task.add_done_callback(
         lambda completed, request_key=key, current_job_id=job_id: _finish_eval_task(
@@ -852,6 +946,7 @@ async def rag_eval_status(job_id: str, user_id: str = Depends(get_current_user))
                 valid and state_stable and execution_profile == "healthy"
             ),
         })
+        owner = is_owner(user_id)
         terminal_completed = stored.get("status") == "completed"
         recovered_done = (
             n_questions if terminal_completed else int(detail.get("done") or 0)
@@ -869,9 +964,9 @@ async def rag_eval_status(job_id: str, user_id: str = Depends(get_current_user))
             "eval_kind": stored.get("eval_kind", "synthetic_e2e"),
             "retrieval_mode": stored.get("retrieval_mode", "atomic_dense"),
             "seed": stored.get("seed", 42),
-            "error": stored.get("error"),
+            "error": _public_eval_error(stored.get("error"), owner=owner),
             "summary": summary,
-            "detail": detail,
+            "detail": _public_eval_detail(detail, owner=owner),
             "manifest": manifest,
             "run_id": stored.get("id"),
             "started_at": None,
@@ -879,7 +974,7 @@ async def rag_eval_status(job_id: str, user_id: str = Depends(get_current_user))
         }
     if live_job.get("user_id") != user_id:
         raise HTTPException(404, "Job not found")
-    return _public_job(live_job)
+    return _public_job(live_job, owner=is_owner(user_id))
 
 
 @router.get("/rag-eval/runs")
@@ -892,7 +987,8 @@ async def rag_eval_runs(
     user_id: str = Depends(get_current_user),
 ):
     from backend.storage.rag_eval_store import list_rag_eval_runs
-    return await asyncio.to_thread(
+    owner = is_owner(user_id)
+    runs = await asyncio.to_thread(
         list_rag_eval_runs,
         user_id,
         topic,
@@ -901,6 +997,9 @@ async def rag_eval_runs(
         limit,
         offset,
     )
+    for item in runs:
+        item["error"] = _public_eval_error(item.get("error"), owner=owner)
+    return runs
 
 
 @router.get("/rag-eval/runs/{run_id}")
@@ -912,4 +1011,7 @@ async def rag_eval_run_detail(
     run = await asyncio.to_thread(get_rag_eval_run, run_id, user_id)
     if not run:
         raise HTTPException(404, "评测记录不存在")
+    owner = is_owner(user_id)
+    run["error"] = _public_eval_error(run.get("error"), owner=owner)
+    run["detail"] = _public_eval_detail(run.get("detail"), owner=owner)
     return run

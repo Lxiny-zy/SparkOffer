@@ -2,6 +2,7 @@
 import logging
 import os
 import asyncio
+import contextvars
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
@@ -62,6 +63,9 @@ async def lifespan(app: FastAPI):
     recovered_claims = recover_session_claims()
     if recovered_claims:
         logger.info("Recovered %d session claim(s) from the previous process", recovered_claims)
+    recovered_eval_leases = rag_eval.recover_rag_eval_leases()
+    if recovered_eval_leases:
+        logger.info("Recovered %d orphaned RAG eval lease(s) from the previous process", recovered_eval_leases)
 
     emb_backend = get_effective("embedding", "backend") or settings.embedding_backend_mode()
     emb_model = get_effective("embedding", "api_model") or settings.active_embedding_target()
@@ -104,7 +108,6 @@ async def lifespan(app: FastAPI):
     # not thread-safe. It reads a handful of rows, so the few ms of blocking here
     # are irrelevant next to the embedding init above.
     from backend.storage.rebuild_queue import requeue_pending
-    import asyncio
     recovered = requeue_pending()
     if recovered["found"]:
         logger.info("Rebuild recovery: %s", recovered)
@@ -128,11 +131,34 @@ async def lifespan(app: FastAPI):
     # checkpoint pruning). Self-delays its first pass so it doesn't compete with
     # warmup for the same two cores.
     from backend.storage.maintenance import maintenance_loop
-    app.state.maintenance_task = asyncio.create_task(maintenance_loop())
+
+    async def _run_maintenance_with_context() -> None:
+        tokens = request_context.bind(
+            request_id=request_context.new_request_id(),
+            route="",
+            stage="bg:maintenance",
+        )
+        try:
+            await maintenance_loop()
+        finally:
+            request_context.unbind(tokens)
+
+    app.state.maintenance_task = asyncio.create_task(
+        _run_maintenance_with_context(),
+        context=contextvars.Context(),
+    )
 
     logger.info("Startup complete.")
 
     yield
+    from backend import resume_index_jobs
+    stop_resume_jobs = getattr(resume_index_jobs, "stop", None)
+    if callable(stop_resume_jobs):
+        maybe_coro = stop_resume_jobs()
+        if asyncio.iscoroutine(maybe_coro):
+            await maybe_coro
+    await rag_eval.stop()
+    await qa_arena.stop()
     from backend.memory_dreaming import stop_memory_dream_worker
     await stop_memory_dream_worker()
     from backend.training_runs import stop as stop_training_runs
@@ -351,21 +377,12 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    """422s are a frequent frontend-debugging case ("which field did it reject?"),
-    so they get the id too — and are recorded, since a validation failure the UI
-    can trigger is usually a contract bug worth seeing."""
+    """422s carry request_id for frontend debugging without polluting the 5xx ring buffer."""
     # Pydantic's error dictionaries include the rejected value under ``input``.
     # That value can be a password, token, or uploaded document, so never copy
-    # the raw dictionaries into logs or the diagnostics ring buffer.
+    # the raw dictionaries into logs or responses.
     safe_errors = _safe_validation_errors(exc.errors())
 
-    get_error_store().record(
-        level="WARNING",
-        message=f"Validation failed on {request.method} {request.url.path}: {safe_errors}",
-        logger_name="validation",
-        status=422,
-        method=request.method,
-    )
     request_id = request_context.get_request_id()
     payload = {"detail": safe_errors}
     if request_id:

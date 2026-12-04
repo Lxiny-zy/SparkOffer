@@ -62,10 +62,13 @@ export function ResumeInterviewStage({
     scrollToElement(chatEndRef.current);
   }, [messages, sending]);
 
+  const composerDisabled =
+    finished || sending || reviewing || withdrawing || !!resumeSendError || !!resumeRestoreWarning;
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      onSend();
+      if (!composerDisabled) onSend();
     }
   };
 
@@ -95,7 +98,7 @@ export function ResumeInterviewStage({
           variant="destructive"
           size="sm"
           onClick={() => (finished ? onEndResume() : onRequestEndConfirm())}
-          disabled={reviewing || sending || !!resumeSendError || !!resumeRestoreWarning}
+          disabled={reviewing || sending || withdrawing || !!resumeSendError || !!resumeRestoreWarning}
           title={
             resumeSendError
               ? "请先恢复或修改上一轮回答，再结束面试"
@@ -103,7 +106,9 @@ export function ResumeInterviewStage({
                 ? "请先重新同步会话，再结束面试"
                 : sending
                   ? "面试官回复中，请稍候"
-                  : undefined
+                  : withdrawing
+                    ? "正在撤回上一轮回答，请稍候"
+                    : undefined
           }
         >
           {reviewing ? evalProgress || "生成复盘中..." : finished ? "查看复盘" : "结束面试"}
@@ -228,13 +233,17 @@ export function ResumeInterviewStage({
             placeholder={
               finished
                 ? "面试已结束"
-                : resumeRestoreWarning
-                  ? "请先重新同步会话"
-                  : resumeSendError
-                    ? "请先恢复上一轮回复"
-                    : "输入你的回答... (Enter 发送)"
+                : reviewing
+                  ? "正在生成面试复盘..."
+                  : withdrawing
+                    ? "正在撤回上一轮回答..."
+                    : resumeRestoreWarning
+                      ? "请先重新同步会话"
+                      : resumeSendError
+                        ? "请先恢复上一轮回复"
+                        : "输入你的回答... (Enter 发送)"
             }
-            disabled={finished || sending || !!resumeSendError || !!resumeRestoreWarning}
+            disabled={composerDisabled}
             rows={3}
           />
         </div>

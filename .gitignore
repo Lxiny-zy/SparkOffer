@@ -4,6 +4,10 @@
 # Python
 __pycache__/
 *.pyc
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
 
 # Node
 frontend/node_modules/
@@ -31,6 +35,7 @@ data/interviews.db-wal
 data/ai_config.json
 data/knowledge.backup-*/
 data/qa_notes/
+/backups/
 
 # Runtime service data (Qdrant vectors, Redis snapshot)
 data/qdrant/

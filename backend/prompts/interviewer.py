@@ -26,10 +26,32 @@ def recent_drill_history_block(questions: list[str]) -> str:
             "可继续考察同一知识点，但请换一个实质不同的任务或场景，不要仅改写措辞。\n" + stems)
 
 
-def sized_drill_prompt(question_count: int, *, cold: bool = False) -> str:
-    """Keep task-size wording with prompts, including cold-start diagnostics."""
+def sized_drill_repair_prompt(question_count: int) -> str:
+    """Keep partial-repair wording aligned with non-10 question batches."""
+    if question_count == 10:
+        return DRILL_REPAIR_PROMPT
+    return DRILL_REPAIR_PROMPT.replace("原 10 题", f"原 {question_count} 题")
+
+
+def sized_drill_prompt(question_count: int, *, cold: bool = False, repair: bool = False) -> str:
+    """Keep task-size wording with prompts, including cold-start diagnostics and repair."""
+    if repair:
+        return sized_drill_repair_prompt(question_count)
     template = COLD_START_DRILL_PROMPT if cold else DRILL_QUESTION_GEN_PROMPT
-    return template.replace("10 道", f"{question_count} 道")
+    if question_count == 10:
+        return template
+    per_level = max(1, question_count // 5)
+    text = template.replace("10 道", f"{question_count} 道")
+    text = text.replace("通过这 10 题", f"通过这 {question_count} 题")
+    text = text.replace(
+        "10 题难度梯度均匀分布：1/5 难度 × 2 题，2/5 × 2 题，3/5 × 2 题，4/5 × 2 题，5/5 × 2 题",
+        f"{question_count} 题难度梯度均匀分布：1/5 难度 × {per_level} 题，2/5 × {per_level} 题，"
+        f"3/5 × {per_level} 题，4/5 × {per_level} 题，5/5 × {per_level} 题",
+    )
+    text = text.replace("输出 JSON 数组（10 题）", f"输出 JSON 数组（{question_count} 题）")
+    text = text.replace("`id`：1 到 10 整数", f"`id`：1 到 {question_count} 整数")
+    text = text.replace("Slot 1..10", f"Slot 1..{question_count}")
+    return text
 
 RESUME_INTERVIEWER_SYSTEM = """你是一位在 LLM 应用 / Agent 工程领域有 5 年以上实战经验的资深工程师，当前作为面试官，面试一位应聘**通用 Agent 工程师（Python 或 Java 后端方向）**的候选人。
 

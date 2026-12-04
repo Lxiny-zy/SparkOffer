@@ -10,7 +10,8 @@ def format_per_question_block(q: dict, answer: str, score_entry: dict, *, show_r
         return [f"### Q{qid} ({focus}) — 未作答", f"**题目**: {q['question']}\n"]
 
     lines = []
-    score = score_entry.get("score", "-")
+    raw_score = score_entry.get("score")
+    score = raw_score if raw_score is not None else "-"
     label = f"### Q{qid} ({focus})" if not show_role_expectation else (
         f"### Q{qid} ({q.get('category', '未分类')} / {q.get('focus_area', '')})"
     )
@@ -49,7 +50,9 @@ def format_drill_review(questions, answers, scores, overall) -> str:
     answer_map = {a["question_id"]: a["answer"] for a in answers}
     score_map = {s["question_id"]: s for s in scores}
 
-    lines = [f"## 整体评价\n\n{overall.get('summary', '')}\n\n**平均分: {overall.get('avg_score', '-')}/10**\n"]
+    raw_avg = overall.get("avg_score")
+    avg_display = raw_avg if raw_avg is not None else "-"
+    lines = [f"## 整体评价\n\n{overall.get('summary', '')}\n\n**平均分: {avg_display}/10**\n"]
     lines.append("---\n\n## 逐题复盘\n")
 
     for q in questions:
@@ -73,8 +76,10 @@ def format_job_prep_review(questions, answers, scores, overall, meta) -> str:
     if meta.get("preview", {}).get("role_summary"):
         lines.append(f"\n**岗位本质**: {meta['preview']['role_summary']}\n")
 
+    raw_avg = overall.get("avg_score")
+    avg_display = raw_avg if raw_avg is not None else "-"
     lines.append(f"\n## 整体评价\n\n{overall.get('summary', '')}\n")
-    lines.append(f"\n**平均分: {overall.get('avg_score', '-')}/10**")
+    lines.append(f"\n**平均分: {avg_display}/10**")
 
     if overall.get("role_fit_summary"):
         lines.append(f"\n**岗位匹配度**: {overall['role_fit_summary']}")

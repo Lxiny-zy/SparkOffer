@@ -36,6 +36,7 @@ interface Props {
   building: boolean;
   buildProgress: string;
   uploading: boolean;
+  generating?: boolean;
   scope: ResumeScope;
   onScopeChange: (scope: ResumeScope) => void;
   onUpload: (file: File) => void;
@@ -144,6 +145,7 @@ export default function ResumeCardIndexPanel({
   building,
   buildProgress,
   uploading,
+  generating = false,
   scope,
   onScopeChange,
   onUpload,
@@ -154,7 +156,7 @@ export default function ResumeCardIndexPanel({
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const index = state?.index ?? null;
   const resume = state?.resume ?? null;
-  const busy = building || uploading;
+  const busy = building || uploading || generating;
   const stale = state?.stale;
   const gapCount = index?.stats.gap_points ?? 0;
 
@@ -233,11 +235,11 @@ export default function ResumeCardIndexPanel({
           </div>
         )}
 
-        {!index ? (
+          {!index ? (
           <div className="rounded-md border border-dashed border-border px-4 py-10 text-center text-sm leading-6 text-dim">
             {resume
               ? "简历已上传，点击「构建索引」开始深度分析（约需 1-3 分钟，可离开页面，构建会在后台继续）。"
-              : "先上传一份文字版 PDF 简历（扫描件无法提取文字）。"}
+              : "先上传一份文字版 PDF 简历（扫描件无法提取文字，文件大小不超过 30MB）。"}
           </div>
         ) : (
           <>

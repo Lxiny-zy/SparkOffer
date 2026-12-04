@@ -44,14 +44,15 @@ def summary(window_hours=24):
     conn = get_db()
     cutoff = f"-{max(1, int(window_hours))} hours"
     row = conn.execute("""SELECT COUNT(*) AS attempts, COUNT(DISTINCT call_id) AS calls,
-        SUM(status='succeeded') AS succeeded, SUM(status='running') AS unfinished,
-        SUM(status NOT IN ('succeeded','running')) AS failed,
-        SUM(input_tokens IS NOT NULL OR output_tokens IS NOT NULL) AS usage_reported,
+        COALESCE(SUM(status='succeeded'), 0) AS succeeded,
+        COALESCE(SUM(status='running'), 0) AS unfinished,
+        COALESCE(SUM(status NOT IN ('succeeded','running')), 0) AS failed,
+        COALESCE(SUM(input_tokens IS NOT NULL OR output_tokens IS NOT NULL), 0) AS usage_reported,
         AVG(queue_ms) AS avg_queue_ms
         FROM llm_attempts WHERE julianday(created_at)>=julianday('now',?)""", (cutoff,)).fetchone()
     quantiles = conn.execute("""WITH samples AS (
         SELECT latency_ms, ROW_NUMBER() OVER (ORDER BY latency_ms) AS position, COUNT(*) OVER () AS total
-        FROM llm_attempts WHERE julianday(created_at)>=julianday('now',?) AND latency_ms IS NOT NULL
+        FROM llm_attempts WHERE julianday(created_at)>=julianday('now',?) AND status = 'succeeded' AND latency_ms IS NOT NULL
     ) SELECT MAX(CASE WHEN position=(total+1)/2 THEN latency_ms END) AS p50_ms,
              MAX(CASE WHEN position=(total*95+99)/100 THEN latency_ms END) AS p95_ms FROM samples""", (cutoff,)).fetchone()
     return {"available": True, "window_hours": window_hours, **dict(row), **dict(quantiles),

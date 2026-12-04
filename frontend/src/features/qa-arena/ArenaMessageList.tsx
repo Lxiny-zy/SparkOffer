@@ -206,17 +206,32 @@ export function ArenaMessageStream({
   messages,
   isStreaming,
   streamStage,
+  imageContextNotice,
   sessionLoading,
   onRegenerate,
 }: {
   messages: QAMessage[];
   isStreaming: boolean;
   streamStage: string;
+  imageContextNotice?: string;
   sessionLoading: boolean;
   onRegenerate: () => void;
 }) {
   return (
     <div className="max-w-3xl mx-auto space-y-6">
+      {imageContextNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-md border px-4 py-3 text-sm text-dim"
+          style={{
+            borderColor: "var(--sig-line-2)",
+            background: "color-mix(in srgb, var(--sig-accent) 7%, transparent)",
+          }}
+        >
+          {imageContextNotice}
+        </div>
+      )}
       {messages.map((m, i) => (
         <ChatMessage
           key={i}

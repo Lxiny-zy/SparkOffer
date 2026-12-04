@@ -32,6 +32,7 @@ def setup(request, monkeypatch, tmp_path):
         store = qdrant_store.QdrantVectorStore("local-test", None, "facts")
     profiles = {}
     monkeypatch.setattr(memory, "_load_profile", lambda uid: copy.deepcopy(profiles[uid]))
+    monkeypatch.setattr(memory, "_load_profile_with_history", lambda uid: copy.deepcopy(profiles[uid]))
     monkeypatch.setattr(vm, "get_vector_store", lambda: store)
 
     async def batch(texts):

@@ -113,6 +113,49 @@ def test_normalize_analysis_assigns_stable_ids_and_drops_duplicates():
     assert gil["priority"] == "medium"  # unknown priority normalized
 
 
+def test_rebuild_inherits_point_id_for_unique_small_wording_change():
+    old = rci.normalize_analysis(json.dumps({
+        "anchors": [{"title": "支付服务", "points": [{
+            "name": "Redis 缓存击穿防护机制", "keywords": ["Redis", "缓存击穿", "互斥锁"],
+        }]}],
+    }, ensure_ascii=False))
+    new = rci.normalize_analysis(json.dumps({
+        "anchors": [{"title": "支付服务", "points": [{
+            "name": "Redis 缓存击穿防护策略", "keywords": ["Redis", "缓存击穿", "互斥锁"],
+        }]}],
+    }, ensure_ascii=False))
+    old_id = old["anchors"][0]["points"][0]["id"]
+    assert new["anchors"][0]["points"][0]["id"] != old_id
+
+    inherited = rci.inherit_point_ids(new, old)
+    assert inherited["anchors"][0]["points"][0]["id"] == old_id
+
+
+def test_rebuild_does_not_inherit_point_id_for_ambiguous_or_different_anchor():
+    old = rci.normalize_analysis(json.dumps({
+        "anchors": [{"title": "payments", "points": [
+            {"name": "Redis cache eviction policy A", "keywords": ["Redis", "eviction"]},
+            {"name": "Redis cache eviction policy B", "keywords": ["Redis", "eviction"]},
+        ]}],
+    }, ensure_ascii=False))
+    new = rci.normalize_analysis(json.dumps({
+        "anchors": [{"title": "payments", "points": [
+            {"name": "Redis cache eviction policy X", "keywords": ["Redis", "eviction"]},
+        ]}],
+    }, ensure_ascii=False))
+    new_id = new["anchors"][0]["points"][0]["id"]
+
+    assert rci.inherit_point_ids(new, old)["anchors"][0]["points"][0]["id"] == new_id
+
+    changed_anchor = rci.normalize_analysis(json.dumps({
+        "anchors": [{"title": "new payments", "points": [
+            {"name": "Redis 缓存击穿防护策略", "keywords": ["Redis", "缓存击穿", "互斥锁"]},
+        ]}],
+    }, ensure_ascii=False))
+    changed_id = changed_anchor["anchors"][0]["points"][0]["id"]
+    assert rci.inherit_point_ids(changed_anchor, old)["anchors"][0]["points"][0]["id"] == changed_id
+
+
 def test_normalize_analysis_rejects_output_without_points():
     with pytest.raises(rci.ResumeIndexError):
         rci.normalize_analysis('{"anchors": [{"title": "x", "points": []}]}')
@@ -166,11 +209,127 @@ def test_assemble_index_marks_methods_and_gaps():
     points = {p["id"]: p for _, p in rci.iter_points(index)}
     assert points[zset_id]["binding_method"] == "verified"
     assert [b["header_path"] for b in points[zset_id]["bindings"]] == ["ZSet 与跳表"]
+    assert points[zset_id]["bindings"][0]["section_id"] == sections[0].section_id
     kafka = next(p for p in points.values() if p["name"] == "Kafka 消费语义")
     assert kafka["bindings"] == [] and kafka["binding_method"] == "none"
     assert index["stats"]["gap_points"] >= 1
     assert index["binding_method"] in {"mixed", "verified"}
     assert set(index["stats"]["topics"]) <= {"redis", "python"}
+
+
+def test_duplicate_heading_bindings_resolve_by_section_id_and_legacy_only_when_unique(monkeypatch):
+    duplicate_a = KnowledgeSection(
+        "README.md", "Redis 缓存", _long("Cache Aside 先更新数据库再删除缓存，避免缓存长期保留旧值"), topic="redis",
+    )
+    duplicate_b = KnowledgeSection(
+        "README.md", "Redis 缓存", _long("Write Through 由缓存层同步写入数据库，适合一致性要求明确的场景"), topic="redis",
+    )
+    unique = KnowledgeSection(
+        "other.md", "Redis 持久化", _long("AOF 追加写命令日志，重放日志可以恢复 Redis 数据"), topic="redis",
+    )
+    monkeypatch.setattr(rci, "collect_all_sections", lambda _uid, _topics: [duplicate_a, duplicate_b, unique])
+
+    def pick(pid, title, binding):
+        return rci.PointPick(
+            anchor={"id": f"a-{pid}", "title": title},
+            point={"id": pid, "name": title, "priority": "high"},
+            bindings=[binding],
+        )
+
+    exact_a = {
+        "topic": "redis", "filename": "README.md", "header_path": "Redis 缓存",
+        "section_id": duplicate_a.section_id,
+    }
+    exact_b = {**exact_a, "section_id": duplicate_b.section_id}
+    legacy_duplicate = {"topic": "redis", "filename": "README.md", "header_path": "Redis 缓存"}
+    legacy_unique = {"topic": "redis", "filename": "other.md", "header_path": "Redis 持久化"}
+    picks = [
+        pick("p-a", "A", exact_a),
+        pick("p-b", "B", exact_b),
+        pick("p-ambiguous", "Ambiguous", legacy_duplicate),
+        pick("p-legacy", "Legacy unique", legacy_unique),
+    ]
+    index = {"anchors": [{"id": "a", "title": "A", "points": [
+        {"id": f"p{i}", "bindings": [binding]}
+        for i, binding in enumerate([exact_a, exact_b, legacy_duplicate, legacy_unique])
+    ]}]}
+    live_keys = rci.live_section_keys(USER, index)
+    assert ("redis", "README.md", "Redis 缓存") not in live_keys
+    assert ("redis", "other.md", "Redis 持久化") in live_keys
+    assert rci._binding_is_live(legacy_duplicate, live_keys) is False
+    assert rci._binding_is_live(legacy_unique, live_keys) is True
+
+    prepared, ambiguous = rci.prepare_index_for_live_sections(index, [duplicate_a, duplicate_b, unique])
+    assert ambiguous == 1
+    prepared_bindings = [point["bindings"][0] for point in prepared["anchors"][0]["points"]]
+    assert prepared_bindings[0]["section_id"] == duplicate_a.section_id
+    assert prepared_bindings[1]["section_id"] == duplicate_b.section_id
+    assert "section_id" not in prepared_bindings[2]
+    assert prepared_bindings[3]["section_id"] == unique.section_id
+
+    sections, owner = rci.resolve_batch_sections(USER, picks)
+    assert {section.section_id for section in sections} == {
+        duplicate_a.section_id, duplicate_b.section_id, unique.section_id,
+    }
+    assert set(owner) == {
+        rci.section_key(duplicate_a), rci.section_key(duplicate_b), rci.section_key(unique),
+    }
+    cards = [
+        {"topic": "redis", "source_refs": [{
+            "filename": section.filename, "header_path": section.header_path,
+            "section_id": section.section_id,
+        }]}
+        for section in (duplicate_a, duplicate_b)
+    ]
+    linked = rci.attach_resume_links(cards, owner)
+    assert [card["resume_link"]["point_id"] for card in linked] == ["p-a", "p-b"]
+
+
+def test_card_coverage_keeps_new_section_ids_and_legacy_paths(isolated_db):
+    duplicate_sections = [
+        KnowledgeSection("README.md", "Redis 缓存", _long("Cache Aside 更新数据库后删除缓存"), topic="redis"),
+        KnowledgeSection("README.md", "Redis 缓存", _long("Write Through 同步写库保持缓存一致"), topic="redis"),
+    ]
+    cards_store.upsert_cards(USER, "redis", "understand", [
+        {
+            "id": "new-a", "topic": "redis", "title": "A", "source_refs": [{
+                "filename": "README.md", "header_path": "Redis 缓存", "section_id": duplicate_sections[0].section_id,
+            }],
+        },
+        {
+            "id": "new-b", "topic": "redis", "title": "B", "source_refs": [{
+                "filename": "README.md", "header_path": "Redis 缓存", "section_id": duplicate_sections[1].section_id,
+            }],
+        },
+        {
+            "id": "legacy", "topic": "redis", "title": "Legacy", "source_refs": [{
+                "filename": "README.md", "header_path": "Redis 缓存",
+            }],
+        },
+    ])
+
+    assert cards_store.covered_section_keys(USER, "redis") == {
+        ("README.md", "Redis 缓存", duplicate_sections[0].section_id),
+        ("README.md", "Redis 缓存", duplicate_sections[1].section_id),
+        ("README.md", "Redis 缓存"),
+    }
+    assert cards_store.covered_section_keys_all(USER) == {
+        ("redis", "README.md", "Redis 缓存", duplicate_sections[0].section_id),
+        ("redis", "README.md", "Redis 缓存", duplicate_sections[1].section_id),
+        ("redis", "README.md", "Redis 缓存"),
+    }
+    assert rci.normalize_coverage_keys(cards_store.covered_section_keys_all(USER), duplicate_sections) == {
+        rci.section_key(duplicate_sections[0]), rci.section_key(duplicate_sections[1]),
+    }
+    assert rci.normalize_coverage_keys(
+        {("redis", "README.md", "Redis 缓存")}, duplicate_sections,
+    ) == set()  # a legacy card cannot be assigned to either repeated section
+    assert rci.normalize_coverage_keys(
+        {("redis", "other.md", "唯一章节")},
+        [KnowledgeSection("other.md", "唯一章节", _long("这是一个唯一的 Redis 原理章节"), topic="redis")],
+    ) == {rci.section_key(KnowledgeSection(
+        "other.md", "唯一章节", _long("这是一个唯一的 Redis 原理章节"), topic="redis",
+    ))}
 
 
 def test_plan_batch_walks_least_covered_points_first():
@@ -189,6 +348,48 @@ def test_plan_batch_walks_least_covered_points_first():
 
     only, _ = rci.plan_batch(index, count=5, point_stats={}, covered=set(), point_id="p-hi", seed="s")
     assert [p.point["id"] for p in only] == ["p-hi"]
+
+
+def test_plan_batch_filters_dead_bindings_before_spending_budget():
+    index = {"anchors": [{
+        "id": "a1", "title": "A", "points": [
+            {"id": "dead-1", "name": "dead one", "priority": "high", "bindings": [
+                {"topic": "t", "filename": "gone.md", "header_path": "gone"},
+            ]},
+            {"id": "dead-2", "name": "dead two", "priority": "high", "bindings": [
+                {"topic": "t", "filename": "gone2.md", "header_path": "gone"},
+            ]},
+            {"id": "live", "name": "live", "priority": "low", "bindings": [
+                {"topic": "t", "filename": "live.md", "header_path": "live"},
+            ]},
+        ],
+    }]}
+
+    picks, _ = rci.plan_batch(
+        index, count=1, point_stats={}, covered=set(), seed="s",
+        live_section_keys={("t", "live.md", "live")},
+    )
+
+    assert [pick.point["id"] for pick in picks] == ["live"]
+    assert picks[0].bindings == [{"topic": "t", "filename": "live.md", "header_path": "live"}]
+
+
+def test_knowledge_signature_ignores_automatic_training_notes(knowledge):
+    root = knowledge / "data" / "users" / USER / "knowledge" / "redis"
+    automatic = root / "自动沉淀.md"
+    high_freq = knowledge / "data" / "users" / USER / "high_freq" / "redis.md"
+    high_freq.parent.mkdir(parents=True, exist_ok=True)
+    automatic.write_text("generated note one", encoding="utf-8")
+    high_freq.write_text("generated question one", encoding="utf-8")
+    before = rci.knowledge_signature(USER)
+
+    automatic.write_text("generated note two with a different length", encoding="utf-8")
+    high_freq.write_text("generated question two", encoding="utf-8")
+    assert rci.knowledge_signature(USER) == before
+
+    curated = root / "README.md"
+    curated.write_text(curated.read_text(encoding="utf-8") + "\n## 用户维护的新知识\n" + _long("新的 Redis 知识原理"), encoding="utf-8")
+    assert rci.knowledge_signature(USER) != before
 
 
 # ── persistence ────────────────────────────────────────────────────────────
@@ -326,6 +527,14 @@ def test_resume_cards_endpoint_generates_linked_cards(isolated_db, knowledge, mo
     assert state["build"]["status"] == "succeeded"
     assert state["resume"] == {"filename": "cv.pdf"}
 
+    collect = rci.collect_all_sections
+    live_reads = []
+
+    def counted_collect(uid, topics=None):
+        live_reads.append((uid, topics))
+        return collect(uid, topics)
+
+    monkeypatch.setattr(rci, "collect_all_sections", counted_collect)
     response = client.post("/api/knowledge-training/resume-cards", json={"count": 3, "depth": "understand"})
     events = _sse_events(response)
     complete = next(e for e in events if e["type"] == "complete")["data"]
@@ -334,6 +543,7 @@ def test_resume_cards_endpoint_generates_linked_cards(isolated_db, knowledge, mo
     assert complete["total"] >= 2
     assert {c["topic"] for c in complete["cards"]} == {"redis", "python"}
     assert all(c["resume_link"]["point_id"] for c in complete["cards"])
+    assert len(live_reads) == 1  # same snapshot was used for filtering and resolution
 
     after = client.get("/api/knowledge-training/resume-index").json()
     assert after["index"]["card_totals"]["cards"] == complete["total"]
@@ -441,3 +651,175 @@ def test_resume_cards_without_index_fails_cleanly(isolated_db, knowledge):
     events = _sse_events(TestClient(app).post("/api/knowledge-training/resume-cards", json={}))
     assert events[0]["type"] == "error"
     assert events[-1]["terminal"] == "error"
+
+
+def test_resume_cards_distinguishes_never_bound_from_stale_bindings(isolated_db, knowledge):
+    app = FastAPI()
+    app.include_router(router_mod.router)
+    app.dependency_overrides[get_current_user] = lambda: USER
+    client = TestClient(app)
+
+    def save(bindings):
+        index_store.mark_build_started(USER)
+        index_store.save_index(
+            USER,
+            index={"anchors": [{"id": "a1", "title": "A", "points": [{
+                "id": "p1", "name": "point", "priority": "high", "bindings": bindings,
+            }]}]},
+            resume_sha256="sha", resume_filename="cv.pdf", kb_signature="kb",
+        )
+
+    save([])
+    never_bound = _sse_events(client.post("/api/knowledge-training/resume-cards", json={"count": 1}))
+    never_bound_error = next(event for event in never_bound if event["type"] == "error")
+    assert "还没有对应的知识库内容" in never_bound_error["message"]
+
+    save([{"topic": "redis", "filename": "deleted.md", "header_path": "gone"}])
+    stale = _sse_events(client.post("/api/knowledge-training/resume-cards", json={"count": 1}))
+    stale_error = next(event for event in stale if event["type"] == "error")
+    assert "已变化或无法唯一识别" in stale_error["message"]
+
+
+def test_extract_resume_text_caps_pages_and_char_expansion(knowledge, monkeypatch):
+    import pypdf
+
+    extracted_pages = []
+
+    class FakePage:
+        def __init__(self, idx: int):
+            self.idx = idx
+
+        def extract_text(self):
+            extracted_pages.append(self.idx)
+            return f"Page-{self.idx} " + ("简历项目技术内容" * 4000)
+
+    class FakeReader:
+        is_encrypted = False
+
+        def __init__(self, _path):
+            self.pages = [FakePage(i) for i in range(120)]
+
+    monkeypatch.setattr(pypdf, "PdfReader", FakeReader)
+    source = rci.extract_resume_text(USER)
+
+    assert len(source.text) <= rci.MAX_RESUME_CHARS
+    # Stops well before 120 pages once cumulative chars hit MAX_RESUME_CHARS * 2
+    assert len(extracted_pages) <= rci.MAX_RESUME_PAGES
+    assert len(extracted_pages) < 10
+
+    # Also verify page cap when each page is short
+    extracted_pages.clear()
+
+    class ShortPage:
+        def __init__(self, idx: int):
+            self.idx = idx
+
+        def extract_text(self):
+            extracted_pages.append(self.idx)
+            return f"第 {self.idx} 页后端工程简历内容。"
+
+    class ManyShortPagesReader:
+        is_encrypted = False
+
+        def __init__(self, _path):
+            self.pages = [ShortPage(i) for i in range(65)]
+
+    monkeypatch.setattr(pypdf, "PdfReader", ManyShortPagesReader)
+    short_source = rci.extract_resume_text(USER)
+    assert len(extracted_pages) == rci.MAX_RESUME_PAGES
+    assert f"第 {rci.MAX_RESUME_PAGES} 页" not in short_source.text
+
+
+def test_score_section_enforces_word_boundaries_for_short_ascii_terms():
+    point = {"name": "IO 多路复用", "keywords": ["IO", "go"]}
+    false_positive = KnowledgeSection(
+        "session.md",
+        "Session Management",
+        "HTTP session validation in function call and category lookup.",
+        topic="web",
+    )
+    true_positive = KnowledgeSection(
+        "net.md",
+        "网络并发",
+        "Linux下使用IO多路复用与Go协程处理高并发连接。",
+        topic="net",
+    )
+
+    assert rci.score_section(point, false_positive, "Web") == 0.0
+    assert rci.score_section(point, true_positive, "Network") >= 2.0
+
+
+def test_parse_verification_distinguishes_explicit_empty_from_format_drift():
+    candidates = {
+        "p_valid": [(0, 6.0), (1, 5.0)],
+        "p_empty": [(0, 6.0)],
+        "p_drift_list": [(1, 6.0)],
+        "p_non_list": [(1, 6.0)],
+    }
+    raw = json.dumps([
+        {"point_id": "p_valid", "section_ids": [" S1 ", "S0"]},
+        {"point_id": "p_empty", "section_ids": []},
+        {"point_id": "p_drift_list", "section_ids": ["section-1", 1, "s99"]},
+        {"point_id": "p_non_list", "section_ids": "s1"},
+    ])
+    verified = rci.parse_verification(raw, candidates)
+
+    assert verified == {
+        "p_valid": [1, 0],
+        "p_empty": [],
+    }
+    assert "p_drift_list" not in verified
+    assert "p_non_list" not in verified
+
+
+def test_select_gap_points_and_supplement_recover_deleted_source_files(
+    isolated_db, real_topics, monkeypatch, knowledge,
+):
+    monkeypatch.setattr(rci, "extract_resume_text", lambda uid: rci.ResumeSource("cv.pdf", "sha-1", "简历全文"))
+
+    def notes_for_gaps(messages):
+        payload = json.loads(messages[1]["content"].split("知识点列表：", 1)[1])
+        return "".join(f'<note id="{p["id"]}">{_note(p["name"])}</note>' for p in payload)
+
+    _fake_llm(monkeypatch, [
+        lambda m: json.dumps(ANALYSIS, ensure_ascii=False),
+        _verify_all,
+        notes_for_gaps,
+    ])
+
+    async def run(start):
+        job = await start()
+        return [event async for event in job.follow()]
+
+    asyncio.run(run(lambda: resume_index_jobs.start_build(USER)))
+    row = index_store.get_index_row(USER)
+    gil = next(p for _, p in rci.iter_points(row["index"]) if p["name"] == "GIL 与多线程")
+    assert gil["bindings"]
+
+    # Delete python/README.md so GIL's bound file no longer exists on disk.
+    (knowledge / "data" / "users" / USER / "knowledge" / "python" / "README.md").unlink()
+
+    live_keys = rci.live_section_keys(USER, row["index"])
+    gap_ids = {p["id"] for _, p in rci.select_gap_points(row["index"], live_keys=live_keys)}
+    assert gil["id"] in gap_ids
+    # Tuple (topic, filename) form is also accepted by select_gap_points.
+    pair_gaps = {
+        p["id"]
+        for _, p in rci.select_gap_points(
+            row["index"], live_keys={("redis", "README.md")},
+        )
+    }
+    assert gil["id"] in pair_gaps
+
+    # Supplementing specifically GIL cleans stale bindings and writes resume_gaps note.
+    events = asyncio.run(run(lambda: resume_index_jobs.start_supplement(USER, [gil["id"]])))
+    assert events[-1]["type"] == "complete", events
+
+    updated = index_store.get_index_row(USER)["index"]
+    updated_gil = next(p for _, p in rci.iter_points(updated) if p["id"] == gil["id"])
+    assert updated_gil["binding_method"] == "ai_supplement"
+    assert all(b["topic"] == rci.SUPPLEMENT_TOPIC_KEY for b in updated_gil["bindings"])
+
+    picks, _ = rci.plan_batch(updated, count=2, point_stats={}, covered=set(), point_id=gil["id"], seed="s")
+    sections, _ = rci.resolve_batch_sections(USER, picks)
+    assert sections and sections[0].topic == rci.SUPPLEMENT_TOPIC_KEY

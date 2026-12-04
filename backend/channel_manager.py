@@ -16,7 +16,7 @@ PROBE_TIMEOUT_SECONDS = 30.0
 class ChannelState:
     __slots__ = (
         "channel_id", "healthy", "error_count", "cooldown_until",
-        "current_key_index", "probing", "probe_started",
+        "current_key_index", "probing", "probe_started", "probe_timeout",
         "active_probe_token",
         "generation", "key_cooldowns",
     )
@@ -29,6 +29,7 @@ class ChannelState:
         self.current_key_index = 0
         self.probing = False
         self.probe_started = 0.0
+        self.probe_timeout = PROBE_TIMEOUT_SECONDS
         # A probe may outlive its admission timeout.  Keep an opaque generation
         # token so a late completion cannot mutate a newer probe's state.
         self.active_probe_token: str | None = None
@@ -58,6 +59,7 @@ class ChannelState:
             return False
         self.probing = False
         self.probe_started = 0.0
+        self.probe_timeout = PROBE_TIMEOUT_SECONDS
         self.active_probe_token = None
         return True
 
@@ -65,6 +67,7 @@ class ChannelState:
         """Invalidate an in-flight probe when channel configuration reloads."""
         self.probing = False
         self.probe_started = 0.0
+        self.probe_timeout = PROBE_TIMEOUT_SECONDS
         self.active_probe_token = None
 
     def mark_error(self, probe_token: str | None = None, generation: str | None = None) -> bool:
@@ -74,6 +77,7 @@ class ChannelState:
             return False
         self.probing = False
         self.probe_started = 0.0
+        self.probe_timeout = PROBE_TIMEOUT_SECONDS
         self.active_probe_token = None
         self.error_count += 1
         if self.error_count >= MAX_ERRORS_BEFORE_COOLDOWN:
@@ -99,6 +103,7 @@ class ChannelState:
         self.healthy = True
         self.probing = False
         self.probe_started = 0.0
+        self.probe_timeout = PROBE_TIMEOUT_SECONDS
         self.active_probe_token = None
         return True
 
@@ -112,18 +117,34 @@ class ChannelState:
         # concurrent callers are rejected until the probe reports success/error,
         # so a recovering channel isn't hammered by the whole recovery burst.
         # healthy stays False until a real mark_success() so the gate keeps holding.
-        if self.probing and (now - self.probe_started) < PROBE_TIMEOUT_SECONDS:
+        if self.probing and (now - self.probe_started) < self.probe_timeout:
             return False
         # UUIDs remain unique even if a channel id is removed and later added,
         # which would otherwise reset a per-state integer generation (ABA).
         self.active_probe_token = uuid.uuid4().hex
         self.probing = True
         self.probe_started = now
+        self.probe_timeout = PROBE_TIMEOUT_SECONDS
         return True
 
     def probe_token(self) -> str | None:
         """Return the token attached to the currently admitted probe."""
         return self.active_probe_token if self.probing else None
+
+    def extend_probe(
+        self,
+        probe_token: str | None,
+        ttl: float = PROBE_TIMEOUT_SECONDS,
+        generation: str | None = None,
+    ) -> bool:
+        """Renew/align an active HALF_OPEN probe lease for slow reasoning or active streams."""
+        if probe_token is None or not self.probing or self.active_probe_token != probe_token:
+            return False
+        if generation is not None and generation != self.generation:
+            return False
+        self.probe_started = time.time()
+        self.probe_timeout = max(PROBE_TIMEOUT_SECONDS, float(ttl))
+        return True
 
     def release_probe(self, probe_token: str | None) -> bool:
         """Release a probe without changing health (e.g. a cache hit)."""
@@ -133,6 +154,7 @@ class ChannelState:
             return False
         self.probing = False
         self.probe_started = 0.0
+        self.probe_timeout = PROBE_TIMEOUT_SECONDS
         self.active_probe_token = None
         return True
 
@@ -182,7 +204,7 @@ class ChannelManager:
                     state.generation = uuid.uuid4().hex
                     # A replacement endpoint/credential set must not inherit
                     # the old credential quarantine or its channel cooldown.
-                    new_states[cid] = ChannelState(cid) if section in {"llm", "embedding"} and any(
+                    new_states[cid] = ChannelState(cid) if section in {"llm", "embedding", "reranker"} and any(
                         previous[cid].get(k) != ch.get(k) for k in ("keys", "api_base", "proxy", "model", "api_model", "backend", "vector_space", "expected_dimensions")
                     ) else state
                 else:
@@ -299,6 +321,21 @@ class ChannelManager:
             if state:
                 state.release_probe(probe_token)
 
+    def extend_probe(
+        self,
+        section: str,
+        channel_id: str,
+        probe_token: str | None,
+        *,
+        ttl: float = PROBE_TIMEOUT_SECONDS,
+        generation: str | None = None,
+    ) -> bool:
+        with self._lock:
+            state = self._states.get(section, {}).get(channel_id)
+            if state:
+                return state.extend_probe(probe_token, ttl=ttl, generation=generation)
+            return False
+
     def get_health(self, section: str) -> list[dict]:
         with self._lock:
             channels = self._channels.get(section, [])
@@ -310,7 +347,7 @@ class ChannelManager:
                 state = states.get(cid)
                 # Pure read: don't call is_available() here — it revives a
                 # cooled-down channel as a side effect. Compute availability inline.
-                probing = bool(state and state.probing and now - state.probe_started < PROBE_TIMEOUT_SECONDS)
+                probing = bool(state and state.probing and now - state.probe_started < state.probe_timeout)
                 available = (state.healthy or (now >= state.cooldown_until and not probing)) if state else True
                 keys = ch.get("keys") or []
                 keys_ready = not state or not keys or state.available_key_index(keys, now) is not None
@@ -368,6 +405,16 @@ def report_success(section: str, channel_id: str, probe_token: str | None = None
 
 def release_probe(section: str, channel_id: str, probe_token: str | None):
     _manager.release_probe(section, channel_id, probe_token=probe_token)
+
+def extend_probe(
+    section: str,
+    channel_id: str,
+    probe_token: str | None,
+    *,
+    ttl: float = PROBE_TIMEOUT_SECONDS,
+    generation: str | None = None,
+) -> bool:
+    return _manager.extend_probe(section, channel_id, probe_token, ttl=ttl, generation=generation)
 
 def get_health(section: str) -> list[dict]:
     return _manager.get_health(section)

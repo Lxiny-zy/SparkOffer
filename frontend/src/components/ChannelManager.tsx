@@ -70,12 +70,27 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(false);
+  const testTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const testGenRef = useRef<Record<string, number>>({});
+  const testInFlightRef = useRef<Set<string>>(new Set());
   const editGenerationRef = useRef(0);
   const loadGenerationRef = useRef(0);
   const lastEditedKey = `channels:lastEdited:${section}`;
   const lastEditedRef = useRef<string | null>(
     safeStorageGet(lastEditedKey)
   );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const timers = testTimersRef.current;
+    return () => {
+      mountedRef.current = false;
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
 
   const load = useCallback(async () => {
     const requestGeneration = ++loadGenerationRef.current;
@@ -137,7 +152,22 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
   };
 
   const removeChannel = (idx: number) => {
-    setChannels((prev) => prev.filter((_, i) => i !== idx).map((ch, i) => ({ ...ch, priority: i + 1 })));
+    const ch = channels[idx];
+    const chId = ch?.id || `idx-${idx}`;
+    if (testInFlightRef.current.has(chId) || testing[chId] === "loading") return;
+    const prevTimer = testTimersRef.current.get(chId);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      testTimersRef.current.delete(chId);
+    }
+    testGenRef.current[chId] = (testGenRef.current[chId] || 0) + 1;
+    setTesting((prev) => {
+      if (!(chId in prev)) return prev;
+      const next = { ...prev };
+      delete next[chId];
+      return next;
+    });
+    setChannels((prev) => prev.filter((_, i) => i !== idx).map((item, i) => ({ ...item, priority: i + 1 })));
     markEdited();
   };
 
@@ -170,30 +200,54 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
     updateChannel(chIdx, { keys: keys.length ? keys : [""] });
   };
 
+  const anyTesting = Object.values(testing).some((s) => s === "loading");
+
   const handleTest = async (idx: number) => {
     const ch = channels[idx];
+    if (!ch) return;
     const chId = ch.id || `idx-${idx}`;
+    if (testInFlightRef.current.has(chId)) return;
+    const prevTimer = testTimersRef.current.get(chId);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      testTimersRef.current.delete(chId);
+    }
+    const gen = (testGenRef.current[chId] || 0) + 1;
+    testGenRef.current[chId] = gen;
+    testInFlightRef.current.add(chId);
     setTesting((prev) => ({ ...prev, [chId]: "loading" }));
     try {
       const testKeys = (ch.keys || []).map((k: string) => k.trim()).filter(Boolean);
       const testKey = testKeys[0] || "";
       const payload: any = { ...ch, api_key: testKey };
       const res = await testChannel(section, payload);
+      if (!mountedRef.current || testGenRef.current[chId] !== gen) return;
       setTesting((prev) => ({ ...prev, [chId]: res.ok ? "ok" : "error" }));
       if (res.ok) {
-        toast.success(res.message || `Dimensions: ${res.dimensions || "OK"}`);
+        toast.success(res.message || `连接正常（维度: ${res.dimensions || "OK"}）`);
       } else {
-        toast.error(res.error || "Test failed");
+        toast.error(res.error || "渠道探测失败");
       }
     } catch (e: any) {
+      if (!mountedRef.current || testGenRef.current[chId] !== gen) return;
       setTesting((prev) => ({ ...prev, [chId]: "error" }));
-      toast.error(e.message);
+      toast.error(e.message || "渠道探测失败");
+    } finally {
+      testInFlightRef.current.delete(chId);
     }
-    setTimeout(() => setTesting((prev) => ({ ...prev, [chId]: null })), 3000);
+    if (!mountedRef.current || testGenRef.current[chId] !== gen) return;
+    const timer = setTimeout(() => {
+      testTimersRef.current.delete(chId);
+      if (mountedRef.current && testGenRef.current[chId] === gen) {
+        setTesting((prev) => ({ ...prev, [chId]: null }));
+      }
+    }, 3000);
+    testTimersRef.current.set(chId, timer);
   };
 
   const handleSave = async () => {
-    if (loadError || saving) return;
+    if (loadError || saving || savingRef.current || anyTesting || testInFlightRef.current.size > 0) return;
+    savingRef.current = true;
     const saveGeneration = editGenerationRef.current;
     const snapshot = channels;
     setSaving(true);
@@ -219,13 +273,14 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
       // request was in flight. (The fieldset is disabled for normal UI edits,
       // but this also protects against parent-driven updates and hot reloads.)
       if (editGenerationRef.current !== saveGeneration) return;
-      toast.success("Channels saved");
+      toast.success("渠道配置已保存");
       onDirty?.(false);
       await load();
     } catch (e: any) {
-      toast.error("Save failed: " + e.message);
+      toast.error("保存失败: " + e.message);
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (mountedRef.current) setSaving(false);
     }
   };
 
@@ -468,6 +523,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                     size="sm"
                     className="text-xs text-red hover:bg-red/10"
                     onClick={() => removeChannel(idx)}
+                    disabled={testState === "loading"}
                   >
                     <Trash2 size={13} className="mr-1" /> Remove
                   </Button>
@@ -495,7 +551,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
         <Button variant="outline" size="sm" className="text-xs" onClick={addChannel}>
           <Plus size={14} className="mr-1" /> Add Channel
         </Button>
-        <Button size="sm" className="text-xs" onClick={handleSave} disabled={saving}>
+        <Button size="sm" className="text-xs" onClick={handleSave} disabled={saving || anyTesting}>
           {saving ? <Loader2 size={13} className="mr-1 animate-spin" /> : null}
           Save {section.toUpperCase()} Channels
         </Button>

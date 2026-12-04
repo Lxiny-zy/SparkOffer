@@ -1,5 +1,6 @@
 """Route each API embedding batch within the space pinned by the index handle."""
 from contextlib import contextmanager
+import logging
 import math
 
 from llama_index.core.base.embeddings.base import BaseEmbedding
@@ -10,6 +11,8 @@ from backend.ai_runtime import AIDeadlineExceeded, AIQueueFull, CallBudget
 from backend.config import settings
 from backend.embedding_runtime import BoundedEmbedding
 from backend.embedding_space import EmbeddingSpace
+
+logger = logging.getLogger("uvicorn")
 
 
 class InvalidEmbedding(ValueError):
@@ -40,7 +43,11 @@ class RoutedEmbedding(BaseEmbedding):
 
     @contextmanager
     def _attempt(self, ch, excluded, rotated, transient, budget):
-        from backend.llm_provider import _extract_status_code, _is_transient_error
+        from backend.llm_provider import (
+            _extract_status_code,
+            _is_transient_error,
+            _redact_channel_error,
+        )
 
         cid, token = ch["id"], ch.get("_probe_token")
         try:
@@ -50,8 +57,10 @@ class RoutedEmbedding(BaseEmbedding):
         except Exception as exc:
             budget.remaining()  # A local deadline is not evidence against a provider.
             status = _extract_status_code(exc)
+            redacted = _redact_channel_error(exc, ch)
             if status in (401, 403) and "_key_index" in ch:
                 if channels.reject_embedding_key(ch) and cid not in rotated:
+                    logger.warning("Embedding channel '%s' key rejected (%s), rotating key: %s", ch.get("name") or cid, status, redacted)
                     rotated.add(cid)
                     return  # At most one sibling credential on this logical batch.
             elif status in (401, 403, 404) or isinstance(exc, InvalidEmbedding) or _is_transient_error(exc):
@@ -60,7 +69,9 @@ class RoutedEmbedding(BaseEmbedding):
                     transient.add(cid)
             else:
                 # No retry or health penalty for a rejected input or programming error.
+                logger.warning("Embedding channel '%s' request rejected: %s", ch.get("name") or cid, redacted)
                 raise
+            logger.warning("Embedding channel '%s' attempt failed: %s", ch.get("name") or cid, redacted)
             excluded.add(cid)
         else:
             channels.report_success("embedding", cid, token, generation=ch["_generation"], key_index=ch.get("_key_index"))

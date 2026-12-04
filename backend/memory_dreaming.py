@@ -31,9 +31,9 @@ _ALLOWED_CATEGORIES = {
 }
 _DREAM_QUEUE: asyncio.Queue | None = None
 _DREAM_WORKER: asyncio.Task | None = None
-_DREAM_PENDING: dict[str, tuple[str, str]] = {}
+_DREAM_PENDING: dict[str, tuple[str, str, str]] = {}
 _DREAM_ACTIVE: set[str] = set()
-_DREAM_RERUN: dict[str, tuple[str, str]] = {}
+_DREAM_RERUN: dict[str, tuple[str, str, str]] = {}
 
 
 def _source_hash(sources: list[dict]) -> str:
@@ -343,22 +343,23 @@ async def consolidate_topic_memory(user_id: str, topic: str, *, llm=None) -> dic
     source_sessions = [session["session_id"] for session in sources if session.get("session_id")]
     newest = sources[0] if sources else {}
     updated_at = datetime.now(timezone.utc).isoformat()
-    applied_items = 0
     from backend.memory import ProfileTransactionAbort
 
-    unchanged_items = None
-    with profile_transaction(user_id) as profile:
-        topic_memories = profile.setdefault("topic_memories", {})
-        if not isinstance(topic_memories, dict):
-            topic_memories = {}
-            profile["topic_memories"] = topic_memories
-        current = topic_memories.get(topic)
-        if isinstance(current, dict) and current.get("source_hash") == source_hash:
-            unchanged_items = len(current.get("items") or [])
-            raise ProfileTransactionAbort
-        elif (current.get("source_hash") if isinstance(current, dict) else None) != base_hash:
-            return {"status": "stale_sources", "items": 0}
-        else:
+    def _apply_consolidation() -> dict:
+        early_result: dict | None = None
+        applied_items = 0
+        with profile_transaction(user_id) as profile:
+            topic_memories = profile.setdefault("topic_memories", {})
+            if not isinstance(topic_memories, dict):
+                topic_memories = {}
+                profile["topic_memories"] = topic_memories
+            current = topic_memories.get(topic)
+            if isinstance(current, dict) and current.get("source_hash") == source_hash:
+                early_result = {"status": "unchanged", "items": len(current.get("items") or [])}
+                raise ProfileTransactionAbort
+            if (current.get("source_hash") if isinstance(current, dict) else None) != base_hash:
+                early_result = {"status": "stale_sources", "items": 0}
+                raise ProfileTransactionAbort
             from backend.memory_evidence import reviewed_memory_text
             safe_items = [
                 item for item in items
@@ -373,7 +374,8 @@ async def consolidate_topic_memory(user_id: str, topic: str, *, llm=None) -> dic
             if topic not in topic_memories and len(topic_memories) >= MAX_MEMORY_TOPICS:
                 evictable = [key for key, value in topic_memories.items() if not _review_ledger(value or {})]
                 if not evictable:
-                    return {"status": "reviewed_topics_full", "items": 0}
+                    early_result = {"status": "reviewed_topics_full", "items": 0}
+                    raise ProfileTransactionAbort
                 oldest = min(evictable, key=lambda key: ((topic_memories[key] or {}).get("updated_at") or "", key))
                 del topic_memories[oldest]
             topic_memories[topic] = {
@@ -389,9 +391,11 @@ async def consolidate_topic_memory(user_id: str, topic: str, *, llm=None) -> dic
                 "reviews": review_ledger,
             }
             applied_items = len(safe_items)
-    if unchanged_items is not None:
-        return {"status": "unchanged", "items": unchanged_items}
-    return {"status": "consolidated", "items": applied_items, "source_sessions": len(source_sessions)}
+        if early_result is not None:
+            return early_result
+        return {"status": "consolidated", "items": applied_items, "source_sessions": len(source_sessions)}
+
+    return await asyncio.to_thread(_apply_consolidation)
 
 
 def review_topic_memory(
@@ -519,9 +523,9 @@ async def _memory_dream_worker() -> None:
             queue.task_done()
             continue
         _DREAM_ACTIVE.add(key)
-        user_id, topic = job
+        user_id, topic, origin = job
         tokens = request_context.bind(
-            request_id=request_context.new_request_id(),
+            request_id=origin or request_context.new_request_id(),
             user_id=user_id,
             route="",
             stage="bg:memory_dream",
@@ -588,8 +592,9 @@ def schedule_topic_memory_dream(user_id: str, topic: str) -> bool:
     queue = _DREAM_QUEUE
     if queue is None or _DREAM_WORKER is None or _DREAM_WORKER.done():
         return False
+    origin = request_context.get_request_id() or request_context.new_request_id()
     key = hashlib.sha256(f"{user_id}\0{topic}".encode()).hexdigest()[:24]
-    job = (user_id, topic)
+    job = (user_id, topic, origin)
     if key in _DREAM_ACTIVE:
         _DREAM_RERUN[key] = job
         return True

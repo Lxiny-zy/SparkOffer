@@ -133,11 +133,15 @@ function AccountSection() {
   const [name, setName] = useState(user?.name || "");
   const [email, setEmail] = useState(user?.email || "");
   const [savingProfile, setSavingProfile] = useState(false);
+  const savingProfileRef = useRef(false);
+  const [profileCurrentPassword, setProfileCurrentPassword] = useState("");
+  const emailChanged = email.trim().toLowerCase() !== (user?.email || "").trim().toLowerCase();
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [savingPassword, setSavingPassword] = useState(false);
+  const savingPasswordRef = useRef(false);
 
   useEffect(() => {
     getMe().then((data: any) => {
@@ -147,38 +151,50 @@ function AccountSection() {
   }, []);
 
   const handleSaveProfile = async () => {
+    if (savingProfile || savingProfileRef.current) return;
+    savingProfileRef.current = true;
     setSavingProfile(true);
     try {
-      const result = await updateProfile({ name, email });
+      const result = await updateProfile({
+        name,
+        email,
+        ...(emailChanged ? { current_password: profileCurrentPassword } : {}),
+      });
+      if (result.token) replaceToken(result.token);
       updateUser(result.user);
-      toast.success("Profile updated");
+      setProfileCurrentPassword("");
+      toast.success("个人资料已更新");
     } catch (e: any) {
-      toast.error(e.message);
+      toast.error(e.message || "保存资料失败");
     } finally {
+      savingProfileRef.current = false;
       setSavingProfile(false);
     }
   };
 
   const handleChangePassword = async () => {
+    if (savingPassword || savingPasswordRef.current) return;
     if (newPassword.length < 6) {
-      toast.error("Password must be at least 6 characters");
+      toast.error("新密码至少需要 6 个字符");
       return;
     }
     if (newPassword !== confirmPassword) {
-      toast.error("Passwords do not match");
+      toast.error("两次输入的新密码不一致");
       return;
     }
+    savingPasswordRef.current = true;
     setSavingPassword(true);
     try {
       const result = await changePassword({ current_password: currentPassword, new_password: newPassword });
       replaceToken(result.token);
-      toast.success("Password changed successfully");
+      toast.success("密码修改成功");
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
     } catch (e: any) {
-      toast.error(e.message);
+      toast.error(e.message || "密码修改失败");
     } finally {
+      savingPasswordRef.current = false;
       setSavingPassword(false);
     }
   };
@@ -206,6 +222,12 @@ function AccountSection() {
             <Label htmlFor="account-email" className="text-sm font-medium">邮箱</Label>
             <Input id="account-email" name="email" type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" />
           </div>
+          {emailChanged && (
+            <div className="space-y-1.5">
+              <Label htmlFor="account-profile-current-password" className="text-sm font-medium">当前密码（验证邮箱变更）</Label>
+              <SecretInput id="account-profile-current-password" autoComplete="current-password" ariaLabel="current password for email change" value={profileCurrentPassword} onChange={(event) => setProfileCurrentPassword(event.target.value)} placeholder="输入当前密码" />
+            </div>
+          )}
           <div className="flex justify-end">
             <Button onClick={handleSaveProfile} disabled={savingProfile} size="sm" className="gap-2">
               {savingProfile ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}

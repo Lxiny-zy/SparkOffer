@@ -1,5 +1,20 @@
+import { useEffect, useState } from "react";
 import { ResponsiveContainer, Treemap, Tooltip } from "recharts";
 import { TopicMastery } from "../../types/api";
+
+function useReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(
+    () => typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches),
+  );
+  useEffect(() => {
+    const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (!mq) return;
+    const onChange = () => setReduced(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return reduced;
+}
 
 function scoreToColor(score: number): string {
   // sig status tokens instead of hardcoded hex — follows the active theme.
@@ -16,48 +31,52 @@ interface TreemapCellProps {
   height: number;
   name: string;
   score: number;
+  depth?: number;
 }
 
-function CustomCell({ x, y, width, height, name, score }: TreemapCellProps) {
-  if (width < 4 || height < 4) return null;
+function CustomCell({ x, y, width, height, name, score, depth }: TreemapCellProps) {
+  if (depth === 0 || !name || width < 6 || height < 6) return null;
   const color = scoreToColor(score);
-  const showText = width > 50 && height > 30;
-  const showScore = width > 40 && height > 20;
+  const inset = 2;
+  const innerW = Math.max(0, width - inset * 2);
+  const innerH = Math.max(0, height - inset * 2);
+  const showText = innerW > 46 && innerH > 26;
+  const showScore = innerW > 46 && innerH > 42;
 
   return (
     <g>
       <rect
-        x={x}
-        y={y}
-        width={width}
-        height={height}
+        x={x + inset}
+        y={y + inset}
+        width={innerW}
+        height={innerH}
         rx={4}
-        fill={color}
-        fillOpacity={0.75}
-        stroke="var(--card)"
-        strokeWidth={2}
+        fill={`color-mix(in srgb, ${color} 18%, var(--card))`}
+        stroke={`color-mix(in srgb, ${color} 62%, transparent)`}
+        strokeWidth={1.25}
       />
       {showText && (
         <text
           x={x + width / 2}
-          y={y + height / 2 - (showScore ? 6 : 0)}
+          y={y + height / 2 - (showScore ? 7 : 0)}
           textAnchor="middle"
           dominantBaseline="central"
-          fill="white"
-          fontSize={Math.min(13, width / name.length * 1.2)}
+          fill="var(--foreground)"
+          fontSize={Math.min(13, Math.max(10, (innerW / Math.max(1, name.length)) * 1.2))}
           fontWeight={600}
         >
-          {name.length > width / 8 ? name.slice(0, Math.floor(width / 8)) + ".." : name}
+          {name.length > innerW / 8 ? name.slice(0, Math.max(1, Math.floor(innerW / 8))) + ".." : name}
         </text>
       )}
       {showScore && showText && (
         <text
           x={x + width / 2}
-          y={y + height / 2 + 12}
+          y={y + height / 2 + 11}
           textAnchor="middle"
           dominantBaseline="central"
-          fill="rgba(255,255,255,0.85)"
+          fill="var(--muted-foreground)"
           fontSize={11}
+          fontWeight={500}
         >
           {score}分
         </text>
@@ -95,6 +114,7 @@ interface KnowledgeTreemapProps {
 }
 
 export default function KnowledgeTreemap({ mastery }: KnowledgeTreemapProps) {
+  const reducedMotion = useReducedMotion();
   if (!mastery || Object.keys(mastery).length === 0) return null;
 
   const data = Object.entries(mastery).map(([name, info]) => ({
@@ -114,7 +134,7 @@ export default function KnowledgeTreemap({ mastery }: KnowledgeTreemapProps) {
           dataKey="size"
           aspectRatio={4 / 3}
           content={<CustomCell x={0} y={0} width={0} height={0} name="" score={0} />}
-          isAnimationActive={true}
+          isAnimationActive={!reducedMotion}
           animationDuration={600}
         >
           <Tooltip content={<TreemapTooltip />} />
@@ -122,13 +142,19 @@ export default function KnowledgeTreemap({ mastery }: KnowledgeTreemapProps) {
       </ResponsiveContainer>
       <div className="flex items-center gap-2 mt-2 text-[10px] text-dim justify-end">
         <span>低</span>
-        {[10, 30, 50, 70, 90].map((s) => (
-          <div
-            key={s}
-            className="w-3 h-3 rounded-sm"
-            style={{ backgroundColor: scoreToColor(s), opacity: 0.75 }}
-          />
-        ))}
+        {[10, 30, 50, 70].map((s) => {
+          const c = scoreToColor(s);
+          return (
+            <div
+              key={s}
+              className="w-3 h-3 rounded-sm border"
+              style={{
+                backgroundColor: `color-mix(in srgb, ${c} 20%, var(--card))`,
+                borderColor: `color-mix(in srgb, ${c} 65%, transparent)`,
+              }}
+            />
+          );
+        })}
         <span>高</span>
       </div>
     </div>

@@ -1,3 +1,5 @@
+import json
+
 from backend import knowledge_training as kt
 
 
@@ -21,6 +23,41 @@ def test_split_markdown_sections_preserves_header_path():
 
     assert [s.header_path for s in sections] == ["Python > GIL", "Python > GIL > 边界"]
     assert all(s.filename == "README.md" for s in sections)
+
+
+def test_duplicate_markdown_headings_keep_stable_distinct_section_ids():
+    text = (
+        f"## Redis 缓存一致性\n\n{_long('Cache Aside 先更新数据库再删除缓存，延迟双删用于降低并发不一致窗口')}\n\n"
+        f"## Redis 缓存一致性\n\n{_long('Write Through 由缓存层同步写入数据库，适合读多写少且要求一致性的场景')}\n"
+    )
+
+    first = kt.split_knowledge_sections("redis/README.md", text)
+    repeated = kt.split_knowledge_sections("redis/README.md", text)
+
+    assert [section.header_path for section in first] == [
+        "Redis 缓存一致性", "Redis 缓存一致性",
+    ]
+    assert [section.section_id for section in first] == [section.section_id for section in repeated]
+    assert first[0].section_id != first[1].section_id
+
+
+def test_topic_collection_marks_duplicate_paths_even_if_sampling_keeps_one(monkeypatch, tmp_path):
+    root = tmp_path / "data" / "users" / "u" / "knowledge" / "redis"
+    root.mkdir(parents=True)
+    (root / "README.md").write_text(
+        f"## Redis 缓存\n\n{_long('Cache Aside 先更新数据库再删除缓存，减少过期缓存读到旧值')}\n\n"
+        f"## Redis 缓存\n\n{_long('Write Through 由缓存层同步写入数据库，保持缓存与存储更新一致')}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(kt, "load_topics", lambda _uid: {"redis": {"dir": "redis", "name": "Redis"}})
+    monkeypatch.setattr(kt.settings, "base_dir", tmp_path)
+
+    sections = kt.collect_topic_sections("u", "redis")
+
+    assert len(sections) == 2
+    assert [section.header_path for section in sections] == ["Redis 缓存", "Redis 缓存"]
+    assert all(section.duplicate_ref for section in sections)
+    assert len({section.section_id for section in sections}) == 2
 
 
 def test_markdown_headings_inside_code_fences_are_not_sections():
@@ -117,7 +154,7 @@ def test_normalize_training_cards_fills_topic_id_and_source_refs():
     card = cards[0]
     assert card["topic"] == "python"
     assert card["id"].startswith("kt-")
-    assert card["source_refs"] == [{"filename": "README.md", "header_path": "Python > GIL"}]
+    assert card["source_refs"] == [kt._source_ref_for(sections[0])]
     assert card["mnemonic"] == "GIL 锁的是字节码执行权，不是锁掉所有并发"
 
 
@@ -181,7 +218,7 @@ def test_normalize_training_cards_formats_markdown_and_repairs_source_refs():
     assert "\n- `--tmpfs /app/cache`" in card["knowledge"]
     assert "```bash" in card["example"]
     # source_index=2 优先级高于错误的 source_refs，修复后应指向 tmpfs
-    assert card["source_refs"] == [{"filename": "docker.md", "header_path": "Docker > tmpfs"}]
+    assert card["source_refs"] == [kt._source_ref_for(sections[1])]
 
 
 def test_normalize_training_cards_preserves_valid_multi_source_refs():
@@ -224,9 +261,93 @@ def test_normalize_training_cards_preserves_valid_multi_source_refs():
     card = cards[0]
     # 所有 source_refs 都在 sections 中存在，应保留全部（最多3个）
     assert len(card["source_refs"]) == 3
-    assert {"filename": "docker.md", "header_path": "Docker > volume"} in card["source_refs"]
-    assert {"filename": "docker.md", "header_path": "Docker > tmpfs"} in card["source_refs"]
-    assert {"filename": "docker.md", "header_path": "Docker > bind mount"} in card["source_refs"]
+    assert card["source_refs"] == [kt._source_ref_for(section) for section in sections]
+
+
+def test_normalize_duplicate_heading_refs_require_exact_identity_or_source_index():
+    sections = [
+        kt.KnowledgeSection(
+            "redis.md", "Redis 缓存一致性",
+            _long("Cache Aside 先更新数据库再删除缓存，延迟双删用于降低并发不一致窗口"),
+            topic="redis",
+        ),
+        kt.KnowledgeSection(
+            "redis.md", "Redis 缓存一致性",
+            _long("Write Through 由缓存层同步写入数据库，适合读多写少的一致性场景"),
+            topic="redis",
+        ),
+    ]
+    base = {
+        "title": "Redis 缓存一致性策略",
+        "knowledge": [
+            "Cache Aside 由应用协调数据库与缓存的更新顺序。",
+            "Write Through 由缓存层同步写入数据库。",
+        ],
+        "example": "服务按读写模式选择缓存更新策略。",
+        "question": "Cache Aside 与 Write Through 如何区分？",
+        "answer": "**结论**：两种策略的写入协调方不同。**机制**：Cache Aside 由应用先改库再删缓存，Write Through 由缓存层同步写库。**易错点**：并发读写仍需考虑一致性窗口。",
+        "tags": ["Redis"],
+        "source_refs": [{"filename": "redis.md", "header_path": "Redis 缓存一致性"}],
+    }
+
+    # A legacy location is ambiguous and must not be silently mapped by order.
+    assert kt.normalize_training_cards(json.dumps([base], ensure_ascii=False), topic="redis", sections=sections) == []
+
+    invalid_identity = dict(base, source_refs=[{
+        "filename": "redis.md", "header_path": "Redis 缓存一致性", "section_id": "not-a-live-section",
+    }])
+    assert kt.normalize_training_cards(
+        json.dumps([invalid_identity], ensure_ascii=False), topic="redis", sections=sections,
+    ) == []
+
+    exact = dict(base, source_refs=[{
+        "filename": "redis.md", "header_path": "Redis 缓存一致性",
+        "section_id": sections[1].section_id,
+    }])
+    indexed = dict(base, source_index=1)
+    cards = kt.normalize_training_cards(
+        json.dumps([exact, indexed], ensure_ascii=False), topic="redis", sections=sections,
+    )
+    assert len(cards) == 2
+    assert cards[0]["source_refs"] == [kt._source_ref_for(sections[1])]
+    assert cards[1]["source_refs"] == [kt._source_ref_for(sections[0])]
+    assert cards[0]["id"] != cards[1]["id"]
+
+
+def test_duplicate_section_identity_survives_separate_sampling_batches():
+    content_a = _long("Cache Aside 先更新数据库再删除缓存，延迟双删降低并发不一致窗口")
+    content_b = _long("Write Through 由缓存层同步写入数据库，适合一致性要求明确的场景")
+    section_a = kt.KnowledgeSection(
+        "redis.md", "Redis 缓存一致性", content_a, topic="redis", duplicate_ref=True,
+    )
+    section_b = kt.KnowledgeSection(
+        "redis.md", "Redis 缓存一致性", content_b, topic="redis", duplicate_ref=True,
+    )
+    source = {
+        "title": "Redis 缓存策略",
+        "knowledge": "Redis 缓存策略需要明确读写顺序和一致性边界，避免并发下读到旧数据。",
+        "example": "应用可以采用 Cache Aside 或 Write Through。",
+        "question": "Cache Aside 与 Write Through 的写入顺序有什么差异？",
+        "answer": "**结论**：协调写入的一方不同。**机制**：Cache Aside 由应用更新数据库后删除缓存；Write Through 由缓存层同步写入数据库。**易错点**：并发下仍需考虑一致性窗口。",
+        "tags": ["Redis"],
+        "source_index": 1,
+    }
+
+    card_a = kt.normalize_training_cards(json.dumps([source], ensure_ascii=False), topic="redis", sections=[section_a])[0]
+    card_b = kt.normalize_training_cards(json.dumps([source], ensure_ascii=False), topic="redis", sections=[section_b])[0]
+    assert card_a["id"] != card_b["id"]
+    assert card_a["id"] == kt.normalize_training_cards(
+        json.dumps([source], ensure_ascii=False), topic="redis", sections=[section_a],
+    )[0]["id"]
+
+    # Even if only one repeated chunk was sampled, an old path-only reference
+    # is still globally ambiguous and must not be rescued by positional order.
+    legacy = dict(source, source_index=None, source_refs=[{
+        "filename": "redis.md", "header_path": "Redis 缓存一致性",
+    }])
+    assert kt.normalize_training_cards(
+        json.dumps([legacy], ensure_ascii=False), topic="redis", sections=[section_a],
+    ) == []
 
 
 def test_sample_topic_sections_keeps_related_sections_contiguous(monkeypatch, tmp_path):

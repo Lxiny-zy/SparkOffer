@@ -1,11 +1,12 @@
 """Prompts for the resume-anchored knowledge index and its cards (知识卡片·聚合模式)."""
 
 from backend.prompts.knowledge_training import build_knowledge_training_prompt
+from backend.prompts.roles import get_role
 
 MAX_ANCHORS = 12
 MAX_POINTS_PER_ANCHOR = 8
 
-RESUME_ANALYSIS_SYSTEM = """你是一位资深技术面试官，同时负责为候选人制定面试备考计划。
+RESUME_ANALYSIS_SYSTEM = get_role("resume_prep_analyst").identity + """
 
 你的任务：深度阅读候选人的简历原文，找出面试官最可能围绕简历追问的知识点，形成一份「简历锚点 → 追问知识点」的结构化索引。
 之后系统会把每个知识点绑定到候选人自己的知识库，用来生成针对性的记忆训练卡片。
@@ -56,7 +57,7 @@ def build_resume_analysis_prompt(resume_text: str, topic_names: list[str]) -> st
 """
 
 
-BINDING_VERIFY_SYSTEM = """你是知识库检索结果的审核员。
+BINDING_VERIFY_SYSTEM = get_role("binding_verifier").identity + """
 
 系统已经用关键词为每个「简历追问知识点」从候选人的知识库里召回了候选章节。你的任务是判断哪些候选章节真正讲解了该知识点（可以直接用来生成这个知识点的训练卡片）。
 
@@ -82,7 +83,7 @@ def build_binding_verify_prompt(points_json: str, catalog_json: str) -> str:
 """
 
 
-GAP_KNOWLEDGE_SYSTEM = """你是一位资深技术专家，负责为候选人补写面试备考用的技术知识笔记。
+GAP_KNOWLEDGE_SYSTEM = get_role("gap_knowledge_writer").identity + """
 
 候选人的简历里出现了一些技术点，但他的个人知识库中还没有对应资料。你的笔记会保存进他的知识库，之后用于生成记忆训练卡片和面试出题，所以必须准确、具体、可复述。
 

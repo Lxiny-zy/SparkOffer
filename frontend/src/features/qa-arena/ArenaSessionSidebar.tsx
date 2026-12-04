@@ -59,12 +59,13 @@ function SessionList({
         >
           <MessageSquare className="w-4 h-4 shrink-0 text-dim" />
           {editingId === s.id ? (
-            <div className="flex-1 flex items-center gap-1">
+            <div className="flex-1 flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
               <input
                 className="flex-1 bg-transparent border-b border-primary text-sm outline-none"
                 value={editTitle}
                 onChange={(e) => onEditTitleChange(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
                   if (e.key === "Enter") onRename(s.id);
                   if (e.key === "Escape") onCancelEdit();
                 }}
@@ -198,7 +199,7 @@ export function ArenaSessionSidebar({
 
       {sidebarOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <aside className="sig-workspace-sidebar flex flex-col border-r border-border bg-bg w-72 max-w-[85vw] shadow-2xl animate-slide-in-right z-10">
+          <aside className="sig-workspace-sidebar flex flex-col border-r border-border bg-bg w-72 max-w-[85vw] shadow-2xl animate-slide-in-left z-10">
             <div className="sig-workspace-sidebar-head p-3 border-b border-border flex items-center justify-between">
               <span className="sig-workspace-sidebar-label">SESSION INDEX</span>
               <button

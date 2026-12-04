@@ -32,12 +32,13 @@ import threading
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
 from backend.config import settings
 from backend.storage.database import get_db
+from backend.utils import request_context
 
 logger = logging.getLogger("uvicorn")
 
@@ -92,9 +93,9 @@ class MaintenanceReport:
     def as_dict(self) -> dict:
         return {
             "started_at": self.started_at,
-            "started_at_iso": time.strftime(
-                "%Y-%m-%dT%H:%M:%S", time.localtime(self.started_at)
-            ),
+            "started_at_iso": datetime.fromtimestamp(
+                self.started_at, tz=timezone.utc
+            ).isoformat(timespec="milliseconds"),
             "duration_ms": round(self.duration_ms, 1),
             "deleted_rows": self.deleted_rows,
             "deleted_total": sum(self.deleted_rows.values()),
@@ -462,6 +463,9 @@ def database_sizes() -> dict:
         "knowledge_cards", "resume_card_indexes", "favorites", "algorithm_cards",
         "memory_vectors", "question_embeddings",
         "rag_metrics", "rag_eval_runs", "audit_logs",
+        "llm_usage", "llm_attempts", "ai_runs", "ai_run_events",
+        "assistant_turns", "assistant_turn_steps",
+        "auth_rate_limit_events", "profile_history_archive",
     ):
         if not _table_exists(conn, table):
             continue
@@ -604,15 +608,30 @@ async def maintenance_loop() -> None:
 
     interval_hours = max(1, int(settings.maintenance_interval_hours or 6))
     first_delay = min(600.0, interval_hours * 3600 / 2)
+    outer_tokens = request_context.bind(
+        request_id=request_context.get_request_id() or request_context.new_request_id(),
+        route="",
+        stage="bg:maintenance",
+    )
     try:
         await asyncio.sleep(first_delay)
         while True:
-            # to_thread: every step is blocking sqlite3 work and must not stall
-            # the event loop serving SSE heartbeats.
-            await asyncio.to_thread(run_scheduled_maintenance)
+            pass_tokens = request_context.bind(
+                request_id=request_context.new_request_id(),
+                route="",
+                stage="bg:maintenance",
+            )
+            try:
+                # to_thread: every step is blocking sqlite3 work and must not stall
+                # the event loop serving SSE heartbeats.
+                await asyncio.to_thread(run_scheduled_maintenance)
+            finally:
+                request_context.unbind(pass_tokens)
             await asyncio.sleep(interval_hours * 3600)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         # A crashed loop would silently stop all housekeeping, so make it loud.
         logger.error("Maintenance loop stopped unexpectedly: %s", exc, exc_info=True)
+    finally:
+        request_context.unbind(outer_tokens)

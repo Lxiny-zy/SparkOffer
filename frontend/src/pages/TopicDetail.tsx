@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { Markdown } from "../components/ChatBubble";
 import { ArrowLeft } from "lucide-react";
@@ -23,30 +23,77 @@ export default function TopicDetail() {
   const [generating, setGenerating] = useState(false);
   const [retroProgress, setRetroProgress] = useState("");
   const [loading, setLoading] = useState(true);
+  const loadGenRef = useRef(0);
+  const retroGenRef = useRef(0);
+  const retroAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    const gen = ++loadGenRef.current;
+    retroGenRef.current += 1;
+    retroAbortRef.current?.abort();
+    retroAbortRef.current = null;
+    setLoading(true);
+    setProfile(null);
+    setTopicInfo(null);
+    setSessions([]);
+    setRetrospective(null);
+    setGenerating(false);
+    setRetroProgress("");
+    if (!topic) {
+      setLoading(false);
+      return;
+    }
     Promise.all([getProfile(), getTopics(), getTopicHistory(topic)])
       .then(([prof, topics, hist]) => {
+        if (loadGenRef.current !== gen) return;
         setProfile(prof);
         setTopicInfo(topics[topic] || { name: topic, icon: "" });
         setSessions(hist);
         const cached = prof?.topic_mastery?.[topic]?.retrospective;
-        if (cached) setRetrospective(cached);
+        setRetrospective(cached || null);
       })
       .catch(() => {})
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (loadGenRef.current === gen) setLoading(false);
+      });
+    return () => {
+      loadGenRef.current += 1;
+      retroGenRef.current += 1;
+      retroAbortRef.current?.abort();
+    };
   }, [topic]);
 
   const handleGenerate = async () => {
+    if (!topic || generating || retroAbortRef.current) return;
+    const currentTopic = topic;
+    const gen = ++retroGenRef.current;
+    const controller = new AbortController();
+    retroAbortRef.current = controller;
     setGenerating(true);
     setRetroProgress("");
     try {
-      const res = await getTopicRetrospective(topic, { onProgress: (msg) => setRetroProgress(msg) });
+      const res = await getTopicRetrospective(
+        currentTopic,
+        {
+          onProgress: (msg) => {
+            if (retroGenRef.current === gen && !controller.signal.aborted) {
+              setRetroProgress(msg);
+            }
+          },
+        },
+        controller.signal,
+      );
+      if (retroGenRef.current !== gen || controller.signal.aborted) return;
       setRetrospective(res.retrospective);
     } catch (err: any) {
+      if (retroGenRef.current !== gen || controller.signal.aborted || err?.name === "AbortError") return;
       toast.error("生成失败: " + err.message);
     } finally {
-      setGenerating(false);
+      if (retroAbortRef.current === controller) retroAbortRef.current = null;
+      if (retroGenRef.current === gen) {
+        setGenerating(false);
+        setRetroProgress("");
+      }
     }
   };
 

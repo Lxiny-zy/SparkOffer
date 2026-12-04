@@ -130,18 +130,25 @@ def summary(window_hours: int = 24) -> dict:
     """
     conn = get_db()
     cutoff = f"-{max(1, int(window_hours))} hours"
+    valid_cache = (
+        "cache_read_tokens IS NOT NULL "
+        "AND input_tokens IS NOT NULL "
+        "AND input_tokens >= cache_read_tokens"
+    )
     try:
         overall = conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*)                                          AS calls_total,
-                SUM(CASE WHEN cache_read_tokens IS NOT NULL
-                         THEN 1 ELSE 0 END)                       AS calls_reported,
+                COALESCE(SUM(CASE WHEN {valid_cache}
+                         THEN 1 ELSE 0 END), 0)                   AS calls_reported,
                 COALESCE(SUM(input_tokens), 0)                    AS input_tokens,
                 COALESCE(SUM(output_tokens), 0)                   AS output_tokens,
                 COALESCE(SUM(reasoning_tokens), 0)                AS reasoning_tokens,
                 COALESCE(SUM(cache_read_tokens), 0)               AS cache_read_tokens,
-                COALESCE(SUM(CASE WHEN cache_read_tokens IS NOT NULL
+                COALESCE(SUM(CASE WHEN {valid_cache}
+                         THEN cache_read_tokens ELSE 0 END), 0)   AS reported_cache_read_tokens,
+                COALESCE(SUM(CASE WHEN {valid_cache}
                          THEN input_tokens ELSE 0 END), 0)        AS reported_input_tokens
             FROM llm_usage
             WHERE julianday(created_at) >= julianday('now', ?)
@@ -155,6 +162,7 @@ def summary(window_hours: int = 24) -> dict:
     calls_total = int(overall["calls_total"] or 0)
     calls_reported = int(overall["calls_reported"] or 0)
     reported_input = int(overall["reported_input_tokens"] or 0)
+    reported_cache_read = int(overall["reported_cache_read_tokens"] or 0)
     cache_read = int(overall["cache_read_tokens"] or 0)
 
     try:
@@ -203,8 +211,8 @@ def summary(window_hours: int = 24) -> dict:
             # Explicit so the UI never has to infer it from a null rate.
             "provider_reports_cache": calls_reported > 0,
             "reported_input_tokens": reported_input,
-            "cache_read_tokens": cache_read,
-            "token_hit_rate": _hit_rate(cache_read, reported_input),
+            "cache_read_tokens": reported_cache_read,
+            "token_hit_rate": _hit_rate(reported_cache_read, reported_input),
         },
         "by_stage": by_stage,
     }

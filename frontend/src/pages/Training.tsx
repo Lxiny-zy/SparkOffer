@@ -54,6 +54,8 @@ const MODE_CARDS: ModeCard[] = [
   },
 ];
 
+const MAX_RESUME_SIZE_BYTES = 30 * 1024 * 1024;
+
 export default function Training() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -82,18 +84,22 @@ export default function Training() {
   } | null>(null);
   const streamedQuestionsRef = useRef<Question[]>([]);
   const pipelineStagesRef = useRef<PipelineStages>({});
-  // Generation counter + abort handle for the question stream. resetStreaming
+  // Generation counter + abort handle for the question / start stream. resetStreaming
   // bumps the generation so callbacks from a superseded stream are ignored,
   // and aborts the fetch so the old SSE connection is actually released.
   const streamGenRef = useRef(0);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const startingRef = useRef(false);
+  const resumeInputRef = useRef<HTMLInputElement>(null);
 
   const resetStreaming = () => {
     streamGenRef.current += 1;
     streamAbortRef.current?.abort();
     streamAbortRef.current = null;
+    startingRef.current = false;
     setIsStreaming(false);
     setLoading(false);
+    setStartProgress("");
     setReadyToStart(null);
     setPipelineStages({});
     setStreamingQuestions([]);
@@ -104,6 +110,7 @@ export default function Training() {
   // Abort any in-flight question stream on unmount. Bump the generation too so
   // the abort doesn't surface as a "启动失败" toast from the catch block.
   useEffect(() => () => {
+    startingRef.current = false;
     streamGenRef.current += 1;
     streamAbortRef.current?.abort();
   }, []);
@@ -128,6 +135,20 @@ export default function Training() {
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (uploading || loading || startingRef.current) {
+      e.target.value = "";
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith(".pdf")) {
+      toast.error("仅支持上传 PDF 格式简历");
+      e.target.value = "";
+      return;
+    }
+    if (file.size > MAX_RESUME_SIZE_BYTES) {
+      toast.error("简历文件不能超过 30MB");
+      e.target.value = "";
+      return;
+    }
     setUploading(true);
     try {
       const data = await uploadResume(file);
@@ -142,12 +163,14 @@ export default function Training() {
   };
 
   const handleStart = async () => {
-    if (!mode) return;
+    if (!mode || startingRef.current || uploading) return;
     if (mode === "job_prep") { navigate("/job-prep"); return; }
     if (mode === "knowledge_training") { navigate("/knowledge-training"); return; }
     if (mode === "topic_drill" && !selectedTopic) return;
+    if (mode === "resume" && !resumeFile) return;
 
     if (mode === "topic_drill") {
+      startingRef.current = true;
       setLoading(true);
       setIsStreaming(true);
       streamedQuestionsRef.current = [];
@@ -157,6 +180,7 @@ export default function Training() {
       // Tag this stream with a generation; any callback from a stream that has
       // been superseded (mode/topic switch, unmount) is dropped.
       const gen = ++streamGenRef.current;
+      streamAbortRef.current?.abort();
       const controller = new AbortController();
       streamAbortRef.current = controller;
       const isCurrent = () => streamGenRef.current === gen;
@@ -195,6 +219,7 @@ export default function Training() {
           },
           onDone: (event: any) => {
             if (!isCurrent()) return;
+            startingRef.current = false;
             setIsStreaming(false);
             setLoading(false);
             // Stash the timing breakdown so the Interview page (or future
@@ -221,6 +246,7 @@ export default function Training() {
           },
           onError: (msg: string) => {
             if (!isCurrent()) return;
+            startingRef.current = false;
             setIsStreaming(false);
             setLoading(false);
             setReadyToStart(null);
@@ -229,28 +255,44 @@ export default function Training() {
         }, controller.signal, questionCount, selectedTopic === searchParams.get("topic") && searchParams.get("weak_point_id") ? { weak_point_id: searchParams.get("weak_point_id")! } : undefined);
       } catch (err: any) {
         // A superseded / aborted stream is not a user-facing failure.
-        if (!isCurrent()) return;
+        if (!isCurrent() || err?.name === "AbortError") return;
         if (err?.handled) return;
+        startingRef.current = false;
         setIsStreaming(false);
         setLoading(false);
         toast.error("启动失败: " + err.message);
       } finally {
         if (streamAbortRef.current === controller) streamAbortRef.current = null;
+        if (isCurrent()) startingRef.current = false;
       }
       return;
     }
 
+    startingRef.current = true;
     setLoading(true);
     setStartProgress("");
+    const gen = ++streamGenRef.current;
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    const isCurrent = () => streamGenRef.current === gen;
     try {
       const data = await startInterview(mode, selectedTopic, {
-        onProgress: (msg) => setStartProgress(msg),
-      });
+        onProgress: (msg) => {
+          if (isCurrent()) setStartProgress(msg);
+        },
+      }, undefined, controller.signal);
+      if (!isCurrent()) return;
       navigate(`/interview/${data.session_id}`, { state: data });
     } catch (err: any) {
+      if (!isCurrent() || err?.name === "AbortError") return;
       toast.error("启动失败: " + err.message);
     } finally {
-      setLoading(false);
+      if (streamAbortRef.current === controller) streamAbortRef.current = null;
+      if (isCurrent()) {
+        startingRef.current = false;
+        setLoading(false);
+      }
     }
   };
 
@@ -285,36 +327,49 @@ export default function Training() {
         <div className="w-full max-w-[700px] mb-8 animate-fade-in">
           {resumeFile ? (
             <Card hoverLift>
-              <CardContent className="p-4 md:p-5 flex items-center justify-between">
-                <div className="flex items-center gap-2.5 text-sm text-text">
-                  <div className="w-9 h-9 rounded-lg bg-primary/10 flex items-center justify-center">
+              <CardContent className="p-4 md:p-5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-sm text-text min-w-0">
+                  <div className="w-9 h-9 rounded-lg bg-primary/10 flex items-center justify-center shrink-0">
                     <FileText size={18} className="text-primary" />
                   </div>
-                  <div>
-                    <div className="font-medium">{resumeFile.filename}</div>
-                    <div className="text-xs text-dim">{(resumeFile.size / 1024).toFixed(0)} KB</div>
+                  <div className="min-w-0">
+                    <div className="font-medium truncate">{resumeFile.filename}</div>
+                    <div className="text-xs text-dim">{(resumeFile.size / 1024).toFixed(0)} KB · 支持文字版 PDF（最大 30MB）</div>
                   </div>
                 </div>
-                <label className={cn("cursor-pointer", uploading && "opacity-50 pointer-events-none")}>
-                  <Button variant="outline" size="sm" asChild>
-                    <span>{uploading ? "上传中..." : "重新上传"}</span>
-                  </Button>
-                  <input type="file" accept=".pdf" className="hidden" onChange={handleUpload} disabled={uploading} />
-                </label>
+                <input
+                  ref={resumeInputRef}
+                  type="file"
+                  accept=".pdf,application/pdf"
+                  className="hidden"
+                  onChange={handleUpload}
+                  disabled={uploading || loading}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0"
+                  disabled={uploading || loading}
+                  onClick={() => resumeInputRef.current?.click()}
+                >
+                  {uploading ? "上传中..." : "重新上传"}
+                </Button>
               </CardContent>
             </Card>
           ) : (
             <label className={cn(
               "flex flex-col items-center gap-3 px-5 py-8 bg-card border-2 border-dashed border-[color:var(--sig-line-2)] rounded-xl cursor-pointer transition-all text-sm text-dim hover:border-primary/50 hover:bg-card/80",
-              uploading && "opacity-50 pointer-events-none"
+              (uploading || loading) && "opacity-50 pointer-events-none"
             )}>
               <div className="w-12 h-12 rounded-xl bg-secondary flex items-center justify-center">
                 <FileText size={24} className="text-dim" />
               </div>
-              <div>
-                <span className="font-medium text-text">{uploading ? "正在上传..." : "点击上传简历（PDF）"}</span>
+              <div className="text-center space-y-1">
+                <div className="font-medium text-text">{uploading ? "正在上传..." : "点击上传简历（PDF）"}</div>
+                <div className="text-xs text-dim">支持文字版 PDF，文件大小不超过 30MB</div>
               </div>
-              <input type="file" accept=".pdf" className="hidden" onChange={handleUpload} disabled={uploading} />
+              <input type="file" accept=".pdf,application/pdf" className="hidden" onChange={handleUpload} disabled={uploading || loading} />
             </label>
           )}
         </div>
@@ -462,7 +517,7 @@ export default function Training() {
             variant="cta"
             size="xl"
             className="w-full"
-            disabled={!canStart || loading || pageLoading || !!loadError}
+            disabled={!canStart || loading || uploading || pageLoading || !!loadError}
             onClick={handleStart}
           >
             {isStreaming ? `出题中 (${streamingQuestions.length}/${questionCount})...` : loading ? (startProgress || "正在初始化面试...") : mode === "job_prep" ? "进入 JD 备面" : mode === "knowledge_training" ? "进入知识训练" : "开始面试"}

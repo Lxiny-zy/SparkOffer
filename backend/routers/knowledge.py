@@ -5,9 +5,11 @@ import hashlib
 import logging
 import os
 import re
+import threading
 import uuid
 from pathlib import Path
 from typing import Annotated
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Header
 from pydantic import BaseModel, Field
@@ -24,8 +26,24 @@ from backend.utils.files import (
 )
 
 router = APIRouter(prefix="/api")
-_upload_promote_lock = asyncio.Lock()
+_user_quota_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+_user_quota_locks_guard = threading.Lock()
+# Default None uses per-user sharded locks; tests that monkeypatch a single
+# asyncio.Lock onto ``_upload_promote_lock`` still observe that lock acquired.
+_upload_promote_lock: asyncio.Lock | None = None
 logger = logging.getLogger("uvicorn")
+
+
+def _get_user_knowledge_lock(user_id: str) -> asyncio.Lock:
+    if _upload_promote_lock is not None:
+        return _upload_promote_lock
+    with _user_quota_locks_guard:
+        lock = _user_quota_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _user_quota_locks[user_id] = lock
+        return lock
+
 
 KNOWLEDGE_EXTS = (".md", ".txt", ".py")
 _WINDOWS_RESERVED_NAMES = {
@@ -35,15 +53,16 @@ _WINDOWS_RESERVED_NAMES = {
 }
 MAX_UPLOAD_BYTES = 32 * 1024 * 1024  # 32 MiB per file
 MAX_UPLOAD_FILES = 20
-MAX_UPLOAD_BATCH_BYTES = 60 * 1024 * 1024  # leave multipart overhead below the ASGI 64 MiB cap
+# The public ingress currently caps request bodies at 50 MiB. Keep the file
+# payload below that ceiling with room for multipart framing instead of letting
+# clients select the larger internal ASGI route allowance.
+MAX_UPLOAD_BATCH_BYTES = 45 * 1024 * 1024
 MAX_CORE_INLINE_BYTES = 256 * 1024
 MAX_CORE_RESPONSE_BYTES = 2 * 1024 * 1024
-MAX_SINGLE_CORE_READ_BYTES = 8 * 1024 * 1024
-# Cap for inline JSON-body edits (PUT/POST {content}). FastAPI has already parsed
-# the whole body into memory by the time we see it, so this is a post-hoc guard
-# against persisting an absurd document, not a transport limit. ~8MB of text is
-# far above any real knowledge file (a 30万字 .md is ~1MB) yet blocks runaways.
-MAX_DOC_CHARS = 8 * 1024 * 1024
+# Align inline read and JSON save limits inside the 1 MiB request-body ceiling
+# (leaving room for JSON framing/escaping) so any readable file can be saved.
+MAX_SINGLE_CORE_READ_BYTES = 960 * 1024
+MAX_DOC_CHARS = MAX_SINGLE_CORE_READ_BYTES
 
 
 class KnowledgeContentRequest(BaseModel):
@@ -60,8 +79,11 @@ class KnowledgeCreateRequest(KnowledgeContentRequest):
 def _check_doc_size(content: str) -> None:
     if not isinstance(content, str):
         raise HTTPException(422, "content must be a string")
-    if len(content) > MAX_DOC_CHARS:
-        raise HTTPException(413, f"内容过大（>{MAX_DOC_CHARS // (1024*1024)}MB），请拆分后再保存")
+    if len(content.encode("utf-8")) > MAX_SINGLE_CORE_READ_BYTES:
+        raise HTTPException(
+            413,
+            f"内容过大（>{MAX_SINGLE_CORE_READ_BYTES // 1024}KB），请拆分或改用文件上传后再保存",
+        )
 
 
 def _body_value(body: BaseModel | dict, field: str, default=""):
@@ -152,6 +174,7 @@ def _write_versioned_text(
     expected_version: str | None = None,
     create_only: bool = False,
     require_exists: bool = False,
+    quota_user_id: str | None = None,
 ) -> dict:
     with exclusive_file_lock(file_mutation_lock_path(path)):
         exists = path.exists()
@@ -167,6 +190,14 @@ def _write_versioned_text(
             )
             if current_version != expected_version:
                 raise _KnowledgeVersionConflict(path.name)
+        if quota_user_id is not None:
+            old_bytes = path.stat().st_size if exists else 0
+            new_bytes = len(content.encode("utf-8"))
+            _check_knowledge_quota(
+                quota_user_id,
+                delta_bytes=new_bytes - old_bytes,
+                delta_files=0 if exists else 1,
+            )
         atomic_write_text(path, content)
         stat = path.stat()
         return {
@@ -263,36 +294,64 @@ def _rollback_promoted_uploads(promoted: list[Path]) -> None:
             )
 
 
-def _check_upload_quota(user_id: str, staged: list[tuple[str, Path]]) -> None:
+def _check_knowledge_quota(
+    user_id: str,
+    *,
+    delta_bytes: int,
+    delta_files: int = 0,
+    detail: str = "操作将超过个人知识库的容量或文件数上限",
+) -> None:
     """Count this tenant's knowledge sources, not sidecars, vectors or staging.
 
-    Called under _upload_promote_lock before publishing ANY file of the batch.
-    Existing or over-budget libraries remain readable; nothing is evicted.
+    Called under ``_get_user_knowledge_lock(user_id)`` before publishing changes.
+    Existing or over-budget libraries remain readable and shrinkable; nothing is
+    evicted.
     """
-    size = sum(path.stat().st_size for _, path in staged)
-    count = len(staged)
+    if delta_bytes <= 0 and delta_files <= 0:
+        return
     byte_limit = settings.knowledge_upload_quota_bytes
     file_limit = settings.knowledge_upload_max_files_per_user
+    size = delta_bytes
+    count = delta_files
 
-    def check():
-        if size > byte_limit or count > file_limit:
-            raise HTTPException(413, "本次上传将超过个人知识库的容量或文件数上限，未保存任何文件")
+    def check(*, final: bool = False) -> None:
+        over_bytes = size > byte_limit if (final or delta_bytes >= 0) else False
+        over_files = count > file_limit if delta_files > 0 else False
+        if over_bytes or over_files:
+            raise HTTPException(413, detail)
+
+    root = settings.user_knowledge_path(user_id)
 
     def fail_scan(exc):
-        raise exc  # do not approve an upload based on an incomplete directory scan
+        if isinstance(exc, FileNotFoundError) and Path(getattr(exc, "filename", "")) == root:
+            return
+        raise exc  # do not approve a write based on an incomplete directory scan
 
     check()
-    for directory, _, files in os.walk(settings.user_knowledge_path(user_id), onerror=fail_scan):
-        for filename in files:
-            path = Path(directory) / filename
-            if path.suffix.lower() not in KNOWLEDGE_EXTS or path.is_symlink():
-                continue
-            try:
-                size += path.stat().st_size
-            except FileNotFoundError:
-                continue  # deleted by a concurrent user edit
-            count += 1
-            check()
+    if root.exists():
+        for directory, _, files in os.walk(root, onerror=fail_scan):
+            for filename in files:
+                path = Path(directory) / filename
+                if path.suffix.lower() not in KNOWLEDGE_EXTS or path.is_symlink():
+                    continue
+                try:
+                    size += path.stat().st_size
+                except FileNotFoundError:
+                    continue  # deleted by a concurrent user edit
+                count += 1
+                check()
+    check(final=True)
+
+
+def _check_upload_quota(user_id: str, staged: list[tuple[str, Path]]) -> None:
+    """Validate upload batch size and count against the per-user knowledge quota."""
+    size = sum(path.stat().st_size for _, path in staged)
+    _check_knowledge_quota(
+        user_id,
+        delta_bytes=size,
+        delta_files=len(staged),
+        detail="本次上传将超过个人知识库的容量或文件数上限，未保存任何文件",
+    )
 
 
 async def _commit_upload_transaction(
@@ -356,7 +415,7 @@ def _status_to_dict(st) -> dict:
 
 @router.get("/knowledge/{topic}/core")
 async def get_core_knowledge(topic: str, user_id: str = Depends(get_current_user)):
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
     topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
@@ -400,7 +459,7 @@ async def get_core_knowledge(topic: str, user_id: str = Depends(get_current_user
 async def get_core_file(topic: str, filename: str,
                         user_id: str = Depends(get_current_user)):
     """Read one file on demand; the aggregate endpoint never returns huge files."""
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
     filename = _validate_filename(filename)
@@ -430,25 +489,28 @@ async def get_core_file(topic: str, filename: str,
 @router.put("/knowledge/{topic}/core/{filename}")
 async def update_core_knowledge(topic: str, filename: str, body: KnowledgeContentRequest,
                                 user_id: str = Depends(get_current_user)):
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
     filename = _validate_filename(filename)
     topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
     filepath = topic_dir / filename
-    if not filepath.exists():
+    if not await asyncio.to_thread(filepath.exists):
         raise HTTPException(404, f"File not found: {filename}")
     content = _body_value(body, "content")
     _check_doc_size(content)
     expected_version = _body_value(body, "expected_version", None)
+    user_lock = _get_user_knowledge_lock(user_id)
     try:
-        written = await asyncio.to_thread(
-            _write_versioned_text,
-            filepath,
-            content,
-            expected_version=expected_version,
-            require_exists=True,
-        )
+        async with user_lock:
+            written = await asyncio.to_thread(
+                _write_versioned_text,
+                filepath,
+                content,
+                expected_version=expected_version,
+                require_exists=True,
+                quota_user_id=user_id,
+            )
     except _KnowledgeVersionConflict as exc:
         raise HTTPException(
             409, "File changed since it was loaded; reload before saving."
@@ -470,13 +532,13 @@ async def delete_core_knowledge(topic: str, filename: str,
                                         pattern=r"^[a-f0-9]{64}$",
                                     ),
                                 ] = None):
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
     filename = _validate_filename(filename)
     topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
     filepath = topic_dir / filename
-    if not filepath.exists():
+    if not await asyncio.to_thread(filepath.exists):
         raise HTTPException(404, f"File not found: {filename}")
     try:
         await asyncio.to_thread(
@@ -496,21 +558,27 @@ async def delete_core_knowledge(topic: str, filename: str,
 @router.post("/knowledge/{topic}/core")
 async def create_core_knowledge(topic: str, body: KnowledgeCreateRequest,
                                 user_id: str = Depends(get_current_user)):
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
     filename = _validate_filename(_body_value(body, "filename", None))
     if not any(filename.lower().endswith(ext) for ext in KNOWLEDGE_EXTS):
         raise HTTPException(400, f"Filename must end with one of {', '.join(KNOWLEDGE_EXTS)}")
     topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
-    topic_dir.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(topic_dir.mkdir, parents=True, exist_ok=True)
     filepath = topic_dir / filename
     content = _body_value(body, "content")
     _check_doc_size(content)
+    user_lock = _get_user_knowledge_lock(user_id)
     try:
-        written = await asyncio.to_thread(
-            _write_versioned_text, filepath, content, create_only=True,
-        )
+        async with user_lock:
+            written = await asyncio.to_thread(
+                _write_versioned_text,
+                filepath,
+                content,
+                create_only=True,
+                quota_user_id=user_id,
+            )
     except FileExistsError as exc:
         raise HTTPException(409, f"File already exists: {filename}") from exc
     evict_topic_cache(topic, user_id)
@@ -521,11 +589,11 @@ async def create_core_knowledge(topic: str, body: KnowledgeCreateRequest,
 @router.post("/knowledge/{topic}/upload")
 async def upload_core_knowledge(topic: str, files: list[UploadFile] = File(...),
                                 user_id: str = Depends(get_current_user)):
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
     topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
-    topic_dir.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(topic_dir.mkdir, parents=True, exist_ok=True)
     if len(files) > MAX_UPLOAD_FILES:
         raise HTTPException(413, f"Upload at most {MAX_UPLOAD_FILES} files per request")
 
@@ -582,7 +650,8 @@ async def upload_core_knowledge(topic: str, files: list[UploadFile] = File(...),
             staged.append((name, temp_path))
 
         if staged:
-            async with _upload_promote_lock:
+            user_lock = _get_user_knowledge_lock(user_id)
+            async with user_lock:
                 saved = await finish_durable(
                     _commit_upload_transaction(topic_dir, staged, topic, user_id),
                 )
@@ -595,9 +664,21 @@ async def upload_core_knowledge(topic: str, files: list[UploadFile] = File(...),
 
 @router.post("/knowledge/{topic}/generate")
 async def generate_core_knowledge(topic: str, user_id: str = Depends(get_current_user)):
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
+    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
+    readme_path = topic_dir / "README.md"
+    if not await asyncio.to_thread(readme_path.exists):
+        user_lock = _get_user_knowledge_lock(user_id)
+        async with user_lock:
+            if not await asyncio.to_thread(readme_path.exists):
+                await asyncio.to_thread(
+                    _check_knowledge_quota,
+                    user_id,
+                    delta_bytes=1,
+                    delta_files=1,
+                )
     from langchain_core.messages import SystemMessage, HumanMessage
     from backend.utils.sse_helpers import stream_llm_sse, streaming_response, sse_event
     from backend.prompts.core_knowledge import CORE_KNOWLEDGE_SYSTEM, build_core_knowledge_prompt
@@ -622,10 +703,19 @@ async def generate_core_knowledge(topic: str, user_id: str = Depends(get_current
             yield sse_event({"type": "error", "message": "生成内容为空，已保留原有知识库。"})
             return
 
-        topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
-        await asyncio.to_thread(
-            _write_versioned_text, topic_dir / "README.md", content,
-        )
+        user_lock = _get_user_knowledge_lock(user_id)
+        try:
+            async with user_lock:
+                _check_doc_size(content)
+                await asyncio.to_thread(
+                    _write_versioned_text,
+                    readme_path,
+                    content,
+                    quota_user_id=user_id,
+                )
+        except HTTPException as exc:
+            yield sse_event({"type": "error", "message": str(exc.detail)})
+            return
         evict_topic_cache(topic, user_id)
         schedule_index_rebuild(topic, user_id)
 
@@ -637,7 +727,7 @@ async def generate_core_knowledge(topic: str, user_id: str = Depends(get_current
 
 @router.get("/knowledge/{topic}/high_freq")
 async def get_high_freq(topic: str, user_id: str = Depends(get_current_user)):
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
     filepath = settings.user_high_freq_path(user_id) / f"{topic}.md"
@@ -656,7 +746,7 @@ async def update_high_freq(
     topic: str, body: KnowledgeContentRequest,
     user_id: str = Depends(get_current_user),
 ):
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
     content = _body_value(body, "content")
@@ -687,11 +777,12 @@ async def _submit_rebuild(topic: str, topic_info: dict, user_id: str,
     Force invalidation is now deferred to the worker and only happens after a
     task has been accepted by the queue.
     """
-    file_count = _count_files(user_id, topic_info["dir"])
+    file_count = await asyncio.to_thread(_count_files, user_id, topic_info["dir"])
     label = f"重建 {topic_info.get('name', topic)} 向量索引"
     if not force:
         evict_topic_cache(topic, user_id)
-    result = try_schedule_index_rebuild(
+    result = await asyncio.to_thread(
+        try_schedule_index_rebuild,
         topic, user_id, file_count=file_count, label=label,
         force_invalidate=force,
     )
@@ -714,7 +805,7 @@ async def rebuild_topic_index(topic: str, force: bool = False,
     /knowledge/rebuild-status to track progress. Submitting an in-flight
     rebuild for the same (user, topic) is a no-op (deduplicated by task_id).
     """
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
 
@@ -738,7 +829,7 @@ async def rebuild_topic_index(topic: str, force: bool = False,
 async def rebuild_all_topics(user_id: str = Depends(get_current_user)):
     """Submit all topics' rebuild tasks (always full: wipe + re-embed everything,
     matching the 「全量重建」 button). Returns the list of submitted task_ids."""
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
     if not topics:
         raise HTTPException(400, "No topics configured")
 
@@ -791,7 +882,7 @@ async def get_knowledge_stats(topic: str, user_id: str = Depends(get_current_use
     auto-deposits across the corpus, and (c) high-freq collection freshness —
     so users can verify the self-evolution loop is actually running.
     """
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
 
@@ -860,7 +951,7 @@ async def get_knowledge_stats(topic: str, user_id: str = Depends(get_current_use
 @router.get("/knowledge/chunk-counts")
 async def get_chunk_counts(user_id: str = Depends(get_current_user)):
     """每个 topic 的已索引 chunk 数 + 全库总数。Qdrant 后端每个 topic O(1)，很快。"""
-    topics = load_topics(user_id)
+    topics = await asyncio.to_thread(load_topics, user_id)
 
     def _compute() -> dict:
         counts = {key: topic_chunk_count(key, user_id) for key in topics}

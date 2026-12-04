@@ -8,6 +8,13 @@ DEFAULT_MAX_OUTPUT_TOKENS = 128_000
 REQUEST_HEADROOM = 2_000
 
 
+def default_max_output_tokens(context_window: int) -> int:
+    """Adapt default output ceiling when a smaller context window is configured."""
+    if context_window <= DEFAULT_MAX_OUTPUT_TOKENS + REQUEST_HEADROOM:
+        return max(256, (context_window - REQUEST_HEADROOM) // 2)
+    return DEFAULT_MAX_OUTPUT_TOKENS
+
+
 def legacy_provider_limit(channel: dict) -> int | None:
     """Only the old *wire* field can imply an override, not a capacity/default."""
     value = int(channel.get("max_tokens") or 0)
@@ -30,9 +37,18 @@ class ModelLimits:
 
     @classmethod
     def from_channel(cls, channel):
+        explicit_cw = channel.get("context_window")
+        context_window = int(explicit_cw or DEFAULT_CONTEXT_WINDOW)
+        explicit_out = channel.get("max_output_tokens") or channel.get("max_tokens")
+        if explicit_out:
+            max_output_tokens = int(explicit_out)
+        elif explicit_cw:
+            max_output_tokens = default_max_output_tokens(context_window)
+        else:
+            max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS
         return cls(
-            context_window=int(channel.get("context_window") or DEFAULT_CONTEXT_WINDOW),
-            max_output_tokens=int(channel.get("max_output_tokens") or channel.get("max_tokens") or DEFAULT_MAX_OUTPUT_TOKENS),
+            context_window=context_window,
+            max_output_tokens=max_output_tokens,
         )
 
     def input_budget(self, output_tokens=None):

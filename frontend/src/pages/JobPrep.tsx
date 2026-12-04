@@ -66,6 +66,9 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   // is released instead of lingering and firing setState on an unmounted page.
   const previewAbortRef = useRef<AbortController | null>(null);
   const startAbortRef = useRef<AbortController | null>(null);
+  const busyRef = useRef(false);
+  const savedTargetRef = useRef(initialTarget);
+  savedTargetRef.current = savedTarget;
   const mountedRef = useRef(false);
 
   useEffect(() => {
@@ -122,33 +125,40 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   const canStart = canPreview && !!preview && !previewStale;
 
   const persistTarget = async () => {
+    const current = savedTargetRef.current;
     const result = await saveTarget({
       company: company.trim(), position: position.trim(), jd_text: jdText.trim(),
       interview_date: interviewDate || null, daily_minutes: dailyMinutes, use_resume: useResume,
-      preview: previewStale ? null : preview, version: savedTarget?.version,
-    }, savedTarget?.id);
-    setSavedTarget(result);
-    clearJobPrepDraft();
+      preview: previewStale ? null : preview, version: current?.version,
+    }, current?.id);
+    savedTargetRef.current = result;
+    if (mountedRef.current) setSavedTarget(result);
     return result;
   };
 
   const handleSave = async () => {
-    if (!canSave) return;
+    if (!canSave || busyRef.current) return;
+    busyRef.current = true;
     setSaving(true);
     try {
       const result = await persistTarget();
+      clearJobPrepDraft();
       if (mountedRef.current) { toast.success("目标岗位已保存"); onSaved(result); }
     } catch (err) {
       if (mountedRef.current) setError(err instanceof Error ? err.message : "保存失败");
-    } finally { if (mountedRef.current) setSaving(false); }
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setSaving(false);
+    }
   };
 
   const handlePreview = async () => {
-    if (!canPreview) return;
+    if (!canPreview || busyRef.current) return;
     // Warn on re-analysis, as it discards "你现在能打的点" and other analysis results.
     if (preview && !confirm('重新分析将覆盖当前的岗位分析结果（含"你现在能打的点"），确定继续？')) {
       return;
     }
+    busyRef.current = true;
     setPreviewing(true);
     setPreviewProgress("");
     setError("");
@@ -170,23 +180,29 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
     } finally {
       if (previewAbortRef.current === controller) {
         previewAbortRef.current = null;
+        busyRef.current = false;
         if (mountedRef.current) setPreviewing(false);
       }
     }
   };
 
   const handleStart = async () => {
-    if (!canStart) return;
+    if (!canStart || busyRef.current) return;
+    busyRef.current = true;
     setStarting(true);
     setStartProgress("");
     setError("");
     startAbortRef.current?.abort();
     const controller = new AbortController();
     startAbortRef.current = controller;
+    let persisted: JobTarget | null = null;
     try {
-      const target = await persistTarget();
-      if (!mountedRef.current || controller.signal.aborted) return;
-      const data = await startJobPrep({ ...payload, preview_data: preview, job_target_id: target.id, job_target_version: target.version }, {
+      persisted = await persistTarget();
+      if (!mountedRef.current || controller.signal.aborted) {
+        clearJobPrepDraft();
+        return;
+      }
+      const data = await startJobPrep({ ...payload, preview_data: preview, job_target_id: persisted.id, job_target_version: persisted.version }, {
         onProgress: (msg) => {
           if (mountedRef.current && startAbortRef.current === controller) setStartProgress(msg);
         },
@@ -198,10 +214,20 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
       navigate(`/interview/${data.session_id}`, { state: data });
     } catch (err: any) {
       if (controller.signal.aborted || !mountedRef.current || startAbortRef.current !== controller) return;
-      setError("启动失败: " + err.message);
+      const msg = "启动失败: " + err.message;
+      setError(msg);
+      // If persistTarget already created/updated the target on the server, sync
+      // parent URL/list state so refreshing or retrying uses the saved target
+      // (with its preview preserved) instead of losing the draft on `?new=1`.
+      if (persisted) {
+        toast.error(msg);
+        clearJobPrepDraft();
+        onSaved(persisted);
+      }
     } finally {
       if (startAbortRef.current === controller) {
         startAbortRef.current = null;
+        busyRef.current = false;
         if (mountedRef.current) setStarting(false);
       }
     }

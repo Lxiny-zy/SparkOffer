@@ -7,6 +7,7 @@ Graceful degradation: returns original order on any failure.
 import asyncio
 import hashlib
 import logging
+import math
 import struct
 
 import httpx
@@ -71,6 +72,7 @@ def _get_reranker_config(exclude: set[str] | None = None) -> dict | None:
                     "api_model": ch.get("api_model", ""),
                     "channel_id": channel_id,
                     "probe_token": probe_token,
+                    "generation": ch.get("_generation"),
                     "proxy": ch.get("proxy", "") or "",
                 }
             if channel_id:
@@ -89,6 +91,7 @@ def _get_reranker_config(exclude: set[str] | None = None) -> dict | None:
             "api_model": model,
             "channel_id": None,
             "probe_token": None,
+            "generation": None,
             "proxy": "",
         }
     return None
@@ -98,6 +101,8 @@ def _report(
     channel_id: str | None,
     ok: bool,
     probe_token: str | None = None,
+    *,
+    generation: str | None = None,
 ) -> None:
     """Feed the rerank outcome back to channel_manager so a failing channel
     cools down (3-strike / 60s) and a recovered one resets. No-op on the .env
@@ -107,10 +112,7 @@ def _report(
     try:
         from backend.channel_manager import report_error, report_success
         reporter = report_success if ok else report_error
-        if probe_token is None:
-            reporter("reranker", channel_id)
-        else:
-            reporter("reranker", channel_id, probe_token)
+        reporter("reranker", channel_id, probe_token=probe_token, generation=generation)
     except Exception:
         pass
 
@@ -190,10 +192,28 @@ def _validated_indices(
     return indices
 
 
-def _redact_secret(value: object, secret: str) -> str:
-    """Keep provider credentials out of diagnostic logs."""
-    text = str(value)
-    return text.replace(secret, "[redacted]") if secret else text
+def _redact_secret(value: object, secret: str = "", *, proxy: str = "") -> str:
+    """Keep provider credentials, proxy userinfo, and URL query keys out of diagnostic logs."""
+    from backend.llm_provider import _redact_channel_error
+
+    return _redact_channel_error(value, {"api_key": secret, "proxy": proxy})
+
+
+def _complete_ranking(
+    original_chunks: list[str],
+    ranked_indices: list[int],
+    requested_top_n: int,
+) -> list[str]:
+    """Build top-N output, padding any unreturned or >MAX_RERANK_DOCS chunks in original order."""
+    reordered = [original_chunks[index] for index in ranked_indices]
+    if len(reordered) < requested_top_n:
+        covered = set(ranked_indices)
+        reordered.extend(
+            original_chunks[idx]
+            for idx in range(len(original_chunks))
+            if idx not in covered
+        )
+    return reordered[:requested_top_n]
 
 
 async def rerank(
@@ -206,13 +226,18 @@ async def rerank(
     """Re-rank chunks, failing over through every available managed channel."""
     if not chunks or len(chunks) <= 1:
         return chunks, "off"
+    if top_n <= 0:
+        return [], "off"
 
     config = _get_reranker_config()
     if not config:
         return chunks, "off"
 
-    # Only provider input is bounded. Returned chunks retain their full text.
-    chunks = chunks[:MAX_RERANK_DOCS]
+    # Only provider input is bounded. Returned chunks retain their full text and
+    # preserve unranked tail items when candidates exceed MAX_RERANK_DOCS.
+    original_chunks = chunks
+    requested_top_n = min(top_n, len(original_chunks))
+    candidate_chunks = original_chunks[:MAX_RERANK_DOCS]
     if len(query) > MAX_QUERY_CHARS:
         # Loud on purpose. This truncation is invisible from the caller's side, and
         # the reranker is the LAST ranking authority — it decides which chunks
@@ -225,7 +250,7 @@ async def rerank(
             "retrieved with", len(query), MAX_QUERY_CHARS,
         )
         query = query[:MAX_QUERY_CHARS]
-    effective_top_n = min(top_n, len(chunks))
+    effective_top_n = min(requested_top_n, len(candidate_chunks))
     cache = get_cache()
 
     from backend.ai_config import get_retrieval_setting
@@ -239,6 +264,7 @@ async def rerank(
     while config:
         channel_id = config.get("channel_id")
         probe_token = config.get("probe_token")
+        generation = config.get("generation")
         if channel_id:
             tried.add(channel_id)
         elif fallback_attempted:
@@ -250,7 +276,7 @@ async def rerank(
         api_base = config["api_base"].rstrip("/")
         ck = _cache_key(
             query,
-            chunks,
+            candidate_chunks,
             effective_top_n,
             model=config.get("api_model", ""),
             endpoint=api_base,
@@ -262,23 +288,24 @@ async def rerank(
             cached = None
         cached_indices = _validated_indices(
             cached,
-            chunk_count=len(chunks),
+            chunk_count=len(candidate_chunks),
             max_results=effective_top_n,
         )
         if cached_indices is not None:
             logger.debug("Reranker cache hit: %s", ck)
             _release_probe(channel_id, probe_token)
-            return [chunks[index] for index in cached_indices], "applied"
+            return _complete_ranking(original_chunks, cached_indices, requested_top_n), "applied"
 
         url = api_base if api_base.endswith("/rerank") else f"{api_base}/rerank"
         payload = {
             "model": config["api_model"],
             "query": query,
-            "documents": [chunk[:MAX_DOC_CHARS] for chunk in chunks],
+            "documents": [chunk[:MAX_DOC_CHARS] for chunk in candidate_chunks],
             "top_n": effective_top_n,
             "return_documents": False,
         }
         api_key = config["api_key"]
+        proxy = config.get("proxy", "")
 
         try:
             client_kw: dict = {
@@ -290,7 +317,6 @@ async def rerank(
                 # into an internal host.
                 "follow_redirects": False,
             }
-            proxy = config.get("proxy", "")
             if proxy:
                 from backend.llm_provider import _normalize_proxy_url
                 client_kw["proxy"] = _normalize_proxy_url(proxy)
@@ -309,69 +335,90 @@ async def rerank(
         except httpx.TimeoutException:
             log_content_failure(
                 logger, "Reranker timeout", content=query, level=logging.WARNING,
-                read_timeout=read_to, chunk_count=len(chunks),
+                read_timeout=read_to, chunk_count=len(candidate_chunks),
             )
-            _report(channel_id, False, probe_token)
+            _report(channel_id, False, probe_token, generation=generation)
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             log_content_failure(
                 logger, "Reranker HTTP error", exc=exc, level=logging.WARNING,
                 status=status,
             )
+            logger.debug(
+                "Reranker HTTP %d detail: %s",
+                status, _redact_secret(exc, api_key, proxy=proxy),
+            )
             if status in (400, 413, 422):
                 # These describe deterministic input/shape errors. Switching
                 # providers cannot help, and they must not poison health state.
                 _release_probe(channel_id, probe_token)
-                return chunks, "degraded"
-            _report(channel_id, False, probe_token)
+                return original_chunks, "degraded"
+            _report(channel_id, False, probe_token, generation=generation)
         except Exception as exc:
             log_content_failure(
                 logger, "Reranker failed", exc=exc, content=query,
                 level=logging.WARNING,
             )
-            _report(channel_id, False, probe_token)
+            logger.debug(
+                "Reranker transport error: %s",
+                _redact_secret(exc, api_key, proxy=proxy),
+            )
+            _report(channel_id, False, probe_token, generation=generation)
         else:
             # A parseable 2xx proves reachability. Empty or malformed rankings
             # are data-quality failures and should not cool down the channel.
-            _report(channel_id, True, probe_token)
+            _report(channel_id, True, probe_token, generation=generation)
             results = data.get("results", []) if isinstance(data, dict) else []
             if not isinstance(results, list) or not results:
                 logger.warning("Reranker returned empty results")
-                return chunks, "degraded"
+                return original_chunks, "degraded"
 
-            def _score(item: object) -> float:
-                value = item.get("relevance_score") if isinstance(item, dict) else 0
-                return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+            valid_results: list[dict] = []
+            malformed_item = False
+            for item in results:
+                if not isinstance(item, dict):
+                    malformed_item = True
+                    break
+                raw_score = item.get("relevance_score", 0.0)
+                if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+                    continue
+                if not math.isfinite(float(raw_score)):
+                    continue
+                valid_results.append(item)
+
+            if malformed_item:
+                logger.warning("Reranker returned invalid indices")
+                return original_chunks, "degraded"
+            if not valid_results:
+                logger.warning("Reranker returned no finite relevance scores")
+                return original_chunks, "degraded"
 
             ranked_results = sorted(
-                results,
-                key=_score,
+                valid_results,
+                key=lambda item: float(item.get("relevance_score", 0.0)),
                 reverse=True,
             )
-            raw_indices = [
-                item.get("index") if isinstance(item, dict) else None
-                for item in ranked_results
-            ]
+            raw_indices = [item.get("index") for item in ranked_results]
             indices = _validated_indices(
                 raw_indices,
-                chunk_count=len(chunks),
+                chunk_count=len(candidate_chunks),
                 max_results=effective_top_n,
             )
             if indices is None:
                 logger.warning("Reranker returned invalid indices")
-                return chunks, "degraded"
+                return original_chunks, "degraded"
 
-            reordered = [chunks[index] for index in indices]
+            completed = _complete_ranking(original_chunks, indices, requested_top_n)
             try:
                 await asyncio.to_thread(cache.set_json, ck, indices, 3600)
             except Exception as exc:
                 log_content_failure(logger, "Reranker cache write failed", exc=exc, level=logging.WARNING)
             logger.info(
                 "Reranker applied: query_len=%d, %d chunks -> top %d, model=%s",
-                len(query), len(chunks), len(reordered), config["api_model"],
+                len(query), len(original_chunks), len(completed), config["api_model"],
             )
-            return reordered, "applied"
+            return completed, "applied"
 
         config = _get_reranker_config(tried)
 
-    return chunks, "degraded"
+    return original_chunks, "degraded"

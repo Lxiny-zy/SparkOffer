@@ -2,14 +2,19 @@
    sig Primitives — Typography, Grid, Buttons, Cards, Inputs, Badges
    ═══════════════════════════════════════════════════════════ */
 
+@layer components {
+
 .sig-root {
   background: var(--sig-bg);
   color: var(--sig-fg);
-  font-family: "Inter", "Noto Sans SC", system-ui, sans-serif;
+  font-family: "Inter", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   text-wrap: pretty;
 }
 
+::selection,
+:root ::selection,
+body ::selection,
 .sig-root ::selection {
   color: var(--sig-accent-fg);
   background: var(--sig-accent);
@@ -19,7 +24,7 @@
   text-wrap: balance;
 }
 
-.sig-root :is(button, a, input, textarea, select):focus-visible {
+:is(:root, body, .sig-root) :is(button, a, input, textarea, select):focus-visible {
   outline: 2px solid var(--sig-accent);
   outline-offset: 3px;
 }
@@ -69,7 +74,7 @@
 
 /* Oversized tight editorial display */
 .sig-display {
-  font-family: "Inter", "Noto Sans SC", sans-serif;
+  font-family: "Inter", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
   font-weight: 700;
   letter-spacing: -0.035em;
   line-height: 0.96;
@@ -128,6 +133,10 @@
   transform: translate(0, 0);
   box-shadow: none;
 }
+.sig-cta:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
 .sig-cta svg { transition: transform 0.2s ease; }
 .sig-cta:hover svg { transform: translateX(3px); }
 
@@ -153,6 +162,10 @@
 .sig-cta-ghost:hover {
   border-color: var(--sig-fg);
   background: color-mix(in srgb, var(--sig-fg) 4%, transparent);
+}
+.sig-cta-ghost:disabled {
+  opacity: 0.45;
+  pointer-events: none;
 }
 
 .sig-btn {
@@ -231,6 +244,10 @@
 .sig-iconbtn:hover {
   border-color: var(--sig-fg);
   background: color-mix(in srgb, var(--sig-fg) 4%, transparent);
+}
+.sig-iconbtn:disabled {
+  opacity: 0.45;
+  pointer-events: none;
 }
 
 /* Cards & hover geometry */
@@ -534,4 +551,6 @@
   .sig-cta:hover {
     transform: none !important;
   }
+}
+
 }

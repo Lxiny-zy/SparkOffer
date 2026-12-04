@@ -7,6 +7,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from backend.config import settings
 
 _original_root = settings.base_dir
@@ -29,3 +31,28 @@ if _queries.is_file():
 def pytest_sessionstart(session):
     from backend.storage.database import init_all_tables
     init_all_tables()
+
+
+@pytest.fixture(autouse=True)
+def isolate_profile_history_archive():
+    """Profiles in tests often reuse a user id with a different temp JSON file.
+
+    The production archive is keyed by user id; clear only this new test-only
+    sidecar between tests so one fixture's synthetic user cannot hydrate a
+    different fixture's profile. Each test still exercises durable behavior
+    across all operations/processes within that test.
+    """
+    from backend.storage import database
+
+    conn = database._make_connection()
+    try:
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )}
+        with conn:
+            if "profile_history_archive" in tables:
+                conn.execute("DELETE FROM profile_history_archive")
+            if "profile_history_archive_batches" in tables:
+                conn.execute("DELETE FROM profile_history_archive_batches")
+    finally:
+        conn.close()

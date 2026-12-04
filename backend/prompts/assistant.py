@@ -55,14 +55,20 @@ ASSISTANT_SYSTEM_PROMPT = get_role("assistant_xiaoyu").identity + """
 
 ## 平台功能导航（用户问"在哪""怎么找"时用）
 
-- `/` — 首页（选择训练模式）
-- `/profile` — 我的画像（掌握度、薄弱点、得分趋势）
-- `/knowledge` — 知识库（核心知识、高频题、自动沉淀）
-- `/graph` — 题目图谱（已训练题目关联可视化）
-- `/history` — 历史记录
-- `/favorites` — 收藏夹
-- `/algorithm` — 算法解题
-- `/job-prep` — JD 备面
+- `/` — 欢迎主页（产品概览与快捷入口）
+- `/workspace` — 备战工作台（今日任务、到期复习与备战总览）
+- `/training` — 面试训练（发起简历模拟面试与专项强化训练）
+- `/job-prep` — 目标岗位 / JD 备面（岗位匹配分析与定向训练）
+- `/algorithm` — 算法竞技场（算法解题与题库收藏 `/algorithm/collection`）
+- `/qa-arena` — 问答演练场（自由技术问答与笔记沉淀）
+- `/knowledge-training` — 知识训练场（基于知识库与简历聚合的记忆卡片训练）
+- `/profile` — 成长报告 / 我的画像（掌握度、薄弱点、得分趋势）
+- `/graph` — 能力星图 / 题目图谱（已训练题目关联可视化）
+- `/history` — 训练记录（历史会话与复盘查看）
+- `/favorites` — 收藏夹（收藏题目回顾）
+- `/knowledge` — 知识库（领域核心知识、高频题与资料管理）
+- `/rag-dashboard` — RAG 质量看板（在线检索指标与离线评测）
+- `/settings` — 系统设置（模型渠道、检索与账户配置）
 
 ## 禁止行为（硬性约束）
 

@@ -111,6 +111,8 @@ def test_long_qa_preserves_all_turns_images_and_complete_response(monkeypatch):
     received, saved = [], []
     async def memory(*args): return "memory"
     monkeypatch.setattr(qa_arena, "_build_memory_context", memory)
+    image_data_url = "data:image/png;base64,eA=="
+    monkeypatch.setattr(qa_arena, "_image_data_url", lambda *args: image_data_url)
     monkeypatch.setattr(qa_arena, "_user_content", lambda text, images, *args: [{"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": images[0]}}] if images else text)
     monkeypatch.setattr(qa_arena.store, "save_message", lambda *args, **kwargs: saved.append(args[3]) or True)
     class Fake:
@@ -120,7 +122,7 @@ def test_long_qa_preserves_all_turns_images_and_complete_response(monkeypatch):
     monkeypatch.setattr(qa_arena, "get_langchain_llm", Fake)
     async def run(): return [frame async for frame in qa_arena._stream_chat_answer("s", "u", history, "current", message_version=0)]
     asyncio.run(run())
-    assert len(received) == 33 and received[1]["content"][1]["image_url"]["url"] == "original-image"
+    assert len(received) == 33 and received[1]["content"][1]["image_url"]["url"] == image_data_url
     assert received[30]["content"] == history[-1]["content"]
     assert saved == [response]
 
@@ -238,3 +240,49 @@ def test_first_training_generates_requested_batch_with_complete_evidence(monkeyp
     assert len(pipeline.questions) == count
     assert [question["id"] for question in pipeline.questions] == list(range(1, count + 1))
     assert [event["data"] for event in events if event["type"] == "question"] == pipeline.questions
+
+
+@pytest.mark.parametrize(
+    "window,expected_output",
+    [
+        (32_000, 15_000),
+        (64_000, 31_000),
+        (128_000, 63_000),
+        (130_000, 64_000),
+        (200_000, 128_000),
+        (1_000_000, 128_000),
+    ],
+)
+def test_small_window_channels_adapt_default_max_output_tokens(window, expected_output):
+    from backend.model_limits import DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, REQUEST_HEADROOM
+
+    assert DEFAULT_CONTEXT_WINDOW == 1_000_000
+    assert DEFAULT_MAX_OUTPUT_TOKENS == 128_000
+
+    limits = ModelLimits.from_channel({"context_window": window})
+    assert limits.context_window == window
+    assert limits.max_output_tokens == expected_output
+    assert limits.input_budget() == window - expected_output - REQUEST_HEADROOM > 0
+
+    normalized = ai_config.normalize_llm_channel({"model": "m", "context_window": window})
+    assert normalized["context_window"] == window
+    assert normalized["max_output_tokens"] == expected_output
+
+    # Explicit invalid max_output_tokens still fails closed.
+    if window <= DEFAULT_MAX_OUTPUT_TOKENS + REQUEST_HEADROOM:
+        with pytest.raises(ValueError):
+            ModelLimits.from_channel({"context_window": window, "max_output_tokens": 128_000}).input_budget()
+
+
+def test_validate_request_reserves_smaller_positive_provider_max_tokens():
+    channel = {
+        "context_window": 32_000,
+        "provider_max_tokens": 4_096,
+    }
+    checked = context_assembler.validate_request(
+        [{"role": "user", "content": "hello"}],
+        channel,
+    )
+    assert checked["window"] == 32_000
+    assert checked["output_reserved"] == 4_096
+    assert checked["budget"] == 32_000 - 4_096 - 2_000

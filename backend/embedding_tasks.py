@@ -10,8 +10,10 @@ Design goals:
 import asyncio
 import hashlib
 import logging
+import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable
@@ -250,6 +252,67 @@ class TaskSubmitResult:
     task_id: str
     submitted: bool
     reason: str | None = None
+
+
+def _redact_task_error(exc: BaseException) -> str:
+    """Redact API keys, proxy credentials, and URL query tokens from task logs."""
+    text = str(exc)
+    try:
+        from backend.ai_config import get_effective
+        from backend.channel_manager import get_all_channels
+        from backend.llm_provider import _redact_channel_error
+
+        for ch in get_all_channels("embedding"):
+            text = _redact_channel_error(text, ch)
+        env_key = get_effective("embedding", "api_key")
+        if env_key:
+            text = text.replace(str(env_key), "[redacted]")
+    except Exception:
+        pass
+    text = re.sub(
+        r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@",
+        r"\1[redacted]@",
+        text,
+    )
+    text = re.sub(
+        r"([?&](?:api[-_]?key|key|access[-_]?token|auth[-_]?token|token|secret|password|passwd|sig|signature)=)([^&#\s\"']+)",
+        r"\1[redacted]",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"(Bearer\s+)[^\s,;\"')\]]+", r"\1[redacted]", text, flags=re.IGNORECASE)
+    return text[:400]
+
+
+def _public_task_error(exc: BaseException) -> str:
+    """Concise, non-sensitive Chinese summary for user-visible TaskStatus.error."""
+    from backend.ai_runtime import AIDeadlineExceeded, AIQueueFull
+    from backend.embedding_router import InvalidEmbedding
+    from backend.indexer import IndexSnapshotChanged
+
+    if isinstance(exc, FileNotFoundError):
+        return "知识库源文件不存在，请刷新后重试"
+    if isinstance(exc, IndexSnapshotChanged):
+        return "索引构建期间源文件已变更，正在按最新内容更新"
+    if isinstance(exc, ValueError) and not isinstance(exc, InvalidEmbedding):
+        return "文档解析或参数异常，请检查上传文件内容"
+    if isinstance(exc, (TimeoutError, AIDeadlineExceeded)):
+        return "向量化请求超时，请稍后重试"
+    if isinstance(exc, AIQueueFull):
+        return "向量化队列繁忙，请稍后重试"
+    return "向量索引任务执行失败，请稍后重试"
+
+
+@contextmanager
+def _ensure_request_id():
+    if request_context.get_request_id():
+        yield
+        return
+    tokens = request_context.bind(request_id=request_context.new_request_id())
+    try:
+        yield
+    finally:
+        request_context.unbind(tokens)
 
 
 def _recover_lost_insert(topic: str, user_id: str, *, enqueue: bool = True) -> None:
@@ -655,9 +718,9 @@ class EmbeddingTaskQueue:
             try:
                 await self._execute_task(task)
             except Exception as e:
-                logger.error(f"[{name}] Unhandled error in task {task.task_id}: {e}")
+                logger.error("[%s] Unhandled error in task %s: %s", name, task.task_id, _redact_task_error(e))
                 self._update_status(task.task_id, state="failed",
-                                    finished_at=time.time(), error=str(e)[:300])
+                                    finished_at=time.time(), error=_public_task_error(e))
             finally:
                 request_context.unbind(tokens)
                 self._active_tasks.discard(task.task_id)
@@ -720,7 +783,26 @@ class EmbeddingTaskQueue:
             cb.release_probe(permit)
             raise
         except Exception as e:
-            cb.record_failure(permit)
+            from backend.embedding_router import InvalidEmbedding
+            from backend.indexer import IndexSnapshotChanged
+
+            is_local_state_error = (
+                isinstance(e, (ValueError, FileNotFoundError, IndexSnapshotChanged))
+                and not isinstance(e, InvalidEmbedding)
+            )
+            if is_local_state_error:
+                cb.release_probe(permit)
+            else:
+                cb.record_failure(permit)
+
+            if isinstance(e, IndexSnapshotChanged) and task.task_id in self._followup_tasks:
+                logger.info(
+                    "Embedding task %s snapshot changed with follow-up pending; skipping stale retry",
+                    task.task_id,
+                )
+                return
+
+            redacted_err = _redact_task_error(e)
             if task.retry_count < task.max_retries:
                 task.retry_count += 1
                 self._stats["retried"] += 1
@@ -729,8 +811,8 @@ class EmbeddingTaskQueue:
                 # retry waits 2s, not 4s).
                 backoff = min(2 ** (task.retry_count - 1) * 2, 30)
                 logger.warning(
-                    f"Embedding task {task.task_id} failed (attempt {task.retry_count}/{task.max_retries}), "
-                    f"retrying in {backoff}s: {e}"
+                    "Embedding task %s failed (attempt %d/%d), retrying in %ss: %s",
+                    task.task_id, task.retry_count, task.max_retries, backoff, redacted_err,
                 )
                 # Defer the re-enqueue to a detached task so the backoff doesn't
                 # occupy this worker, and use put_nowait (never a blocking put).
@@ -742,14 +824,14 @@ class EmbeddingTaskQueue:
             else:
                 self._stats["failed"] += 1
                 logger.error(
-                    f"Embedding task {task.task_id} permanently failed after "
-                    f"{task.max_retries} retries: {e}"
+                    "Embedding task %s permanently failed after %d retries: %s",
+                    task.task_id, task.max_retries, redacted_err,
                 )
-                self._record_durable_failure(task, f"{type(e).__name__}: {e}")
+                self._record_durable_failure(task, f"{type(e).__name__}: {redacted_err}")
                 if task.task_id.startswith("insert:"):
                     _recover_lost_insert(task.topic, task.user_id)
                 self._update_status(task.task_id, state="failed",
-                                    finished_at=time.time(), error=str(e)[:300])
+                                    finished_at=time.time(), error=_public_task_error(e))
 
     def get_stats(self) -> dict:
         return {
@@ -842,37 +924,38 @@ def try_schedule_index_rebuild(topic: str, user_id: str, file_count: int = 0,
     task_id = f"rebuild:{user_id}:{topic}"
     inflight = _task_queue.get_status(task_id)
     is_inflight = bool(inflight and inflight.state in {"pending", "running"})
-    # Durable intent BEFORE submitting: the in-process queue does not survive a
-    # restart, so without this marker a rebuild interrupted by a deploy/OOM/reboot
-    # is lost silently and retrieval degrades to empty context indefinitely.
-    # Recorded even when the submit below is rejected — queue_full is precisely
-    # the case that most needs recovering on the next start.
-    generation = recovery_generation
-    if recovery_generation is None:
-        try:
-            from backend.storage.rebuild_queue import mark_pending
-            intent = mark_pending(user_id, topic, reason="scheduled", force_invalidate=force_invalidate, passive=passive)
-            if intent is not None:
-                if intent.status == "failed":
-                    return TaskSubmitResult(task_id=task_id, submitted=False, reason="retry_exhausted")
-                generation = intent.generation
-                force_invalidate = intent.force_invalidate
-        except Exception as exc:
-            logger.warning("Could not persist rebuild intent for %s/%s: %s", user_id, topic, exc)
-    submitted = _task_queue.submit(
-        task_id,
-        _do_index_rebuild,
-        topic, user_id,
-        priority=TaskPriority.LOW,
-        max_retries=2,
-        user_id=user_id,
-        topic=topic,
-        label=label or f"重建 {topic} 向量索引",
-        file_count=file_count,
-        force_invalidate=force_invalidate,
-        intent_generation=generation,
-        coalesce=not passive and recovery_generation is None,
-    )
+    with _ensure_request_id():
+        # Durable intent BEFORE submitting: the in-process queue does not survive a
+        # restart, so without this marker a rebuild interrupted by a deploy/OOM/reboot
+        # is lost silently and retrieval degrades to empty context indefinitely.
+        # Recorded even when the submit below is rejected — queue_full is precisely
+        # the case that most needs recovering on the next start.
+        generation = recovery_generation
+        if recovery_generation is None:
+            try:
+                from backend.storage.rebuild_queue import mark_pending
+                intent = mark_pending(user_id, topic, reason="scheduled", force_invalidate=force_invalidate, passive=passive)
+                if intent is not None:
+                    if intent.status == "failed":
+                        return TaskSubmitResult(task_id=task_id, submitted=False, reason="retry_exhausted")
+                    generation = intent.generation
+                    force_invalidate = intent.force_invalidate
+            except Exception as exc:
+                logger.warning("Could not persist rebuild intent for %s/%s: %s", user_id, topic, exc)
+        submitted = _task_queue.submit(
+            task_id,
+            _do_index_rebuild,
+            topic, user_id,
+            priority=TaskPriority.LOW,
+            max_retries=2,
+            user_id=user_id,
+            topic=topic,
+            label=label or f"重建 {topic} 向量索引",
+            file_count=file_count,
+            force_invalidate=force_invalidate,
+            intent_generation=generation,
+            coalesce=not passive and recovery_generation is None,
+        )
     if submitted:
         return TaskSubmitResult(
             task_id=task_id, submitted=True,
@@ -922,14 +1005,15 @@ def schedule_incremental_insert(
     # could collide and the second was silently dropped as a "duplicate".
     text_key = hashlib.md5(text.encode("utf-8")).hexdigest()[:16]
     task_id = f"insert:{user_id}:{topic}:{source}:{text_key}"
-    submitted = _task_queue.submit(
-        task_id,
-        _do_incremental_insert,
-        topic, user_id, text, source,
-        priority=TaskPriority.HIGH,
-        max_retries=3,
-        user_id=user_id, topic=topic,
-    )
+    with _ensure_request_id():
+        submitted = _task_queue.submit(
+            task_id,
+            _do_incremental_insert,
+            topic, user_id, text, source,
+            priority=TaskPriority.HIGH,
+            max_retries=3,
+            user_id=user_id, topic=topic,
+        )
     if not submitted:
         # Callers append to the source file before scheduling.  If this exact
         # insert is deduplicated or the bounded queue is full, force subsequent
@@ -942,13 +1026,15 @@ def schedule_incremental_insert(
 def schedule_profile_vector_rebuild(user_id: str):
     """Schedule a profile vector index rebuild in background."""
     task_id = f"profile_rebuild:{user_id}"
-    _task_queue.submit(
-        task_id,
-        _do_profile_vector_rebuild,
-        user_id,
-        priority=TaskPriority.NORMAL,
-        max_retries=2,
-    )
+    with _ensure_request_id():
+        _task_queue.submit(
+            task_id,
+            _do_profile_vector_rebuild,
+            user_id,
+            priority=TaskPriority.NORMAL,
+            max_retries=2,
+            user_id=user_id,
+        )
 
 
 def schedule_session_memory_index(
@@ -962,13 +1048,16 @@ def schedule_session_memory_index(
 ):
     """Schedule session memory indexing in background."""
     task_id = f"memory:{user_id}:{session_id or 'none'}:{time.time():.0f}"
-    _task_queue.submit(
-        task_id,
-        _do_session_memory_index,
-        session_id, topic, summary, weak_points, user_id, strong_points, insight_text,
-        priority=TaskPriority.HIGH,
-        max_retries=3,
-    )
+    with _ensure_request_id():
+        _task_queue.submit(
+            task_id,
+            _do_session_memory_index,
+            session_id, topic, summary, weak_points, user_id, strong_points, insight_text,
+            priority=TaskPriority.HIGH,
+            max_retries=3,
+            user_id=user_id,
+            topic=topic or "",
+        )
 
 
 # ── Task implementations ──
@@ -986,7 +1075,16 @@ def _do_index_rebuild(topic: str, user_id: str, force_invalidate: bool = False, 
 
     if force_invalidate:
         invalidate_topic_index(topic, user_id)
-    build_topic_index(topic, user_id, force_rebuild=True, progress_cb=_progress)
+    try:
+        build_topic_index(topic, user_id, force_rebuild=True, progress_cb=_progress)
+    except (ValueError, FileNotFoundError) as exc:
+        msg = str(exc)
+        if msg.startswith("No documents found in ") or msg.startswith("Knowledge directory not found: "):
+            invalidate_topic_index(topic, user_id)
+            clear_pending(user_id, topic, intent_generation)
+            logger.info("Background index rebuild cleared empty source: topic=%s, user=%s", topic, user_id)
+            return
+        raise
     clear_pending(user_id, topic, intent_generation)
     logger.info(f"Background index rebuild completed: topic={topic}, user={user_id}")
 

@@ -23,7 +23,7 @@ export function MetricInfoTooltip({ metricKey, children, label }: MetricInfoTool
         <TooltipTrigger asChild>
           <span className="cursor-help">{children}</span>
         </TooltipTrigger>
-        <TooltipContent className="max-w-[260px] p-3 space-y-1.5 text-left">
+        <TooltipContent variant="card" className="max-w-[260px] p-3 space-y-1.5 text-left">
           <div className="text-xs font-semibold text-foreground">{label || spec.label}</div>
           <div className="text-[11px] text-muted-fg leading-relaxed">
             <span className="text-foreground/80">比较：</span>{spec.compares}

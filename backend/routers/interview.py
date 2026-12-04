@@ -2532,29 +2532,36 @@ async def generate_reference_answer(
             topic_name=topic_name, question=question, knowledge_context=knowledge_context,
         )
 
+    from backend.utils.request_context import set_stage
     from backend.utils.sse_helpers import stream_llm_sse, streaming_response, sse_event
 
     lc_messages = [HumanMessage(content=prompt)]
+    progress_prefix = "正在生成解题提示" if mode == "hint" else "正在生成参考答案"
+    stage_name = "interview:hint" if mode == "hint" else "interview:reference_answer"
 
     async def _gen():
-        answer = ""
-        async for kind, value in stream_llm_sse(lc_messages, progress_prefix="正在生成参考答案"):
-            if kind == "sse":
-                yield value
-            elif kind == "error":
-                return  # error SSE already forwarded; transport adds done(error)
-            else:
-                answer = value.strip()
+        set_stage(stage_name)
+        try:
+            answer = ""
+            async for kind, value in stream_llm_sse(lc_messages, progress_prefix=progress_prefix):
+                if kind == "sse":
+                    yield value
+                elif kind == "error":
+                    return  # error SSE already forwarded; transport adds done(error)
+                else:
+                    answer = value.strip()
 
-        if not answer:
-            yield sse_event({"type": "error", "message": "生成内容为空，请稍后重试。"})
-            return
+            if not answer:
+                yield sse_event({"type": "error", "message": "生成内容为空，请稍后重试。"})
+                return
 
-        if session_id and cache_qid:
-            save_reference_answer(session_id, cache_qid, answer, user_id=user_id)
+            if session_id and cache_qid:
+                save_reference_answer(session_id, cache_qid, answer, user_id=user_id)
 
-        yield sse_event({"type": "complete", "data": {"reference_answer": answer, "cached": False, "mode": mode}})
-        yield sse_event({"type": "done"})
+            yield sse_event({"type": "complete", "data": {"reference_answer": answer, "cached": False, "mode": mode}})
+            yield sse_event({"type": "done"})
+        finally:
+            set_stage("")
 
     return streaming_response(_gen())
 

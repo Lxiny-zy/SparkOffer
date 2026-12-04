@@ -10,6 +10,7 @@ from typing import AsyncGenerator
 import weakref
 
 from backend.llm_provider import get_langchain_llm
+from backend.ai_runtime import AIDeadlineExceeded, bind_deadline, reset_deadline
 from backend.context_assembler import resolve_input_budget, pack_tool_messages, ContextBudgetExceeded
 from backend.assistant_runtime import (
     MAX_TOOL_ROUNDS, MAX_TOOLS_PER_ROUND, TOOL_CONCURRENCY,
@@ -69,9 +70,11 @@ TOOLS = [
                     "path": {
                         "type": "string",
                         "enum": [
-                            "/", "/profile", "/history", "/knowledge", "/graph",
-                            "/favorites", "/algorithm", "/algorithm/collection",
-                            "/job-prep",
+                            "/", "/workspace", "/training", "/job-prep",
+                            "/algorithm", "/algorithm/collection",
+                            "/qa-arena", "/knowledge-training",
+                            "/profile", "/graph", "/history", "/favorites",
+                            "/knowledge", "/rag-dashboard", "/settings",
                         ],
                     },
                 },
@@ -321,7 +324,8 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         mastery = profile.get("topic_mastery", {})
         from backend.memory_evidence import active_weak_point
         weak = [point for point in profile.get("weak_points", []) if active_weak_point(point)][:5]
-        summary = f"总训练 {stats.get('total_sessions', 0)} 次，综合均分 {stats.get('avg_score', '-')}"
+        avg_val = stats.get("avg_score")
+        summary = f"总训练 {stats.get('total_sessions', 0)} 次，综合均分 {avg_val if avg_val is not None else '-'}"
         if mastery:
             top = sorted(mastery.items(), key=lambda x: x[1].get("score", 0), reverse=True)[:3]
             summary += "。掌握度最高: " + ", ".join(f"{t}({d.get('score',0)}分)" for t, d in top)
@@ -374,9 +378,10 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
                 q_text = q.get("question", str(q))
                 score_info = ""
                 if i < len(scores) and isinstance(scores[i], dict):
-                    score_info = f" (得分: {scores[i].get('score', '?')})"
+                    raw_sc = scores[i].get("score")
+                    score_info = f" (得分: {raw_sc if raw_sc is not None else '-'})"
                 elif i < len(scores):
-                    score_info = f" (得分: {scores[i]})"
+                    score_info = f" (得分: {scores[i] if scores[i] is not None else '-'})"
                 lines.append(f"  {i+1}. {q_text}{score_info}")
         weak = session.get("weak_points", [])
         if weak:
@@ -399,7 +404,9 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             return {"data": f"{'该领域' if topic else ''}没有得分记录。"}
         lines = ["得分趋势:"]
         for h in history[-15:]:
-            line = f"- {h.get('date', '?')[:10]} | {h.get('mode', '?')} | {h.get('topic', '-')} | 得分 {h.get('avg_score', '?')}"
+            raw_avg = h.get("avg_score")
+            avg_disp = raw_avg if raw_avg is not None else "-"
+            line = f"- {h.get('date', '?')[:10]} | {h.get('mode', '?')} | {h.get('topic') or '-'} | 得分 {avg_disp}"
             lines.append(line)
         if len(history) >= 2:
             first_score = history[0].get("avg_score", 0)
@@ -416,13 +423,14 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             return {"data": "还没有训练记录，建议先进行一次面试训练。"}
         stats = profile.get("stats", {})
         mastery = profile.get("topic_mastery", {})
+        avg_val = stats.get("avg_score")
         lines = [
             "训练统计概览:",
             f"- 总训练次数: {stats.get('total_sessions', 0)}",
             f"  · 简历面试: {stats.get('resume_sessions', 0)} 次",
             f"  · 专项训练: {stats.get('drill_sessions', 0)} 次",
             f"  · JD 备面: {stats.get('job_prep_sessions', 0)} 次",
-            f"- 综合均分: {stats.get('avg_score', '-')}",
+            f"- 综合均分: {avg_val if avg_val is not None else '-'}",
         ]
         if mastery:
             lines.append("\n各领域掌握度:")
@@ -573,10 +581,13 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
 
         # Stats summary
         stats = profile.get("stats", {})
-        lines.append(f"\n训练统计: 共 {stats.get('total_sessions', 0)} 次, 均分 {stats.get('avg_score', '-')}")
-        lines.append(f"  简历面试 {stats.get('resume_sessions', 0)} 次 (均分 {stats.get('resume_avg_score', '-')})")
-        lines.append(f"  专项训练 {stats.get('drill_sessions', 0)} 次 (均分 {stats.get('drill_avg_score', '-')})")
-        lines.append(f"  JD 备面 {stats.get('job_prep_sessions', 0)} 次 (均分 {stats.get('job_prep_avg_score', '-')})")
+        def _fmt_stat(key: str) -> object:
+            v = stats.get(key)
+            return v if v is not None else "-"
+        lines.append(f"\n训练统计: 共 {stats.get('total_sessions', 0)} 次, 均分 {_fmt_stat('avg_score')}")
+        lines.append(f"  简历面试 {stats.get('resume_sessions', 0)} 次 (均分 {_fmt_stat('resume_avg_score')})")
+        lines.append(f"  专项训练 {stats.get('drill_sessions', 0)} 次 (均分 {_fmt_stat('drill_avg_score')})")
+        lines.append(f"  JD 备面 {stats.get('job_prep_sessions', 0)} 次 (均分 {_fmt_stat('job_prep_avg_score')})")
 
         if not lines:
             return {"data": "画像数据较少，建议多做几次训练。"}
@@ -775,6 +786,8 @@ async def _stream_assistant_chat_unlocked(
                     streamed_content += token
                     last_beat = time.monotonic()
                     yield sse_event({"type": "token", "content": token})
+        except (ContextBudgetExceeded, AIDeadlineExceeded, asyncio.CancelledError):
+            raise
         except Exception as exc:
             logger.error("Assistant LLM call failed (%s)", type(exc).__name__)
             yield sse_error("AI 服务暂时不可用，请稍后重试")
@@ -892,6 +905,7 @@ async def stream_assistant_chat(
     from backend.storage import assistant_turns
     from backend.utils.request_context import get_run_id, set_run_id
     previous_run = get_run_id()
+    deadline_token = bind_deadline(settings.ai_task_timeout_seconds)
     turn_id = None
     status = "interrupted"
     try:
@@ -910,6 +924,10 @@ async def stream_assistant_chat(
         status = "budget_exhausted"
         yield sse_error("当前输入或上下文过长，请缩短问题或清空历史后重试。")
         yield sse_done(terminal="error", status=status)
+    except AIDeadlineExceeded as exc:
+        status = "timed_out"
+        yield sse_error(str(exc) or "本轮处理超时，尚未全部完成，请稍后重试。")
+        yield sse_done(terminal="error", status=status)
     except TimeoutError:
         status = "timed_out"
         yield sse_error("本轮处理超时，尚未全部完成，请稍后重试。")
@@ -923,6 +941,10 @@ async def stream_assistant_chat(
             assistant_turns.finish(turn_id, user_id, status)
         set_run_id(previous_run)
         set_stage("")
+        try:
+            reset_deadline(deadline_token)
+        except ValueError:
+            pass
 
 
 

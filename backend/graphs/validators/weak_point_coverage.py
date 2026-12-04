@@ -26,19 +26,20 @@ class WeakPointCoverageValidator:
     name = "weak_point_coverage"
 
     def validate(self, questions: list[dict], ctx: ValidationContext) -> ValidationResult:
-        if not ctx.weak_points or not questions:
+        unique_wps = list(dict.fromkeys(wp for wp in ctx.weak_points if wp))
+        if not unique_wps or not questions:
             return ValidationResult(ok=True, summary="no weak_points configured — skipped")
 
         covered_wps: set[str] = set()
-        wp_to_questions: dict[str, list[int]] = {wp: [] for wp in ctx.weak_points}
+        wp_to_questions: dict[str, list[int]] = {wp: [] for wp in unique_wps}
 
         # Cheap pass: substring match.
         unmatched: list[dict] = []
         for q in questions:
             text = (q.get("question", "") + " " + q.get("focus_area", "")).lower()
             hit = None
-            for wp in ctx.weak_points:
-                if wp and wp.lower() in text:
+            for wp in unique_wps:
+                if wp.lower() in text:
                     hit = wp
                     break
             if hit:
@@ -48,14 +49,14 @@ class WeakPointCoverageValidator:
                 unmatched.append(q)
 
         # Embedding pass — only run if substring didn't already cover enough.
-        target = max(1, int(round(len(ctx.weak_points) * ctx.expected_weak_point_coverage)))
+        target = max(1, int(round(len(unique_wps) * ctx.expected_weak_point_coverage)))
         if len(covered_wps) < target and unmatched:
             try:
                 self._fill_with_embeddings(unmatched, ctx, covered_wps, wp_to_questions)
             except Exception as exc:
                 logger.warning("WeakPointCoverage embedding pass failed: %s", exc)
 
-        coverage = len(covered_wps) / max(1, len(ctx.weak_points))
+        coverage = len(covered_wps) / max(1, len(unique_wps))
         if coverage >= ctx.expected_weak_point_coverage:
             return ValidationResult(
                 ok=True,
@@ -65,7 +66,7 @@ class WeakPointCoverageValidator:
         # Pick the questions that don't cover any WP as repair candidates.
         bad_ids: list[int] = []
         reasons: dict[int, str] = {}
-        missing_wps = [wp for wp in ctx.weak_points if wp not in covered_wps]
+        missing_wps = [wp for wp in unique_wps if wp not in covered_wps]
         for q in unmatched[:MAX_BAD_QUESTIONS]:
             qid = q.get("id")
             if qid is None:
@@ -110,9 +111,10 @@ class WeakPointCoverageValidator:
             except Exception:
                 return None
 
+        unique_wps = list(dict.fromkeys(wp for wp in ctx.weak_points if wp))
         wp_embeddings = []
         wp_keys = []
-        for wp in ctx.weak_points:
+        for wp in unique_wps:
             if wp in covered_wps:
                 continue
             emb = _embed(wp)

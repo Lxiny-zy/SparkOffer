@@ -1,8 +1,8 @@
-import { API_BASE, authFetch } from "./client";
+import { API_BASE, authFetch, readApiError } from "./client";
 
 export async function getMe(): Promise<any> {
   const res = await authFetch(`${API_BASE}/auth/me`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -12,7 +12,7 @@ export async function updateProfile(data: any): Promise<any> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -24,7 +24,7 @@ export async function changePassword(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -32,7 +32,7 @@ export async function changePassword(
 
 export async function getChannels(): Promise<any> {
   const res = await authFetch(`${API_BASE}/settings/ai/channels`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -42,7 +42,7 @@ export async function saveChannelSection(section: string, channels: any[]): Prom
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(channels),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 export async function testChannel(section: string, channel: any): Promise<any> {
@@ -51,13 +51,13 @@ export async function testChannel(section: string, channel: any): Promise<any> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ section, channel }),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 export async function getChannelsHealth(): Promise<any> {
   const res = await authFetch(`${API_BASE}/settings/ai/channels/health`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -65,7 +65,7 @@ export async function getChannelsHealth(): Promise<any> {
 
 export async function getTuning(): Promise<any> {
   const res = await authFetch(`${API_BASE}/settings/tuning`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -75,7 +75,7 @@ export async function saveTuning(config: any): Promise<any> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(config),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
@@ -87,12 +87,12 @@ export async function getAuditLogs(params: { event?: string; limit?: number; off
   if (params.limit) qs.set("limit", String(params.limit));
   if (params.offset) qs.set("offset", String(params.offset));
   const res = await authFetch(`${API_BASE}/admin/audit?${qs}`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
 export async function getAdminUsers(): Promise<any> {
   const res = await authFetch(`${API_BASE}/admin/users`);
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw await readApiError(res);
   return res.json();
 }

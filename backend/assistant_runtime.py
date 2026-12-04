@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Literal
 
 from pydantic import ConfigDict, Field, ValidationError, create_model
+
+logger = logging.getLogger("uvicorn")
 
 MAX_TOOL_ROUNDS = 3
 MAX_TOOLS_PER_ROUND = 4
@@ -55,6 +58,7 @@ async def execute_checked(call: dict, user_id: str, validators: dict, execute, s
         return {"ok": True, **result}
     except TimeoutError:
         return tool_error("tool_timeout", "工具执行超时，可稍后重试。", retryable=True)
-    except Exception:
+    except Exception as exc:
         # Provider exception text can contain credentials or uploaded content.
+        logger.warning("Assistant tool %s failed (%s)", name, type(exc).__name__)
         return tool_error("tool_failed", "工具执行失败，可稍后重试。", retryable=True)

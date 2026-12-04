@@ -73,7 +73,7 @@ vim .env
 | `QDRANT_IMAGE`        | 默认固定 `qdrant/qdrant:v1.12.0`；升级前先做 snapshot 与恢复演练 |
 | `QDRANT_API_KEY`      | Qdrant 鉴权密钥，compose 部署必填，backend 与 Qdrant 使用同一值 |
 
-**上传与入口配置：**普通请求体上限为 1 MiB；只有已认证的知识上传、简历上传、图片问答分别放宽到 64、32、40 MiB（含请求封装）。旧 `.env` 中更大的值不再生效，小值仍然有效。知识上传默认每账户同时 1 个、进程同时 2 个；上传后的知识源文件总量默认不得超过 256 MiB / 4096 个文件，超额时整批拒绝，不删除旧数据。变量名见 `.env.example`。外层代理如有自己的请求体上限，要允许相应路由的合法大小；`proxy_request_buffering off` 让后端有机会在外层完整缓存上传前拒绝请求。
+**上传与入口配置：**普通请求体上限为 1 MiB；只有已认证的知识上传、简历上传、图片问答分别放宽到 64、32、40 MiB（含请求封装）。旧 `.env` 中更大的值不再生效，小值仍然有效。知识上传每批源文件总量默认至多 **45 MiB**，低于当前外层入口的 50 MiB 请求体限制并留有 multipart 封装空间；每个文件最多 32 MiB。知识上传默认每账户同时 1 个、进程同时 2 个；上传后的知识源文件总量默认不得超过 256 MiB / 4096 个文件，超额时整批拒绝，不删除旧数据。变量名见 `.env.example`。外层代理如有自己的请求体上限，应继续允许合法路由请求；`proxy_request_buffering off` 让后端有机会在外层完整缓存上传前拒绝请求。
 
 可用以下命令分别生成独立密钥：
 
@@ -85,6 +85,8 @@ openssl rand -hex 32  # QDRANT_API_KEY
 Compose 的代理网络固定为 `172.30.10.0/24`，网关为 `172.30.10.1`，frontend 为 `172.30.10.10`。后端默认只信任这两个地址提供的代理链；宿主 TLS 代理必须覆盖客户端传入的 `X-Forwarded-For`，再由 frontend 追加网关地址。若网段或网关不同，必须同步修改 subnet、frontend `ipv4_address` 和 `TRUSTED_PROXY_CIDRS`，并实测审计日志中的客户端 IP。
 
 > **升级既有部署时必须核验 owner 密码。** 启动校验检查的是 `.env` 中用于新建账号的 `DEFAULT_PASSWORD`，不会重置数据库里已经存在的 owner 密码。旧实例必须登录应用修改密码并验证旧公开口令已失效；若旧凭据可能泄露，还要轮换 `JWT_SECRET` 使既有 token 失效。
+
+登录、注册、改密和带密码重验的邮箱变更共用 SQLite 持久化滑动窗口，跨进程/重启保留；存储不可用或达到全局事件上限时认证写操作闭锁返回 503。邮箱/IP 桶只存由 `JWT_SECRET` 派生的 HMAC 摘要，因此密钥轮换也会重置当前限流窗口；限流事件会在后续认证写操作时按窗口过期清理。
 
 ### 2. 配置 HTTPS 入口（生产必需）
 
@@ -219,7 +221,7 @@ volumes:
 
 | 子目录/文件           | 内容                           |
 |-----------------------|-------------------------------|
-| `data/interviews.db`  | SQLite 数据库（面试记录等）     |
+| `data/interviews.db`  | SQLite 数据库（面试记录、薄弱点历史归档、登录/注册限流等） |
 | `data/knowledge/`     | 知识库文档                     |
 | `data/users/<user_id>/` | 每个用户的简历、知识库、画像、索引缓存（`resume/`、`profile/`、`.index_cache/` 等，当前布局） |
 | `data/.index_cache/`  | 向量索引缓存（legacy 根级路径，兼容保留） |
@@ -230,6 +232,11 @@ volumes:
 
 > ⚠️ **服务器迁移时请一并备份 `data/` 目录和 `.env` 文件。**
 
+薄弱点的作答证据、用户审核、生命周期和争议观测在下次保存画像时会归档到
+`interviews.db`。`profile.json` 保留每类最近 20 条，不再单独包含完整历史。备份或恢复画像时，
+应取同一暂停写入窗口内的 SQLite 快照和 `data/users/` 目录，不能只恢复其中一份。
+完整归档不受自动留存清理影响。
+
 ### 备份注意：不能直接 `cp` SQLite
 
 `interviews.db` / `checkpoints.db` 都是 WAL 模式。运行中直接 `cp` 复制到的可能是不
@@ -239,9 +246,31 @@ volumes:
 # SQLite —— 在线一致快照
 docker compose exec backend python -c   "import sqlite3;src=sqlite3.connect('/app/data/interviews.db');dst=sqlite3.connect('/app/data/backup-interviews.db');src.backup(dst);dst.close();src.close()"
 
-# Qdrant —— 用 snapshot API，不要 cp data/qdrant
-curl -X POST -H "api-key: $QDRANT_API_KEY"   http://localhost:6333/collections/<collection>/snapshots
+# Qdrant 在 Compose 内网，使用 backend 容器访问（该服务已有 QDRANT_URL / API_KEY）
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+docker compose exec -T backend python -m scripts.backup_qdrant "/tmp/qdrant-backup-${STAMP}"
+docker compose exec -T backend python -m scripts.verify_qdrant_backup "/tmp/qdrant-backup-${STAMP}"
+mkdir -p ./backups
+docker compose cp "backend:/tmp/qdrant-backup-${STAMP}" "./backups/qdrant-${STAMP}"
+python -m scripts.verify_qdrant_backup "./backups/qdrant-${STAMP}"
 ```
+
+`backup_qdrant.py` 会为 Qdrant 当前列出的**每个 collection**创建一个临时 snapshot，
+下载到一个新的本地目录，核对远端报告的大小并写入 SHA-256 manifest；默认只清理本次
+调用创建的临时服务端 snapshot，不删除 collection 或已有 snapshot。`verify_qdrant_backup.py`
+在离线状态检查 manifest、每个文件的大小/哈希和是否漏列文件。输出使用支持硬链接的本地文件系统；
+命令拒绝非空目录或正在使用的输出目录，避免覆盖已有备份。失败后会报告未能清理的临时产物。
+备份中可能含所有用户向量数据，应按与
+`data/` 同等级别保护。`docker compose cp` 只把 staging copy 放到 Compose 主机的
+`./backups/`；这不算异地备份，应再加密复制到不同主机或受控对象存储，并定期实际恢复演练。
+
+**恢复演练必须在隔离的空 Qdrant 实例执行，不要对生产 collection 做覆盖测试。**先离线
+验证备份，再对 manifest 的每个 collection 将 snapshot 上传到隔离实例（Qdrant 的
+`POST /collections/{collection}/snapshots/upload?wait=true`，请求需带 `api-key` header，
+multipart 字段名为 `snapshot`），
+逐个确认 collection 状态、点数和项目检索 smoke。恢复 API 会在目标 collection 已存在时
+覆盖其数据；隔离目标应为空。演练后记录恢复的 collection 数、点数抽样、耗时和应用侧
+`/health/ready`/检索结果，不能仅以 HTTP 2xx 作为恢复成功。
 
 ### SQLite 完整性修复
 

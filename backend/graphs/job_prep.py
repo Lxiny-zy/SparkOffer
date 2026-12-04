@@ -16,6 +16,7 @@ from backend.indexer import retrieve_resume_chunks, load_topics
 from backend.graphs.rag_retrieval import retrieve_for_job_prep
 from backend.llm_provider import get_langchain_llm
 from backend.memory import get_profile_summary
+from backend.utils.request_context import set_stage
 from backend.utils.sse_helpers import iter_llm_stream, chunk_text
 from backend.utils.safe_logging import log_content_failure
 from backend.redis_cache import get_cache
@@ -100,6 +101,7 @@ def save_jd_rag_metrics(
 
     for payload in collected:
         metrics = payload.get("metrics") or {}
+        from_cache = bool(payload.get("from_cache") or metrics.get("from_cache"))
         try:
             saved = save_rag_metrics(
                 session_id, user_id,
@@ -108,7 +110,10 @@ def save_jd_rag_metrics(
                 coverage=metrics.get("coverage"),
                 diversity=metrics.get("diversity"),
                 chunk_count=payload.get("chunk_count"),
-                detail={"chunk_details": metrics.get("chunk_details", [])},
+                detail={
+                    "chunk_details": metrics.get("chunk_details", []),
+                    "from_cache": from_cache,
+                },
             )
         except Exception as exc:
             log_content_failure(
@@ -224,8 +229,9 @@ async def _get_knowledge_for_jd(
             if metrics_out is not None and cached.get("metrics"):
                 metrics_out.append({
                     "topics": cached.get("topics") or matched[:5],
-                    "metrics": cached["metrics"],
+                    "metrics": {**cached["metrics"], "from_cache": True},
                     "chunk_count": cached.get("chunk_count"),
+                    "from_cache": True,
                 })
             return context
 
@@ -246,8 +252,9 @@ async def _get_knowledge_for_jd(
         if metrics_out is not None and stats.rag_metrics:
             metrics_out.append({
                 "topics": matched[:5],
-                "metrics": stats.rag_metrics,
+                "metrics": {**stats.rag_metrics, "from_cache": False},
                 "chunk_count": stats.final_chunks,
+                "from_cache": False,
             })
         if chunks:
             result = "\n\n---\n\n".join(chunks)
@@ -342,55 +349,61 @@ async def stream_generate_job_prep_preview(
 ) -> AsyncGenerator[tuple[str, str | dict], None]:
     from backend.utils.sse_helpers import stream_llm_sse, sse_event
 
-    resume_context, resume_used = _get_resume_context(user_id, use_resume)
-    knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id)
-    prompt = JOB_PREP_PREVIEW_PROMPT.format(
-        company=(company or "未提供").strip(),
-        position=(position or "未提供").strip(),
-        jd_text=jd_text.strip(),
-        user_profile=get_profile_summary(user_id),
-        resume_context=resume_context,
-        knowledge_context=knowledge_ctx or "（暂无知识库数据）",
-    )
-
-    lc_messages = [
-        SystemMessage(content="你是 JD 备面分析引擎。只返回 JSON。"),
-        HumanMessage(content=prompt),
-    ]
-
-    raw = ""
-    async for kind, value in stream_llm_sse(lc_messages, progress_prefix="正在分析 JD"):
-        if kind == "sse":
-            yield ("sse", value)
-        elif kind == "error":
-            return  # error SSE already forwarded
-        else:
-            raw = value
-
-    if not raw.strip():
-        # Reasoning model returned thinking only, no visible JSON (billed but empty).
-        logger.error("JD prep preview returned empty content (reasoning budget exhausted?)")
-        yield ("sse", sse_event({
-            "type": "error",
-            "message": "JD 分析失败：模型未返回正文（可能思考预算耗尽），请重试或降低该渠道的 reasoning_effort。",
-        }))
-        return
-
     try:
-        artifact = await validate_or_repair(raw, lambda value: JobPreview.model_validate(value).model_dump(),
-                                            JobPreview.model_json_schema(), llm=get_langchain_llm(), context=lc_messages)
-        parsed = artifact.value
-    except Exception as exc:
-        log_content_failure(logger, "JD prep preview failed", exc=exc, content=raw)
-        yield ("sse", sse_event({"type": "error", "message": "JD 分析失败，LLM 返回格式异常。请重试。"}))
-        return
+        set_stage("jd_prep:retrieve")
+        resume_context, resume_used = _get_resume_context(user_id, use_resume)
+        knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id)
+        prompt = JOB_PREP_PREVIEW_PROMPT.format(
+            company=(company or "未提供").strip(),
+            position=(position or "未提供").strip(),
+            jd_text=jd_text.strip(),
+            user_profile=get_profile_summary(user_id),
+            resume_context=resume_context,
+            knowledge_context=knowledge_ctx or "（暂无知识库数据）",
+        )
 
-    preview = _normalize_preview(
-        parsed, company=company, position=position,
-        jd_text=jd_text, resume_used=resume_used,
-    )
-    preview["artifact_validation"] = {"repaired": artifact.repaired, "schema": "artifacts-v1"}
-    yield ("result", preview)
+        lc_messages = [
+            SystemMessage(content="你是 JD 备面分析引擎。只返回 JSON。"),
+            HumanMessage(content=prompt),
+        ]
+
+        set_stage("jd_prep:preview")
+        raw = ""
+        async for kind, value in stream_llm_sse(lc_messages, progress_prefix="正在分析 JD"):
+            if kind == "sse":
+                yield ("sse", value)
+            elif kind == "error":
+                return  # error SSE already forwarded
+            else:
+                raw = value
+
+        if not raw.strip():
+            # Reasoning model returned thinking only, no visible JSON (billed but empty).
+            logger.error("JD prep preview returned empty content (reasoning budget exhausted?)")
+            yield ("sse", sse_event({
+                "type": "error",
+                "message": "JD 分析失败：模型未返回正文（可能思考预算耗尽），请重试或降低该渠道的 reasoning_effort。",
+            }))
+            return
+
+        set_stage("jd_prep:validate")
+        try:
+            artifact = await validate_or_repair(raw, lambda value: JobPreview.model_validate(value).model_dump(),
+                                                JobPreview.model_json_schema(), llm=get_langchain_llm(), context=lc_messages)
+            parsed = artifact.value
+        except Exception as exc:
+            log_content_failure(logger, "JD prep preview failed", exc=exc, content=raw)
+            yield ("sse", sse_event({"type": "error", "message": "JD 分析失败，LLM 返回格式异常。请重试。"}))
+            return
+
+        preview = _normalize_preview(
+            parsed, company=company, position=position,
+            jd_text=jd_text, resume_used=resume_used,
+        )
+        preview["artifact_validation"] = {"repaired": artifact.repaired, "schema": "artifacts-v1"}
+        yield ("result", preview)
+    finally:
+        set_stage("")
 
 
 async def stream_generate_job_prep_questions(
@@ -403,148 +416,159 @@ async def stream_generate_job_prep_questions(
 ) -> AsyncGenerator[tuple[str, str | list], None]:
     from backend.utils.sse_helpers import stream_llm_sse, sse_event
 
-    resume_context, _ = _get_resume_context(user_id, use_resume)
-    knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id, metrics_out=metrics_out)
-    # Server-owned snapshot: never trust a browser-supplied knowledge snapshot.
-    # Persist the exact generation context so evaluation survives cache expiry,
-    # edits and restarts without silently judging against new references.
-    preview["jd_identity"] = jd_identity(jd_text)
-    preview["jd_text"] = jd_text.strip()
-    preview["_knowledge_snapshot"] = {"version": 1, "jd_identity": jd_identity(jd_text), "context": knowledge_ctx}
-
-    prompt = JOB_PREP_QUESTION_GEN_PROMPT.format(
-        preview_json=json.dumps({key: value for key, value in preview.items() if not key.startswith("_")}, ensure_ascii=False, indent=2),
-        company=preview.get("company") or "未提供",
-        position=preview.get("position") or "未提供",
-        jd_text=jd_text.strip(),
-        user_profile=get_profile_summary(user_id),
-        resume_context=resume_context,
-        knowledge_context=knowledge_ctx or "（暂无知识库数据）",
-    )
-
-    lc_messages = [
-        SystemMessage(content="你是 JD 备面出题引擎。只返回 JSON 数组。"),
-        HumanMessage(content=prompt),
-    ]
-
-    raw = ""
-    async for kind, value in stream_llm_sse(lc_messages, progress_prefix="正在生成训练题目"):
-        if kind == "sse":
-            yield ("sse", value)
-        elif kind == "error":
-            return  # error SSE already forwarded
-        else:
-            raw = value
-
-    if not raw.strip():
-        logger.error("JD prep question generation returned empty content (reasoning budget exhausted?)")
-        yield ("sse", sse_event({
-            "type": "error",
-            "message": "JD 备面出题失败：模型未返回正文（可能思考预算耗尽），请重试或降低该渠道的 reasoning_effort。",
-        }))
-        return
-
-    def validate_batch(value):
-        if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-            raise ValueError("Questions must be an array of objects")
-        return validate_questions([{**item, "id": index + 1} for index, item in enumerate(value)], minimum=4, maximum=8)
     try:
-        artifact = await validate_or_repair(raw, validate_batch, TypeAdapter(list[QuestionArtifact]).json_schema(),
-                                            llm=get_langchain_llm(), context=lc_messages)
-        normalized = artifact.value
-        preview["question_artifact_validation"] = {"repaired": artifact.repaired, "schema": "artifacts-v1"}
-    except Exception as exc:
-        log_content_failure(logger, "JD question artifact validation failed", exc=exc)
-        yield ("sse", sse_event({"type": "error", "message": "JD 题组未通过完整性检查，请重试。"}))
-        return
-    yield ("result", normalized)
+        set_stage("jd_prep:retrieve")
+        resume_context, _ = _get_resume_context(user_id, use_resume)
+        knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id, metrics_out=metrics_out)
+        # Server-owned snapshot: never trust a browser-supplied knowledge snapshot.
+        # Persist the exact generation context so evaluation survives cache expiry,
+        # edits and restarts without silently judging against new references.
+        preview["jd_identity"] = jd_identity(jd_text)
+        preview["jd_text"] = jd_text.strip()
+        preview["_knowledge_snapshot"] = {"version": 1, "jd_identity": jd_identity(jd_text), "context": knowledge_ctx}
+
+        prompt = JOB_PREP_QUESTION_GEN_PROMPT.format(
+            preview_json=json.dumps({key: value for key, value in preview.items() if not key.startswith("_")}, ensure_ascii=False, indent=2),
+            company=preview.get("company") or "未提供",
+            position=preview.get("position") or "未提供",
+            jd_text=jd_text.strip(),
+            user_profile=get_profile_summary(user_id),
+            resume_context=resume_context,
+            knowledge_context=knowledge_ctx or "（暂无知识库数据）",
+        )
+
+        lc_messages = [
+            SystemMessage(content="你是 JD 备面出题引擎。只返回 JSON 数组。"),
+            HumanMessage(content=prompt),
+        ]
+
+        set_stage("jd_prep:generate")
+        raw = ""
+        async for kind, value in stream_llm_sse(lc_messages, progress_prefix="正在生成训练题目"):
+            if kind == "sse":
+                yield ("sse", value)
+            elif kind == "error":
+                return  # error SSE already forwarded
+            else:
+                raw = value
+
+        if not raw.strip():
+            logger.error("JD prep question generation returned empty content (reasoning budget exhausted?)")
+            yield ("sse", sse_event({
+                "type": "error",
+                "message": "JD 备面出题失败：模型未返回正文（可能思考预算耗尽），请重试或降低该渠道的 reasoning_effort。",
+            }))
+            return
+
+        set_stage("jd_prep:validate")
+        def validate_batch(value):
+            if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+                raise ValueError("Questions must be an array of objects")
+            return validate_questions([{**item, "id": index + 1} for index, item in enumerate(value)], minimum=4, maximum=8)
+        try:
+            artifact = await validate_or_repair(raw, validate_batch, TypeAdapter(list[QuestionArtifact]).json_schema(),
+                                                llm=get_langchain_llm(), context=lc_messages)
+            normalized = artifact.value
+            preview["question_artifact_validation"] = {"repaired": artifact.repaired, "schema": "artifacts-v1"}
+        except Exception as exc:
+            log_content_failure(logger, "JD question artifact validation failed", exc=exc)
+            yield ("sse", sse_event({"type": "error", "message": "JD 题组未通过完整性检查，请重试。"}))
+            return
+        yield ("result", normalized)
+    finally:
+        set_stage("")
 
 
 async def stream_evaluate_job_prep_answers(
     questions: list[dict], answers: list[dict], preview: dict, user_id: str,
 ) -> AsyncGenerator[str, None]:
     """Stream SSE events while evaluating JD prep answers."""
-    answer_map = {a["question_id"]: a.get("answer", "") for a in answers if a.get("question_id")}
-    answered_questions = [q for q in questions if answer_map.get(q["id"])]
+    try:
+        set_stage("jd_prep:evaluate")
+        answer_map = {a["question_id"]: a.get("answer", "") for a in answers if a.get("question_id")}
+        answered_questions = [q for q in questions if answer_map.get(q["id"])]
 
-    yield f"data: {json.dumps({'type': 'eval_start', 'total': len(answered_questions)}, ensure_ascii=False)}\n\n"
+        yield f"data: {json.dumps({'type': 'eval_start', 'total': len(answered_questions)}, ensure_ascii=False)}\n\n"
 
-    qa_lines = []
-    for q in answered_questions:
-        qid = q["id"]
-        qa_lines.append(
-            f"### Q{qid} | {q.get('category', '未分类')} | 难度 {q.get('difficulty', 3)}/5\n"
-            f"**考察点**: {q.get('focus_area', '')}\n"
-            f"**题目**: {q['question']}\n"
-            f"**回答**: {answer_map[qid]}"
+        qa_lines = []
+        for q in answered_questions:
+            qid = q["id"]
+            qa_lines.append(
+                f"### Q{qid} | {q.get('category', '未分类')} | 难度 {q.get('difficulty', 3)}/5\n"
+                f"**考察点**: {q.get('focus_area', '')}\n"
+                f"**题目**: {q['question']}\n"
+                f"**回答**: {answer_map[qid]}"
+            )
+
+        jd_text = preview.get("jd_text") or preview.get("jd_excerpt", "")
+        snapshot = preview.get("_knowledge_snapshot")
+        if isinstance(snapshot, dict) and snapshot.get("version") == 1 and snapshot.get("jd_identity") == preview.get("jd_identity"):
+            knowledge_ctx = snapshot.get("context", "")
+        else:
+            # Legacy sessions have only an excerpt and no frozen evidence; retrieve
+            # under that excerpt's own identity rather than sharing a full-JD cache.
+            knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id) if jd_text else ""
+        from backend.assessment import finalize_assessment
+        references = {str(q["id"]): knowledge_ctx for q in questions}
+        prompt = JOB_PREP_EVAL_PROMPT.format(
+            company=preview.get("company") or "未提供",
+            position=preview.get("position") or "未提供",
+            preview_json=json.dumps({key: value for key, value in preview.items() if not key.startswith("_")}, ensure_ascii=False, indent=2),
+            qa_pairs="\n\n".join(qa_lines) or "候选人未作答",
+            knowledge_context=knowledge_ctx or "（暂无知识库数据）",
         )
 
-    jd_text = preview.get("jd_text") or preview.get("jd_excerpt", "")
-    snapshot = preview.get("_knowledge_snapshot")
-    if isinstance(snapshot, dict) and snapshot.get("version") == 1 and snapshot.get("jd_identity") == preview.get("jd_identity"):
-        knowledge_ctx = snapshot.get("context", "")
-    else:
-        # Legacy sessions have only an excerpt and no frozen evidence; retrieve
-        # under that excerpt's own identity rather than sharing a full-JD cache.
-        knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id) if jd_text else ""
-    from backend.assessment import finalize_assessment
-    references = {str(q["id"]): knowledge_ctx for q in questions}
-    prompt = JOB_PREP_EVAL_PROMPT.format(
-        company=preview.get("company") or "未提供",
-        position=preview.get("position") or "未提供",
-        preview_json=json.dumps({key: value for key, value in preview.items() if not key.startswith("_")}, ensure_ascii=False, indent=2),
-        qa_pairs="\n\n".join(qa_lines) or "候选人未作答",
-        knowledge_context=knowledge_ctx or "（暂无知识库数据）",
-    )
-
-    llm = get_langchain_llm()
-    lc_messages = [
-        SystemMessage(content="你是 JD 备面评估引擎。只返回 JSON。"),
-        HumanMessage(content=prompt),
-    ]
-
-    accumulated = ""
-    chars_since_heartbeat = 0
-
-    def _fallback_scores():
-        return [
-            {"question_id": q["id"], "score": None, "assessment": "评估失败"}
-            for q in questions
+        llm = get_langchain_llm()
+        lc_messages = [
+            SystemMessage(content="你是 JD 备面评估引擎。只返回 JSON。"),
+            HumanMessage(content=prompt),
         ]
 
-    def _fallback_overall():
-        return {
-            "avg_score": None,
-            "summary": "评估过程出错。",
-            "new_weak_points": [],
-            "new_strong_points": [],
-            "dimension_scores": {},
-        }
+        accumulated = ""
+        chars_since_heartbeat = 0
 
-    try:
-        async for kind, delta in iter_llm_stream(llm, lc_messages):
-            if kind == "idle":
-                yield f"data: {json.dumps({'type': 'ping'})}\n\n"
-            elif kind == "reasoning":
-                yield f"data: {json.dumps({'type': 'eval_progress', 'message': '正在分析评估中...（思考中）'}, ensure_ascii=False)}\n\n"
-            elif kind == "token":
-                accumulated += delta
-                chars_since_heartbeat += len(delta)
-                if chars_since_heartbeat >= 200:
-                    chars_since_heartbeat = 0
-                    yield f"data: {json.dumps({'type': 'eval_progress', 'message': f'正在分析评估中... ({len(accumulated)} 字)'}, ensure_ascii=False)}\n\n"
-    except Exception as e:
-        log_content_failure(logger, "JD prep streaming evaluation failed", exc=e)
-        yield f"data: {json.dumps({'type': 'eval_result', 'data': {'scores': _fallback_scores(), 'overall': _fallback_overall()}}, ensure_ascii=False)}\n\n"
-        return
+        def _fallback_scores():
+            return [
+                {"question_id": q["id"], "score": None, "assessment": "评估失败"}
+                for q in questions
+            ]
 
-    try:
-        artifact = await validate_or_repair(accumulated, lambda value: EvaluationResult.model_validate(value).model_dump(),
-                                            EvaluationResult.model_json_schema(), llm=llm, context=lc_messages)
-        result = finalize_assessment(artifact.value, questions, answers, references)
-        result["artifact_validation"] = {"repaired": artifact.repaired, "schema": "artifacts-v1"}
-    except Exception as e:
-        log_content_failure(logger, "JD prep evaluation parse failed", exc=e, content=accumulated)
-        result = {"scores": _fallback_scores(), "overall": _fallback_overall()}
+        def _fallback_overall():
+            return {
+                "avg_score": None,
+                "summary": "评估过程出错。",
+                "new_weak_points": [],
+                "new_strong_points": [],
+                "dimension_scores": {},
+            }
 
-    yield f"data: {json.dumps({'type': 'eval_result', 'data': result}, ensure_ascii=False)}\n\n"
+        try:
+            async for kind, delta in iter_llm_stream(llm, lc_messages):
+                if kind == "idle":
+                    yield f"data: {json.dumps({'type': 'ping'})}\n\n"
+                elif kind == "reasoning":
+                    yield f"data: {json.dumps({'type': 'eval_progress', 'message': '正在分析评估中...（思考中）'}, ensure_ascii=False)}\n\n"
+                elif kind == "token":
+                    accumulated += delta
+                    chars_since_heartbeat += len(delta)
+                    if chars_since_heartbeat >= 200:
+                        chars_since_heartbeat = 0
+                        yield f"data: {json.dumps({'type': 'eval_progress', 'message': f'正在分析评估中... ({len(accumulated)} 字)'}, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            log_content_failure(logger, "JD prep streaming evaluation failed", exc=e)
+            yield f"data: {json.dumps({'type': 'eval_result', 'data': {'scores': _fallback_scores(), 'overall': _fallback_overall()}}, ensure_ascii=False)}\n\n"
+            return
+
+        set_stage("jd_prep:eval_validate")
+        try:
+            artifact = await validate_or_repair(accumulated, lambda value: EvaluationResult.model_validate(value).model_dump(),
+                                                EvaluationResult.model_json_schema(), llm=llm, context=lc_messages)
+            result = finalize_assessment(artifact.value, questions, answers, references)
+            result["artifact_validation"] = {"repaired": artifact.repaired, "schema": "artifacts-v1"}
+        except Exception as e:
+            log_content_failure(logger, "JD prep evaluation parse failed", exc=e, content=accumulated)
+            result = {"scores": _fallback_scores(), "overall": _fallback_overall()}
+
+        yield f"data: {json.dumps({'type': 'eval_result', 'data': result}, ensure_ascii=False)}\n\n"
+    finally:
+        set_stage("")

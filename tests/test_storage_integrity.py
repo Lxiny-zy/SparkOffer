@@ -129,6 +129,31 @@ def test_orphan_report_is_read_only(isolated_db):
     ).fetchone()[0] == 1
 
 
+def test_profile_history_archive_tables_are_user_scoped_for_orphan_report(isolated_db):
+    from backend.storage.profile_history_archive import ensure_tables
+
+    ensure_tables()
+    conn = database.get_db()
+    conn.execute(
+        """INSERT INTO profile_history_archive
+           (user_id, weak_point_id, field, logical_key, version_key, payload, batch_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        ("missing-owner", "point-1", "disputed_point_observations", "session:s1", "v1", "{}", "b1"),
+    )
+    conn.execute(
+        "INSERT INTO profile_history_archive_batches (user_id, batch_id, status) VALUES (?, ?, ?)",
+        ("missing-owner", "b1", "published"),
+    )
+    conn.commit()
+
+    findings = find_orphans(conn)
+    archive_findings = [row for row in findings if row["child"].startswith("profile_history_archive")]
+    assert {(row["child"], row["kind"], row["count"]) for row in archive_findings} == {
+        ("profile_history_archive", "missing_user", 1),
+        ("profile_history_archive_batches", "missing_user", 1),
+    }
+
+
 def test_orphan_quarantine_is_atomic_and_recoverable(isolated_db):
     conn = database.get_db()
     conn.execute(

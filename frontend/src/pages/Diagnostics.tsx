@@ -427,7 +427,7 @@ export default function Diagnostics() {
           onChange={(e) => setRequestIdQuery(e.target.value.trim())}
           placeholder="诊断号，例如 649c1b2812bc4510"
           className="max-w-[280px] font-mono text-xs"
-          onKeyDown={(e) => { if (e.key === "Enter" && !searching) void searchErrors(); }}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && !searching) void searchErrors(); }}
         />
         <select
           className="sig-input text-xs h-9 px-2"

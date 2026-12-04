@@ -3,6 +3,8 @@ import { useNavigate, useLocation } from "react-router-dom";
 import {
   Code2, Send, Save, Play, Library, Loader2, X,
 } from "lucide-react";
+import { toast } from "sonner";
+import { ApiError } from "../api/client";
 import { solveAlgorithm, chatAlgorithm, saveAlgorithmCard } from "../api/interview";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -67,6 +69,7 @@ export default function AlgorithmSolver() {
   const [chatLoading, setChatLoading] = useState(false);
   const [chatProgress, setChatProgress] = useState("");
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   // Save dialog
   const [showSave, setShowSave] = useState(false);
@@ -79,7 +82,7 @@ export default function AlgorithmSolver() {
   // the JSX below).
   useEffect(() => {
     if (!showSave) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setShowSave(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !savingRef.current) setShowSave(false); };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [showSave]);
@@ -122,9 +125,11 @@ export default function AlgorithmSolver() {
   });
 
   const handleSolve = async () => {
-    if (!problemText.trim()) return;
+    if (!problemText.trim() || solving) return;
     setSolving(true);
     setSolveProgress("");
+    setChatLoading(false);
+    setChatProgress("");
     setSolution("");
     setChatMessages([]);
     setSessionId(null);
@@ -156,7 +161,7 @@ export default function AlgorithmSolver() {
   };
 
   const handleChat = async () => {
-    if (!chatInput.trim() || !sessionId) return;
+    if (!chatInput.trim() || !sessionId || chatLoading || solving) return;
     const userMsg = chatInput.trim();
     setChatInput("");
     // 预置一个空的 assistant 气泡，随 content 增量逐字填充（真流式）
@@ -206,20 +211,38 @@ export default function AlgorithmSolver() {
   };
 
   const handleSave = async () => {
-    if (!saveTitle.trim() || !sessionId) return;
+    if (!saveTitle.trim() || !sessionId || saving || savingRef.current || chatLoading) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const tags = saveTags.split(/[,，\s]+/).filter(Boolean);
       await saveAlgorithmCard(sessionId, saveTitle.trim(), saveDifficulty, tags, saveNote.trim());
       setShowSave(false);
+      toast.success("已保存到算法收藏");
       navigate("/algorithm/collection");
-    } catch (e) {
-      console.error("保存失败:", e);
+    } catch (e: unknown) {
+      if (e instanceof ApiError && e.status === 404) {
+        toast.error("保存失败：当前解题会话已过期，请重新解题后再保存");
+      } else {
+        toast.error("保存失败: " + (e instanceof Error ? e.message : "请稍后重试"));
+      }
+    } finally {
+      savingRef.current = false;
+      if (mountedRef.current) setSaving(false);
     }
-    setSaving(false);
   };
 
   const handleReset = () => {
+    solveRequestRef.current += 1;
+    chatRequestRef.current += 1;
+    solveAbortRef.current?.abort();
+    solveAbortRef.current = null;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setSolving(false);
+    setSolveProgress("");
+    setChatLoading(false);
+    setChatProgress("");
     setProblemText("");
     setSourceUrl("");
     setSolution("");
@@ -309,6 +332,7 @@ export default function AlgorithmSolver() {
             {sessionId && !solving && (
               <Button
                 size="sm"
+                disabled={chatLoading || saving}
                 onClick={() => {
                   setShowSave(true);
                   const firstLine = problemText.split("\n")[0].slice(0, 60);
@@ -365,7 +389,7 @@ export default function AlgorithmSolver() {
                 className="flex-1 h-10"
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && handleChat()}
+                onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && void handleChat()}
                 disabled={chatLoading}
               />
               <Button onClick={handleChat} disabled={!chatInput.trim() || chatLoading} size="icon" className="h-10 w-10" aria-label="发送追问">
@@ -381,7 +405,7 @@ export default function AlgorithmSolver() {
         <div
           className="fixed inset-0 z-50 flex items-center justify-center"
           style={{ background: "var(--sig-overlay)" }}
-          onClick={() => setShowSave(false)}
+          onClick={() => { if (!saving) setShowSave(false); }}
         >
           <Card
             role="dialog"
@@ -393,7 +417,7 @@ export default function AlgorithmSolver() {
             <CardContent className="p-5 space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-lg font-semibold">保存到算法收藏</h3>
-                <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setShowSave(false)} aria-label="关闭保存对话框">
+                <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setShowSave(false)} disabled={saving} aria-label="关闭保存对话框">
                   <X size={16} />
                 </Button>
               </div>
@@ -443,7 +467,7 @@ export default function AlgorithmSolver() {
                 </div>
               </div>
               <div className="flex justify-end gap-2 pt-2">
-                <Button variant="outline" onClick={() => setShowSave(false)}>取消</Button>
+                <Button variant="outline" onClick={() => setShowSave(false)} disabled={saving}>取消</Button>
                 <Button onClick={handleSave} disabled={!saveTitle.trim() || saving}>
                   {saving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
                   {saving ? "保存中..." : "保存"}

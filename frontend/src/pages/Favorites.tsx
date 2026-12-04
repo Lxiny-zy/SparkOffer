@@ -45,6 +45,14 @@ export default function Favorites() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [editingTags, setEditingTags] = useState<string | null>(null);
   const [tagInput, setTagInput] = useState("");
+  const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set());
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [savingTagId, setSavingTagId] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const deletingRef = useRef<Set<string>>(new Set());
+  const bulkDeletingRef = useRef(false);
+  const savingTagRef = useRef<Set<string>>(new Set());
+  const exportingRef = useRef(false);
   const loadGenerationRef = useRef(0);
 
   const loadData = useCallback(async () => {
@@ -67,45 +75,67 @@ export default function Favorites() {
   }, [sortBy, tagFilter, topicFilter]);
 
   useEffect(() => {
-    // Loading filtered server data is the external synchronization performed by this effect.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     void loadData();
   }, [loadData]);
 
   const handleDelete = async (id: string) => {
+    if (deletingRef.current.has(id) || bulkDeletingRef.current) return;
     if (!confirm("确定删除这条收藏？")) return;
+    deletingRef.current.add(id);
+    setDeletingIds((prev) => new Set(prev).add(id));
     try {
       await deleteFavorite(id);
       setItems((prev) => prev.filter((it) => it.id !== id));
       setTotal((prev) => prev - 1);
       setSelected((prev) => { const s = new Set(prev); s.delete(id); return s; });
+      toast.success("已删除");
     } catch (e: any) {
-      console.error("删除失败:", e);
       toast.error("删除失败: " + (e?.message || e));
+    } finally {
+      deletingRef.current.delete(id);
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
     }
   };
 
   const handleBulkDelete = async () => {
+    if (bulkDeletingRef.current || selected.size === 0) return;
     if (!confirm(`确定删除选中的 ${selected.size} 条收藏？`)) return;
-    // Delete each independently so one failure doesn't leave the UI showing rows
-    // that were actually deleted; only prune the ones that succeeded.
-    const results = await Promise.allSettled(
-      [...selected].map((id) => deleteFavorite(id).then(() => id)),
-    );
-    const deleted = new Set(
-      results.filter((r) => r.status === "fulfilled").map((r) => (r as PromiseFulfilledResult<string>).value),
-    );
-    if (deleted.size) {
-      setItems((prev) => prev.filter((it) => !deleted.has(it.id)));
-      setTotal((prev) => prev - deleted.size);
-      setSelected((prev) => new Set([...prev].filter((id) => !deleted.has(id))));
-    }
-    if (deleted.size < selected.size) {
-      toast.error(`有 ${selected.size - deleted.size} 条删除失败，请重试。`);
+    const ids = [...selected];
+    bulkDeletingRef.current = true;
+    setBulkDeleting(true);
+    try {
+      // Delete each independently so one failure doesn't leave the UI showing rows
+      // that were actually deleted; only prune the ones that succeeded.
+      const results = await Promise.allSettled(
+        ids.map((id) => deleteFavorite(id).then(() => id)),
+      );
+      const deleted = new Set(
+        results.filter((r) => r.status === "fulfilled").map((r) => (r as PromiseFulfilledResult<string>).value),
+      );
+      if (deleted.size) {
+        setItems((prev) => prev.filter((it) => !deleted.has(it.id)));
+        setTotal((prev) => prev - deleted.size);
+        setSelected((prev) => new Set([...prev].filter((id) => !deleted.has(id))));
+      }
+      if (deleted.size < ids.length) {
+        toast.error(`有 ${ids.length - deleted.size} 条删除失败，请重试。`);
+      } else {
+        toast.success(`已删除 ${deleted.size} 条收藏`);
+      }
+    } finally {
+      bulkDeletingRef.current = false;
+      setBulkDeleting(false);
     }
   };
 
   const handleExport = async (format: string, ids?: string[] | null) => {
+    if (exportingRef.current) return;
+    exportingRef.current = true;
+    setExporting(true);
     try {
       const res = await exportFavorites(format, ids, topicFilter || undefined);
       const blob = await res.blob();
@@ -116,21 +146,30 @@ export default function Favorites() {
       a.download = `sparkoffer-favorites.${ext}`;
       a.click();
       URL.revokeObjectURL(url);
-    } catch (e) {
-      console.error("导出失败:", e);
+    } catch (e: any) {
+      toast.error("导出失败: " + (e?.message || "请稍后重试"));
+    } finally {
+      exportingRef.current = false;
+      setExporting(false);
     }
   };
 
   const handleSaveTags = async (id: string) => {
+    if (savingTagRef.current.has(id)) return;
     const tags = tagInput.split(/[,，\s]+/).filter(Boolean);
+    savingTagRef.current.add(id);
+    setSavingTagId(id);
     try {
       await updateFavorite(id, { tags });
       setItems((prev) => prev.map((it) => it.id === id ? { ...it, tags } : it));
       setEditingTags(null);
       setTagInput("");
       void loadData();
-    } catch (e) {
-      console.error("更新标签失败:", e);
+    } catch (e: any) {
+      toast.error("更新标签失败: " + (e?.message || "请稍后重试"));
+    } finally {
+      savingTagRef.current.delete(id);
+      setSavingTagId((cur) => (cur === id ? null : cur));
     }
   };
 
@@ -194,18 +233,18 @@ export default function Favorites() {
 
         {selected.size > 0 && (
           <>
-            <Button variant="destructive" size="sm" onClick={handleBulkDelete}>
-              <Trash2 size={13} /> 删除选中 ({selected.size})
+            <Button variant="destructive" size="sm" onClick={() => void handleBulkDelete()} disabled={bulkDeleting}>
+              <Trash2 size={13} /> {bulkDeleting ? "删除中..." : `删除选中 (${selected.size})`}
             </Button>
-            <Button variant="outline" size="sm" onClick={() => handleExport("json", [...selected])}>
+            <Button variant="outline" size="sm" onClick={() => void handleExport("json", [...selected])} disabled={exporting || bulkDeleting}>
               <Download size={13} /> 导出选中
             </Button>
           </>
         )}
-        <Button variant="outline" size="sm" onClick={() => handleExport("json")}>
+        <Button variant="outline" size="sm" onClick={() => void handleExport("json")} disabled={exporting}>
           <Download size={13} /> JSON
         </Button>
-        <Button variant="outline" size="sm" onClick={() => handleExport("markdown")}>
+        <Button variant="outline" size="sm" onClick={() => void handleExport("markdown")} disabled={exporting}>
           <Download size={13} /> MD
         </Button>
       </div>
@@ -254,13 +293,14 @@ export default function Favorites() {
                             className="h-7 text-xs flex-1"
                             placeholder="输入标签，逗号分隔"
                             value={tagInput}
+                            disabled={savingTagId === item.id}
                             onChange={(e) => setTagInput(e.target.value)}
-                            onKeyDown={(e) => e.key === "Enter" && handleSaveTags(item.id)}
+                            onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && void handleSaveTags(item.id)}
                           />
-                          <Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => handleSaveTags(item.id)}>
+                          <Button variant="ghost" size="sm" className="h-7 px-2" disabled={savingTagId === item.id} onClick={() => void handleSaveTags(item.id)}>
                             <Check size={12} />
                           </Button>
-                          <Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => { setEditingTags(null); setTagInput(""); }}>
+                          <Button variant="ghost" size="sm" className="h-7 px-2" disabled={savingTagId === item.id} onClick={() => { setEditingTags(null); setTagInput(""); }}>
                             <X size={12} />
                           </Button>
                         </div>
@@ -285,10 +325,22 @@ export default function Favorites() {
                     <Button variant="ghost" size="sm" className="h-7 px-2 text-dim" onClick={() => toggleExpand(item.id)}>
                       {expanded[item.id] ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                     </Button>
-                    <Button variant="ghost" size="sm" className="h-7 px-2 text-dim hover:text-[color:var(--sig-danger)]" onClick={() => handleDelete(item.id)}>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-dim hover:text-[color:var(--sig-danger)]"
+                      disabled={deletingIds.has(item.id) || bulkDeleting}
+                      onClick={() => void handleDelete(item.id)}
+                    >
                       <Trash2 size={13} />
                     </Button>
-                    <Button variant="ghost" size="sm" className="h-7 px-2 text-dim" onClick={() => handleExport("markdown", [item.id])}>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-dim"
+                      disabled={exporting || deletingIds.has(item.id)}
+                      onClick={() => void handleExport("markdown", [item.id])}
+                    >
                       <Download size={13} />
                     </Button>
                   </div>

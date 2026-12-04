@@ -2,10 +2,48 @@
 import json
 import math
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from backend.storage.database import get_db
 from backend.utils.question_text import question_text_key
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _utc_now_iso() -> str:
+    return _utc_now().isoformat()
+
+
+def _parse_utc_timestamp(value: object) -> datetime | None:
+    """Normalize naive or aware ISO timestamps into UTC-aware datetimes."""
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _lease_expired(claimed_at: object, stale_before: object) -> bool:
+    """Compare lease timestamps in UTC across naive and timezone-aware strings."""
+    claimed_dt = _parse_utc_timestamp(claimed_at)
+    cutoff_dt = _parse_utc_timestamp(stale_before)
+    if claimed_dt is None or cutoff_dt is None:
+        return True
+    return claimed_dt < cutoff_dt
+
+
+def _stale_lease_sql(doc: str, field: str) -> str:
+    expr = f"json_extract({doc}, '$.{field}')"
+    return f"({expr} IS NULL OR julianday({expr}) IS NULL OR julianday({expr}) < julianday(?))"
 
 
 def new_session_id() -> str:
@@ -42,7 +80,7 @@ def append_messages(session_id: str, messages: list[dict], *, user_id: str) -> b
         return True
 
     conn = get_db()
-    now = datetime.now().isoformat()
+    now = _utc_now_iso()
     encoded = [
         json.dumps(
             {
@@ -97,12 +135,13 @@ def _encoded_batch_transcript(conn, session_id: str, user_id: str, answers: list
         )
 
     transcript = []
+    now = _utc_now_iso()
     for q in questions:
         transcript.append({
             "role": "assistant",
             "content": q["question"],
             "question_id": q["id"],
-            "time": datetime.now().isoformat(),
+            "time": now,
         })
         answer = answer_map.get(str(q["id"]), "")
         if answer:
@@ -110,7 +149,7 @@ def _encoded_batch_transcript(conn, session_id: str, user_id: str, answers: list
                 "role": "user",
                 "content": answer,
                 "question_id": q["id"],
-                "time": datetime.now().isoformat(),
+                "time": now,
             })
     return json.dumps(transcript, ensure_ascii=False)
 
@@ -188,7 +227,7 @@ def save_drill_progress(session_id: str, current_index: int,
         "current_index": current_index,
         "partial_answers": {str(k): v for k, v in (partial_answers or {}).items()},
         "hints": {str(k): v for k, v in (hints or {}).items()},
-        "updated_at": datetime.now().isoformat(),
+        "updated_at": _utc_now_iso(),
     }
     cursor = conn.execute(
         "UPDATE sessions SET meta = json_set(COALESCE(NULLIF(meta, ''), '{}'), "
@@ -227,7 +266,7 @@ def try_claim_session_sync(
     not block manual repair forever.
     """
     conn = get_db()
-    now = datetime.now()
+    now = _utc_now()
     claimed_at = now.isoformat()
     claim_token = uuid.uuid4().hex
     stale_before = (now - timedelta(seconds=SYNC_CLAIM_TTL_SECONDS)).isoformat()
@@ -246,8 +285,7 @@ def try_claim_session_sync(
     else:
         evaluation_gate = (
             f"AND (json_extract({doc}, '$.evaluation_claim_token') IS NULL "
-            f"OR json_extract({doc}, '$.evaluation_claimed_at') IS NULL "
-            f"OR json_extract({doc}, '$.evaluation_claimed_at') < ?)"
+            f"OR {_stale_lease_sql(doc, 'evaluation_claimed_at')})"
         )
         # Manual recovery may take over an evaluation claim left by a crashed
         # worker. Remove the old token in the same UPDATE so its later writes
@@ -329,13 +367,9 @@ def try_claim_session_sync(
           AND (
             mode != 'resume'
             OR json_extract({doc}, '$.resume_turn_claim_token') IS NULL
-            OR json_extract({doc}, '$.resume_turn_claimed_at') IS NULL
-            OR json_extract({doc}, '$.resume_turn_claimed_at') < ?
+            OR {_stale_lease_sql(doc, 'resume_turn_claimed_at')}
           )
-          AND (
-            json_extract({doc}, '$.sync_claimed_at') IS NULL
-            OR json_extract({doc}, '$.sync_claimed_at') < ?
-          )
+          AND {_stale_lease_sql(doc, 'sync_claimed_at')}
         """,
         params,
     )
@@ -400,7 +434,7 @@ def mark_session_sync_step(session_id: str, step: str, *, user_id: str,
         return False
     conn = get_db()
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
-    completed_at = datetime.now().isoformat()
+    completed_at = _utc_now_iso()
     if result is None:
         value_sql = "?"
         value_params = [completed_at]
@@ -474,7 +508,7 @@ def mark_session_synced(session_id: str, *, user_id: str, claim_token: str) -> b
         "'$.sync_pending_at'), "
         "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
         f"AND json_extract({doc}, '$.sync_claim_token') = ?",
-        (datetime.now().isoformat(), session_id, user_id, claim_token),
+        (_utc_now_iso(), session_id, user_id, claim_token),
     )
     conn.commit()
     return cursor.rowcount > 0
@@ -562,7 +596,7 @@ def try_claim_resume_turn(session_id: str, *, user_id: str) -> str | None:
     same UPDATE so a paused worker cannot commit its transcript afterwards.
     """
     conn = get_db()
-    now = datetime.now()
+    now = _utc_now()
     claimed_at = now.isoformat()
     claim_token = uuid.uuid4().hex
     evaluation_stale_before = (
@@ -601,18 +635,15 @@ def try_claim_resume_turn(session_id: str, *, user_id: str) -> str | None:
           )
           AND (
             json_extract({doc}, '$.evaluation_claim_token') IS NULL
-            OR json_extract({doc}, '$.evaluation_claimed_at') IS NULL
-            OR json_extract({doc}, '$.evaluation_claimed_at') < ?
+            OR {_stale_lease_sql(doc, 'evaluation_claimed_at')}
           )
           AND (
             json_extract({doc}, '$.sync_claim_token') IS NULL
-            OR json_extract({doc}, '$.sync_claimed_at') IS NULL
-            OR json_extract({doc}, '$.sync_claimed_at') < ?
+            OR {_stale_lease_sql(doc, 'sync_claimed_at')}
           )
           AND (
             json_extract({doc}, '$.resume_turn_claim_token') IS NULL
-            OR json_extract({doc}, '$.resume_turn_claimed_at') IS NULL
-            OR json_extract({doc}, '$.resume_turn_claimed_at') < ?
+            OR {_stale_lease_sql(doc, 'resume_turn_claimed_at')}
           )
         """,
         (
@@ -662,7 +693,7 @@ def renew_resume_turn_claim(
         "WHERE session_id = ? AND user_id = ? AND mode = 'resume' "
         "AND (review IS NULL OR review = '') "
         f"AND json_extract({doc}, '$.resume_turn_claim_token') = ?",
-        (datetime.now().isoformat(), session_id, user_id, claim_token),
+        (_utc_now_iso(), session_id, user_id, claim_token),
     )
     conn.commit()
     return cursor.rowcount > 0
@@ -685,7 +716,7 @@ def commit_resume_turn(
     if not claim_token or not messages:
         return False
     conn = get_db()
-    now = datetime.now().isoformat()
+    now = _utc_now_iso()
     encoded = [
         json.dumps(
             {
@@ -740,7 +771,7 @@ def replace_resume_reply(
     if not claim_token or not assistant_message:
         return False
     conn = get_db()
-    now = datetime.now().isoformat()
+    now = _utc_now_iso()
     transcript = "COALESCE(NULLIF(transcript, ''), '[]')"
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
     meta_expr = (
@@ -831,7 +862,7 @@ def withdraw_resume_user_tail(
 def try_claim_session_evaluation(session_id: str, *, user_id: str) -> str | None:
     """Claim report generation so concurrent /end calls cannot race writes."""
     conn = get_db()
-    now = datetime.now()
+    now = _utc_now()
     claim_token = uuid.uuid4().hex
     stale_before = (now - timedelta(seconds=EVALUATION_CLAIM_TTL_SECONDS)).isoformat()
     sync_stale_before = (now - timedelta(seconds=SYNC_CLAIM_TTL_SECONDS)).isoformat()
@@ -850,14 +881,11 @@ def try_claim_session_evaluation(session_id: str, *, user_id: str) -> str | None
         f"UPDATE sessions SET meta = json_set(json_set({evaluation_doc}, "
         "'$.evaluation_claimed_at', ?), '$.evaluation_claim_token', ?), "
         "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
-        f"AND (json_extract({doc}, '$.evaluation_claimed_at') IS NULL "
-        f"OR json_extract({doc}, '$.evaluation_claimed_at') < ?) "
-        f"AND (json_extract({doc}, '$.sync_claimed_at') IS NULL "
-        f"OR json_extract({doc}, '$.sync_claimed_at') < ?) "
+        f"AND {_stale_lease_sql(doc, 'evaluation_claimed_at')} "
+        f"AND {_stale_lease_sql(doc, 'sync_claimed_at')} "
         f"AND (mode != 'resume' "
         f"OR json_extract({doc}, '$.resume_turn_claim_token') IS NULL "
-        f"OR json_extract({doc}, '$.resume_turn_claimed_at') IS NULL "
-        f"OR json_extract({doc}, '$.resume_turn_claimed_at') < ?) "
+        f"OR {_stale_lease_sql(doc, 'resume_turn_claimed_at')}) "
         f"AND (mode != 'resume' "
         f"OR COALESCE(json_extract(COALESCE(NULLIF(transcript, ''), '[]'), "
         f"'$[#-1].role'), '') != 'user') "

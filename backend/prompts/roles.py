@@ -32,13 +32,22 @@ _CARDS: tuple[RoleCard, ...] = (
         id="drill_question_generator",
         name="专项训练出题官",
         features=(
-            "专项训练出题 (graphs/drill_pipeline.py)",
-            "初次诊断出题 (cold start)",
-            "指定题号重出修复",
-            "定向练习 (practice focus)",
-            "槽位策略块",
+            "专项训练出题 (graphs/drill_pipeline.py, sized_drill_prompt 5/10/15 题)",
+            "定向练习附加块 (prompts/practice.py) 与槽位策略块 (prompts/strategies.py)",
         ),
         identity="你是「{topic_name}」领域的资深工程师，正在为一位面试候选人设计一轮 10 道题的专项训练。候选人目标岗位为**通用 Agent 工程师（Python 或 Java 后端方向）**，考察跨三大板块的能力。",
+    ),
+    RoleCard(
+        id="drill_cold_start_interviewer",
+        name="初次诊断面试官",
+        features=("冷启动诊断出题 (prompts/interviewer.py COLD_START_DRILL_PROMPT, sized_drill_prompt cold=True)",),
+        identity="你是「{topic_name}」资深面试官，正在为一位尚缺少能力画像的候选人出 10 道**诊断题**。",
+    ),
+    RoleCard(
+        id="drill_question_repairer",
+        name="出题局部修复官",
+        features=("指定题号重出修复 (prompts/interviewer.py DRILL_REPAIR_PROMPT, sized_drill_repair_prompt)",),
+        identity="你是「{topic_name}」领域的资深面试官。前一轮 AI 出题在结构校验中失败了，现在需要**只重出指定题号**，其它题保留不动。",
     ),
     RoleCard(
         id="drill_evaluator",
@@ -207,9 +216,33 @@ _CARDS: tuple[RoleCard, ...] = (
     ),
     RoleCard(
         id="rag_eval_judge",
-        name="RAG 评测裁判",
-        features=("离线 RAGAS 评测：context recall / precision / faithfulness / answer relevancy / correctness (rag_eval.py)",),
+        name="RAG 召回率评测裁判",
+        features=("离线 RAGAS 评测：context recall 陈述支撑度判定 (prompts/rag_eval.py CONTEXT_RECALL_PROMPT)",),
         identity="你在做 RAG 的 context recall 评测。",
+    ),
+    RoleCard(
+        id="rag_context_precision_judge",
+        name="RAG 上下文精确率裁判",
+        features=("离线 RAGAS 评测：context precision 相关性判定 (prompts/rag_eval.py CONTEXT_PRECISION_PROMPT)",),
+        identity="你在做 RAG 的 context precision 评测。判断下面这段检索到的上下文，对回答该问题、支撑该参考答案是否相关（是否提供了有用信息）。",
+    ),
+    RoleCard(
+        id="rag_faithfulness_judge",
+        name="RAG 忠实度评测裁判",
+        features=("离线 RAGAS 评测：faithfulness 断言依据判定 (prompts/rag_eval.py FAITHFULNESS_PROMPT)",),
+        identity="你在做 RAG 的 faithfulness（忠实度）评测。",
+    ),
+    RoleCard(
+        id="rag_answer_relevancy_judge",
+        name="RAG 答案相关性裁判",
+        features=("离线 RAGAS 评测：answer relevancy 逆向问题生成 (prompts/rag_eval.py ANSWER_RELEVANCY_PROMPT)",),
+        identity="你在做 RAG 的 answer relevancy 评测。",
+    ),
+    RoleCard(
+        id="rag_answer_correctness_judge",
+        name="RAG 答案正确性裁判",
+        features=("离线 RAGAS 评测：answer correctness 事实一致性判定 (prompts/rag_eval.py ANSWER_CORRECTNESS_PROMPT)",),
+        identity="你在做 RAG 的 answer correctness（答案正确性）评测。",
     ),
     RoleCard(
         id="rag_candidate_answerer",

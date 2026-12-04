@@ -32,7 +32,8 @@ export default function GeometricNetwork() {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let reduced = motionQuery.matches;
     const AREA_PER_NODE = 15500;
     const LINK_DIST = 148;
     const CURSOR_DIST = 185;
@@ -276,11 +277,24 @@ export default function GeometricNetwork() {
     });
     ro.observe(canvas);
 
+    const onMotionChange = () => {
+      reduced = motionQuery.matches;
+      if (reduced) {
+        stop();
+        pulses = [];
+        if (pageVisible && inViewport) draw();
+      } else {
+        schedule();
+      }
+    };
+    motionQuery.addEventListener("change", onMotionChange);
+
     return () => {
       stop();
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       window.removeEventListener("resize", onResize);
       document.removeEventListener("visibilitychange", onVisibility);
+      motionQuery.removeEventListener("change", onMotionChange);
       observer.disconnect();
       visibilityObserver.disconnect();
       ro.disconnect();

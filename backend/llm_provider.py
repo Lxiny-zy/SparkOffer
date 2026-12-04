@@ -1,7 +1,9 @@
 """LLM / Embedding provider with multi-channel failover support."""
 import asyncio
+import contextvars
 import logging
 import os
+import re
 import threading
 import time
 from urllib.parse import urlparse, urlunparse, quote
@@ -10,13 +12,16 @@ import httpx
 from langchain_openai import ChatOpenAI
 
 from backend.ai_config import get_effective, get_config_version
-from backend.ai_runtime import CallBudget, AIDeadlineExceeded, AIQueueFull, admission
+from backend.ai_runtime import CallBudget, AIDeadlineExceeded, AIQueueFull, admission, task_remaining
 from backend.context_assembler import ContextBudgetExceeded, validate_request
 from backend.llm_trace import attempt_trace
 from backend.config import settings
 from backend.model_limits import ModelLimits, provider_output_params
 
 logger = logging.getLogger("uvicorn")
+_ATTEMPT_TIMEOUT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "llm_attempt_timeout", default=None,
+)
 
 _embedding_instance = None
 _embedding_index_instance = None
@@ -125,6 +130,20 @@ def _channel_timeout(channel: dict) -> httpx.Timeout:
     return httpx.Timeout(settings.ai_task_timeout_seconds, connect=15.0)
 
 
+def _resolve_request_timeout() -> httpx.Timeout:
+    """Push remaining CallBudget / task deadline down to the per-request SDK timeout."""
+    cap = float(settings.ai_task_timeout_seconds)
+    candidates = [cap]
+    attempt_rem = _ATTEMPT_TIMEOUT.get()
+    if attempt_rem is not None:
+        candidates.append(float(attempt_rem))
+    task_rem = task_remaining()
+    if task_rem is not None and task_rem > 0:
+        candidates.append(float(task_rem))
+    effective = max(0.05, min(candidates))
+    return httpx.Timeout(effective, connect=min(15.0, effective))
+
+
 # Status codes that indicate a deterministic config/request error — failing over
 # to another channel won't help and would needlessly trip every channel's
 # cooldown. 429 (rate limit) is intentionally excluded: it IS worth failing over.
@@ -151,13 +170,45 @@ def _extract_status_code(exc: Exception) -> int | None:
     return None
 
 
-def _redact_channel_error(exc: Exception, channel: dict) -> str:
-    """Render an SDK error without leaking any configured channel key."""
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
+_URL_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:api[-_]?key|key|access[-_]?token|auth[-_]?token|token|secret|password|passwd|sig|signature)=)([^&#\s\"']+)",
+    flags=re.IGNORECASE,
+)
+_BEARER_SECRET_RE = re.compile(r"(Bearer\s+)[^\s,;\"')\]]+", flags=re.IGNORECASE)
+_SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
+
+
+def _redact_channel_error(exc: object, channel: dict | None = None) -> str:
+    """Render an SDK error without leaking configured keys, proxy credentials, or URL query tokens."""
     text = str(exc)
-    secrets = [channel.get("api_key"), *(channel.get("keys") or [])]
-    for secret in secrets:
+    ch = channel or {}
+    secrets: list[str] = []
+    for candidate in (ch.get("api_key"), *(ch.get("keys") or [])):
+        if candidate:
+            secrets.append(str(candidate))
+    proxy = str(ch.get("proxy") or "")
+    if proxy:
+        try:
+            parsed = urlparse(proxy)
+            if parsed.password:
+                secrets.append(parsed.password)
+                secrets.append(quote(parsed.password, safe=""))
+            if parsed.username and parsed.password:
+                secrets.append(f"{parsed.username}:{parsed.password}")
+                secrets.append(f"{quote(parsed.username, safe='')}:{quote(parsed.password, safe='')}")
+            elif parsed.username:
+                secrets.append(parsed.username)
+                secrets.append(quote(parsed.username, safe=""))
+        except Exception:
+            pass
+    for secret in sorted(set(secrets), key=len, reverse=True):
         if secret:
-            text = text.replace(str(secret), "[redacted]")
+            text = text.replace(secret, "[redacted]")
+    text = _URL_USERINFO_RE.sub(r"\1[redacted]@", text)
+    text = _URL_QUERY_SECRET_RE.sub(r"\1[redacted]", text)
+    text = _BEARER_SECRET_RE.sub(r"\1[redacted]", text)
+    text = _SK_TOKEN_RE.sub("[redacted]", text)
     return text
 
 
@@ -304,7 +355,34 @@ def _release_unreported_probe(section: str, channel: dict) -> None:
         logger.debug("Unable to release %s probe lease", section, exc_info=True)
 
 
-# ── ResilientChatModel — transparent failover wrapper ──
+def _align_probe_if_needed(
+    channel: dict,
+    budget: CallBudget,
+    *,
+    force_renew: bool = False,
+) -> None:
+    """Align/renew HALF_OPEN probe lease for slow reasoning probes or active streams."""
+    probe_token = channel.get("_probe_token")
+    channel_id = channel.get("id")
+    if probe_token is None or not channel_id or channel_id == "legacy":
+        return
+    if not force_renew and _resolve_reasoning_effort(channel.get("reasoning_effort")) is None:
+        return
+    try:
+        from backend.channel_manager import extend_probe
+
+        ttl = min(float(settings.ai_task_timeout_seconds), budget.remaining())
+        extend_probe(
+            "llm",
+            channel_id,
+            probe_token,
+            ttl=ttl,
+            generation=channel.get("_generation"),
+        )
+    except AIDeadlineExceeded:
+        raise
+    except Exception:
+        logger.debug("Unable to extend llm probe lease", exc_info=True)
 
 def _record_llm_failure(exc: Exception, channel: dict, tried: set[str], rotated: set[str]) -> None:
     """At most one alternate credential per channel/request, within CallBudget.
@@ -402,11 +480,20 @@ class ResilientChatModel:
             **({"temperature": float(channel["temperature"])} if channel.get("temperature") is not None else {}),
             **provider_output_params(channel),
             max_retries=0,  # This wrapper alone owns retry/failover attempts.
+            timeout=_resolve_request_timeout(),
             http_client=sync_c,
             http_async_client=async_c,
             default_headers=_CUSTOM_HEADERS,
             extra_body=extra_body,
         )
+
+    def _bound_for_budget(self, channel: dict, budget: CallBudget):
+        rem = min(float(settings.ai_task_timeout_seconds), budget.remaining())
+        tok = _ATTEMPT_TIMEOUT.set(rem)
+        try:
+            return self._make_and_bind(channel)
+        finally:
+            _ATTEMPT_TIMEOUT.reset(tok)
 
     def invoke(self, messages, **kwargs):
         from backend.channel_manager import report_success
@@ -423,7 +510,8 @@ class ResilientChatModel:
                     with attempt_trace(budget, channel, "invoke") as trace:
                         def execute():
                             trace.admitted()
-                            return self._make_and_bind(channel).invoke(messages, **kwargs)
+                            _align_probe_if_needed(channel, budget)
+                            return self._bound_for_budget(channel, budget).invoke(messages, **kwargs)
                         result = admission.run_sync(channel["id"], budget, execute)
                         trace.absorb(result)
                     report_success("llm", channel["id"], probe_token, generation=channel.get("_generation"), key_index=channel.get("_key_index"))
@@ -471,7 +559,9 @@ class ResilientChatModel:
                         admitted_user = await admission.acquire(channel["id"], budget)
                         try:
                             trace.admitted()
-                            result = await budget.wait(self._make_and_bind(channel).ainvoke(messages, **kwargs))
+                            _align_probe_if_needed(channel, budget)
+                            llm = self._bound_for_budget(channel, budget)
+                            result = await budget.wait(llm.ainvoke(messages, **kwargs))
                             trace.absorb(result)
                         finally:
                             admission.release(channel["id"], admitted_user)
@@ -514,6 +604,7 @@ class ResilientChatModel:
             probe_token = channel.get("_probe_token")
             committed = False
             started = time.perf_counter()
+            last_probe_renew = 0.0
             try:
                 budget.attempt()
                 with attempt_trace(budget, channel, "astream") as trace:
@@ -521,21 +612,30 @@ class ResilientChatModel:
                     iterator = None
                     try:
                         trace.admitted()
-                        iterator = self._make_and_bind(channel).astream(messages, **kwargs).__aiter__()
+                        _align_probe_if_needed(channel, budget)
+                        llm = self._bound_for_budget(channel, budget)
+                        iterator = llm.astream(messages, **kwargs).__aiter__()
                         while True:
                             try:
                                 chunk = await budget.wait(iterator.__anext__())
                             except StopAsyncIteration:
                                 break
+                            now_mono = time.perf_counter()
+                            if probe_token is not None and (not committed or now_mono - last_probe_renew >= 15.0):
+                                _align_probe_if_needed(channel, budget, force_renew=True)
+                                last_probe_renew = now_mono
                             trace.absorb(chunk)
                             committed = True
                             yield chunk
                     finally:
                         admission.release(channel["id"], admitted_user)
                         if iterator is not None and hasattr(iterator, "aclose"):
-                            await iterator.aclose()
-                        if trace.usage:
-                            _record_usage_fields(trace.usage, channel, "astream", started)
+                            try:
+                                await iterator.aclose()
+                            except Exception:
+                                logger.debug("Failed to close LLM stream iterator", exc_info=True)
+                if trace.usage:
+                    _record_usage_fields(trace.usage, channel, "astream", started)
                 report_success("llm", channel["id"], probe_token, generation=channel.get("_generation"), key_index=channel.get("_key_index"))
                 return
             except (AIDeadlineExceeded, AIQueueFull, ContextBudgetExceeded, asyncio.CancelledError, GeneratorExit):

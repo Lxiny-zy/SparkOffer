@@ -32,6 +32,7 @@ import { useAuth } from "../contexts/AuthContext";
 import ResumeCardIndexPanel, { type ResumeScope } from "../components/ResumeCardIndexPanel";
 import { uploadResume } from "../api/interview";
 import {
+  RESUME_SUPPLEMENT_TOPIC,
   buildResumeIndex,
   generateKnowledgeTrainingCards,
   generateResumeCards,
@@ -48,6 +49,8 @@ import {
   type KnowledgeTrainingMode,
   type ResumeIndexState,
 } from "../api/knowledgeTraining";
+
+const MAX_RESUME_SIZE_BYTES = 30 * 1024 * 1024;
 
 type StudyMode = "new" | "review" | "saved";
 /** 散落 = one user-picked topic; 聚合 = resume-anchored index across all topics. */
@@ -155,6 +158,18 @@ export default function KnowledgeTraining() {
   const [scope, setScope] = useState<ResumeScope>({});
   const [showResumeIndex, setShowResumeIndex] = useState(false);
   const buildAbort = useRef<AbortController | null>(null);
+  const cardAbortRef = useRef<AbortController | null>(null);
+  const cardGenRef = useRef(0);
+  const generatingRef = useRef(false);
+
+  const cancelCardStream = useCallback(() => {
+    cardGenRef.current += 1;
+    cardAbortRef.current?.abort();
+    cardAbortRef.current = null;
+    generatingRef.current = false;
+    setGenerating(false);
+    setProgress("");
+  }, []);
 
   const isResume = source === "resume";
   const resumeIndex = resumeState?.index ?? null;
@@ -248,8 +263,12 @@ export default function KnowledgeTraining() {
     [runIndexJob],
   );
 
-  // Stop observing (not the job itself) when leaving the page.
-  useEffect(() => () => buildAbort.current?.abort(), []);
+  // Stop observing index jobs and abort any in-flight card stream when leaving the page.
+  useEffect(() => () => {
+    cardGenRef.current += 1;
+    cardAbortRef.current?.abort();
+    buildAbort.current?.abort();
+  }, []);
 
   useEffect(() => {
     try {
@@ -275,6 +294,15 @@ export default function KnowledgeTraining() {
   }, [resumeIndex, scope]);
 
   const handleResumeUpload = useCallback(async (file: File) => {
+    if (uploading || building || generatingRef.current) return;
+    if (!file.name.toLowerCase().endsWith(".pdf")) {
+      toast.error("仅支持上传 PDF 格式简历");
+      return;
+    }
+    if (file.size > MAX_RESUME_SIZE_BYTES) {
+      toast.error("简历文件不能超过 30MB");
+      return;
+    }
     setUploading(true);
     setError("");
     try {
@@ -288,7 +316,7 @@ export default function KnowledgeTraining() {
       setUploading(false);
     }
     runBuild();
-  }, [runBuild]);
+  }, [building, runBuild, uploading]);
 
   const sessionKey = userDraftKey(user?.id, isResume
     ? RESUME_SESSION_KEY
@@ -309,6 +337,7 @@ export default function KnowledgeTraining() {
   // On topic / mode switch: reset, and in "new" mode restore the last generated
   // session (survives refresh / nav away, avoiding a wasted LLM regeneration).
   useEffect(() => {
+    cancelCardStream();
     setRevealedAnswers({});
     setRevealedHints({});
     setError("");
@@ -324,7 +353,7 @@ export default function KnowledgeTraining() {
     }
     setCards([]);
     setFamiliarity({});
-  }, [sessionKey, studyMode, hydrateFamiliarity]);
+  }, [sessionKey, studyMode, hydrateFamiliarity, cancelCardStream]);
 
   // Persist the generated card session per topic (new mode only).
   useDraftPersist({
@@ -346,7 +375,8 @@ export default function KnowledgeTraining() {
   }, [cards, familiarity]);
 
   const startTraining = useCallback(async () => {
-    if ((!isResume && !selected) || generating) return;
+    if ((!isResume && !selected) || generating || generatingRef.current || uploading) return;
+    generatingRef.current = true;
     setGenerating(true);
     setShowResumeIndex(false);
     setProgress("正在准备训练卡片...");
@@ -355,9 +385,17 @@ export default function KnowledgeTraining() {
     setCurrentIndex(0);
     setRevealedAnswers({});
     setFamiliarity({});
+    const gen = ++cardGenRef.current;
+    cardAbortRef.current?.abort();
+    const controller = new AbortController();
+    cardAbortRef.current = controller;
+    const isCurrent = () => cardGenRef.current === gen && !controller.signal.aborted;
     const callbacks = {
-      onProgress: setProgress,
+      onProgress: (msg: string) => {
+        if (isCurrent()) setProgress(msg);
+      },
       onCard: (card: KnowledgeTrainingCard) => {
+        if (!isCurrent()) return;
         setCards((prev) => (prev.some((item) => item.id === card.id) ? prev : [...prev, card]));
       },
     };
@@ -366,8 +404,14 @@ export default function KnowledgeTraining() {
         ? await generateResumeCards(
           { count, depth, anchor_id: scope.anchorId, point_id: scope.pointId },
           callbacks,
+          controller.signal,
         )
-        : await generateKnowledgeTrainingCards({ topic: selected, count, mode, depth }, callbacks);
+        : await generateKnowledgeTrainingCards(
+          { topic: selected, count, mode, depth },
+          callbacks,
+          controller.signal,
+        );
+      if (!isCurrent()) return;
       setCards(result.cards);
       setCurrentIndex(0);
       hydrateFamiliarity(result.cards);
@@ -376,15 +420,21 @@ export default function KnowledgeTraining() {
       loadAvailability(); // refresh saved/due badges
       if (isResume) loadResumeIndex(); // per-point coverage moved
     } catch (e: any) {
+      if (!isCurrent() || e?.name === "AbortError") return;
       setError(e.message || "训练卡片生成失败");
       setProgress("");
     } finally {
-      setGenerating(false);
+      if (cardAbortRef.current === controller) cardAbortRef.current = null;
+      if (cardGenRef.current === gen) {
+        generatingRef.current = false;
+        setGenerating(false);
+      }
     }
-  }, [count, depth, generating, hydrateFamiliarity, isResume, loadAvailability, loadResumeIndex, mode, scope, selected]);
+  }, [count, depth, generating, hydrateFamiliarity, isResume, loadAvailability, loadResumeIndex, mode, scope, selected, uploading]);
 
   const startReview = useCallback(async () => {
-    if ((!isResume && !selected) || generating) return;
+    if ((!isResume && !selected) || generating || generatingRef.current || uploading) return;
+    generatingRef.current = true;
     setGenerating(true);
     setProgress("正在加载到期卡片...");
     setError("");
@@ -392,10 +442,16 @@ export default function KnowledgeTraining() {
     setCurrentIndex(0);
     setRevealedAnswers({});
     setFamiliarity({});
+    const gen = ++cardGenRef.current;
+    cardAbortRef.current?.abort();
+    const controller = new AbortController();
+    cardAbortRef.current = controller;
+    const isCurrent = () => cardGenRef.current === gen && !controller.signal.aborted;
     try {
       const { cards: due } = isResume
-        ? await getDueKnowledgeCards(undefined, "resume")
-        : await getDueKnowledgeCards(selected);
+        ? await getDueKnowledgeCards(undefined, "resume", controller.signal)
+        : await getDueKnowledgeCards(selected, undefined, controller.signal);
+      if (!isCurrent()) return;
       setCards(due);
       setCurrentIndex(0);
       hydrateFamiliarity(due);
@@ -403,19 +459,25 @@ export default function KnowledgeTraining() {
       if (due.length === 0) toast.info("当前没有到期需要复习的卡片");
       else toast.success(`加载了 ${due.length} 张到期卡片`);
     } catch (e: any) {
+      if (!isCurrent() || e?.name === "AbortError") return;
       setError(e.message || "加载到期卡片失败");
       setProgress("");
     } finally {
-      setGenerating(false);
+      if (cardAbortRef.current === controller) cardAbortRef.current = null;
+      if (cardGenRef.current === gen) {
+        generatingRef.current = false;
+        setGenerating(false);
+      }
     }
-  }, [generating, hydrateFamiliarity, isResume, selected]);
+  }, [generating, hydrateFamiliarity, isResume, selected, uploading]);
 
   // Load all server-persisted cards for this topic (incl. unmarked ones). This
   // is the cross-device path: the per-session card view lives in localStorage,
   // but the cards themselves live in SQLite — so on a new browser they're only
   // reachable here, not via the localStorage-restored "new" mode.
   const startSaved = useCallback(async () => {
-    if ((!isResume && !selected) || generating) return;
+    if ((!isResume && !selected) || generating || generatingRef.current || uploading) return;
+    generatingRef.current = true;
     setGenerating(true);
     setProgress("正在加载已保存卡片...");
     setError("");
@@ -423,10 +485,16 @@ export default function KnowledgeTraining() {
     setCurrentIndex(0);
     setRevealedAnswers({});
     setFamiliarity({});
+    const gen = ++cardGenRef.current;
+    cardAbortRef.current?.abort();
+    const controller = new AbortController();
+    cardAbortRef.current = controller;
+    const isCurrent = () => cardGenRef.current === gen && !controller.signal.aborted;
     try {
       const { items } = isResume
-        ? await getSavedKnowledgeCards(undefined, undefined, "resume")
-        : await getSavedKnowledgeCards(selected);
+        ? await getSavedKnowledgeCards(undefined, undefined, "resume", controller.signal)
+        : await getSavedKnowledgeCards(selected, undefined, undefined, controller.signal);
+      if (!isCurrent()) return;
       setCards(items);
       setCurrentIndex(0);
       hydrateFamiliarity(items);
@@ -434,12 +502,17 @@ export default function KnowledgeTraining() {
       if (items.length === 0) toast.info(isResume ? "还没有简历关联卡片" : "当前模块还没有已保存的卡片");
       else toast.success(`加载了 ${items.length} 张已保存卡片`);
     } catch (e: any) {
+      if (!isCurrent() || e?.name === "AbortError") return;
       setError(e.message || "加载已保存卡片失败");
       setProgress("");
     } finally {
-      setGenerating(false);
+      if (cardAbortRef.current === controller) cardAbortRef.current = null;
+      if (cardGenRef.current === gen) {
+        generatingRef.current = false;
+        setGenerating(false);
+      }
     }
-  }, [generating, hydrateFamiliarity, isResume, selected]);
+  }, [generating, hydrateFamiliarity, isResume, selected, uploading]);
 
   // Auto-load on entering "saved" mode or switching topic/source, so the full
   // card set appears without a manual click — the direct fix for "cards vanish
@@ -493,7 +566,7 @@ export default function KnowledgeTraining() {
   };
 
   const resumeReady = !!resumeIndex && resumeIndex.stats.bound_points > 0;
-  const canStart = !generating && (
+  const canStart = !generating && !uploading && (
     isResume
       ? studyMode !== "new" || (resumeReady && !building)
       : !!selected && (studyMode === "review" || studyMode === "saved" || !!selectedInfo?.available)
@@ -511,6 +584,7 @@ export default function KnowledgeTraining() {
       building={building}
       buildProgress={buildProgress}
       uploading={uploading}
+      generating={generating}
       scope={scope}
       onScopeChange={setScope}
       onUpload={handleResumeUpload}
@@ -837,14 +911,14 @@ export default function KnowledgeTraining() {
                         <span className="truncate">
                           简历 · {currentCard.resume_link.anchor_title} → {currentCard.resume_link.point_name}
                         </span>
-                        {currentCard.resume_link.ai_supplement && (
+                        {(currentCard.resume_link.ai_supplement || currentCard.topic === RESUME_SUPPLEMENT_TOPIC) && (
                           <Badge variant="outline" className="shrink-0 border-orange/40 text-[10px] text-orange">
                             AI 补写知识 · 建议核对
                           </Badge>
                         )}
                       </div>
                     )}
-                    <div className="mt-2 flex items-center gap-1.5 text-xs text-dim">
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-dim">
                       <FileText size={13} />
                       <span className="truncate">
                         {isResume && availability[currentCard.topic]
@@ -852,6 +926,11 @@ export default function KnowledgeTraining() {
                           : ""}
                         {sourceLabel(currentCard)}
                       </span>
+                      {!currentCard.resume_link && currentCard.topic === RESUME_SUPPLEMENT_TOPIC && (
+                        <Badge variant="outline" className="shrink-0 border-orange/40 text-[10px] text-orange">
+                          AI 补写知识 · 建议核对
+                        </Badge>
+                      )}
                     </div>
                   </div>
                   <div className="flex shrink-0 gap-2">

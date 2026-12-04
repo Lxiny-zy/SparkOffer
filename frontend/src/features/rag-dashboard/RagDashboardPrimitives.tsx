@@ -16,7 +16,7 @@ export function MetricCard({
   delta?: number | null;
   metricKey?: string;
 }) {
-  if (value == null) {
+  if (value == null || !Number.isFinite(value)) {
     return (
       <div className="rounded-md border border-border bg-card px-4 py-3 text-center">
         <div className="text-[11px] text-muted-fg mb-1">{label}</div>
@@ -26,7 +26,7 @@ export function MetricCard({
   }
   const p = Math.round(value * 100);
   const color = metricColorVar(value, metricKey);
-  const deltaPct = delta != null ? Math.round(delta * 100) : null;
+  const deltaPct = delta != null && Number.isFinite(delta) ? Math.round(delta * 100) : null;
   const card = (
     <div data-spotlight className="spotlight rounded-md border border-border bg-card px-4 py-3 text-center sig-hover-lift">
       <div className="text-[11px] text-muted-fg mb-1">{label}</div>
@@ -48,7 +48,7 @@ export function MetricPill({
   value: number | null | undefined;
   metricKey?: string;
 }) {
-  if (value == null) return <span className="text-muted-fg">--</span>;
+  if (value == null || !Number.isFinite(value)) return <span className="text-muted-fg">--</span>;
   const p = Math.round(value * 100);
   const pill = (
     <span className="font-mono tabular-nums font-medium" style={{ color: metricColorVar(value, metricKey) }}>
@@ -109,7 +109,7 @@ export function EvalProgress({ status }: { status: RagEvalStatus }) {
         <span className="font-mono tabular-nums">{pct}%</span>
       </div>
       <div className="sig-progress">
-        <span style={{ width: `${pct}%` }} />
+        <div className="sig-progress-fill" style={{ width: `${pct}%` }} />
       </div>
     </div>
   );

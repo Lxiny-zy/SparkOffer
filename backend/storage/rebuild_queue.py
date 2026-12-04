@@ -202,7 +202,8 @@ def stats() -> dict:
         rows = conn.execute(
             "SELECT status, COUNT(*) AS n FROM pending_index_rebuilds GROUP BY status"
         ).fetchall()
-    except Exception:
+    except Exception as exc:
+        logger.warning("Could not read pending rebuild stats: %s", exc)
         return {"pending": 0, "failed": 0}
     counts = {str(row["status"]): int(row["n"]) for row in rows}
     return {

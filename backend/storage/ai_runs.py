@@ -104,7 +104,141 @@ def ensure_tables():
     conn.commit()
 
 
-def get_run(run_id, user_id, *, private=False):
+def _is_worker_active(run_id: str) -> bool:
+    from backend import training_runs
+    return training_runs.is_active(run_id)
+
+
+def _reconcile_row_in_tx(conn, row, *, error_message: str) -> bool:
+    """Reconcile a running/orphaned row inside an active write transaction.
+
+    Returns True if reconciled to ``succeeded``, False if marked ``interrupted``.
+    """
+    session = (
+        conn.execute(
+            "SELECT * FROM sessions WHERE session_id=? AND user_id=?",
+            (row["session_id"], row["user_id"]),
+        ).fetchone()
+        if row["session_id"]
+        else None
+    )
+    meta = json.loads(session["meta"] or "{}") if session else {}
+    ready = session is not None and (
+        session["mode"] != "resume" or meta.get("initialization_status") == "ready"
+    )
+    if ready:
+        result = _session_result(session)
+        conn.execute(
+            "UPDATE ai_runs SET status='succeeded',result=?,error=NULL,claim_token=NULL,claim_until=NULL,updated_at=CURRENT_TIMESTAMP WHERE run_id=?",
+            (json.dumps(result, ensure_ascii=False), row["run_id"]),
+        )
+        return True
+    if session is not None:
+        from backend.storage.sessions import discard_unready_resume
+        discard_unready_resume(conn, row["session_id"], row["user_id"])
+    conn.execute(
+        "UPDATE ai_runs SET status='interrupted',error=?,claim_token=NULL,claim_until=NULL,updated_at=CURRENT_TIMESTAMP WHERE run_id=?",
+        (error_message, row["run_id"]),
+    )
+    if row["kind"] == "workspace":
+        task_id = json.loads(row["payload"])["task_id"]
+        conn.execute(
+            "UPDATE training_tasks SET claim_token=NULL,claim_until=NULL WHERE id=? AND user_id=? AND session_id IS NULL",
+            (task_id, row["user_id"]),
+        )
+    return False
+
+
+def _reconcile_pending_action_receipts(conn, run_ids: list[str] | None = None) -> None:
+    if run_ids is not None and not run_ids:
+        return
+    from backend.storage.assistant_actions import record_result
+    sql = (
+        "SELECT r.* FROM ai_runs r "
+        "JOIN assistant_actions a ON r.request_key='action:'||a.action_id AND r.user_id=a.user_id "
+        "WHERE r.status='succeeded' AND a.status='pending'"
+    )
+    params: list = []
+    if run_ids:
+        placeholders = ",".join("?" for _ in run_ids)
+        sql += f" AND r.run_id IN ({placeholders})"
+        params.extend(run_ids)
+    for row in conn.execute(sql, params).fetchall():
+        try:
+            record_result(row["request_key"][7:], row["user_id"], True, row["session_id"])
+        except (LookupError, ValueError):
+            logger.warning("Cannot reconcile action receipt for run %s", row["run_id"])
+
+
+def reconcile_expired(*, run_id: str | None = None, user_id: str | None = None) -> int:
+    """Lazily reconcile expired ``running`` rows that have no active in-process worker."""
+    conn = get_db()
+    now = time.time()
+    sql = "SELECT run_id FROM ai_runs WHERE status='running' AND COALESCE(claim_until, 0)<=?"
+    params: list = [now]
+    if run_id is not None:
+        sql += " AND run_id=?"
+        params.append(run_id)
+    if user_id is not None:
+        sql += " AND user_id=?"
+        params.append(user_id)
+    candidates = [
+        r["run_id"] for r in conn.execute(sql, params).fetchall()
+        if not _is_worker_active(r["run_id"])
+    ]
+    if not candidates:
+        return 0
+    reconciled_succeeded: list[str] = []
+    count = 0
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        check_now = time.time()
+        for cid in candidates:
+            if _is_worker_active(cid):
+                continue
+            row = conn.execute(
+                "SELECT * FROM ai_runs WHERE run_id=? AND status='running' AND COALESCE(claim_until, 0)<=?",
+                (cid, check_now),
+            ).fetchone()
+            if row is None:
+                continue
+            if _reconcile_row_in_tx(
+                conn, row, error_message="训练准备已超时中断，请查看训练记录后重新发起。",
+            ):
+                reconciled_succeeded.append(cid)
+            count += 1
+    _reconcile_pending_action_receipts(conn, reconciled_succeeded)
+    return count
+
+
+def _check_queue_capacity_in_tx(conn, user_id: str, *, retry_message: bool = False) -> None:
+    queued = conn.execute(
+        "SELECT COUNT(*) FROM ai_runs WHERE user_id=? AND status IN ('queued','running')",
+        (user_id,),
+    ).fetchone()[0]
+    if queued >= 3:
+        raise RunConflict(
+            "已有三项训练正在准备，请稍后重试"
+            if retry_message
+            else "已有三项训练正在准备，请先等待已有任务完成"
+        )
+    if conn.execute("SELECT COUNT(*) FROM ai_runs WHERE status IN ('queued','running')").fetchone()[0] >= 32:
+        raise RunConflict("训练准备队列已满，请稍后重试")
+
+
+def _reset_for_new_attempt_in_tx(conn, run_id: str) -> None:
+    conn.execute(
+        "UPDATE ai_runs SET status='queued',session_id=NULL,result=NULL,error=NULL,"
+        "claim_token=NULL,claim_until=NULL,attempt=attempt+1,attempt_start=event_seq+1,"
+        "event_seq=event_seq+1,snapshot='{}',updated_at=CURRENT_TIMESTAMP WHERE run_id=?",
+        (run_id,),
+    )
+    conn.execute("DELETE FROM ai_run_events WHERE run_id=?", (run_id,))
+
+
+def get_run(run_id, user_id, *, private=False, reconcile=False):
+    if reconcile:
+        reconcile_expired(run_id=run_id, user_id=user_id)
     row = get_db().execute("SELECT * FROM ai_runs WHERE run_id=? AND user_id=?", (run_id, user_id)).fetchone()
     if row is None:
         return None
@@ -117,14 +251,24 @@ def get_run(run_id, user_id, *, private=False):
 
 
 def list_summaries(user_id):
-    rows = get_db().execute("""SELECT r.run_id,r.kind,r.status,r.session_id,r.error,r.created_at,r.attempt,
+    sql = """SELECT r.run_id,r.kind,r.status,r.session_id,r.error,r.created_at,r.attempt,r.claim_until,
         s.session_id AS existing_session,s.topic,s.review IS NOT NULL AND s.review!='' AS reviewed,
         json_extract(s.meta,'$.question_quality') AS quality
         FROM ai_runs r LEFT JOIN sessions s ON s.session_id=r.session_id AND s.user_id=r.user_id
-        WHERE r.user_id=? ORDER BY r.created_at DESC,r.rowid DESC LIMIT 20""", (user_id,)).fetchall()
+        WHERE r.user_id=? ORDER BY r.created_at DESC,r.rowid DESC LIMIT 20"""
+    conn = get_db()
+    rows = conn.execute(sql, (user_id,)).fetchall()
+    now = time.time()
+    if any(
+        r["status"] == "running" and (r["claim_until"] or 0) <= now and not _is_worker_active(r["run_id"])
+        for r in rows
+    ):
+        if reconcile_expired(user_id=user_id):
+            rows = conn.execute(sql, (user_id,)).fetchall()
     result = []
     for row in rows:
         item = dict(row)
+        item.pop("claim_until", None)
         existing = item.pop("existing_session")
         quality = item.pop("quality")
         if item["session_id"] and not existing:
@@ -135,6 +279,7 @@ def list_summaries(user_id):
 
 
 def create_run(user_id, request_key, kind, payload):
+    reconcile_expired(user_id=user_id)
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     digest = hashlib.sha256(encoded.encode()).hexdigest()
     conn = get_db()
@@ -145,13 +290,20 @@ def create_run(user_id, request_key, kind, payload):
             if row["kind"] != kind or row["payload_hash"] != digest:
                 raise RunConflict("同一操作标识对应的参数已改变，请刷新后重新操作")
             run_id = row["run_id"]
+            if row["status"] in {"failed", "interrupted"}:
+                has_session = bool(
+                    row["session_id"]
+                    and conn.execute(
+                        "SELECT 1 FROM sessions WHERE session_id=? AND user_id=?",
+                        (row["session_id"], user_id),
+                    ).fetchone()
+                )
+                if not has_session:
+                    _check_queue_capacity_in_tx(conn, user_id, retry_message=True)
+                    _reset_for_new_attempt_in_tx(conn, run_id)
         else:
             # Bound durable admission, not just model-call concurrency.
-            queued = conn.execute("SELECT COUNT(*) FROM ai_runs WHERE user_id=? AND status IN ('queued','running')", (user_id,)).fetchone()[0]
-            if queued >= 3:
-                raise RunConflict("已有三项训练正在准备，请先等待已有任务完成")
-            if conn.execute("SELECT COUNT(*) FROM ai_runs WHERE status IN ('queued','running')").fetchone()[0] >= 32:
-                raise RunConflict("训练准备队列已满，请稍后重试")
+            _check_queue_capacity_in_tx(conn, user_id, retry_message=False)
             run_id = uuid.uuid4().hex
             conn.execute("INSERT INTO ai_runs(run_id,user_id,request_key,kind,payload,payload_hash) VALUES(?,?,?,?,?,?)", (run_id, user_id, request_key, kind, encoded, digest))
     return get_run(run_id, user_id)
@@ -198,6 +350,7 @@ def read_replay(run_id, user_id, after=0):
     A retry or evicted cursor requires replacing the preview with the snapshot.
     The cursor is monotonic for the whole run, including explicit retries.
     """
+    reconcile_expired(run_id=run_id, user_id=user_id)
     conn = get_db()
     with conn:
         conn.execute("BEGIN")
@@ -224,16 +377,30 @@ def finish(run_id, user_id, token, result=None, error=None):
     conn = get_db()
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        owned = conn.execute("SELECT session_id FROM ai_runs WHERE run_id=? AND user_id=? AND claim_token=? AND status='running' AND claim_until>?", (run_id, user_id, token, time.time())).fetchone()
-        if owned is None:
-            return False
-        session_id = result.get("session_id") if result else None
         if result:
+            owned = conn.execute(
+                "SELECT session_id FROM ai_runs WHERE run_id=? AND user_id=? AND claim_token=? AND status='running' AND claim_until>?",
+                (run_id, user_id, token, time.time()),
+            ).fetchone()
+            if owned is None:
+                return False
+            session_id = result.get("session_id")
             session = conn.execute("SELECT * FROM sessions WHERE session_id=? AND user_id=?", (session_id, user_id)).fetchone()
             if owned["session_id"] != session_id or session is None or (session["mode"] == "resume" and json.loads(session["meta"] or "{}").get("initialization_status") != "ready"):
                 raise RunConflict("任务结果未关联可用的训练会话")
             result = _session_result(session, result)
-        cursor = conn.execute("UPDATE ai_runs SET status=?,result=?,error=?,session_id=COALESCE(session_id,?),claim_token=NULL,claim_until=NULL,updated_at=CURRENT_TIMESTAMP WHERE run_id=? AND user_id=? AND claim_token=? AND status='running'", ("succeeded" if result else "failed", json.dumps(result, ensure_ascii=False) if result else None, error, session_id, run_id, user_id, token))
+        else:
+            owned = conn.execute(
+                "SELECT session_id FROM ai_runs WHERE run_id=? AND user_id=? AND claim_token=? AND status='running'",
+                (run_id, user_id, token),
+            ).fetchone()
+            if owned is None:
+                return False
+            session_id = None
+        cursor = conn.execute(
+            "UPDATE ai_runs SET status=?,result=?,error=?,session_id=COALESCE(session_id,?),claim_token=NULL,claim_until=NULL,updated_at=CURRENT_TIMESTAMP WHERE run_id=? AND user_id=? AND claim_token=? AND status='running'",
+            ("succeeded" if result else "failed", json.dumps(result, ensure_ascii=False) if result else None, error, session_id, run_id, user_id, token),
+        )
     return bool(cursor.rowcount)
 
 
@@ -243,31 +410,16 @@ def recover():
     rows = conn.execute("SELECT * FROM ai_runs WHERE status='running' OR (status IN ('failed','interrupted') AND session_id IS NOT NULL)").fetchall()
     with conn:
         for row in rows:
-            session = conn.execute("SELECT * FROM sessions WHERE session_id=? AND user_id=?", (row["session_id"], row["user_id"])).fetchone()
-            meta = json.loads(session["meta"] or "{}") if session else {}
-            ready = session is not None and (session["mode"] != "resume" or meta.get("initialization_status") == "ready")
-            if ready:
-                result = _session_result(session)
-                conn.execute("UPDATE ai_runs SET status='succeeded',result=?,error=NULL,claim_token=NULL,claim_until=NULL WHERE run_id=?", (json.dumps(result, ensure_ascii=False), row["run_id"]))
-            else:
-                if session is not None:
-                    from backend.storage.sessions import discard_unready_resume
-                    discard_unready_resume(conn, row["session_id"], row["user_id"])
-                conn.execute("UPDATE ai_runs SET status='interrupted',error=?,claim_token=NULL,claim_until=NULL WHERE run_id=?", ("服务重启中断了本次准备，请查看训练记录后重新发起。", row["run_id"]))
-                if row["kind"] == "workspace":
-                    task_id = json.loads(row["payload"])["task_id"]
-                    conn.execute("UPDATE training_tasks SET claim_token=NULL,claim_until=NULL WHERE id=? AND user_id=? AND session_id IS NULL", (task_id, row["user_id"]))
+            _reconcile_row_in_tx(
+                conn, row, error_message="服务重启中断了本次准备，请查看训练记录后重新发起。",
+            )
     # Reconcile a restart between session/run completion and action receipt.
-    from backend.storage.assistant_actions import record_result
-    for row in conn.execute("SELECT r.* FROM ai_runs r JOIN assistant_actions a ON r.request_key='action:'||a.action_id AND r.user_id=a.user_id WHERE r.status='succeeded' AND a.status='pending'").fetchall():
-        try:
-            record_result(row["request_key"][7:], row["user_id"], True, row["session_id"])
-        except (LookupError, ValueError):
-            logger.warning("Cannot reconcile action receipt for run %s", row["run_id"])
+    _reconcile_pending_action_receipts(conn)
     return [dict(row) for row in conn.execute("SELECT run_id,user_id FROM ai_runs WHERE status='queued'").fetchall()]
 
 
 def retry(run_id, user_id):
+    reconcile_expired(user_id=user_id)
     conn = get_db()
     with conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -280,10 +432,6 @@ def retry(run_id, user_id):
             # A timed-out synchronous initializer may still hold its execution
             # slot. Only startup reconciliation knows the old worker is gone.
             raise RunConflict("本次任务已有训练记录，请先查看该记录，不重复创建")
-        if conn.execute("SELECT COUNT(*) FROM ai_runs WHERE user_id=? AND status IN ('queued','running')", (user_id,)).fetchone()[0] >= 3:
-            raise RunConflict("已有三项训练正在准备，请稍后重试")
-        if conn.execute("SELECT COUNT(*) FROM ai_runs WHERE status IN ('queued','running')").fetchone()[0] >= 32:
-            raise RunConflict("训练准备队列已满，请稍后重试")
-        conn.execute("UPDATE ai_runs SET status='queued',session_id=NULL,result=NULL,error=NULL,claim_token=NULL,claim_until=NULL,attempt=attempt+1,attempt_start=event_seq+1,event_seq=event_seq+1,snapshot='{}',updated_at=CURRENT_TIMESTAMP WHERE run_id=?", (run_id,))
-        conn.execute("DELETE FROM ai_run_events WHERE run_id=?", (run_id,))
+        _check_queue_capacity_in_tx(conn, user_id, retry_message=True)
+        _reset_for_new_attempt_in_tx(conn, run_id)
     return get_run(run_id, user_id)

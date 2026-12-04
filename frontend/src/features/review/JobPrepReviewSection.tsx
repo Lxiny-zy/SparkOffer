@@ -37,7 +37,7 @@ export function JobPrepReviewSection({
   for (const a of answers || []) answerMap[a.question_id] = a.answer;
   const scoreMap: Record<string | number, Score> = {};
   for (const s of scores || []) scoreMap[s.question_id] = s;
-  const avgScore = overall?.avg_score || "-";
+  const avgScore = overall?.avg_score ?? "-";
 
   const { refAnswers, refLoading, handleRefAnswer, favorited, favLoading, handleFavorite } =
     useReviewQuestionActions({

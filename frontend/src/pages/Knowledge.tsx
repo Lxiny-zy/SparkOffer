@@ -79,17 +79,28 @@ export default function Knowledge() {
 
   const [newFileName, setNewFileName] = useState("");
   const [showNewFile, setShowNewFile] = useState(false);
+  const [creatingFile, setCreatingFile] = useState(false);
+  const [deletingFile, setDeletingFile] = useState<string | null>(null);
+  const [deletingTopic, setDeletingTopic] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [genProgress, setGenProgress] = useState("");
   const [uploading, setUploading] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const creatingFileRef = useRef(false);
+  const deletingFileRef = useRef<Set<string>>(new Set());
+  const deletingTopicRef = useRef<Set<string>>(new Set());
+  const generateAbortRef = useRef<AbortController | null>(null);
   const topicGenerationRef = useRef(0);
   const coreFileRequestRef = useRef(0);
   const coreListRequestRef = useRef(0);
   const highFreqRequestRef = useRef(0);
   const selectedRef = useRef<string | null>(null);
   const hydratedCoreTopic = useRef<string | null>(null);
+
+  useEffect(() => () => {
+    generateAbortRef.current?.abort();
+  }, []);
 
   useEffect(() => {
     selectedRef.current = selected;
@@ -371,7 +382,7 @@ export default function Knowledge() {
   };
 
   const handleCreateFile = async () => {
-    if (!selected) return;
+    if (!selected || creatingFile || creatingFileRef.current) return;
     const topic = selected;
     const generation = topicGenerationRef.current;
     const name = newFileName.trim();
@@ -379,6 +390,8 @@ export default function Knowledge() {
     const ALLOWED_EXTS = [".md", ".txt", ".py"];
     const hasValidExt = ALLOWED_EXTS.some((ext) => name.toLowerCase().endsWith(ext));
     const fname = hasValidExt ? name : name + ".md";
+    creatingFileRef.current = true;
+    setCreatingFile(true);
     try {
       await createCoreKnowledge(topic, fname, "");
       setNewFileName("");
@@ -387,6 +400,9 @@ export default function Knowledge() {
       toast.success(`已创建 ${fname}`);
     } catch (e: unknown) {
       toast.error("创建失败: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      creatingFileRef.current = false;
+      setCreatingFile(false);
     }
   };
 
@@ -415,8 +431,8 @@ export default function Knowledge() {
       if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
-    if (validFiles.reduce((total, file) => total + file.size, 0) > 60 * 1024 * 1024) {
-      toast.error("单次上传总大小不能超过 60MB");
+    if (validFiles.reduce((total, file) => total + file.size, 0) > 45 * 1024 * 1024) {
+      toast.error("单次上传总大小不能超过 45 MiB（公网入口限制）");
       if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
@@ -441,7 +457,11 @@ export default function Knowledge() {
   const handleDeleteFile = async (file: CoreFile) => {
     const topic = selected;
     if (!topic) return;
+    const lockKey = `${topic}:${file.filename}`;
+    if (deletingFileRef.current.has(lockKey)) return;
     if (!window.confirm(`确定删除「${file.filename}」？此操作不可撤销。`)) return;
+    deletingFileRef.current.add(lockKey);
+    setDeletingFile(file.filename);
     try {
       await deleteCoreKnowledge(topic, file.filename, file.version);
       if (selectedRef.current !== topic) return;
@@ -456,36 +476,55 @@ export default function Knowledge() {
       toast.success("文件已删除");
     } catch (e: unknown) {
       toast.error("删除失败: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      deletingFileRef.current.delete(lockKey);
+      setDeletingFile((cur) => (cur === file.filename ? null : cur));
     }
   };
 
   const handleGenerate = async () => {
-    if (!selected) return;
+    if (!selected || generating || generateAbortRef.current) return;
     const topic = selected;
+    const generation = topicGenerationRef.current;
+    const controller = new AbortController();
+    generateAbortRef.current = controller;
     setGenerating(true);
     setGenProgress("");
-    const generation = topicGenerationRef.current;
     try {
       await generateKnowledge(topic, {
         onProgress: (msg) => {
-          if (selectedRef.current === topic && generation === topicGenerationRef.current) setGenProgress(msg);
+          if (!controller.signal.aborted && selectedRef.current === topic && generation === topicGenerationRef.current) {
+            setGenProgress(msg);
+          }
         },
-      });
+      }, controller.signal);
+      if (controller.signal.aborted || selectedRef.current !== topic || generation !== topicGenerationRef.current) return;
       await loadCore(topic, generation);
-      if (selectedRef.current !== topic || generation !== topicGenerationRef.current) return;
+      if (controller.signal.aborted || selectedRef.current !== topic || generation !== topicGenerationRef.current) return;
       setExpandedFile("README.md");
       await loadCoreFile(topic, "README.md", generation);
       toast.success("AI 已生成基础内容");
     } catch (e: unknown) {
-      toast.error("生成失败: " + (e instanceof Error ? e.message : String(e)));
+      if (controller.signal.aborted || (e as { name?: string })?.name === "AbortError") return;
+      if (selectedRef.current === topic && generation === topicGenerationRef.current) {
+        toast.error("生成失败: " + (e instanceof Error ? e.message : String(e)));
+      }
     } finally {
-      setGenerating(false);
+      if (generateAbortRef.current === controller) {
+        generateAbortRef.current = null;
+        setGenerating(false);
+        setGenProgress("");
+      }
     }
   };
 
   const handleSelectTopic = (key: string) => {
     if (key === selected) return;
     if (anyDirty && !window.confirm("当前领域有未保存的修改，切换会丢失。是否继续？")) return;
+    generateAbortRef.current?.abort();
+    generateAbortRef.current = null;
+    setGenerating(false);
+    setGenProgress("");
     setCoreFiles([]);
     selectedRef.current = key;
     hydratedCoreTopic.current = null;
@@ -519,15 +558,27 @@ export default function Knowledge() {
   };
 
   const handleDeleteTopic = async (key: string) => {
+    if (deletingTopicRef.current.has(key)) return;
     if (!window.confirm(`确定删除「${topics[key]?.name || key}」？`)) return;
+    deletingTopicRef.current.add(key);
+    setDeletingTopic(key);
     try {
       await deleteTopic(key);
       const t = await refreshTopics();
       const keys = Object.keys(t);
-      if (selectedRef.current === key) setSelected(keys.length > 0 ? keys[0] : null);
+      if (selectedRef.current === key) {
+        generateAbortRef.current?.abort();
+        generateAbortRef.current = null;
+        setGenerating(false);
+        setGenProgress("");
+        setSelected(keys.length > 0 ? keys[0] : null);
+      }
       toast.success("领域已删除");
     } catch (e: unknown) {
       toast.error("删除失败: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      deletingTopicRef.current.delete(key);
+      setDeletingTopic((cur) => (cur === key ? null : cur));
     }
   };
 
@@ -555,6 +606,7 @@ export default function Knowledge() {
         topics={topics}
         selected={selected}
         anyDirty={anyDirty}
+        deletingTopic={deletingTopic}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         onCloseSidebar={() => setSidebarOpen(false)}
@@ -620,7 +672,7 @@ export default function Knowledge() {
               {tab === "core" ? (
                 <div>
                   <div className="text-[13px] text-dim mb-3">
-                    AI 出题和评分的参考依据，编辑后影响该领域的题目质量。支持 .md / .txt / .py 格式。也可直接上传 .md 文件（单文件最大 32MB，单次总计最大 60MB）。
+                    AI 出题和评分的参考依据，编辑后影响该领域的题目质量。支持 .md / .txt / .py 格式。也可直接上传 .md 文件（单文件最大 32MB，单次总计最大 45MB，最多 20 个文件）。
                   </div>
                   <div className="flex gap-2 mb-4">
                     {showNewFile ? (
@@ -629,17 +681,24 @@ export default function Knowledge() {
                           className="flex-1"
                           placeholder="文件名 (例: 装饰器.md, notes.txt)"
                           value={newFileName}
+                          disabled={creatingFile}
                           onChange={(e: React.ChangeEvent<HTMLInputElement>) => setNewFileName(e.target.value)}
                           onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
-                            if (e.key === "Enter") void handleCreateFile();
+                            if (e.key === "Enter" && !e.nativeEvent.isComposing) void handleCreateFile();
                           }}
                         />
-                        <Button variant="default" size="sm" onClick={() => void handleCreateFile()}>
-                          创建
+                        <Button
+                          variant="default"
+                          size="sm"
+                          disabled={creatingFile || !newFileName.trim()}
+                          onClick={() => void handleCreateFile()}
+                        >
+                          {creatingFile ? "创建中..." : "创建"}
                         </Button>
                         <Button
                           variant="outline"
                           size="sm"
+                          disabled={creatingFile}
                           onClick={() => {
                             setShowNewFile(false);
                             setNewFileName("");
@@ -763,7 +822,9 @@ export default function Knowledge() {
                                   {f.content === undefined ? formatFileSize(f.size) : `${f.content.length} 字`}
                                 </span>
                                 <button
-                                  className="text-dim cursor-pointer p-1 rounded opacity-50 hover:text-red hover:opacity-100 transition-all"
+                                  type="button"
+                                  disabled={deletingFile === f.filename || coreSaving === f.filename}
+                                  className="text-dim cursor-pointer p-1 rounded opacity-50 hover:text-red hover:opacity-100 transition-all disabled:opacity-30 disabled:pointer-events-none"
                                   title="删除文件"
                                   onClick={(e: React.MouseEvent) => {
                                     e.stopPropagation();

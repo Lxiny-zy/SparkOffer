@@ -16,7 +16,7 @@ import contextvars
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from backend.ai_runtime import bind_deadline, reset_deadline
 from backend.config import settings
@@ -38,9 +38,17 @@ INTERRUPTED_MESSAGE = "上次构建因服务重启而中断，请重新构建"
 GENERIC_FAILURE = "简历索引构建失败，请稍后重试"
 
 
+JobKind = Literal["build", "supplement"]
+
+
+class ResumeIndexConflict(ValueError):
+    """A resume index job of a different kind is already running for this user."""
+
+
 class BuildJob:
-    def __init__(self, user_id: str):
+    def __init__(self, user_id: str, kind: JobKind = "build"):
         self.user_id = user_id
+        self.kind: JobKind = kind
         self.events: list[dict[str, Any]] = []
         self.done = False
         self.task: asyncio.Task | None = None
@@ -107,7 +115,14 @@ JobRunner = Callable[[Callable[[str], Awaitable[None]]], Awaitable[JobOutcome]]
 async def start_build(user_id: str) -> BuildJob:
     """Start a full index build, or attach to whatever job is already running."""
     async def runner(emit) -> JobOutcome:
-        index, resume, signature = await build_index(user_id, emit)
+        # mark_build_started intentionally retains the previous successful
+        # payload. Pass it through so a rebuild can keep stable resume point IDs
+        # when the analyzer makes a small, unambiguous wording change.
+        row = await asyncio.to_thread(store.get_index_row, user_id)
+        previous_index = row.get("index") if row else None
+        index, resume, signature = await build_index(
+            user_id, emit, previous_index=previous_index,
+        )
         return JobOutcome(
             index=index, resume_sha256=resume.sha256, resume_filename=resume.filename,
             kb_signature=signature,
@@ -118,15 +133,11 @@ async def start_build(user_id: str) -> BuildJob:
             },
         )
 
-    return await _start(user_id, runner, stage="bg:resume_index")
+    return await _start(user_id, runner, kind="build", stage="bg:resume_index")
 
 
 async def start_supplement(user_id: str, point_ids: list[str] | None) -> BuildJob:
     """Supplement knowledge-base gaps of the current index (one job per user)."""
-    running = current_job(user_id)
-    if running is not None:
-        return running
-
     async def runner(emit) -> JobOutcome:
         row = await asyncio.to_thread(store.get_index_row, user_id)
         if not row or not row["index"]:
@@ -147,21 +158,26 @@ async def start_supplement(user_id: str, point_ids: list[str] | None) -> BuildJo
             complete={**report, "stats": index["stats"]},
         )
 
-    return await _start(user_id, runner, stage="bg:resume_gap_supplement")
+    return await _start(user_id, runner, kind="supplement", stage="bg:resume_gap_supplement")
 
 
-async def _start(user_id: str, runner: JobRunner, *, stage: str) -> BuildJob:
+async def _start(user_id: str, runner: JobRunner, *, kind: JobKind, stage: str) -> BuildJob:
     running = current_job(user_id)
     if running is not None:
+        if running.kind != kind:
+            if running.kind == "build":
+                raise ResumeIndexConflict("简历知识索引正在构建中，请等待构建完成后再补写缺口")
+            raise ResumeIndexConflict("知识库缺口正在补写中，请等待补写完成后再重建索引")
         return running
-    job = BuildJob(user_id)
+    job = BuildJob(user_id, kind=kind)
     _jobs[user_id] = job
     try:
         await asyncio.to_thread(store.mark_build_started, user_id)
     except BaseException:
         # Includes cancellation: a registered job with no task would never
         # finish, and every later build/supplement would attach to it.
-        _jobs.pop(user_id, None)
+        if _jobs.get(user_id) is job:
+            _jobs.pop(user_id, None)
         raise
     origin = request_context.get_request_id() or request_context.new_request_id()
     # Fresh context: the job must not inherit the request's deadline or lease.
@@ -208,6 +224,21 @@ async def _run(job: BuildJob, runner: JobRunner, origin_request_id: str, stage: 
         reset_deadline(deadline)
         request_context.unbind(tokens)
         job.finish()
+        if _jobs.get(user_id) is job:
+            _jobs.pop(user_id, None)
+
+
+async def stop() -> None:
+    """Cancel and await all in-flight resume index jobs."""
+    jobs = list(_jobs.values())
+    tasks = [job.task for job in jobs if job.task is not None and not job.task.done()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    for job in jobs:
+        if _jobs.get(job.user_id) is job and (job.done or job.task is None or job.task.done()):
+            _jobs.pop(job.user_id, None)
 
 
 async def _record_failure(user_id: str, message: str) -> None:

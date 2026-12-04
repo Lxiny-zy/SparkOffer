@@ -144,6 +144,7 @@
   --sig-accent-fg: #0A0A0B;
 
   --sig-danger: #FF6B5E;
+  --destructive-foreground: #0A0A0B;
   --sig-success: #6BBF6E;
   --sig-warning: #E0A030;
   --sig-info: #6B9BFF;
@@ -214,7 +215,7 @@
   --radius-box: calc(var(--radius) + 4px);
   --radius-pill: var(--radius-pill);
 
-  --font-family-display: "Inter", "Noto Sans SC", system-ui, sans-serif;
+  --font-family-display: "Inter", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
 
   --animate-fade-in: fade-in 0.26s cubic-bezier(0.2, 0, 0, 1) both;
   --animate-fade-in-up: fade-in-up 0.36s cubic-bezier(0.2, 0, 0, 1) both;
@@ -248,7 +249,7 @@
   body {
     background: var(--sig-bg);
     color: var(--sig-fg);
-    font-family: "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    font-family: "Inter", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -361,4 +362,24 @@
 @keyframes scale-in {
   from { opacity: 0; transform: scale(0.95); }
   to { opacity: 1; transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-in,
+  .animate-fade-in-up,
+  .animate-slide-up,
+  .animate-slide-in-right,
+  .animate-slide-in-left,
+  .animate-pulse-dot,
+  .animate-shimmer,
+  .animate-bounce-in,
+  .animate-scale-in,
+  .animate-spin,
+  .animate-pulse,
+  .animate-bounce,
+  [class*="animate-"],
+  .sig-skeleton {
+    animation: none !important;
+    transition: none !important;
+  }
 }

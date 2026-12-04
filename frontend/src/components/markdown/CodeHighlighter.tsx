@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { PrismLight as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
 
@@ -32,24 +33,37 @@ const ALIASES: Record<string, string> = {
 Object.entries(SYNTAX).forEach(([name, syntax]) => SyntaxHighlighter.registerLanguage(name, syntax));
 Object.entries(ALIASES).forEach(([alias, target]) => SyntaxHighlighter.registerLanguage(alias, SYNTAX[target]));
 
-export default function CodeHighlighter({ language, code }: { language: string; code: string }) {
+const CODE_BLOCK_STYLE = {
+  margin: 0,
+  borderRadius: "4px",
+  fontSize: "13px",
+  lineHeight: 1.7,
+  padding: "32px 18px 16px",
+  background: "var(--md-pre-bg)",
+  border: "1px solid var(--md-pre-border)",
+  borderLeft: "2px solid var(--md-pre-accent)",
+};
+
+const CODE_TAG_PROPS = {
+  style: {
+    background: "transparent",
+    textShadow: "none",
+    fontFamily: '"JetBrains Mono", "Fira Code", monospace',
+  },
+};
+
+function CodeHighlighter({ language, code }: { language: string; code: string }) {
   return (
     <SyntaxHighlighter
       language={language.toLowerCase() || "text"}
       style={oneDark}
-      customStyle={{
-        margin: 0,
-        borderRadius: "4px",
-        fontSize: "13px",
-        lineHeight: 1.7,
-        padding: "32px 18px 16px",
-        background: "var(--md-pre-bg)",
-        border: "1px solid var(--md-pre-border)",
-        borderLeft: "2px solid var(--md-pre-accent)",
-      }}
+      customStyle={CODE_BLOCK_STYLE}
+      codeTagProps={CODE_TAG_PROPS}
       showLineNumbers={false}
     >
       {code}
     </SyntaxHighlighter>
   );
 }
+
+export default memo(CodeHighlighter);

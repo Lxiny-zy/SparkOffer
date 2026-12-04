@@ -8,9 +8,24 @@ from backend.auth import get_current_user
 from backend.storage import ai_runs
 from backend.storage.database import get_db
 from backend.training_runs import launch
+from backend.utils.durable_task import finish_durable
 from backend.utils.sse_helpers import sse_event, streaming_response
 
 router = APIRouter(prefix="/api/training-runs", tags=["training-runs"])
+
+
+async def _create_and_launch(user_id, request_key, kind, clean_payload):
+    run = await asyncio.to_thread(ai_runs.create_run, user_id, request_key, kind, clean_payload)
+    if run and run.get("status") in {"queued", "running"}:
+        launch(run["run_id"], user_id)
+    return run
+
+
+async def _retry_and_launch(run_id, user_id):
+    run = await asyncio.to_thread(ai_runs.retry, run_id, user_id)
+    if run and run.get("status") == "queued":
+        launch(run_id, user_id)
+    return run
 
 
 async def durable_response(user_id, kind, payload, request_key=None, action_id=None):
@@ -28,10 +43,9 @@ async def durable_response(user_id, kind, payload, request_key=None, action_id=N
                        else f"client:{kind}:{request_key or uuid.uuid4().hex}")
     clean_payload = {key: value for key, value in payload.items() if key not in {"request_key", "action_id"}}
     try:
-        run = await asyncio.to_thread(ai_runs.create_run, user_id, request_key, kind, clean_payload)
+        run = await finish_durable(_create_and_launch(user_id, request_key, kind, clean_payload))
     except ai_runs.RunConflict as exc:
         raise HTTPException(409, str(exc)) from exc
-    launch(run["run_id"], user_id)
     return streaming_response(observe(run["run_id"], user_id))
 
 
@@ -74,7 +88,7 @@ def list_runs(user_id: str = Depends(get_current_user)):
 
 @router.get("/{run_id}")
 def run_status(run_id: str, user_id: str = Depends(get_current_user)):
-    run = ai_runs.get_run(run_id, user_id)
+    run = ai_runs.get_run(run_id, user_id, reconcile=True)
     if not run:
         raise HTTPException(404, "训练任务不存在")
     return run
@@ -82,7 +96,7 @@ def run_status(run_id: str, user_id: str = Depends(get_current_user)):
 
 @router.get("/{run_id}/events")
 async def run_events(run_id: str, after: int = Query(default=0, ge=0), user_id: str = Depends(get_current_user)):
-    if not await asyncio.to_thread(ai_runs.get_run, run_id, user_id):
+    if not await asyncio.to_thread(ai_runs.get_run, run_id, user_id, reconcile=True):
         raise HTTPException(404, "训练任务不存在")
     return streaming_response(observe(run_id, user_id, after))
 
@@ -98,10 +112,8 @@ def run_replay(run_id: str, after: int = Query(default=0, ge=0), user_id: str = 
 @router.post("/{run_id}/retry")
 async def retry_run(run_id: str, user_id: str = Depends(get_current_user)):
     try:
-        run = await asyncio.to_thread(ai_runs.retry, run_id, user_id)
+        return await finish_durable(_retry_and_launch(run_id, user_id))
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ai_runs.RunConflict as exc:
         raise HTTPException(409, str(exc)) from exc
-    launch(run_id, user_id)
-    return run

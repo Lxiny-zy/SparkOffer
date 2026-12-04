@@ -20,6 +20,7 @@ from backend.storage.algorithm import (
 )
 from backend.auth import get_current_user
 from backend.storage.sessions import new_session_id
+from backend.utils.request_context import set_session_id, set_stage
 from backend.utils.sse_helpers import stream_llm_sse, streaming_response, sse_event
 
 router = APIRouter(prefix="/api")
@@ -68,6 +69,8 @@ def _get_session_lock(user_id: str, session_id: str) -> asyncio.Lock:
 
 @router.post("/algorithm/solve")
 def algorithm_solve(req: AlgorithmSolveRequest, user_id: str = Depends(get_current_user)):
+    session_id = new_session_id()
+    set_session_id(session_id)
     prompt = ALGORITHM_SOLVE_PROMPT.format(
         problem_text=req.problem_text, language=req.language,
     )
@@ -77,69 +80,79 @@ def algorithm_solve(req: AlgorithmSolveRequest, user_id: str = Depends(get_curre
     ]
 
     async def _gen():
-        solution = ""
-        async for kind, value in stream_llm_sse(messages, progress_prefix="正在解题", stream_content=True):
-            if kind == "sse":
-                yield value
-            elif kind == "error":
-                return  # LLM failed — don't create a session around an empty solution
-            else:
-                solution = value
+        set_session_id(session_id)
+        set_stage("algorithm:solve")
+        try:
+            solution = ""
+            async for kind, value in stream_llm_sse(messages, progress_prefix="正在解题", stream_content=True):
+                if kind == "sse":
+                    yield value
+                elif kind == "error":
+                    return  # LLM failed — don't create a session around an empty solution
+                else:
+                    solution = value
 
-        session_id = new_session_id()
-        await asyncio.to_thread(save_live, algorithm_sessions, session_id, "algorithm", user_id, {
-            "user_id": user_id,
-            "problem_text": req.problem_text,
-            "language": req.language,
-            "source_url": req.source_url,
-            "messages": messages + [AIMessage(content=solution)],
-            "solution": solution,
-        })
-        yield sse_event({"type": "complete", "data": {"session_id": session_id, "solution": solution}})
-        yield sse_event({"type": "done"})
+            await asyncio.to_thread(save_live, algorithm_sessions, session_id, "algorithm", user_id, {
+                "user_id": user_id,
+                "problem_text": req.problem_text,
+                "language": req.language,
+                "source_url": req.source_url,
+                "messages": messages + [AIMessage(content=solution)],
+                "solution": solution,
+            })
+            yield sse_event({"type": "complete", "data": {"session_id": session_id, "solution": solution}})
+            yield sse_event({"type": "done"})
+        finally:
+            set_stage("")
 
     return streaming_response(_gen())
 
 
 @router.post("/algorithm/chat")
 def algorithm_chat(req: AlgorithmChatRequest, user_id: str = Depends(get_current_user)):
+    set_session_id(req.session_id)
     session = get_live(algorithm_sessions, req.session_id, "algorithm", user_id)
     if not session or session["user_id"] != user_id:
         raise HTTPException(404, "Algorithm session not found.")
 
     async def _gen():
-        async with _get_session_lock(user_id, req.session_id):
-            current = get_live(
-                algorithm_sessions, req.session_id, "algorithm", user_id,
-            )
-            if not current or current.get("user_id") != user_id:
-                yield sse_event({"type": "error", "message": "Algorithm session not found."})
-                yield sse_event({"type": "done"})
-                return
-            current["messages"].append(HumanMessage(content=req.message))
-            chat_system = ALGORITHM_CHAT_SYSTEM.format(language=current["language"])
-            call_messages = [SystemMessage(content=chat_system)] + current["messages"][1:]
-
-            ai_reply = ""
-            async for kind, value in stream_llm_sse(
-                call_messages, progress_prefix="正在思考", stream_content=True,
-            ):
-                if kind == "sse":
-                    yield value
-                elif kind == "error":
-                    current["messages"].pop()  # roll back the unanswered user turn
+        set_session_id(req.session_id)
+        set_stage("algorithm:chat")
+        try:
+            async with _get_session_lock(user_id, req.session_id):
+                current = get_live(
+                    algorithm_sessions, req.session_id, "algorithm", user_id,
+                )
+                if not current or current.get("user_id") != user_id:
+                    yield sse_event({"type": "error", "message": "Algorithm session not found."})
+                    yield sse_event({"type": "done"})
                     return
-                else:
-                    ai_reply = value
+                current["messages"].append(HumanMessage(content=req.message))
+                chat_system = ALGORITHM_CHAT_SYSTEM.format(language=current["language"])
+                call_messages = [SystemMessage(content=chat_system)] + current["messages"][1:]
 
-            current["messages"].append(AIMessage(content=ai_reply))
-            await asyncio.to_thread(
-                save_live, algorithm_sessions, req.session_id, "algorithm", user_id, current,
-            )
-            yield sse_event({"type": "complete", "data": {
-                "session_id": req.session_id, "message": ai_reply,
-            }})
-            yield sse_event({"type": "done"})
+                ai_reply = ""
+                async for kind, value in stream_llm_sse(
+                    call_messages, progress_prefix="正在思考", stream_content=True,
+                ):
+                    if kind == "sse":
+                        yield value
+                    elif kind == "error":
+                        current["messages"].pop()  # roll back the unanswered user turn
+                        return
+                    else:
+                        ai_reply = value
+
+                current["messages"].append(AIMessage(content=ai_reply))
+                await asyncio.to_thread(
+                    save_live, algorithm_sessions, req.session_id, "algorithm", user_id, current,
+                )
+                yield sse_event({"type": "complete", "data": {
+                    "session_id": req.session_id, "message": ai_reply,
+                }})
+                yield sse_event({"type": "done"})
+        finally:
+            set_stage("")
 
     return streaming_response(_gen())
 

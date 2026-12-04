@@ -29,6 +29,7 @@ import logging
 import random
 import re
 import time
+from difflib import SequenceMatcher
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,6 +70,7 @@ MIN_NOTE_CHARS = 300
 _NOTE_RE = re.compile(r'<note\s+id="(p-[0-9a-f]{10})"\s*>(.*?)</note>', re.DOTALL)
 
 INDEX_VERSION = 1
+MAX_RESUME_PAGES = 40
 MAX_RESUME_CHARS = 40_000
 MIN_RESUME_CHARS = 50
 MAX_POINTS = 60
@@ -93,6 +95,7 @@ _STOP_TERMS = {
     "基础", "概念", "介绍", "理解", "系统", "项目", "开发", "工程", "策略",
 }
 _TERM_SPLIT_RE = re.compile(r"[\s/、，,;；|与和及()（）]+")
+_SHORT_ASCII_TERM_RE = re.compile(r"^[a-z0-9]{1,3}$")
 
 
 class ResumeIndexError(Exception):
@@ -150,11 +153,23 @@ def extract_resume_text(user_id: str) -> ResumeSource:
         if reader.is_encrypted and not reader.decrypt(""):
             raise ResumeIndexError("简历 PDF 已加密，请上传未加密的版本")
         pages: list[str] = []
-        for page in reader.pages:
+        total_chars = 0
+        char_cap = MAX_RESUME_CHARS * 2
+        for page_index, page in enumerate(reader.pages):
+            if page_index >= MAX_RESUME_PAGES:
+                break
             try:
-                pages.append(page.extract_text() or "")
+                page_text = page.extract_text() or ""
             except Exception as exc:  # noqa: BLE001 — one bad page must not hide the rest
                 logger.warning("Resume page text extraction failed (%s)", type(exc).__name__)
+                continue
+            if page_text:
+                remaining = char_cap - total_chars
+                if len(page_text) >= remaining:
+                    pages.append(page_text[:remaining])
+                    break
+                pages.append(page_text)
+                total_chars += len(page_text)
     except PdfReadError as exc:
         raise ResumeIndexError("简历 PDF 无法解析，请检查文件是否完整") from exc
     text = re.sub(r"[ \t]+", " ", "\n".join(pages))
@@ -168,10 +183,13 @@ def extract_resume_text(user_id: str) -> ResumeSource:
 
 
 def knowledge_signature(user_id: str) -> str:
-    """Cheap fingerprint of every topic's knowledge files (path, size, mtime).
+    """Cheap fingerprint of user-maintained topic knowledge files.
 
     Used only to tell the user the index may be outdated; it never triggers
     automatic rebuilds (those cost LLM calls and stay an explicit action).
+    Automatically appended drill notes and the separately managed high-frequency
+    bank are expected to change during normal training, so they are not evidence
+    that the user's curated source knowledge has gone stale.
     """
     digest = hashlib.sha256()
     root = settings.user_knowledge_path(user_id)
@@ -181,14 +199,14 @@ def knowledge_signature(user_id: str) -> str:
         if not topic_dir.is_dir():
             continue
         for path in sorted(topic_dir.rglob("*")):
-            if path.is_file() and path.suffix.lower() in KNOWLEDGE_EXTS:
+            if (
+                path.is_file()
+                and path.name != "自动沉淀.md"
+                and path.suffix.lower() in KNOWLEDGE_EXTS
+            ):
                 stat = path.stat()
                 rel = path.relative_to(topic_dir).as_posix()
                 digest.update(f"{rel}|{stat.st_size}|{stat.st_mtime_ns}\n".encode("utf-8"))
-        high_freq = settings.user_high_freq_path(user_id) / f"{key}.md"
-        if high_freq.is_file():
-            stat = high_freq.stat()
-            digest.update(f"hf|{stat.st_size}|{stat.st_mtime_ns}\n".encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -208,16 +226,102 @@ def collect_all_sections(user_id: str, topics: list[str] | None = None) -> list[
     return sections
 
 
-def section_key(section: KnowledgeSection) -> tuple[str, str, str]:
+def section_key(section: KnowledgeSection) -> tuple[str, str, str, str]:
+    """Exact identity of a live knowledge section for new index bindings."""
+    return (
+        section.topic,
+        section.filename.strip(),
+        section.header_path.strip(),
+        section.section_id,
+    )
+
+
+def _legacy_section_key(section: KnowledgeSection) -> tuple[str, str, str]:
+    """Pre-section_id identity; only safe when unique among live sections."""
     return (section.topic, section.filename.strip(), section.header_path.strip())
 
 
-def _binding_key(binding: dict[str, Any]) -> tuple[str, str, str]:
-    return (
+def _binding_key(binding: dict[str, Any]) -> tuple[str, ...]:
+    legacy = (
         str(binding.get("topic", "")),
         str(binding.get("filename", "")).strip(),
         str(binding.get("header_path", "")).strip(),
     )
+    section_id = str(binding.get("section_id", "")).strip()
+    return (*legacy, section_id) if section_id else legacy
+
+
+def _binding_is_live(binding: dict[str, Any], live_section_keys: set[tuple[str, ...]]) -> bool:
+    """Check an exact binding or a legacy triple admitted by unique preflight."""
+    return _binding_key(binding) in live_section_keys
+
+
+def _binding_is_covered(binding: dict[str, Any], covered: set[tuple[str, ...]]) -> bool:
+    """Compare canonical coverage keys (legacy keys are normalized by caller)."""
+    key = _binding_key(binding)
+    return key in covered
+
+
+def prepare_index_for_live_sections(
+    index: dict[str, Any], sections: list[KnowledgeSection],
+) -> tuple[dict[str, Any], int]:
+    """Add exact IDs to uniquely resolvable old bindings for one source snapshot.
+
+    Ambiguous legacy triples remain unresolved and will be excluded by the exact
+    live-key filter; they are never guessed to refer to one of repeated chunks.
+    Returns an updated copy and the number of ambiguous legacy bindings.
+    """
+    by_legacy: dict[tuple[str, str, str], list[KnowledgeSection]] = {}
+    for section in sections:
+        by_legacy.setdefault(_legacy_section_key(section), []).append(section)
+    ambiguous = 0
+    anchors = []
+    for anchor in index.get("anchors") or []:
+        points = []
+        for point in anchor.get("points") or []:
+            bindings = []
+            for binding in point.get("bindings") or []:
+                if str(binding.get("section_id", "")).strip():
+                    bindings.append(binding)
+                    continue
+                matches = by_legacy.get(_binding_key(binding), [])
+                if len(matches) == 1:
+                    bindings.append({**binding, "section_id": matches[0].section_id})
+                elif len(matches) > 1:
+                    ambiguous += 1
+                    bindings.append(binding)
+                else:
+                    bindings.append(binding)
+            points.append({**point, "bindings": bindings})
+        anchors.append({**anchor, "points": points})
+    prepared = {**index, "anchors": anchors}
+    if ambiguous:
+        logger.warning(
+            "Cannot resolve %d legacy resume bindings: repeated source headers need section_id",
+            ambiguous,
+        )
+    return prepared, ambiguous
+
+
+def normalize_coverage_keys(
+    covered: set[tuple[str, ...]], sections: list[KnowledgeSection],
+) -> set[tuple[str, ...]]:
+    """Upgrade old path-based coverage only where the live path is unique.
+
+    Exact new coverage is kept intact. A legacy filename/header tuple for a
+    duplicate current path is ignored rather than marking all its chunks as
+    already carded.
+    """
+    by_legacy: dict[tuple[str, str, str], list[KnowledgeSection]] = {}
+    for section in sections:
+        by_legacy.setdefault(_legacy_section_key(section), []).append(section)
+    normalized = {key for key in covered if len(key) == 4}
+    for key in covered:
+        if len(key) == 3:
+            matches = by_legacy.get(key, [])
+            if len(matches) == 1:
+                normalized.add(section_key(matches[0]))
+    return normalized
 
 
 # ── LLM helpers ────────────────────────────────────────────────────────────
@@ -351,6 +455,87 @@ def normalize_analysis(raw: str) -> dict[str, Any]:
     }
 
 
+def inherit_point_ids(analysis: dict[str, Any], previous_index: dict[str, Any] | None) -> dict[str, Any]:
+    """Carry point IDs across small LLM wording changes on index rebuilds.
+
+    Matching is deliberately conservative: anchor titles must remain exact,
+    point names/keywords must be highly similar, and the best candidate must be
+    unambiguous in both directions. An uncertain match keeps the newly derived
+    ID rather than risking an old card being attached to a different concept.
+    """
+    if not previous_index:
+        return analysis
+
+    def normalized(value: Any) -> str:
+        return re.sub(r"[\W_]+", "", str(value or "").casefold(), flags=re.UNICODE)
+
+    old_by_anchor: dict[str, list[dict[str, Any]]] = {}
+    for old_anchor in previous_index.get("anchors") or []:
+        title = normalized(old_anchor.get("title"))
+        if title:
+            old_by_anchor.setdefault(title, []).extend(
+                point for point in old_anchor.get("points") or [] if point.get("id")
+            )
+
+    used_old_ids: set[str] = set()
+    for anchor in analysis.get("anchors") or []:
+        candidates = old_by_anchor.get(normalized(anchor.get("title")), [])
+        if not candidates:
+            continue
+        new_points = [point for point in anchor.get("points") or [] if point.get("id")]
+        scores: dict[tuple[int, int], float] = {}
+        for new_index, new_point in enumerate(new_points):
+            new_name = normalized(new_point.get("name"))
+            new_keywords = {
+                normalized(item) for item in new_point.get("keywords") or [] if normalized(item)
+            }
+            for old_index, old_point in enumerate(candidates):
+                old_name = normalized(old_point.get("name"))
+                old_keywords = {
+                    normalized(item) for item in old_point.get("keywords") or [] if normalized(item)
+                }
+                name_similarity = SequenceMatcher(None, new_name, old_name).ratio()
+                keyword_union = new_keywords | old_keywords
+                keyword_similarity = (
+                    len(new_keywords & old_keywords) / len(keyword_union) if keyword_union else 0.0
+                )
+                scores[(new_index, old_index)] = max(
+                    name_similarity,
+                    0.65 * name_similarity + 0.35 * keyword_similarity,
+                )
+
+        options = []
+        for (new_index, old_index), score in scores.items():
+            if score < 0.82:
+                continue
+            new_alternatives = sorted(
+                (value for (ni, _), value in scores.items() if ni == new_index), reverse=True,
+            )
+            old_alternatives = sorted(
+                (value for (_, oi), value in scores.items() if oi == old_index), reverse=True,
+            )
+            new_gap = new_alternatives[0] - (new_alternatives[1] if len(new_alternatives) > 1 else 0.0)
+            old_gap = old_alternatives[0] - (old_alternatives[1] if len(old_alternatives) > 1 else 0.0)
+            if new_gap < 0.12 or old_gap < 0.12:
+                continue
+            options.append((score, new_index, old_index))
+
+        assigned_new: set[int] = set()
+        assigned_old: set[int] = set()
+        for _score, new_index, old_index in sorted(options, reverse=True):
+            if new_index in assigned_new or old_index in assigned_old:
+                continue
+            old_id = str(candidates[old_index]["id"])
+            if old_id in used_old_ids:
+                continue
+            new_points[new_index]["id"] = old_id
+            assigned_new.add(new_index)
+            assigned_old.add(old_index)
+            used_old_ids.add(old_id)
+
+    return analysis
+
+
 # ── stage 2: lexical recall ────────────────────────────────────────────────
 
 
@@ -378,10 +563,17 @@ def score_section(point: dict[str, Any], section: KnowledgeSection, topic_name: 
     body = section.content[:SCORING_BODY_CHARS].lower()
     score = 0.0
     for term in terms:
-        if term in header:
+        pattern = (
+            re.compile(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])")
+            if _SHORT_ASCII_TERM_RE.match(term)
+            else None
+        )
+        if (pattern.search(header) if pattern is not None else term in header):
             score += 3.0
-        elif term in body:
-            score += 1.0 + 0.5 * min(2, body.count(term) - 1)
+        else:
+            hits = len(pattern.findall(body)) if pattern is not None else body.count(term)
+            if hits > 0:
+                score += 1.0 + 0.5 * min(2, hits - 1)
     if score == 0:
         return 0.0
     name_bigrams = _bigrams(point.get("name", ""))
@@ -461,11 +653,17 @@ def parse_verification(
     """point_id → verified section indices. Points missing from the reply are absent.
 
     Ids outside a point's own candidate list are dropped, so the model can
-    neither invent sections nor move one point's section to another.
+    neither invent sections nor move one point's section to another. A
+    non-empty ``section_ids`` list whose items all fail validation is treated
+    as format drift and omitted so the point falls back to lexical scoring,
+    whereas an explicit empty list ``[]`` records a verified gap.
     """
     data = parse_json_payload(raw)
     if isinstance(data, dict):
-        data = data.get("bindings") or data.get("results") or data.get("data")
+        for key in ("bindings", "results", "data"):
+            if isinstance(data.get(key), list):
+                data = data[key]
+                break
     if not isinstance(data, list):
         return {}
     verified: dict[str, list[int]] = {}
@@ -473,14 +671,33 @@ def parse_verification(
         if not isinstance(item, dict):
             continue
         point_id = item.get("point_id")
+        if isinstance(point_id, str):
+            point_id = point_id.strip()
         allowed = {f"s{idx}": idx for idx, _ in candidates.get(point_id, [])} if isinstance(point_id, str) else {}
         if not allowed:
             continue
+        raw_sids = item.get("section_ids")
+        if not isinstance(raw_sids, list):
+            logger.warning(
+                "Resume binding verification returned non-list section_ids for point %s",
+                point_id,
+            )
+            continue
+        if not raw_sids:
+            verified[point_id] = []
+            continue
         chosen: list[int] = []
-        for sid in item.get("section_ids") or []:
-            idx = allowed.get(sid) if isinstance(sid, str) else None
+        for sid in raw_sids:
+            normalized_sid = sid.strip().lower() if isinstance(sid, str) else ""
+            idx = allowed.get(normalized_sid)
             if idx is not None and idx not in chosen:
                 chosen.append(idx)
+        if not chosen:
+            logger.warning(
+                "Resume binding verification returned unmatched non-empty section_ids for point %s; falling back to lexical",
+                point_id,
+            )
+            continue
         verified[point_id] = chosen[:MAX_BINDINGS_PER_POINT]
     return verified
 
@@ -523,6 +740,7 @@ def assemble_index(
                     "topic_name": names.get(sections[idx].topic, sections[idx].topic),
                     "filename": sections[idx].filename,
                     "header_path": sections[idx].header_path,
+                    "section_id": sections[idx].section_id,
                     "score": scores.get(idx, 0.0),
                 }
                 for idx in chosen
@@ -554,7 +772,7 @@ def overall_binding_method(anchors: list[dict[str, Any]]) -> str:
 def index_stats(anchors: list[dict[str, Any]], names: dict[str, str]) -> dict[str, Any]:
     """Coverage statistics, recomputable after bindings change (e.g. gap supplement)."""
     topic_points: dict[str, set[str]] = {}
-    bound_keys: set[tuple[str, str, str]] = set()
+    bound_keys: set[tuple[str, ...]] = set()
     total = bound = 0
     for anchor in anchors:
         for point in anchor["points"]:
@@ -577,7 +795,12 @@ def index_stats(anchors: list[dict[str, Any]], names: dict[str, str]) -> dict[st
     }
 
 
-async def build_index(user_id: str, emit: Emit) -> tuple[dict[str, Any], ResumeSource, str]:
+async def build_index(
+    user_id: str,
+    emit: Emit,
+    *,
+    previous_index: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], ResumeSource, str]:
     """Run the full pipeline. Returns (index, resume source, knowledge signature).
 
     Raises ResumeIndexError for user-actionable failures. Persistence is the
@@ -590,7 +813,7 @@ async def build_index(user_id: str, emit: Emit) -> tuple[dict[str, Any], ResumeS
     analysis_raw = await _llm_text(
         build_analysis_messages(resume.text, list(names.values())), emit, "正在深度分析简历",
     )
-    analysis = normalize_analysis(analysis_raw)
+    analysis = inherit_point_ids(normalize_analysis(analysis_raw), previous_index)
     point_count = sum(len(a["points"]) for a in analysis["anchors"])
     await emit(f"识别出 {len(analysis['anchors'])} 个简历锚点、{point_count} 个追问知识点")
 
@@ -649,10 +872,11 @@ def plan_batch(
     *,
     count: int,
     point_stats: dict[str, dict[str, int]],
-    covered: set[tuple[str, str, str]],
+    covered: set[tuple[str, ...]],
     anchor_id: str | None = None,
     point_id: str | None = None,
     seed: str | None = None,
+    live_section_keys: set[tuple[str, ...]] | None = None,
 ) -> tuple[list[PointPick], str]:
     """Choose which points (and which of their sections) feed the next batch.
 
@@ -662,12 +886,20 @@ def plan_batch(
     """
     seed_value = seed or f"resume:{time.time_ns()}"
     rnd = random.Random(hashlib.sha256(seed_value.encode("utf-8")).hexdigest())
-    eligible = [
-        (anchor, point) for anchor, point in iter_points(index)
-        if point.get("bindings")
-        and (anchor_id is None or anchor["id"] == anchor_id)
-        and (point_id is None or point["id"] == point_id)
-    ]
+    eligible = []
+    for anchor, point in iter_points(index):
+        if anchor_id is not None and anchor["id"] != anchor_id:
+            continue
+        if point_id is not None and point["id"] != point_id:
+            continue
+        bindings = point.get("bindings") or []
+        if live_section_keys is not None:
+            # Filter dead bindings before budget allocation. Otherwise stale
+            # references can consume this batch's finite source-section budget
+            # and leave fewer cards for points with live knowledge.
+            bindings = [b for b in bindings if _binding_is_live(b, live_section_keys)]
+        if bindings:
+            eligible.append((anchor, {**point, "bindings": bindings}))
     rnd.shuffle(eligible)
     eligible.sort(key=lambda ap: (
         point_stats.get(ap[1]["id"], {}).get("cards", 0),
@@ -677,12 +909,12 @@ def plan_batch(
     budget = max(1, min(20, int(count * 1.5) + 3))
     per_point = MAX_BINDINGS_PER_POINT if point_id else SECTIONS_PER_POINT_IN_BATCH
     picks: list[PointPick] = []
-    taken: set[tuple[str, str, str]] = set()
+    taken: set[tuple[str, ...]] = set()
     for anchor, point in eligible:
         if budget <= 0:
             break
-        fresh = [b for b in point["bindings"] if _binding_key(b) not in covered]
-        stale = [b for b in point["bindings"] if _binding_key(b) in covered]
+        fresh = [b for b in point["bindings"] if not _binding_is_covered(b, covered)]
+        stale = [b for b in point["bindings"] if _binding_is_covered(b, covered)]
         chosen = [b for b in fresh + stale if _binding_key(b) not in taken][:min(per_point, budget)]
         if not chosen:
             continue
@@ -692,22 +924,82 @@ def plan_batch(
     return picks, seed_value
 
 
+def live_section_keys(
+    user_id: str, index: dict[str, Any] | None = None,
+) -> set[tuple[str, ...]]:
+    """Return currently resolvable section keys for a user's resume index.
+
+    This is a preflight for ``plan_batch`` and ``supplement_gaps``.
+    ``resolve_batch_sections`` still reloads the sources after planning to catch
+    a file changing in between.
+    """
+    if index is None:
+        sections = collect_all_sections(user_id)
+    else:
+        topics = sorted({
+            str(binding.get("topic", ""))
+            for _, point in iter_points(index)
+            for binding in point.get("bindings") or []
+            if binding.get("topic")
+        })
+        if not topics:
+            return set()
+        sections = collect_all_sections(user_id, topics)
+    keys: set[tuple[str, ...]] = {section_key(section) for section in sections}
+    by_legacy: dict[tuple[str, str, str], list[KnowledgeSection]] = {}
+    for section in sections:
+        by_legacy.setdefault(_legacy_section_key(section), []).append(section)
+    # Legacy indexes remain usable only if their stored topic/file/header tuple
+    # maps to exactly one current source section.
+    keys.update(key for key, matches in by_legacy.items() if len(matches) == 1)
+    if index is not None:
+        ambiguous_legacy = sum(
+            1
+            for _, point in iter_points(index)
+            for binding in point.get("bindings") or []
+            if not str(binding.get("section_id", "")).strip()
+            and len(by_legacy.get(_binding_key(binding), [])) > 1
+        )
+        if ambiguous_legacy:
+            logger.warning(
+                "Cannot resolve %d legacy resume bindings: repeated source headers need section_id",
+                ambiguous_legacy,
+            )
+    return keys
+
+
 def resolve_batch_sections(
-    user_id: str, picks: list[PointPick],
-) -> tuple[list[KnowledgeSection], dict[tuple[str, str, str], PointPick]]:
-    """Load the live sections behind the picks; drop bindings whose source changed."""
-    topics = sorted({b["topic"] for pick in picks for b in pick.bindings})
-    live = {section_key(s): s for s in collect_all_sections(user_id, topics)}
+    user_id: str, picks: list[PointPick], *, live_sections: list[KnowledgeSection] | None = None,
+) -> tuple[list[KnowledgeSection], dict[tuple[str, str, str, str], PointPick]]:
+    """Resolve exact bindings; allow old triples only when currently unique.
+
+    Ambiguous legacy bindings are deliberately omitted rather than assigned to
+    whichever repeated heading happened to appear last in a dictionary.
+    """
+    if live_sections is None:
+        topics = sorted({str(b.get("topic", "")) for pick in picks for b in pick.bindings if b.get("topic")})
+        live_sections = collect_all_sections(user_id, topics)
+    live = {section_key(section): section for section in live_sections}
+    by_legacy: dict[tuple[str, str, str], list[KnowledgeSection]] = {}
+    for section in live_sections:
+        by_legacy.setdefault(_legacy_section_key(section), []).append(section)
     sections: list[KnowledgeSection] = []
-    owner: dict[tuple[str, str, str], PointPick] = {}
+    owner: dict[tuple[str, str, str, str], PointPick] = {}
     for pick in picks:
         for binding in pick.bindings:
             key = _binding_key(binding)
-            section = live.get(key)
-            if section is None or key in owner:
+            if len(key) == 4:
+                section = live.get(key)
+            else:
+                matches = by_legacy.get(key, [])
+                section = matches[0] if len(matches) == 1 else None
+            if section is None:
+                continue
+            exact_key = section_key(section)
+            if exact_key in owner:
                 continue
             sections.append(section)
-            owner[key] = pick
+            owner[exact_key] = pick
     return sections, owner
 
 
@@ -726,7 +1018,7 @@ def build_card_messages(
     index: dict[str, Any],
     depth: str,
     sections: list[KnowledgeSection],
-    owner: dict[tuple[str, str, str], PointPick],
+    owner: dict[tuple[str, str, str, str], PointPick],
     target_count: int,
     names: dict[str, str],
 ) -> list[dict[str, str]]:
@@ -738,6 +1030,7 @@ def build_card_messages(
             "topic": names.get(section.topic, section.topic),
             "filename": section.filename,
             "header_path": section.header_path,
+            "section_id": section.section_id,
             "content": section.content,
             "resume_link": {
                 "anchor": pick.anchor["title"],
@@ -759,15 +1052,24 @@ def build_card_messages(
 
 def attach_resume_links(
     cards: list[dict[str, Any]],
-    owner: dict[tuple[str, str, str], PointPick],
+    owner: dict[tuple[str, str, str, str], PointPick],
 ) -> list[dict[str, Any]]:
     """Link each normalized card to the point whose section it came from."""
     linked = []
     for card in cards:
         refs = card.get("source_refs") or [{}]
-        key = (card.get("topic", ""), str(refs[0].get("filename", "")).strip(),
-               str(refs[0].get("header_path", "")).strip())
-        pick = owner.get(key)
+        ref = refs[0] if isinstance(refs[0], dict) else {}
+        legacy = (
+            str(card.get("topic", "")),
+            str(ref.get("filename", "")).strip(),
+            str(ref.get("header_path", "")).strip(),
+        )
+        section_id = str(ref.get("section_id", "")).strip()
+        if section_id:
+            pick = owner.get((*legacy, section_id))
+        else:
+            matches = [value for key, value in owner.items() if key[:3] == legacy]
+            pick = matches[0] if len(matches) == 1 else None
         if pick is None:
             continue  # cannot attribute → not a resume card; never guess a link
         linked.append({**card, "resume_link": resume_link_for(pick)})
@@ -797,15 +1099,58 @@ def decorate_index(
 # ── gap supplement (AI-written knowledge for uncovered points) ─────────────
 
 
+def _binding_has_live_source(
+    binding: dict[str, Any], live_keys: set[tuple[str, ...]],
+) -> bool:
+    """Match either full section keys or (topic, filename) source-file pairs."""
+    if _binding_key(binding) in live_keys:
+        return True
+    file_key = (
+        str(binding.get("topic", "")),
+        str(binding.get("filename", "")).strip(),
+    )
+    return file_key in live_keys
+
+
+def _prune_dead_bindings(
+    index: dict[str, Any], live_keys: set[tuple[str, ...]],
+) -> dict[str, Any]:
+    """Drop stale bindings whose source file/section no longer exists."""
+    anchors_out = []
+    for anchor in index.get("anchors") or []:
+        points_out = []
+        for point in anchor.get("points") or []:
+            old_bindings = point.get("bindings") or []
+            kept = [b for b in old_bindings if _binding_has_live_source(b, live_keys)]
+            if len(kept) != len(old_bindings):
+                point = {
+                    **point,
+                    "bindings": kept,
+                    "binding_method": point.get("binding_method", "none") if kept else "none",
+                }
+            points_out.append(point)
+        anchors_out.append({**anchor, "points": points_out})
+    return {**index, "anchors": anchors_out}
+
+
 def select_gap_points(
-    index: dict[str, Any], point_ids: list[str] | None = None,
+    index: dict[str, Any],
+    point_ids: list[str] | None = None,
+    live_keys: set[tuple[str, ...]] | None = None,
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-    """Uncovered points to supplement, highest priority first, capped."""
+    """Uncovered (or dead-binding-only) points to supplement, highest priority first, capped."""
     wanted = set(point_ids) if point_ids else None
-    gaps = [
-        (anchor, point) for anchor, point in iter_points(index)
-        if not point.get("bindings") and (wanted is None or point["id"] in wanted)
-    ]
+    gaps: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for anchor, point in iter_points(index):
+        if wanted is not None and point["id"] not in wanted:
+            continue
+        bindings = point.get("bindings") or []
+        if bindings and (
+            live_keys is None
+            or any(_binding_has_live_source(b, live_keys) for b in bindings)
+        ):
+            continue
+        gaps.append((anchor, {**point, "bindings": [], "binding_method": "none"} if bindings else point))
     gaps.sort(key=lambda ap: PRIORITY_RANK.get(ap[1].get("priority", "medium"), 1))
     return gaps[:MAX_SUPPLEMENT_POINTS]
 
@@ -902,9 +1247,11 @@ async def supplement_gaps(
     Returns (updated index, report). One LLM call; points whose note is
     missing or too thin stay gaps and are listed in ``report["failed"]``.
     """
-    gaps = select_gap_points(index, point_ids)
+    live_keys = await asyncio.to_thread(live_section_keys, user_id, index)
+    gaps = select_gap_points(index, point_ids, live_keys=live_keys)
     if not gaps:
         raise ResumeIndexError("没有需要补写的知识库缺口")
+    index = _prune_dead_bindings(index, live_keys)
     await emit(f"正在为 {len(gaps)} 个缺口知识点补写知识笔记…")
     raw = await _llm_text(build_gap_messages(index, gaps), emit, "正在补写知识笔记")
     notes = parse_gap_notes(raw, {point["id"] for _, point in gaps})
@@ -944,6 +1291,7 @@ async def supplement_gaps(
                             "topic_name": names.get(s.topic, SUPPLEMENT_TOPIC_NAME),
                             "filename": s.filename,
                             "header_path": s.header_path,
+                            "section_id": s.section_id,
                             "score": 0.0,
                         }
                         for s in note_sections

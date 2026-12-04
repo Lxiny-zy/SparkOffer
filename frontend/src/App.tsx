@@ -1,4 +1,4 @@
-﻿import { lazy, Suspense, ReactNode, useState, useEffect, useCallback, useRef } from "react";
+import { lazy, Suspense, ReactNode, useState, useEffect, useCallback, useRef } from "react";
 import { BrowserRouter, Routes, Route, Navigate, useNavigate, useLocation } from "react-router-dom";
 import { Loader2, AlertTriangle, Cpu } from "lucide-react";
 import * as Dialog from "@radix-ui/react-dialog";
@@ -126,7 +126,7 @@ function AppShell({ children }: { children: ReactNode }) {
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[110] focus:px-3 focus:py-2 focus:bg-bg focus:text-text focus:border focus:border-primary"
       >
-        Skip to main content
+        跳至主要内容
       </a>
       <main
         ref={mainRef}

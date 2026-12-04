@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import uuid
+import weakref
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, UploadFile, File, Depends
@@ -13,7 +14,19 @@ from backend.auth import get_current_user
 from backend.utils.durable_task import finish_durable
 
 router = APIRouter(prefix="/api")
-_resume_replace_lock = asyncio.Lock()
+_resume_replace_lock: asyncio.Lock | None = None
+_resume_replace_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
+def _get_resume_replace_lock(user_id: str) -> asyncio.Lock:
+    if _resume_replace_lock is not None:
+        return _resume_replace_lock
+    key = user_id or "__default__"
+    lock = _resume_replace_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _resume_replace_locks[key] = lock
+    return lock
 
 MAX_RESUME_BYTES = 30 * 1024 * 1024  # 30 MB
 _WINDOWS_RESERVED_NAMES = {
@@ -123,7 +136,8 @@ async def upload_resume(file: UploadFile = File(...), user_id: str = Depends(get
         if total == 0 or b"%PDF-" not in header:
             raise HTTPException(400, "The uploaded file is not a valid PDF.")
 
-        async with _resume_replace_lock:
+        replace_lock = _get_resume_replace_lock(user_id)
+        async with replace_lock:
             # Hide every current PDF before promotion. This guarantees a
             # successful replacement leaves exactly one source file, while a
             # failed invalidation can restore the complete previous state.

@@ -31,10 +31,12 @@ def load_history(user_id: str, limit: int | None = 50) -> list[dict]:
 
 
 def clear_history(user_id: str):
-    """Delete all chat history for a user."""
+    """Delete all chat history for a user and fence pending action receipts."""
     conn = get_db()
+    from backend.storage.assistant_actions import clear_pending
     from backend.storage.assistant_turns import clear
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         clear(conn, user_id)
+        clear_pending(conn, user_id)
         conn.execute("DELETE FROM assistant_chats WHERE user_id = ?", (user_id,))

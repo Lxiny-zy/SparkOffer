@@ -1,10 +1,19 @@
 import type { Question } from "./api";
 
+export type QuestionQualityReason =
+  | "question_count_mismatch"
+  | "validation_timeout"
+  | "validation_incomplete"
+  | "cold_start"
+  | (string & {});
+
 export interface QuestionQuality {
   status: "passed" | "degraded" | "not_applicable";
-  reason?: string;
+  reason?: QuestionQualityReason;
   bad_ids?: (number | string)[];
   checks?: string[];
+  requested?: number;
+  actual?: number;
 }
 
 export interface RAGRetrievalMetrics {

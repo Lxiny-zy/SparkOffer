@@ -1,14 +1,62 @@
 import React, { useState, useEffect } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext";
-import { readApiError } from "../api/client";
-import { ArrowLeft, ArrowRight, BrainCircuit, Database, ShieldCheck } from "lucide-react";
+import { ApiError, readApiError } from "../api/client";
+import { ArrowLeft, ArrowRight, BrainCircuit, Database, Moon, ShieldCheck, Sun } from "lucide-react";
 import CatAvatar from "@/components/CatAvatar";
 import GeometricNetwork from "@/components/GeometricNetwork";
+import { safeStorageGet, safeStorageSet } from "@/lib/utils";
 
 interface AuthConfigResponse {
   allow_registration?: boolean;
   invite_required?: boolean;
+}
+
+const AUTH_ERROR_MAP: Record<string, string> = {
+  "Invalid email or password": "邮箱或密码错误",
+  "Too many failed attempts, try again later": "登录失败次数过多，请稍后再试",
+  "Too many registration attempts, try again later": "注册尝试过于频繁，请稍后再试",
+  "Too many password verification attempts, try again later": "密码校验次数过多，请稍后再试",
+  "Authentication service unavailable": "认证服务暂时不可用，请稍后重试",
+  "Registration is disabled": "当前未开放注册",
+  "Invalid invite code": "邀请码无效",
+  "Invalid email format": "邮箱格式不正确",
+  "Email already registered": "该邮箱已被注册",
+  "User not found": "未找到该账号",
+  "Invalid token": "登录状态无效，请重新登录",
+  "Invalid or expired token": "登录已过期，请重新登录",
+  "Current password is incorrect": "当前密码不正确",
+  "Failed to fetch": "网络连接失败，请检查网络或服务状态",
+  "Load failed": "网络连接失败，请检查网络或服务状态",
+  "NetworkError when attempting to fetch resource.": "网络连接失败，请检查网络或服务状态",
+};
+
+function localizeAuthDetail(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "操作失败";
+  if (AUTH_ERROR_MAP[trimmed]) return AUTH_ERROR_MAP[trimmed];
+  const lower = trimmed.toLowerCase();
+  for (const [en, zh] of Object.entries(AUTH_ERROR_MAP)) {
+    if (en.toLowerCase() === lower) return zh;
+  }
+  const minMatch = trimmed.match(/^Password must be at least (\d+) characters$/i);
+  if (minMatch) return `密码至少 ${minMatch[1]} 个字符`;
+  const maxMatch = trimmed.match(/^Password must be at most (\d+) UTF-8 bytes$/i);
+  if (maxMatch) return `密码长度不能超过 ${maxMatch[1]} 字节`;
+  return trimmed;
+}
+
+function formatAuthError(err: unknown): string {
+  if (err instanceof ApiError) {
+    const msg = localizeAuthDetail(err.detail);
+    return err.requestId && err.status >= 500 ? `${msg}（诊断号 ${err.requestId}）` : msg;
+  }
+  if (err instanceof Error) {
+    const diagMatch = err.message.match(/^(.*)（诊断号\s*([^）]+)）$/);
+    if (diagMatch) return localizeAuthDetail(diagMatch[1]);
+    return localizeAuthDetail(err.message);
+  }
+  return "操作失败";
 }
 
 export default function Login() {
@@ -21,9 +69,22 @@ export default function Login() {
   const [inviteCode, setInviteCode] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [theme, setTheme] = useState<string>(() => {
+    if (typeof window === "undefined") return "dark";
+    const saved = safeStorageGet("theme");
+    if (saved === "light" || saved === "dark") return saved;
+    return typeof document !== "undefined" && !document.documentElement.classList.contains("dark")
+      ? "light"
+      : "dark";
+  });
   const { login } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    safeStorageSet("theme", theme);
+  }, [theme]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -81,7 +142,7 @@ export default function Login() {
         { replace: true, state: null }
       );
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "操作失败");
+      setError(formatAuthError(err));
     } finally {
       setLoading(false);
     }
@@ -96,11 +157,20 @@ export default function Login() {
 
       {/* Header */}
       <header className="relative z-10 mx-auto w-full max-w-[1200px] px-6 md:px-8 h-16 flex items-center justify-between">
-        <button onClick={() => navigate("/")} className="sig-navlink sig-mono text-[12.5px] uppercase tracking-[0.14em] flex items-center gap-2 group">
+        <button type="button" onClick={() => navigate("/")} className="sig-navlink sig-mono text-[12.5px] uppercase tracking-[0.14em] flex items-center gap-2 group">
           <ArrowLeft size={14} className="transition-transform duration-300 group-hover:-translate-x-1" />
           返回首页
         </button>
         <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            className="sig-iconbtn"
+            aria-label={theme === "dark" ? "切换为亮色主题" : "切换为暗色主题"}
+            title={theme === "dark" ? "切换为亮色主题" : "切换为暗色主题"}
+          >
+            {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
           <CatAvatar size={22} mood="static" />
           <span className="sig-display text-[15px] tracking-[-0.03em]">SparkOffer</span>
         </div>

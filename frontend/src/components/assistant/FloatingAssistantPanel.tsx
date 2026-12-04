@@ -1,6 +1,7 @@
 import { lazy, Suspense, useState, useRef, useEffect, useCallback, KeyboardEvent } from "react";
 import { useNavigate } from "react-router-dom";
-import { X, Send, Trash2 } from "lucide-react";
+import { X, Send, Square, Trash2 } from "lucide-react";
+import { toast } from "sonner";
 import {
   streamAssistantChat,
   fetchAssistantHistory,
@@ -48,8 +49,11 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
   const [turnStatus, setTurnStatus] = useState<AssistantTurnStatus | "running" | null>(null);
   const [actionState, setActionState] = useState<AssistantActionState | null>(null);
   const [isIdle, setIsIdle] = useState(false);
+  const [clearing, setClearing] = useState(false);
 
   const actionRunning = useRef(false);
+  const actionAbortRef = useRef<AbortController | null>(null);
+  const clearingRef = useRef(false);
   const historyLoadedRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -57,13 +61,20 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
   const isStreamingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(false);
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
   const navigate = useNavigate();
+
+  useEffect(() => {
+    isOpenRef.current = isOpen;
+  }, [isOpen]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       abortRef.current?.abort();
+      actionAbortRef.current?.abort();
       if (rafRef.current) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -111,39 +122,58 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
   }, [isStreaming, messages.length, isOpen]);
 
   const handleClearHistory = useCallback(async () => {
+    if (clearingRef.current || isStreamingRef.current || actionRunning.current) return;
+    clearingRef.current = true;
+    setClearing(true);
     try {
       await clearAssistantHistory();
+      if (!mountedRef.current) return;
       setMessages([]);
       setTools([]);
       setTurnStatus(null);
       setActionState(null);
-    } catch (err) {
-      console.warn("Failed to clear history:", err);
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "清空对话失败，请稍后重试");
+    } finally {
+      clearingRef.current = false;
+      if (mountedRef.current) setClearing(false);
     }
+  }, []);
+
+  const handleStop = useCallback(() => {
+    abortRef.current?.abort();
   }, []);
 
   const handleAction = useCallback(
     async (action: AssistantAction) => {
       if (action.action === "navigate" && typeof action.path === "string") {
-        navigate(action.path);
-        onClose();
+        if (isOpenRef.current) {
+          navigate(action.path);
+          onClose();
+        }
       } else if (action.action === "start_interview") {
         if (actionRunning.current) return;
         actionRunning.current = true;
+        actionAbortRef.current?.abort();
+        const controller = new AbortController();
+        actionAbortRef.current = controller;
         setActionState({ status: "running" });
         setActionProgress("正在为你准备面试...");
         let createdSessionId: string | undefined;
         let receiptPending = false;
         try {
           const data = await startInterview(
-            action.mode,
-            action.topic,
+            action.mode || "topic_drill",
+            action.topic ?? null,
             {
               onProgress: (msg) => {
-                if (mountedRef.current) setActionProgress(msg || "正在为你准备面试...");
+                if (mountedRef.current && !controller.signal.aborted) {
+                  setActionProgress(msg || "正在为你准备面试...");
+                }
               },
             },
-            action.action_id
+            action.action_id,
+            controller.signal,
           );
           createdSessionId = data.session_id;
           if (action.action_id) {
@@ -156,9 +186,12 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
           }
           if (!mountedRef.current) return;
           setActionState({ status: "succeeded", sessionId: data.session_id, receiptPending });
-          navigate(`/interview/${data.session_id}`, { state: data });
-          onClose();
-        } catch {
+          if (isOpenRef.current) {
+            navigate(`/interview/${data.session_id}`, { state: data });
+            onClose();
+          }
+        } catch (err: any) {
+          if (controller.signal.aborted || err?.name === "AbortError") return;
           if (action.action_id && !createdSessionId) {
             try {
               await reportAssistantAction(action.action_id, false);
@@ -169,6 +202,7 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
           if (!mountedRef.current) return;
           setActionState({ status: "unknown" });
         } finally {
+          if (actionAbortRef.current === controller) actionAbortRef.current = null;
           actionRunning.current = false;
           if (mountedRef.current) setActionProgress(null);
         }
@@ -233,7 +267,12 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
         }
       }
     } catch (err: unknown) {
-      if (!controller.signal.aborted) {
+      if (controller.signal.aborted) {
+        setTurnStatus((previous) => (previous === "running" ? null : previous));
+        setTools((previous) =>
+          previous.map((tool) => (tool.status === "running" ? { ...tool, status: "failed" } : tool))
+        );
+      } else {
         const message = err instanceof Error ? err.message : "请求失败";
         setTurnStatus((previous) => (previous === "running" ? "failed" : previous));
         setTools((previous) =>
@@ -254,6 +293,9 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
       if (mountedRef.current && isCurrent) {
         setMessages((prev) => {
           const updated = [...prev];
+          if (controller.signal.aborted && !assistantContent && updated[updated.length - 1]?.role === "assistant") {
+            return updated.slice(0, -1);
+          }
           updated[updated.length - 1] = { role: "assistant", content: assistantContent };
           return updated;
         });
@@ -296,9 +338,10 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
         <div className="flex items-center gap-1">
           {messages.length > 0 && (
             <button
-              onClick={handleClearHistory}
-              disabled={isStreaming || !!actionProgress}
-              className="w-8 h-8 rounded-md flex items-center justify-center text-muted-fg hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all active:scale-[0.93]"
+              type="button"
+              onClick={() => void handleClearHistory()}
+              disabled={clearing || isStreaming || !!actionProgress}
+              className="w-8 h-8 rounded-md flex items-center justify-center text-muted-fg hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all active:scale-[0.93] disabled:opacity-50"
               aria-label="Clear conversation"
               title="清空对话"
             >
@@ -306,6 +349,7 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
             </button>
           )}
           <button
+            type="button"
             onClick={onClose}
             className="w-8 h-8 rounded-md flex items-center justify-center text-muted-fg hover:text-text hover:bg-secondary transition-all active:scale-[0.93]"
             aria-label="Close assistant"
@@ -425,14 +469,27 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
             className="sig-textarea flex-1 max-h-[80px]"
             aria-label="Assistant message"
           />
-          <button
-            onClick={() => void handleSend()}
-            disabled={!input.trim() || isStreaming || !!actionProgress}
-            className="sig-btn sig-btn-accent w-10 h-10 p-0 shrink-0"
-            aria-label="Send message"
-          >
-            <Send size={16} />
-          </button>
+          {isStreaming ? (
+            <button
+              type="button"
+              onClick={handleStop}
+              className="sig-btn w-10 h-10 p-0 shrink-0 text-[color:var(--sig-danger)] border-[color:var(--sig-danger)]"
+              aria-label="停止生成"
+              title="停止生成"
+            >
+              <Square size={15} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleSend()}
+              disabled={!input.trim() || clearing || !!actionProgress}
+              className="sig-btn sig-btn-accent w-10 h-10 p-0 shrink-0"
+              aria-label="Send message"
+            >
+              <Send size={16} />
+            </button>
+          )}
         </div>
       </div>
     </div>

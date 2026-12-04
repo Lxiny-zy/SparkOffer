@@ -3,6 +3,7 @@ import httpx as _httpx
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from pydantic import ValidationError
 
 from backend.models import (
     LLMChannelConfig, EmbeddingChannelConfig, RerankerChannelConfig,
@@ -17,6 +18,7 @@ from backend.utils.outbound import (
     redact_url_credentials,
     validate_probe_targets,
 )
+from backend.utils.safe_logging import redact_secrets
 
 router = APIRouter(prefix="/api")
 
@@ -48,8 +50,58 @@ def _probe_client(proxy: str | None = None, **kw) -> _httpx.AsyncClient:
     return _httpx.AsyncClient(**kw)
 
 
+class _MaskedTestCredentialTargetChange(ValueError):
+    """A stored key cannot be used to probe a different target pair."""
+
+
+def _stored_test_channel(section: str, channel: dict) -> dict | None:
+    channel_id = str(channel.get("id") or "")
+    if not channel_id:
+        return None
+    from backend.channel_manager import get_all_channels
+
+    return next(
+        (
+            stored for stored in get_all_channels(section)
+            if str(stored.get("id") or "") == channel_id
+        ),
+        None,
+    )
+
+
+def _restore_masked_test_target_urls(section: str, channel: dict) -> dict:
+    """Restore unchanged redacted URLs from the saved channel before probing."""
+    result = dict(channel)
+    stored = _stored_test_channel(section, channel)
+    if stored is None:
+        return result
+    from backend.ai_config import _restore_masked_url
+
+    for field in ("api_base", "proxy"):
+        result[field] = _restore_masked_url(result.get(field), stored.get(field))
+    return result
+
+
+def _stored_target_matches(channel: dict, stored: dict) -> bool:
+    """Compare both target components, treating redacted unchanged URLs as equal."""
+    from backend.ai_config import _restore_masked_url
+
+    for field in ("api_base", "proxy"):
+        old_value = stored.get(field) or ""
+        supplied = _restore_masked_url(channel.get(field), old_value) or ""
+        if supplied != old_value:
+            return False
+    return True
+
+
 def _resolve_test_api_key(section: str, channel: dict) -> str:
-    """Resolve a masked key from the persisted channel for a connection test."""
+    """Resolve stored credentials only for their original base/proxy pair.
+
+    Explicit credentials can be tested against an edited target. A missing or
+    masked credential may use the saved key for the same channel only when
+    both target fields still match; changing either requires a freshly entered
+    key rather than silently sending the old one elsewhere.
+    """
     from backend.ai_config import is_secret_mask, key_mask_slot
 
     supplied = channel.get("api_key")
@@ -57,20 +109,38 @@ def _resolve_test_api_key(section: str, channel: dict) -> str:
         return supplied
     if supplied not in (None, "") and not is_secret_mask(supplied):
         return str(supplied)
+
     slot = key_mask_slot(supplied)
-    channel_id = str(channel.get("id") or "")
-    if channel_id:
-        from backend.channel_manager import get_all_channels
-        for stored in get_all_channels(section):
-            if str(stored.get("id") or "") != channel_id:
-                continue
-            keys = stored.get("keys") or []
-            if slot is not None:
-                return str(keys[slot]) if 0 <= slot < len(keys) else ""
-            if keys:
-                return str(keys[0])
-    keys = channel.get("keys") or []
-    for key in keys:
+    # Older callers may omit api_key and submit the key list itself. Honor an
+    # explicit first key, or resolve its mask marker to the corresponding slot.
+    if supplied in (None, ""):
+        for index, key in enumerate(channel.get("keys") or []):
+            if isinstance(key, str) and key and not is_secret_mask(key):
+                return key
+            if is_secret_mask(key):
+                slot = key_mask_slot(key)
+                if slot is None:
+                    slot = index
+                break
+
+    stored = _stored_test_channel(section, channel)
+    if stored is not None:
+        keys = stored.get("keys") or []
+        if slot is not None:
+            stored_key = str(keys[slot]) if 0 <= slot < len(keys) else ""
+        else:
+            stored_key = str(keys[0]) if keys else ""
+        if stored_key:
+            if not _stored_target_matches(channel, stored):
+                raise _MaskedTestCredentialTargetChange(
+                    "Stored API key cannot be tested against a changed API base or proxy; "
+                    "enter the key again."
+                )
+            return stored_key
+
+    # Retain the old behavior for explicit unmasked keys in a direct request
+    # that has no persisted channel id.
+    for key in channel.get("keys") or []:
         if isinstance(key, str) and key and not is_secret_mask(key):
             return key
     return ""
@@ -79,12 +149,13 @@ def _resolve_test_api_key(section: str, channel: dict) -> str:
 def _redact_probe_error(exc: Exception, *secrets: object) -> str:
     """Keep provider errors useful without reflecting credentials to the owner UI."""
     text = str(exc)
+    extra: list[str] = []
     for secret in secrets:
         if secret is None:
             continue
         value = str(secret)
         if value:
-            text = text.replace(value, "[redacted]")
+            extra.append(value)
             # A proxy URL may be normalized/percent-encoded by httpx before it
             # appears in an exception. Replace both the raw URL and a safe form.
             safe_url = redact_url_credentials(value)
@@ -94,10 +165,10 @@ def _redact_probe_error(exc: Exception, *secrets: object) -> str:
                 parsed = urlsplit(value)
                 for credential in (parsed.username, parsed.password):
                     if credential:
-                        text = text.replace(credential, "[redacted]")
+                        extra.append(credential)
             except ValueError:
                 pass
-    return text[:1000]
+    return redact_secrets(text, extra)[:1000]
 
 
 # ── Multi-Channel Endpoints ──
@@ -130,14 +201,77 @@ _CHANNEL_SECTION_MODELS = {
 }
 
 
+def _collect_channel_secrets(ch: object) -> list[str]:
+    """Gather candidate secret strings from a raw channel payload for error redaction."""
+    if not isinstance(ch, dict):
+        return []
+    secrets: list[str] = []
+    for field in ("api_key", "token", "password", "secret"):
+        val = ch.get(field)
+        if isinstance(val, str) and val:
+            secrets.append(val)
+    raw_keys = ch.get("keys")
+    if isinstance(raw_keys, (list, tuple, set)):
+        for item in raw_keys:
+            if isinstance(item, str) and item:
+                secrets.append(item)
+    for url_field in ("proxy", "api_base"):
+        raw_url = ch.get(url_field)
+        if isinstance(raw_url, str) and raw_url:
+            try:
+                parsed = urlsplit(raw_url)
+                if parsed.password:
+                    secrets.append(parsed.password)
+                if parsed.query:
+                    secrets.append(raw_url)
+            except ValueError:
+                secrets.append(raw_url)
+    return secrets
+
+
+def _format_validation_error(index: int, exc: ValidationError, secrets: list[str]) -> str:
+    parts: list[str] = []
+    for err in exc.errors(include_input=False, include_url=False):
+        loc = ".".join(str(part) for part in (err.get("loc") or ()))
+        msg = redact_secrets(str(err.get("msg") or "Invalid value"), secrets)
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    summary = "; ".join(parts) if parts else "Invalid channel configuration"
+    return f"Channel {index + 1}: {summary}"
+
+
 def _validate_channel_section(section: str, channels: list[dict]):
     model = _CHANNEL_SECTION_MODELS.get(section)
     if model is None:
         raise HTTPException(400, f"Unknown channel section: {section}")
-    try:
-        parsed = [model.model_validate(ch) for ch in channels]
-    except Exception as exc:
-        raise HTTPException(422, str(exc)) from exc
+    parsed = []
+    all_secrets: list[str] = []
+    for index, ch in enumerate(channels):
+        ch_secrets = _collect_channel_secrets(ch)
+        all_secrets.extend(ch_secrets)
+        candidate = ch
+        if (
+            section == "llm"
+            and isinstance(ch, dict)
+            and ch.get("context_window") not in (None, "", 0)
+            and ch.get("max_output_tokens") in (None, "", 0)
+            and ch.get("max_tokens") in (None, "", 0)
+        ):
+            try:
+                cw = int(ch["context_window"])
+                if cw > 0 and not isinstance(ch["context_window"], bool):
+                    from backend.model_limits import default_max_output_tokens
+                    candidate = {**ch, "max_output_tokens": default_max_output_tokens(cw)}
+            except (TypeError, ValueError):
+                pass
+        try:
+            parsed.append(model.model_validate(candidate))
+        except ValidationError as exc:
+            raise HTTPException(422, _format_validation_error(index, exc, ch_secrets)) from exc
+        except (TypeError, ValueError) as exc:
+            clean = redact_secrets(str(exc), ch_secrets) or "Invalid channel configuration"
+            raise HTTPException(422, f"Channel {index + 1}: {clean}") from exc
+        except Exception as exc:
+            raise HTTPException(422, f"Channel {index + 1}: Invalid channel configuration") from exc
 
     errors: list[str] = []
     for index, channel in enumerate(parsed):
@@ -194,7 +328,7 @@ def _validate_channel_section(section: str, channels: list[dict]):
     if errors:
         raise HTTPException(422, {
             "message": "Invalid enabled channel configuration",
-            "errors": errors,
+            "errors": [redact_secrets(err, all_secrets) for err in errors],
         })
     if section == "embedding":
         _ensure_embedding_models_match(parsed)
@@ -211,12 +345,15 @@ def update_channel_section(section: str, request: Request,
     Saving a full stale snapshot from any one manager can roll back another
     section. Each manager uses this atomic per-section write path.
     """
-    from backend.ai_config import save_channels
+    from backend.ai_config import MaskedCredentialEndpointChange, save_channels
     from backend.llm_provider import invalidate_singletons
 
     parsed = _validate_channel_section(section, channels)
     config = {section: [ch.model_dump() for ch in parsed]}
-    save_channels(config)
+    try:
+        save_channels(config)
+    except MaskedCredentialEndpointChange as exc:
+        raise HTTPException(422, str(exc)) from exc
     invalidate_singletons()
     if section == "embedding":
         # The model may have changed: memory rows from the old space drop out
@@ -240,13 +377,19 @@ def update_channel_section(section: str, request: Request,
 async def test_channel(req: TestChannelRequest, user_id: str = Depends(require_owner)):
     ch = req.channel
     section = req.section
-
-    api_base = str(ch.get("api_base", "") or "")
-    proxy = str(ch.get("proxy", "") or "")
     if section not in {"llm", "embedding", "reranker"}:
         return {"ok": False, "error": f"Unknown section: {section}"}
     if section == "embedding" and str(ch.get("backend", "api")).strip().lower() == "local":
         return {"ok": False, "error": "Local embedding test is not supported via API. Requires server-side model files."}
+
+    ch = _restore_masked_test_target_urls(section, ch)
+    try:
+        test_api_key = _resolve_test_api_key(section, ch)
+    except _MaskedTestCredentialTargetChange as exc:
+        return {"ok": False, "error": str(exc)}
+
+    api_base = str(ch.get("api_base", "") or "")
+    proxy = str(ch.get("proxy", "") or "")
     should_validate_base = bool(api_base.strip() or proxy.strip())
     network_error = (
         _validate_test_network(api_base, proxy)
@@ -255,7 +398,6 @@ async def test_channel(req: TestChannelRequest, user_id: str = Depends(require_o
     if network_error:
         return {"ok": False, "error": network_error}
     proxy = proxy or None
-    test_api_key = _resolve_test_api_key(section, ch)
 
     if section == "llm":
         try:

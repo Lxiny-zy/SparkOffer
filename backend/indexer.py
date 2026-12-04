@@ -1,5 +1,6 @@
 """LlamaIndex indexing for resume and interview knowledge base."""
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
@@ -513,6 +514,8 @@ def _init_llama_settings():
 # matches the SentenceSplitter default already used for non-md docs.
 _MAX_CHUNK_TOKENS = 1024
 _CHUNK_OVERLAP = 100
+_MAX_RESUME_PDF_PAGES = 30
+_MAX_RESUME_NODES = 64
 
 
 def _build_nodes(docs: list) -> list:
@@ -606,13 +609,18 @@ def _qdrant_kb_available() -> bool:
             _kb_qdrant_healthy is None
             or now - _kb_qdrant_checked_at >= _QDRANT_HEALTH_CACHE_TTL
         ):
+            previous = _kb_qdrant_healthy
             try:
                 _get_qdrant_client().get_collections()
                 _kb_qdrant_healthy = True
-                logger.info("Qdrant KB backend healthy.")
+                if previous is not True:
+                    logger.info("Qdrant KB backend healthy.")
+                else:
+                    logger.debug("Qdrant KB backend healthy.")
             except Exception as e:
                 _kb_qdrant_healthy = False
-                logger.warning(
+                log_fn = logger.warning if previous is not False else logger.debug
+                log_fn(
                     "Qdrant KB connectivity probe failed (%s); readiness remains unavailable",
                     type(e).__name__,
                 )
@@ -711,9 +719,69 @@ def _new_kb_vector_store(client, collection: str):
     )
 
 
+def _load_bounded_pdf_docs(pdf_path: Path, max_pages: int) -> list[Document]:
+    """Extract at most ``max_pages`` pages from a PDF so oversized uploads cannot stall indexing."""
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(str(pdf_path))
+        if reader.is_encrypted and not reader.decrypt(""):
+            logger.warning("Skipping encrypted PDF during indexing: %s", pdf_path.name)
+            return []
+        total_pages = len(reader.pages)
+        if total_pages > max_pages:
+            logger.warning(
+                "PDF %s has %d pages; capping index extraction at %d pages",
+                pdf_path.name, total_pages, max_pages,
+            )
+        docs: list[Document] = []
+        for idx, page in enumerate(reader.pages[:max_pages]):
+            try:
+                text = (page.extract_text() or "").strip()
+            except Exception as exc:
+                logger.warning(
+                    "PDF page %d text extraction failed in %s (%s)",
+                    idx + 1, pdf_path.name, type(exc).__name__,
+                )
+                continue
+            if text:
+                docs.append(Document(
+                    text=text,
+                    metadata={
+                        "page_label": str(idx + 1),
+                        "file_name": pdf_path.name,
+                        "file_path": str(pdf_path),
+                    },
+                ))
+        return docs
+    except Exception as exc:
+        logger.warning("PDF parsing failed for %s (%s)", pdf_path.name, type(exc).__name__)
+        return []
+
+
+def _iter_file_docs(
+    file_paths: list[str], *, max_pdf_pages: int | None = None,
+):
+    for file_str in file_paths:
+        p = Path(file_str)
+        if max_pdf_pages is not None and p.suffix.lower() == ".pdf":
+            docs = _load_bounded_pdf_docs(p, max_pdf_pages)
+            if docs:
+                yield docs
+            continue
+        reader = SimpleDirectoryReader(input_files=[file_str])
+        for file_docs in reader.iter_data():
+            if max_pdf_pages is not None and len(file_docs) > max_pdf_pages:
+                file_docs = file_docs[:max_pdf_pages]
+            yield file_docs
+
+
 def _load_nodes_streaming(
     source_dir: Path, required_exts: list[str] | None = None,
     metadata_source_dir: Path | None = None,
+    *,
+    max_pdf_pages: int | None = None,
+    max_nodes: int | None = None,
 ) -> list:
     """Read a directory file-by-file and chunk each before moving on.
 
@@ -730,23 +798,30 @@ def _load_nodes_streaming(
             str(path) for path in sorted(source_dir.rglob("*"))
             if path.is_file() and path.suffix.lower() in allowed
         ]
-        if not input_files:
-            return []
-        # SimpleDirectoryReader's required_exts comparison is case-sensitive;
-        # explicit files ensure README.MD and CODE.PY are indexed too.
-        reader = SimpleDirectoryReader(input_files=input_files)
     else:
         input_files = [
             str(path) for path in sorted(source_dir.rglob("*")) if path.is_file()
         ]
-        if not input_files:
-            return []
-        reader = SimpleDirectoryReader(input_files=input_files)
+    if not input_files:
+        return []
     nodes = []
-    for file_docs in reader.iter_data():
+    doc_stream = (
+        _iter_file_docs(input_files, max_pdf_pages=max_pdf_pages)
+        if max_pdf_pages is not None
+        else SimpleDirectoryReader(input_files=input_files).iter_data()
+    )
+    for file_docs in doc_stream:
         if metadata_source_dir is not None:
             _remap_snapshot_metadata(file_docs, source_dir, metadata_source_dir)
         nodes.extend(_build_nodes(file_docs))
+        if max_nodes is not None and len(nodes) >= max_nodes:
+            if len(nodes) > max_nodes:
+                logger.warning(
+                    "Index node count (%d) exceeded cap (%d) for %s; truncating",
+                    len(nodes), max_nodes, source_dir.name,
+                )
+                nodes = nodes[:max_nodes]
+            break
     return nodes
 
 
@@ -769,6 +844,9 @@ def _remap_snapshot_metadata(
 def _load_nodes_for_files(
     source_dir: Path, rel_paths: list[str],
     metadata_source_dir: Path | None = None,
+    *,
+    max_pdf_pages: int | None = None,
+    max_nodes: int | None = None,
 ) -> list:
     """Chunk only the given manifest-relative files (incremental re-embed set).
 
@@ -779,12 +857,24 @@ def _load_nodes_for_files(
     existing = [str(p) for p in paths if p.exists()]
     if not existing:
         return []
-    reader = SimpleDirectoryReader(input_files=existing)
     nodes = []
-    for file_docs in reader.iter_data():
+    doc_stream = (
+        _iter_file_docs(existing, max_pdf_pages=max_pdf_pages)
+        if max_pdf_pages is not None
+        else SimpleDirectoryReader(input_files=existing).iter_data()
+    )
+    for file_docs in doc_stream:
         if metadata_source_dir is not None:
             _remap_snapshot_metadata(file_docs, source_dir, metadata_source_dir)
         nodes.extend(_build_nodes(file_docs))
+        if max_nodes is not None and len(nodes) >= max_nodes:
+            if len(nodes) > max_nodes:
+                logger.warning(
+                    "Incremental node count (%d) exceeded cap (%d) for %s; truncating",
+                    len(nodes), max_nodes, source_dir.name,
+                )
+                nodes = nodes[:max_nodes]
+            break
     return nodes
 
 
@@ -850,6 +940,9 @@ def _try_incremental_qdrant_update(
     client, collection: str, vector_store, source_dir: Path,
     manifest_dir: Path, required_exts: list[str] | None = None,
     progress_cb=None,
+    *,
+    max_pdf_pages: int | None = None,
+    max_nodes: int | None = None,
 ) -> "VectorStoreIndex | None":
     """Incrementally update an existing Qdrant collection from the file manifest.
 
@@ -872,6 +965,8 @@ def _try_incremental_qdrant_update(
     with _source_snapshot(source_dir, required_exts) as (
         snapshot_dir, new_hashes,
     ):
+        if not new_hashes:
+            return None
         added, modified, deleted, files_to_remove, collateral, sources_to_purge = (
             _diff_with_collateral(old_hashes, new_hashes)
         )
@@ -924,7 +1019,10 @@ def _try_incremental_qdrant_update(
         )
 
         atomic_write_text(_dirty_path(manifest_dir), "pending\n")
-        new_nodes = _load_nodes_for_files(snapshot_dir, files_to_embed, metadata_source_dir=source_dir)
+        new_nodes = _load_nodes_for_files(
+            snapshot_dir, files_to_embed, metadata_source_dir=source_dir,
+            max_pdf_pages=max_pdf_pages, max_nodes=max_nodes,
+        )
         embed_model = get_embedding_for_index()
         index = VectorStoreIndex.from_vector_store(vector_store, embed_model=embed_model)
         # Prepare embeddings before any destructive operation. A provider
@@ -951,6 +1049,9 @@ def _build_or_load_qdrant_index(
     required_exts: list[str] | None = None, allow_empty: bool = False,
     progress_cb=None, build_if_missing: bool = True,
     manifest_dir: Path | None = None,
+    *,
+    max_pdf_pages: int | None = None,
+    max_nodes: int | None = None,
 ) -> VectorStoreIndex:
     """Qdrant 版构建/加载：已有 collection 直接 from_vector_store 恢复（不重嵌入），
     否则从磁盘文档构建并写入 Qdrant（不再用本地 persist_dir）。
@@ -1000,6 +1101,7 @@ def _build_or_load_qdrant_index(
             index = _try_incremental_qdrant_update(
                 client, collection, vector_store, source_dir,
                 manifest_dir, required_exts, progress_cb,
+                max_pdf_pages=max_pdf_pages, max_nodes=max_nodes,
             )
             if index is not None:
                 return index
@@ -1023,6 +1125,7 @@ def _build_or_load_qdrant_index(
     ):
         nodes = _load_nodes_streaming(
             snapshot_dir, required_exts, metadata_source_dir=source_dir,
+            max_pdf_pages=max_pdf_pages, max_nodes=max_nodes,
         )
         if not nodes and not allow_empty:
             raise ValueError(f"No documents found in {source_dir}")
@@ -1056,6 +1159,9 @@ def _try_incremental_local_update(
     cache_dir: Path, source_dir: Path,
     required_exts: list[str] | None = None,
     progress_cb=None,
+    *,
+    max_pdf_pages: int | None = None,
+    max_nodes: int | None = None,
 ) -> "VectorStoreIndex | None":
     """Try incremental update of an existing local index.
 
@@ -1078,6 +1184,8 @@ def _try_incremental_local_update(
     with _source_snapshot(source_dir, required_exts) as (
         snapshot_dir, new_hashes,
     ):
+        if not new_hashes:
+            return None
         added, modified, deleted, files_to_remove, collateral, sources_to_purge = (
             _diff_with_collateral(old_hashes, new_hashes)
         )
@@ -1160,6 +1268,7 @@ def _try_incremental_local_update(
             try:
                 new_nodes = _load_nodes_for_files(
                     snapshot_dir, files_to_add, metadata_source_dir=source_dir,
+                    max_pdf_pages=max_pdf_pages, max_nodes=max_nodes,
                 )
                 if new_nodes:
                     embed_model = get_embedding_for_index()
@@ -1190,6 +1299,9 @@ def _build_or_load_local_index(
     cache_dir: Path, source_dir: Path, force_rebuild: bool,
     required_exts: list[str] | None = None, allow_empty: bool = False,
     progress_cb=None, build_if_missing: bool = True,
+    *,
+    max_pdf_pages: int | None = None,
+    max_nodes: int | None = None,
 ) -> VectorStoreIndex:
     """本地 SimpleVectorStore 版构建/加载（默认后端，也是 Qdrant 不可用时的降级路径）。
 
@@ -1211,6 +1323,7 @@ def _build_or_load_local_index(
     if force_rebuild and cache_dir.exists():
         result = _try_incremental_local_update(
             cache_dir, source_dir, required_exts, progress_cb,
+            max_pdf_pages=max_pdf_pages, max_nodes=max_nodes,
         )
         if result is not None:
             return result
@@ -1232,6 +1345,7 @@ def _build_or_load_local_index(
     ):
         nodes = _load_nodes_streaming(
             snapshot_dir, required_exts, metadata_source_dir=source_dir,
+            max_pdf_pages=max_pdf_pages, max_nodes=max_nodes,
         )
         if not nodes and not allow_empty:
             raise ValueError(f"No documents found in {source_dir}")
@@ -1276,8 +1390,9 @@ def build_resume_index(user_id: str, force_rebuild: bool = False) -> VectorStore
                 index = _build_or_load_qdrant_index(
                     collection, resume_path, force_rebuild, allow_empty=True,
                     manifest_dir=cache_dir,
+                    max_pdf_pages=_MAX_RESUME_PDF_PAGES, max_nodes=_MAX_RESUME_NODES,
                 )
-            except IndexNotReady:
+            except (IndexNotReady, IndexSnapshotChanged, ValueError, FileNotFoundError):
                 raise
             except Exception as e:
                 logger.warning("Qdrant KB 操作失败（resume/%s）：%s", user_id, e)
@@ -1285,6 +1400,7 @@ def build_resume_index(user_id: str, force_rebuild: bool = False) -> VectorStore
         else:
             index = _build_or_load_local_index(
                 cache_dir, resume_path, force_rebuild, allow_empty=True,
+                max_pdf_pages=_MAX_RESUME_PDF_PAGES, max_nodes=_MAX_RESUME_NODES,
             )
 
         persisted_fingerprint = _load_embedding_fingerprint(cache_dir)
@@ -1354,7 +1470,7 @@ def build_topic_index(topic: str, user_id: str, force_rebuild: bool = False,
                     required_exts=exts, progress_cb=progress_cb, build_if_missing=build_if_missing,
                     manifest_dir=cache_dir,
                 )
-            except IndexNotReady:
+            except (IndexNotReady, IndexSnapshotChanged, ValueError, FileNotFoundError):
                 raise
             except Exception as e:
                 logger.warning("Qdrant KB 操作失败（%s/%s）：%s", topic, user_id, e)
@@ -1824,6 +1940,16 @@ async def safe_retrieve_topic_context_with_scores(
         return []
 
 
+def _content_fingerprint(text: str) -> str:
+    from backend.utils import safe_logging
+
+    fn = getattr(safe_logging, "content_fingerprint", None)
+    if callable(fn):
+        return str(fn(text))
+    raw = (text or "").encode("utf-8", errors="replace")
+    return f"len={len(text or '')},sha256={hashlib.sha256(raw).hexdigest()[:12]}"
+
+
 async def safe_retrieve_topic_context(
     topic: str, question: str, user_id: str,
     top_k: int = 5, timeout: float = _RETRIEVAL_TIMEOUT,
@@ -1849,8 +1975,8 @@ async def safe_retrieve_topic_context(
         return []
     except asyncio.TimeoutError:
         logger.warning(
-            f"Knowledge retrieval timed out ({timeout}s) for topic={topic}, "
-            f"question={question[:50]!r}..."
+            "Knowledge retrieval timed out (%ss) for topic=%s, question=%s",
+            timeout, topic, _content_fingerprint(question),
         )
         return []
     except Exception as e:
@@ -1904,7 +2030,7 @@ def gather_topic_contexts(
     )
     try:
         future_to_idx = {
-            executor.submit(_retrieve, topic, question): i
+            executor.submit(contextvars.copy_context().run, _retrieve, topic, question): i
             for i, (topic, question) in enumerate(requests)
         }
         done, _ = concurrent.futures.wait(future_to_idx, timeout=timeout)

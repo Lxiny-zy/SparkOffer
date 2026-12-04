@@ -38,6 +38,10 @@ MIN_PASSWORD_LENGTH = 6
 MAX_PASSWORD_BYTES = 72
 _QDRANT_CLEANUP_TABLE = "user_id_qdrant_cleanup"
 _KNOWN_PUBLIC_DEFAULT_PASSWORDS = ("legend",)
+# Same bcrypt cost as hashes produced by ``_hash_password``. Unknown accounts
+# still perform a password-hash check so that account existence does not create
+# a cheap timing oracle. The plaintext corresponding to this hash is unused.
+_DUMMY_PASSWORD_HASH = "$2b$12$f/DHMFOBQRu1ddBPdpEAiOK0RFejU/GYNakSDJRvigzWeUXLxiZLy"
 
 
 def validate_new_password(password: str) -> None:
@@ -497,7 +501,10 @@ def authenticate_user(email: str, password: str) -> dict | None:
     row = conn.execute(
         "SELECT * FROM users WHERE email = ?", (email.lower().strip(),)
     ).fetchone()
-    if not row or not _verify_password(password, row["password"]):
+    if not row:
+        _verify_password(password, _DUMMY_PASSWORD_HASH)
+        return None
+    if not _verify_password(password, row["password"]):
         return None
     _init_user_knowledge(row["id"])
     return {
@@ -598,7 +605,10 @@ def get_user_by_id(user_id: str) -> dict | None:
     }
 
 
-def update_user_profile(user_id: str, name: str = None, email: str = None) -> dict:
+def update_user_profile(
+    user_id: str, name: str | None = None, email: str | None = None,
+    current_password: str | None = None,
+) -> dict:
     conn = get_db()
     normalized_name = name.strip()[:50] if name is not None else None
     normalized_email = email.lower().strip() if email is not None else None
@@ -625,6 +635,29 @@ def update_user_profile(user_id: str, name: str = None, email: str = None) -> di
         if existing:
             raise HTTPException(409, "Email already in use")
 
+    # Email changes are security-sensitive: require proof of the current
+    # credential and compare-and-swap the exact credential/token generation
+    # that was verified. A concurrent password change must invalidate this
+    # operation rather than letting it mint a token for the newer generation.
+    email_changed = False
+    verified_password_hash = None
+    verified_token_version = None
+    if normalized_email is not None:
+        current = conn.execute(
+            "SELECT email, password, token_version FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if not current:
+            raise HTTPException(404, "User not found")
+        email_changed = normalized_email != (current["email"] or "").lower().strip()
+        if email_changed:
+            if not current_password:
+                raise HTTPException(400, "Current password is required to change email")
+            if not _verify_password(current_password, current["password"]):
+                raise HTTPException(400, "Current password is incorrect")
+            verified_password_hash = current["password"]
+            verified_token_version = int(current["token_version"] or 0)
+
     assignments = []
     values = []
     if normalized_name is not None:
@@ -633,13 +666,31 @@ def update_user_profile(user_id: str, name: str = None, email: str = None) -> di
     if normalized_email is not None:
         assignments.append("email = ?")
         values.append(normalized_email)
+    if email_changed:
+        assignments.append("token_version = token_version + 1")
 
     if assignments:
         try:
-            conn.execute(
-                f"UPDATE users SET {', '.join(assignments)} WHERE id = ?",
-                (*values, user_id),
+            where = "id = ?"
+            where_values: tuple = (user_id,)
+            if email_changed:
+                where += " AND email = ? AND password = ? AND token_version = ?"
+                where_values = (
+                    user_id,
+                    (current["email"] or "").lower().strip(),
+                    verified_password_hash,
+                    verified_token_version,
+                )
+            update_result = conn.execute(
+                f"UPDATE users SET {', '.join(assignments)} WHERE {where}",
+                (*values, *where_values),
             )
+            if email_changed and update_result.rowcount != 1:
+                conn.rollback()
+                raise HTTPException(
+                    409,
+                    "Account credentials changed during email update; retry with the current password",
+                )
             conn.commit()
         except sqlite3.IntegrityError as exc:
             conn.rollback()
@@ -657,7 +708,14 @@ def update_user_profile(user_id: str, name: str = None, email: str = None) -> di
         except Exception:
             conn.rollback()
             raise
-    return get_user_by_id(user_id)
+    updated = get_user_by_id(user_id)
+    if updated is not None:
+        updated["_email_changed"] = email_changed
+        if email_changed:
+            # Token issuance must use the generation written by this exact
+            # compare-and-swap, never a later version read after another update.
+            updated["_token_version"] = int(verified_token_version or 0) + 1
+    return updated
 
 
 def change_user_password(

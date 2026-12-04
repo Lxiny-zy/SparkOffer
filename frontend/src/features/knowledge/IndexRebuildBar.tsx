@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Activity,
   CheckCircle2,
@@ -44,6 +44,15 @@ export function RebuildToolbarMenu({
   const [open, setOpen] = useState(false);
   const topicKeys = Object.keys(topics);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open]);
+
   return (
     <div className="sig-workspace-toolbar ml-auto pr-1 relative flex items-center gap-2">
       {hasActiveTask && (
@@ -64,6 +73,8 @@ export function RebuildToolbarMenu({
         variant="outline"
         size="sm"
         className="gap-1.5"
+        aria-expanded={open}
+        aria-haspopup="menu"
         onClick={() => setOpen((v) => !v)}
         disabled={topicKeys.length === 0 || submitting || hasActiveTask}
         title={hasActiveTask ? "已有构建任务在跑" : "重新向量化知识库"}
