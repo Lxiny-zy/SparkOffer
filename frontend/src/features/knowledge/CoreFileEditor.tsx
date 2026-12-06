@@ -33,22 +33,23 @@ export const CoreFileEditor = memo(function CoreFileEditor({
   onSave,
 }: CoreFileEditorProps) {
   const [draft, setDraft] = useState(initialDraft ?? savedContent);
+  const [prevSavedContent, setPrevSavedContent] = useState(savedContent);
   const [mode, setMode] = useState<"edit" | "preview">("edit");
   const draftRef = useRef(draft);
-  const prevSavedRef = useRef(savedContent);
   const syncTimerRef = useRef<number | null>(null);
   const isMarkdown = filename.toLowerCase().endsWith(".md");
 
-  useEffect(() => {
-    if (prevSavedRef.current !== savedContent) {
-      const wasClean = draftRef.current === prevSavedRef.current;
-      prevSavedRef.current = savedContent;
-      if (wasClean && initialDraft === undefined) {
-        setDraft(savedContent);
-        draftRef.current = savedContent;
-      }
+  if (prevSavedContent !== savedContent) {
+    const wasClean = draft === prevSavedContent;
+    setPrevSavedContent(savedContent);
+    if (wasClean && initialDraft === undefined) {
+      setDraft(savedContent);
     }
-  }, [savedContent, initialDraft]);
+  }
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
 
   const cancelPendingSync = useCallback(() => {
     if (syncTimerRef.current) {
