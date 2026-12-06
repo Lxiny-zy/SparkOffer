@@ -27,8 +27,27 @@ as a separate variant only when actually applied. `--execute` consumes embedding
 and possibly reranker quota. It records embedding identity, configuration
 stability, vector bytes and timings; those timings exclude production vector
 store/network costs. The example's three queries test the harness only and are
-not a retrieval-quality baseline. Production hybrid retrieval remains unchanged
-until a representative real comparison justifies enabling it.
+not a retrieval-quality baseline.
+
+Production drill/JD retrieval (`graphs/rag_retrieval.py`) now fuses
+tenant-scoped BM25 (`graphs/hybrid_retrieval.py`, `TopicLexicalIndex`,
+`LEXICAL_TOKENIZER_VERSION = "v2"`) with dense retrieval via RRF, followed by
+semantic deduplication and optional reranking (`Qwen3-Reranker-8B`). Default
+`RETRIEVAL_PRESETS` set `sparse_top_k` to `3` (`fast`), `5` (`balanced`), and
+`8` (`thorough`), verified by live Qdrant `rag_recall --via drill --top-k 8`
+comparisons at commit `7df9576`:
+
+- `data/eval/rag_queries.json` (`n=55`, `--sparse-top-k 0` vs `5`):
+  - `hybrid_drill_dense.json` (`sparse_top_k=0`): `HitRate@8 = 0.9636` (53/55, `wilson95_lower = 0.8768`), `MRR = 0.6470`, `KwCoverage = 0.8776`, `Precision = 0.3727`.
+  - `hybrid_drill_bm25.json` (`sparse_top_k=5`): `HitRate@8 = 0.9818` (54/55, `wilson95_lower = 0.9039`), `MRR = 0.6524`, `KwCoverage = 0.9003`, `Precision = 0.4273`.
+- `data/eval/rag_identifier_queries.json` (`n=24`, `--sparse-top-k 0` vs `5`):
+  - `hybrid_identifier_dense.json` (`sparse_top_k=0`): `HitRate@8 = 1.0000` (24/24, `wilson95_lower = 0.8620`), `MRR = 0.6187`, `Precision = 0.2708`.
+  - `hybrid_identifier_bm25.json` (`sparse_top_k=5`): `HitRate@8 = 1.0000` (24/24, `wilson95_lower = 0.8620`), `MRR = 0.6625`, `Precision = 0.3385`.
+
+The committed `backend/eval/reports/baseline.json` measures `--via topic_context`
+(dense single-query) only and remains guarded by `tests/test_rag_baseline_guard.py`.
+Use `python -m backend.eval.rag_recall --via drill [--sparse-top-k 5] [--concurrency N]`
+to benchmark the production RRF + BM25 + rerank path.
 
 Goal: prove (or disprove) that the personalized drill-question pipeline beats
 naive baselines on objective metrics. This is the "ruler" that future

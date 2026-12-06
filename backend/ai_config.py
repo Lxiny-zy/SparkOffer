@@ -446,13 +446,13 @@ def get_config_version() -> int:
 # on explicit channel save. New configurations have no global model overlay.
 
 RETRIEVAL_PRESETS: dict[str, dict] = {
-    "fast":     {"per_query_top_k": 3, "sparse_top_k": 0, "final_top_n": 6,  "embed_concurrency": 2,
+    "fast":     {"per_query_top_k": 3, "sparse_top_k": 3, "final_top_n": 6,  "embed_concurrency": 2,
                  "dedup_threshold": 0.85, "end_to_end_timeout": 40,
                  "per_query_timeout": 20, "reranker_read_timeout": 15},
-    "balanced": {"per_query_top_k": 5, "sparse_top_k": 0, "final_top_n": 10, "embed_concurrency": 2,
+    "balanced": {"per_query_top_k": 5, "sparse_top_k": 5, "final_top_n": 10, "embed_concurrency": 2,
                  "dedup_threshold": 0.85, "end_to_end_timeout": 100,
                  "per_query_timeout": 45, "reranker_read_timeout": 30},
-    "thorough": {"per_query_top_k": 8, "sparse_top_k": 0, "final_top_n": 15, "embed_concurrency": 3,
+    "thorough": {"per_query_top_k": 8, "sparse_top_k": 8, "final_top_n": 15, "embed_concurrency": 3,
                  "dedup_threshold": 0.88, "end_to_end_timeout": 150,
                  "per_query_timeout": 60, "reranker_read_timeout": 45},
 }

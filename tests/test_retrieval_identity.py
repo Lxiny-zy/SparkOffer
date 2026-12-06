@@ -77,7 +77,7 @@ def test_retrieval_identity_rotates_on_sparse_top_k_and_tokenizer_version(isolat
     monkeypatch.setattr(
         retrieval_identity,
         "get_retrieval_setting",
-        lambda key: 5 if key == "sparse_top_k" else current(key),
+        lambda key: 0 if key == "sparse_top_k" else current(key),
     )
     with_sparse = retrieval_identity.retrieval_identity("cache-test", ["python"])
     assert with_sparse != base

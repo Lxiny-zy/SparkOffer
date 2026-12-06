@@ -52,8 +52,9 @@ def _no_rerank():
 # ── R1-08: sparse_top_k preset, clamp, RetrievalTuning ──────────────────────
 
 def test_sparse_top_k_presets_clamp_and_tuning_model(tmp_path, monkeypatch):
-    for preset in ("fast", "balanced", "thorough"):
-        assert ai_config.RETRIEVAL_PRESETS[preset]["sparse_top_k"] == 0
+    expected_defaults = {"fast": 3, "balanced": 5, "thorough": 8}
+    for preset, expected_k in expected_defaults.items():
+        assert ai_config.RETRIEVAL_PRESETS[preset]["sparse_top_k"] == expected_k
     assert ai_config._RETRIEVAL_CLAMP["sparse_top_k"] == (0, 20)
     assert "sparse_top_k" in ai_config._RETRIEVAL_INT_KEYS
 

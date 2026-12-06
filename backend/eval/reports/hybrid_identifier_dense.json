@@ -1,0 +1,41 @@
+{
+  "by_difficulty": {
+    "hard": {
+      "hit_rate": 1.0,
+      "mrr": 0.6187,
+      "n": 24
+    }
+  },
+  "caveats": [
+    "Keyword-proxy relevance judgment, not exhaustive per-chunk IR labels; deltas across retrieval changes are meaningful, absolute values less so.",
+    "Hit rate at this K may be saturated — read hit_rate_wilson95_lower, not the point estimate.",
+    "latency covers the retrieval hop only (query embedding + vector search), not fusion/dedup/rerank/generation."
+  ],
+  "full_misses": [],
+  "headline": {
+    "hit_rate_at_8": 1.0,
+    "hit_rate_wilson95_lower": 0.862,
+    "kw_coverage": 1.0,
+    "latency_ms": {
+      "p50": 18539.0,
+      "p95": 31393.0
+    },
+    "mrr": 0.6187,
+    "n_queries": 24,
+    "precision": 0.2708
+  },
+  "provenance": {
+    "embedding_target": "text-embedding-v4",
+    "eval_set_path": "backend/eval/data/rag_identifier_queries.json",
+    "eval_set_sha256": "7c23f65bd69c62983780f068efdb4e2e6f11489f65126cffefa61001ba5bdd7f",
+    "generated_at": "2026-12-06T11:17:50.864455+00:00",
+    "git_sha": "7df9576d8d7d54170431fe33ceccff2da5e1df13",
+    "retrieval_path": "drill",
+    "sparse_top_k": 0,
+    "tokenizer_version": "none",
+    "top_k": 8,
+    "topic_filter": "all",
+    "user_id": "0c6f9fc14040a9c53a44e8481d4ea01a",
+    "vector_backend": "qdrant"
+  }
+}

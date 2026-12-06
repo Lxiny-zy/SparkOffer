@@ -263,32 +263,59 @@ async def _main_async(args: argparse.Namespace) -> int:
         return 2
 
     sparse_top_k = getattr(args, "sparse_top_k", None)
+    concurrency = max(1, int(getattr(args, "concurrency", 1) or 1))
     topic_map = load_topics(user_id)
     print(
         f"RAG recall eval · user={user_id} · via={args.via} · k={args.top_k} · "
-        f"sparse_top_k={sparse_top_k} · {len(queries)} queries · topics={list(topic_map.keys())}"
+        f"sparse_top_k={sparse_top_k} · concurrency={concurrency} · "
+        f"{len(queries)} queries · topics={list(topic_map.keys())}"
     )
     print("-" * 78)
 
-    results: list[dict] = []
+    eligible: list[dict] = []
     for q in queries:
         topic = q.get("topic", "")
         if topic not in topic_map:
             logger.warning("Skipping %s — topic %r not in user's topics.json", q.get("id"), topic)
             continue
-        t0 = time.perf_counter()
-        try:
-            chunks = await _retrieve(
-                topic, q["query"], user_id, args.top_k, args.via,
-                sparse_top_k=sparse_top_k,
-            )
-        except Exception as e:
-            logger.exception("Retrieval failed for %s: %s", q.get("id"), e)
-            chunks = []
-        ms = (time.perf_counter() - t0) * 1000.0
+        eligible.append(q)
+
+    sem = asyncio.Semaphore(concurrency)
+
+    if concurrency > 1 and args.via == "drill":
+        # Pre-warm per-topic Qdrant handles and BM25 lexical caches sequentially
+        # before concurrent eval fan-out so cold BM25 single-build slots don't
+        # artificially skip the first batch of queries as index_busy.
+        from backend.graphs.hybrid_retrieval import load_topic_lexical_index
+        from backend.indexer import build_topic_index
+
+        for t in dict.fromkeys(q.get("topic", "") for q in eligible):
+            try:
+                build_topic_index(t, user_id, build_if_missing=False)
+            except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
+                logger.debug("Pre-warm build_topic_index skipped for %s: %s", t, exc)
+            if sparse_top_k is None or sparse_top_k > 0:
+                try:
+                    load_topic_lexical_index(t, user_id)
+                except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
+                    logger.debug("Pre-warm load_topic_lexical_index skipped for %s: %s", t, exc)
+
+    async def _eval_one(q: dict) -> dict:
+        topic = q.get("topic", "")
+        async with sem:
+            t0 = time.perf_counter()
+            try:
+                chunks = await _retrieve(
+                    topic, q["query"], user_id, args.top_k, args.via,
+                    sparse_top_k=sparse_top_k,
+                )
+            except Exception as e:
+                logger.exception("Retrieval failed for %s: %s", q.get("id"), e)
+                chunks = []
+            ms = (time.perf_counter() - t0) * 1000.0
 
         m = _score_query(chunks, q, args.top_k)
-        row = {
+        return {
             "id": q.get("id", ""),
             "topic": topic,
             "difficulty": q.get("difficulty", "unspecified"),
@@ -296,12 +323,14 @@ async def _main_async(args: argparse.Namespace) -> int:
             **m,
             "ms": round(ms, 0),
         }
-        results.append(row)
-        mark = "✓" if m["hit_rate"] else "✗"
+
+    results: list[dict] = list(await asyncio.gather(*(_eval_one(q) for q in eligible)))
+    for row in results:
+        mark = "✓" if row["hit_rate"] else "✗"
         print(
-            f"  {mark} {row['id']:<12} {topic:<7} "
-            f"hit={m['hit_rate']:.0f} mrr={m['mrr']:.2f} kwcov={m['kw_cov']:.2f} "
-            f"prec={m['precision']:.2f} ({m['n_hits']}/{m['n_chunks']} chunks, {ms:.0f}ms)"
+            f"  {mark} {row['id']:<12} {row['topic']:<7} "
+            f"hit={row['hit_rate']:.0f} mrr={row['mrr']:.2f} kwcov={row['kw_cov']:.2f} "
+            f"prec={row['precision']:.2f} ({row['n_hits']}/{row['n_chunks']} chunks, {row['ms']:.0f}ms)"
         )
 
     if not results:
@@ -466,9 +495,12 @@ def main():
                    help="Path to queries JSON (default: data/eval/rag_queries.json)")
     p.add_argument("--user-id", default="", help="Retrieval user (default: auto-discover)")
     p.add_argument("--output-csv", default="", help="CSV path (default: reports/rag_recall_<ts>.csv)")
+    p.add_argument("--concurrency", type=int, default=1, help="Max concurrent queries (default: 1)")
     args = p.parse_args()
     if args.sparse_top_k is not None and not 0 <= args.sparse_top_k <= 20:
         p.error("--sparse-top-k must be 0..20")
+    if args.concurrency < 1:
+        p.error("--concurrency must be >= 1")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 

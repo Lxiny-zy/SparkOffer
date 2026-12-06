@@ -50,6 +50,7 @@ backend/eval/reports/*
 # number checkable (provenance = eval-set hash + git SHA + embedding target).
 # Ad-hoc timestamped runs stay ignored; only the pinned baseline is tracked.
 !backend/eval/reports/baseline.json
+!backend/eval/reports/hybrid_*.json
 !backend/eval/reports/README.md
 data/eval/reports/
 .DS_Store
