@@ -62,6 +62,9 @@ vim .env
 | `EMBEDDING_API_BASE`  | 嵌入服务 API 地址                          |
 | `EMBEDDING_API_KEY`   | 嵌入服务密钥                              |
 | `EMBEDDING_API_MODEL` | 嵌入模型名称                              |
+| `EMBEDDING_CONCURRENCY` / `CHANNEL` / `USER` / `BACKGROUND` | 嵌入准入配额，默认 `3/3/3/2`（旧 `.env` 若钉为 `2/2/2/1` 会导致索引构建串行） |
+| `EMBED_NUM_WORKERS`   | 索引批并发 worker 数，compose/代码默认 `2`；实际生效数取 `min(EMBED_NUM_WORKERS, EMBEDDING_BACKGROUND_CONCURRENCY, EMBEDDING_CHANNEL_CONCURRENCY, EMBEDDING_USER_CONCURRENCY, EMBEDDING_CONCURRENCY - 1)` |
+| `EMBED_BATCH_SIZE`    | 单批 embedding 条数，代码与 compose 兜底 `10`；已实测阿里云生产（`api.moark.com`）`.env` 设 `32`（未验证新 provider 上限前保留 `10`） |
 | `JWT_SECRET`          | JWT 签名密钥，必须使用随机强密钥             |
 | `DEFAULT_EMAIL`       | 初始管理员账号                             |
 | `DEFAULT_PASSWORD`    | 仅用于新建初始管理员，生产至少 12 字符；不会覆盖存量账号密码 |
@@ -162,11 +165,28 @@ ufw allow 443/tcp
 
 前、后端镜像应分别以 `sparkoffer-frontend:<本次完整 SHA>`、`sparkoffer-backend:<本次完整 SHA>` 出现。实际构建和启动时须在同一发布检出中重新导出同一 SHA、使用同一组 `-f`；不要把 `SPARKOFFER_RELEASE_SHA` 写进 `.env`。上线后经实际入口读取 `/version` 核对 `git_sha`。仅看到容器健康或本地配置解析成功，不能证明运行的就是新版本。
 
+> **阿里云 2C2G 生产发布约束：** 仅推送私有 `origin`；**阿里云 2C2G 主机不保留服务器备份快照、不保留回滚 Docker 镜像**（切换并验收通过后清理旧版 SparkOffer 镜像）。切换前额外核对：① `git diff --stat <prod_sha>..<release_sha> -- data/knowledge`（若非空，表示共享种子语料变更，影响所有 shared-seed 账号，需用 `python -m scripts.warmup_index --shared-seed` 预构建/刷新）；② 核对线上 `.env` 的 `EMBEDDING_*` 与 `EMBED_*` 钉住值（阿里云 `.env` 为 `EMBED_BATCH_SIZE=32`、`EMBED_NUM_WORKERS=2`、`EMBEDDING_CONCURRENCY=3/3/3/2`）。存量 legacy 账号在登录与启动时**不会**自动转换为 shared-seed（显式迁移/回滚/实体化使用 `python -m scripts.migrate_shared_seed`）。
+
 ### 嵌入渠道升级：何时可以复用索引
 
 - 默认只在同一 API 端点、同一模型的渠道和密钥之间故障切换。若不同端点确实部署了相同的模型版本、归一化和生成配置，可在两个渠道都填写相同的「向量空间标识」及「预期向量维度」。这是管理员对兼容性的声明；只知道名称或维度相同，不要填写。预期维度用来校验返回值，不要求供应商改变输出形状。
 - 只改备用渠道或轮换密钥，不会让新格式的已有知识索引重新计算。常规单 API 渠道（优先级 1、明确且无尾斜杠的端点、未声明镜像或维度）沿用旧指纹。旧多渠道指纹无法证明实际生产者；首次遇到不匹配的索引按原有流程从知识源文件重建，不直接认领旧向量。更换模型、首次声明镜像空间或调整声明维度也可能触发重建。Redis 旧文本向量缓存自然过期，无需清库。
-- 上线前先看现有索引与重建队列规模，保留源文件和数据备份；不在本次发布中顺便切换生产模型、填写镜像标识或强制全量重建。
+- 上线前先看现有索引与重建队列规模，按需预构建共享种子索引；不在本次发布中顺便切换生产模型、填写镜像标识或强制全量重建。
+
+### 共享种子预热与存量账号迁移工具
+
+```bash
+# 预构建或修复全局共享种子索引（无需指定用户，Qdrant 下生成 kb_seed_<ns>_<hash32>）
+docker compose exec -T backend python -m scripts.warmup_index --shared-seed
+# 指定 topic 强制重建
+docker compose exec -T backend python -m scripts.warmup_index --shared-seed --topic python --force
+
+# 存量 legacy 账号迁移工具（默认不自动转换）
+docker compose exec -T backend python -m scripts.migrate_shared_seed --all --dry-run
+docker compose exec -T backend python -m scripts.migrate_shared_seed --user <uid> --apply [--no-backup]
+docker compose exec -T backend python -m scripts.migrate_shared_seed --user <uid> --rollback
+docker compose exec -T backend python -m scripts.migrate_shared_seed --user <uid> --materialize
+```
 
 ### 首次部署（全量构建）
 
@@ -221,16 +241,19 @@ volumes:
 
 | 子目录/文件           | 内容                           |
 |-----------------------|-------------------------------|
-| `data/interviews.db`  | SQLite 数据库（面试记录、薄弱点历史归档、登录/注册限流等） |
-| `data/knowledge/`     | 知识库文档                     |
-| `data/users/<user_id>/` | 每个用户的简历、知识库、画像、索引缓存（`resume/`、`profile/`、`.index_cache/` 等，当前布局） |
-| `data/.index_cache/`  | 向量索引缓存（legacy 根级路径，兼容保留） |
+| `data/interviews.db`  | SQLite 数据库（面试记录、薄弱点历史归档、登录/注册限流、`index_build_logs` 等） |
+| `data/knowledge/`     | 全局共享种子知识库；对启用 shared-seed 的账号只读生效，仅通过计划发布变更（修改/pull 会触发对应 topic 为所有 shared-seed 账号重建共享索引） |
+| `data/users/<user_id>/` | 每个用户的简历、知识库、画像、索引缓存（`resume/`、`profile/`、`.index_cache/`、`.seed_knowledge.json`、`knowledge_overlay/`、`.seed_knowledge_state/`、legacy `knowledge/`） |
+| `data/users/<user_id>/.seed_knowledge.json` | shared-seed 账号显式标记（`{"mode":"shared-seed","version":1}`）；存量 legacy 账号无此标记且不自动转换 |
+| `data/users/<user_id>/knowledge_overlay/` | shared-seed 账号的自建/改写文件叠加层（按相对路径覆盖同路径内置文件） |
+| `data/users/<user_id>/.seed_knowledge_state/` | shared-seed 账号的内置文件 POSIX 相对路径 tombstone（删除即隐藏，支持 `/hidden-builtins` 查看与 `/restore` 恢复） |
+| `data/.index_cache/`  | 向量索引缓存（含 `_shared_seed/` 全局共享种子索引元数据、`_embed_stage/` 分段 JSONL 断点恢复文件，均不含用户数据、可重建，及 legacy 根级缓存） |
 | `data/resume/`        | 上传的简历文件（legacy 根级路径，兼容保留） |
 | `data/user_profile/`  | 用户画像数据（legacy 根级路径，兼容保留） |
 | `data/qa_notes/<user_id>/` | Q&A 总结文件                  |
-| `data/qdrant/`        | Qdrant 向量数据（仅启用 qdrant 时） |
+| `data/qdrant/`        | Qdrant 向量数据（含全局 `kb_seed_<ns>_<hash32>` 与租户 `kb_<uid>_<topic>`，仅启用 qdrant 时） |
 
-> ⚠️ **服务器迁移时请一并备份 `data/` 目录和 `.env` 文件。**
+> ⚠️ **数据一致性与迁移说明：** shared-seed 账号的有效知识库 = `data/knowledge/` + `knowledge_overlay/` − `.seed_knowledge_state/` tombstones，因此任何跨机迁移或异地备份流程都必须将 `data/knowledge/` 与 `data/users/`、SQLite、Qdrant 及 `.env` 一并纳入。注：阿里云 2C2G 生产主机不保留服务器本地备份快照或回滚 Docker 镜像，下方离线/异地备份步骤适用于独立容灾节点或迁移演练。
 
 薄弱点的作答证据、用户审核、生命周期和争议观测在下次保存画像时会归档到
 `interviews.db`。`profile.json` 保留每类最近 20 条，不再单独包含完整历史。备份或恢复画像时，
@@ -397,7 +420,8 @@ redis 而不是 backend —— Qdrant 在写入中被 SIGKILL,最坏情况 colle
 |---|---|---|---|
 | `INDEX_CACHE_MAX_SIZE` | 8 | 50 | 每个常驻索引把 docstore 放在 backend 堆里,50 个会吃光上面的内存上限 |
 | `EMBEDDING_QUEUE_WORKERS` | 1 | 2 | 亚 1.0 核配额下,第二个 worker 只是和事件循环抢 CPU |
-| `EMBED_NUM_WORKERS` | 2 | 4 | LlamaIndex 内部线程池的并发批数,上游默认假设有空闲核 |
+| `EMBED_NUM_WORKERS` | 2 | 2 | 索引批并发 worker 数，受 `min(EMBED_NUM_WORKERS, EMBEDDING_BACKGROUND_CONCURRENCY, ...)` 约束 |
+| `EMBED_BATCH_SIZE` | 10（阿里云 `.env` 为 `32`） | 10 | 阿里云 `api.moark.com` 实测 `batch=32` 单批 3852ms、`agent` 种子构建 44.78s（28 批 0 重试），峰值 RSS 395.9-438.8 MiB < 576M |
 | `REDIS_MAXMEMORY` | 48mb | 256mb | ≤10 用户的缓存工作集只有几十 MB;`allkeys-lru` 保证溢出是淘汰而非报错 |
 
 **这些数字是起点,不是结论。** 部署后用 owner 账号打开 `/diagnostics`,「进程内存」卡片
