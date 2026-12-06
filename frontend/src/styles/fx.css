@@ -22,13 +22,9 @@
   pointer-events: none;
   z-index: 60;
   opacity: 0;
-  will-change: transform, opacity;
+  will-change: translate, scale, opacity;
+  translate: calc(var(--cursor-x, -9999px) - 14px) calc(var(--cursor-y, -9999px) - 14px) 0;
   scale: 1;
-  transform: translate3d(
-    calc(var(--cursor-x, -9999px) - 14px),
-    calc(var(--cursor-y, -9999px) - 14px),
-    0
-  );
   transition:
     opacity 0.25s ease,
     border-color 0.2s ease,

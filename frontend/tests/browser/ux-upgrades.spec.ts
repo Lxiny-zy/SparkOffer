@@ -477,3 +477,61 @@ test("Training TopicCard renders mastery, due count badge, and mobile layout wit
   expect(overflow).toBe(false);
   expect(errors).toEqual([]);
 });
+
+test("Sidebar cursor reticle stays pixel-centered on interactive buttons under hover and press scaling", async ({ page }) => {
+  const errors = await mockApi(page, async (path, route) => {
+    if (path === "/api/topics") {
+      await json(route, { python: { name: "Python 核心", icon: "Terminal", enabled: true } });
+      return true;
+    }
+    if (path === "/api/knowledge/overview") {
+      await json(route, {
+        topics: {},
+        summary: {
+          total_topics: 0,
+          enabled_topics: 0,
+          total_files: 0,
+          total_chars: 0,
+          total_chunks: 0,
+          total_evolutions: 0,
+        },
+      });
+      return true;
+    }
+    return false;
+  });
+
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.goto("/knowledge");
+
+  const navBtn = page.locator("aside.sig-sidebar").getByRole("button", { name: "知识库" });
+  await expect(navBtn).toBeVisible();
+  const btnBox = (await navBtn.boundingBox())!;
+  const targetX = Math.round(btnBox.x + btnBox.width / 2);
+  const targetY = Math.round(btnBox.y + btnBox.height / 2);
+
+  await page.mouse.move(targetX, targetY);
+  const glow = page.locator(".cursor-glow");
+  await expect(glow).toHaveClass(/is-interactive/);
+
+  await expect.poll(async () => {
+    const box = await glow.boundingBox();
+    if (!box) return 999;
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    return Math.hypot(cx - targetX, cy - targetY);
+  }).toBeLessThan(1.5);
+
+  await page.mouse.down();
+  await expect(glow).toHaveClass(/is-pressed/);
+  await expect.poll(async () => {
+    const box = await glow.boundingBox();
+    if (!box) return 999;
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    return Math.hypot(cx - targetX, cy - targetY);
+  }).toBeLessThan(1.5);
+  await page.mouse.up();
+
+  expect(errors).toEqual([]);
+});
