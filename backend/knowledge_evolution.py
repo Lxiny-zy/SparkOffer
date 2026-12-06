@@ -14,6 +14,7 @@ from backend.llm_provider import get_langchain_llm
 from backend.seed_knowledge import (
     ensure_user_overlay_file,
     is_shared_seed_user,
+    remove_tombstone_entry,
     topic_read_files,
     topic_write_dir,
     user_overlay_topic_dir,
@@ -241,18 +242,24 @@ def _append_sharded_deposit_sync(
         candidate = ensure_user_overlay_file(user_id, topic_dir.name, candidate.name)
         copied_from_seed = True
 
-    with exclusive_file_lock(file_mutation_lock_path(candidate)):
-        exists = candidate.exists()
-        existing = candidate.read_text(encoding="utf-8") if exists else ""
-        if (marker and marker in existing) or (dedup_text and dedup_text in existing):
-            return False, candidate, copied_from_seed
-        _check_knowledge_quota(
-            user_id,
-            delta_bytes=block_bytes,
-            delta_files=0 if exists else 1,
-        )
-        atomic_write_text(candidate, existing + block)
-        return True, candidate, copied_from_seed
+    try:
+        with exclusive_file_lock(file_mutation_lock_path(candidate)):
+            exists = candidate.exists()
+            existing = candidate.read_text(encoding="utf-8") if exists else ""
+            if (marker and marker in existing) or (dedup_text and dedup_text in existing):
+                return False, candidate, copied_from_seed
+            _check_knowledge_quota(
+                user_id,
+                delta_bytes=block_bytes,
+                delta_files=0 if exists else 1,
+            )
+            atomic_write_text(candidate, existing + block)
+            return True, candidate, copied_from_seed
+    except Exception:
+        if copied_from_seed:
+            candidate.unlink(missing_ok=True)
+            remove_tombstone_entry(user_id, topic_dir.name, candidate.name)
+        raise
 
 
 async def _append_sharded_deposit(

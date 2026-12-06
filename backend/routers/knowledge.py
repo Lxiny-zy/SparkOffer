@@ -6,28 +6,53 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated
 from weakref import WeakValueDictionary
 
-from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Header, Query
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from backend.auth import get_current_user
 from backend.config import settings
+from backend.embedding_tasks import (
+    get_task_queue,
+    schedule_index_rebuild,
+    try_schedule_index_rebuild,
+)
+from backend.indexer import (
+    _embedding_fingerprint_matches,
+    _shared_seed_cache_dir,
+    evict_topic_cache,
+    is_topic_enabled,
+    load_topics,
+    topic_chunk_count,
+    topic_index_exists,
+)
 from backend.seed_knowledge import (
+    SeedVersionConflict,
+    _tombstone_path,
     delete_user_topic_file,
     ensure_user_overlay_file,
+    is_seed_path,
     is_shared_seed_user,
+    list_hidden_builtin_files,
     list_user_topic_files,
+    list_user_topic_files_with_origin,
+    remove_tombstone_entry,
     resolve_user_topic_file,
+    restore_user_topic_file,
+    seed_topic_dir,
+    seed_topic_identity,
     user_overlay_topic_dir,
+    user_seed_tombstones,
 )
-from backend.indexer import load_topics, evict_topic_cache, topic_chunk_count, is_topic_enabled
-from backend.embedding_tasks import schedule_index_rebuild, try_schedule_index_rebuild, get_task_queue
-from backend.auth import get_current_user
+from backend.storage.database import get_db
 from backend.utils.durable_task import finish_durable
 from backend.utils.files import (
     atomic_write_text,
@@ -144,14 +169,21 @@ def _read_versioned_summary(
     *,
     inline_limit: int,
     topic_dir: Path | None = None,
+    rel_name: str | None = None,
+    lock: bool = True,
 ) -> dict:
     """Return one stable list snapshot, streaming the hash when not inlining."""
-    rel_name = (
-        path.relative_to(topic_dir).as_posix()
-        if topic_dir is not None
-        else path.name
+    resolved_rel_name = (
+        rel_name
+        if rel_name is not None
+        else (path.relative_to(topic_dir).as_posix() if topic_dir is not None else path.name)
     )
-    with exclusive_file_lock(file_mutation_lock_path(path)):
+    lock_ctx = (
+        exclusive_file_lock(file_mutation_lock_path(path))
+        if (lock and not is_seed_path(path))
+        else nullcontext()
+    )
+    with lock_ctx:
         if not path.exists():
             raise FileNotFoundError(path)
         stat = path.stat()
@@ -164,7 +196,7 @@ def _read_versioned_summary(
             version = _stream_content_version(path)
             loaded = False
         return {
-            "filename": rel_name,
+            "filename": resolved_rel_name,
             "content": content,
             "mtime": int(stat.st_mtime * 1000),
             "size": stat.st_size,
@@ -179,11 +211,17 @@ def _read_versioned_window(
     offset: int = 0,
     limit: int = DEFAULT_PREVIEW_WINDOW_CHARS,
     allow_missing: bool = False,
+    lock: bool = True,
 ) -> dict:
     """Stream one UTF-8 character window while hashing the full file version."""
     safe_offset = max(0, int(offset))
     safe_limit = max(1, min(int(limit), MAX_SINGLE_CORE_READ_BYTES))
-    with exclusive_file_lock(file_mutation_lock_path(path)):
+    lock_ctx = (
+        exclusive_file_lock(file_mutation_lock_path(path))
+        if (lock and not is_seed_path(path))
+        else nullcontext()
+    )
+    with lock_ctx:
         if not path.exists():
             if allow_missing:
                 return {
@@ -256,8 +294,14 @@ def _read_versioned_text(
     *,
     allow_missing: bool = False,
     max_bytes: int | None = None,
+    lock: bool = True,
 ) -> dict:
-    with exclusive_file_lock(file_mutation_lock_path(path)):
+    lock_ctx = (
+        exclusive_file_lock(file_mutation_lock_path(path))
+        if (lock and not is_seed_path(path))
+        else nullcontext()
+    )
+    with lock_ctx:
         if not path.exists():
             if allow_missing:
                 content = ""
@@ -324,9 +368,8 @@ def _delete_versioned_file(path: Path, expected_version: str | None = None) -> N
     with exclusive_file_lock(file_mutation_lock_path(path)):
         if not path.exists():
             raise FileNotFoundError(path)
-        if expected_version is not None:
-            if _stream_content_version(path) != expected_version:
-                raise _KnowledgeVersionConflict(path.name)
+        if expected_version is not None and _stream_content_version(path) != expected_version:
+            raise _KnowledgeVersionConflict(path.name)
         path.unlink()
     cleanup_file_lock(path)
 
@@ -564,6 +607,21 @@ def _topic_dir_for_user(user_id: str, topic_dir_name: str) -> Path:
     return settings.user_knowledge_path(user_id) / topic_dir_name
 
 
+def _effective_topic_files_with_origin(
+    user_id: str,
+    topic_dir_name: str,
+) -> list[tuple[str, Path, str | None, bool]]:
+    """List visible files with ``(rel, path, origin, restorable)``."""
+    shared = list_user_topic_files_with_origin(user_id, topic_dir_name)
+    if shared is not None:
+        return shared
+    topic_dir = settings.user_knowledge_path(user_id) / topic_dir_name
+    return [
+        (path.relative_to(topic_dir).as_posix(), path, None, False)
+        for path in _glob_knowledge_files(topic_dir)
+    ]
+
+
 def _effective_topic_files(user_id: str, topic_dir_name: str) -> list[tuple[str, Path]]:
     """List visible seed+overlay files, retaining virtual names separately."""
     shared = list_user_topic_files(user_id, topic_dir_name)
@@ -587,11 +645,57 @@ def _count_files(user_id: str, topic_dir_name: str) -> int:
     return len(_effective_topic_files(user_id, topic_dir_name))
 
 
-def _status_to_dict(st) -> dict:
+def _compute_queue_context(queue) -> tuple[dict[str, int], dict[str, object]]:
+    all_statuses = queue.list_statuses(limit=500)
+    pending = sorted(
+        (s for s in all_statuses if s.state == "pending"),
+        key=lambda s: (s.submitted_at, s.task_id),
+    )
+    pending_positions = {s.task_id: idx for idx, s in enumerate(pending, start=1)}
+    by_task_id = {s.task_id: s for s in all_statuses}
+    return pending_positions, by_task_id
+
+
+def _is_initial_seed_build(user_id: str, topic_dir_name: str) -> bool:
+    if not is_shared_seed_user(user_id) or seed_topic_dir(topic_dir_name) is None:
+        return False
+    try:
+        seed_identity = seed_topic_identity(topic_dir_name)
+        seed_cache = _shared_seed_cache_dir(topic_dir_name, seed_identity)
+        return not _embedding_fingerprint_matches(seed_cache)
+    except (OSError, ValueError):
+        return False
+
+
+def _durable_rebuild_statuses(user_id: str) -> dict[str, str]:
+    try:
+        conn = get_db()
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_index_rebuilds'"
+        ).fetchone()
+        if not has_tbl:
+            return {}
+        rows = conn.execute(
+            "SELECT topic, status FROM pending_index_rebuilds WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
+        return {str(row[0]): str(row[1]) for row in rows}
+    except (sqlite3.Error, OSError):
+        return {}
+
+
+def _status_to_dict(
+    st,
+    *,
+    topic_name: str | None = None,
+    queue_position: int | None = None,
+    is_initial_seed_build: bool = False,
+) -> dict:
     return {
         "task_id": st.task_id,
         "user_id": st.user_id,
         "topic": st.topic,
+        "topic_name": topic_name or st.topic,
         "label": st.label,
         "state": st.state,
         "submitted_at": st.submitted_at,
@@ -599,36 +703,101 @@ def _status_to_dict(st) -> dict:
         "finished_at": st.finished_at,
         "file_count": st.file_count,
         "retry_count": st.retry_count,
+        "max_retries": getattr(st, "max_retries", 2),
         "error": st.error,
         "message": st.message,
         "progress_done": st.progress_done,
         "progress_total": st.progress_total,
+        "queue_position": queue_position,
+        "is_initial_seed_build": is_initial_seed_build,
+        "origin_request_id": getattr(st, "origin_request_id", None) or None,
     }
 
 
 _AUTO_DEPOSIT_MARKER_RE = re.compile(r"<!--\s*自动沉淀\s+[\d\-:\s]+(?:UTC\s*)?-->")
 
 
-def _compute_topic_stats(topic: str, topic_info: dict, user_id: str) -> dict:
+def _resolve_topic_index_state(
+    topic: str,
+    topic_dir_name: str,
+    user_id: str,
+    *,
+    shared_mode: bool,
+    file_count: int,
+    chunk_count: int,
+    pending_positions: dict[str, int],
+    by_task_id: dict[str, object],
+    durable_statuses: dict[str, str],
+) -> tuple[str, int | None, str | None]:
+    st = by_task_id.get(f"rebuild:{user_id}:{topic}")
+    if st is not None:
+        state = getattr(st, "state", "")
+        if state == "running":
+            return "building", None, None
+        if state == "pending":
+            return "queued", pending_positions.get(getattr(st, "task_id", "")), None
+        if state == "failed":
+            req_id = getattr(st, "origin_request_id", None) or None
+            return "failed", None, req_id
+
+    durable_state = durable_statuses.get(topic)
+    if durable_state == "failed":
+        return "failed", None, None
+    if durable_state == "pending":
+        return "queued", None, None
+
+    if chunk_count > 0 or file_count == 0 or topic_index_exists(topic, user_id):
+        return "ready", None, None
+
+    if shared_mode and seed_topic_dir(topic_dir_name) is not None:
+        for other in by_task_id.values():
+            if getattr(other, "topic", None) != topic:
+                continue
+            other_state = getattr(other, "state", "")
+            if other_state == "running":
+                return "building", None, None
+            if other_state == "pending":
+                return "queued", pending_positions.get(getattr(other, "task_id", "")), None
+
+    return "queued", None, None
+
+
+def _compute_topic_stats(
+    topic: str,
+    topic_info: dict,
+    user_id: str,
+    *,
+    shared_mode: bool | None = None,
+    pending_positions: dict[str, int] | None = None,
+    by_task_id: dict[str, object] | None = None,
+    durable_statuses: dict[str, str] | None = None,
+) -> dict:
     """Compute file, char, chunk, auto-evolution and high-freq stats for one topic."""
     topic_dir_name = topic_info["dir"]
     hf_path = settings.user_high_freq_path(user_id) / f"{topic}.md"
+    if shared_mode is None:
+        shared_mode = is_shared_seed_user(user_id)
 
     last_evolved_at = 0
     evolution_count = 0
     last_evolved_file = ""
-    last_any_update_at = 0
+    last_user_update_at = 0
+    builtin_updated_at = 0
     file_count = 0
     total_chars = 0
 
-    for relative_name, f in _effective_topic_files(user_id, topic_dir_name):
+    for relative_name, f, origin, _restorable in _effective_topic_files_with_origin(
+        user_id, topic_dir_name,
+    ):
         file_count += 1
         try:
             mtime = int(f.stat().st_mtime * 1000)
         except OSError:
             mtime = 0
-        if mtime > last_any_update_at:
-            last_any_update_at = mtime
+        if shared_mode and origin == "builtin":
+            builtin_updated_at = max(builtin_updated_at, mtime)
+        else:
+            last_user_update_at = max(last_user_update_at, mtime)
 
         try:
             content = f.read_text(encoding="utf-8")
@@ -642,6 +811,16 @@ def _compute_topic_stats(topic: str, topic_info: dict, user_id: str) -> dict:
                 last_evolved_at = mtime
                 last_evolved_file = relative_name
 
+    if shared_mode:
+        tombstone_file = _tombstone_path(user_id, topic_dir_name)
+        if tombstone_file.exists():
+            try:
+                last_user_update_at = max(
+                    last_user_update_at, int(tombstone_file.stat().st_mtime * 1000),
+                )
+            except OSError:
+                pass
+
     last_high_freq_at = 0
     high_freq_size = 0
     if hf_path.exists():
@@ -652,7 +831,25 @@ def _compute_topic_stats(topic: str, topic_info: dict, user_id: str) -> dict:
         except OSError:
             pass
 
-    last_any_update_at = max(last_any_update_at, last_high_freq_at)
+    last_any_update_at = max(last_user_update_at, last_high_freq_at)
+    chunk_count = topic_chunk_count(topic, user_id)
+
+    if pending_positions is None or by_task_id is None:
+        pending_positions, by_task_id = _compute_queue_context(get_task_queue())
+    if durable_statuses is None:
+        durable_statuses = _durable_rebuild_statuses(user_id)
+
+    index_state, queue_position, last_error_request_id = _resolve_topic_index_state(
+        topic,
+        topic_dir_name,
+        user_id,
+        shared_mode=shared_mode,
+        file_count=file_count,
+        chunk_count=chunk_count,
+        pending_positions=pending_positions,
+        by_task_id=by_task_id,
+        durable_statuses=durable_statuses,
+    )
 
     return {
         "topic": topic,
@@ -661,13 +858,19 @@ def _compute_topic_stats(topic: str, topic_info: dict, user_id: str) -> dict:
         "enabled": is_topic_enabled(topic_info),
         "file_count": file_count,
         "total_chars": total_chars,
-        "chunk_count": topic_chunk_count(topic, user_id),
+        "chunk_count": chunk_count,
         "last_any_update_at": last_any_update_at,
+        "last_updated": last_any_update_at,
+        "builtin_updated_at": builtin_updated_at,
         "last_evolved_at": last_evolved_at,
         "last_evolved_file": last_evolved_file,
         "evolution_count": evolution_count,
         "last_high_freq_at": last_high_freq_at,
         "high_freq_size": high_freq_size,
+        "index_state": index_state,
+        "is_shared_seed": shared_mode,
+        "queue_position": queue_position,
+        "last_error_request_id": last_error_request_id,
     }
 
 
@@ -676,12 +879,24 @@ async def get_knowledge_overview(user_id: str = Depends(get_current_user)):
     """Return aggregated per-topic stats and summary counts for the Knowledge Base overview."""
     def _compute() -> dict:
         topics = load_topics(user_id)
+        shared_mode = is_shared_seed_user(user_id)
+        pending_positions, by_task_id = _compute_queue_context(get_task_queue())
+        durable_statuses = _durable_rebuild_statuses(user_id)
         per_topic = {
-            key: _compute_topic_stats(key, info, user_id)
+            key: _compute_topic_stats(
+                key,
+                info,
+                user_id,
+                shared_mode=shared_mode,
+                pending_positions=pending_positions,
+                by_task_id=by_task_id,
+                durable_statuses=durable_statuses,
+            )
             for key, info in topics.items()
             if isinstance(info, dict) and "dir" in info
         }
         return {
+            "is_shared_seed": shared_mode,
             "topics": per_topic,
             "summary": {
                 "total_topics": len(per_topic),
@@ -702,19 +917,21 @@ async def get_core_knowledge(topic: str, user_id: str = Depends(get_current_user
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
     topic_dir_name = topics[topic]["dir"]
-    topic_dir = _topic_dir_for_user(user_id, topic_dir_name)
 
     def _read_all() -> list[dict]:
         # Synchronous full-text reads of every file — pushed to a worker thread so
         # a topic with many 30万字 files can't stall the event loop while it reads.
         out = []
         budget = MAX_CORE_RESPONSE_BYTES
-        for rel_name, f in _effective_topic_files(user_id, topic_dir_name):
+        for rel_name, f, origin, restorable in _effective_topic_files_with_origin(
+            user_id, topic_dir_name,
+        ):
             try:
                 snapshot = _read_versioned_summary(
                     f,
                     inline_limit=min(MAX_CORE_INLINE_BYTES, max(0, budget)),
-                    topic_dir=None,
+                    rel_name=rel_name,
+                    lock=not is_seed_path(f),
                 )
             except (OSError, UnicodeError):
                 try:
@@ -732,12 +949,27 @@ async def get_core_knowledge(topic: str, user_id: str = Depends(get_current_user
                     "content_loaded": False,
                     "version": None,
                 }
+            snapshot["origin"] = origin
+            snapshot["restorable"] = restorable
             if snapshot["content_loaded"]:
                 budget -= len(snapshot["content"].encode("utf-8"))
             out.append(snapshot)
         return out
 
     return await asyncio.to_thread(_read_all)
+
+
+@router.get("/knowledge/{topic}/hidden-builtins")
+async def get_hidden_builtins(topic: str, user_id: str = Depends(get_current_user)):
+    """List tombstoned built-in seed files that can be restored."""
+    topics = await asyncio.to_thread(load_topics, user_id)
+    if topic not in topics:
+        raise HTTPException(400, f"Unknown topic: {topic}")
+    topic_dir_name = topics[topic]["dir"]
+    items = await asyncio.to_thread(list_hidden_builtin_files, user_id, topic_dir_name)
+    return {
+        "items": [{"filename": filename, "size": size} for filename, size in items],
+    }
 
 
 def _core_media_type(filename: str) -> str:
@@ -796,6 +1028,7 @@ async def get_core_file(
     filepath = _effective_topic_file(user_id, topic_dir_name, rel_filename)
     if filepath is None:
         raise HTTPException(404, f"File not found: {rel_filename}")
+    use_lock = not is_seed_path(filepath)
     if offset is not None or limit is not None:
         try:
             window = await asyncio.to_thread(
@@ -803,6 +1036,7 @@ async def get_core_file(
                 filepath,
                 offset=offset or 0,
                 limit=limit or DEFAULT_PREVIEW_WINDOW_CHARS,
+                lock=use_lock,
             )
         except FileNotFoundError:
             raise HTTPException(404, f"File not found: {rel_filename}")
@@ -823,6 +1057,7 @@ async def get_core_file(
             _read_versioned_text,
             filepath,
             max_bytes=MAX_SINGLE_CORE_READ_BYTES,
+            lock=use_lock,
         )
     except FileNotFoundError:
         raise HTTPException(404, f"File not found: {rel_filename}")
@@ -841,6 +1076,71 @@ async def get_core_file(
     }
 
 
+def _cow_and_write_shared_file(
+    user_id: str,
+    topic_dir_name: str,
+    rel_filename: str,
+    content: str,
+    expected_version: str | None,
+) -> tuple[bool, dict]:
+    """Perform CAS + quota check before copy-on-write, rolling back on write failure."""
+    overlay_dir = user_overlay_topic_dir(user_id, topic_dir_name)
+    overlay_path = overlay_dir.joinpath(*rel_filename.split("/"))
+    if overlay_path.is_file():
+        written = _write_versioned_text(
+            overlay_path,
+            content,
+            expected_version=expected_version,
+            require_exists=True,
+            quota_user_id=user_id,
+        )
+        return True, written
+
+    seed_dir = seed_topic_dir(topic_dir_name)
+    tombstones = user_seed_tombstones(user_id, topic_dir_name)
+    seed_path = seed_dir.joinpath(*rel_filename.split("/")) if seed_dir is not None else None
+    if (
+        seed_path is None
+        or not seed_path.is_file()
+        or seed_path.is_symlink()
+        or rel_filename in tombstones
+    ):
+        raise FileNotFoundError(rel_filename)
+
+    seed_version = _stream_content_version(seed_path)
+    if expected_version is not None and seed_version != expected_version:
+        raise _KnowledgeVersionConflict(rel_filename)
+
+    if _content_version(content) == seed_version:
+        stat = seed_path.stat()
+        return False, {
+            "version": seed_version,
+            "mtime": int(stat.st_mtime * 1000),
+            "size": stat.st_size,
+        }
+
+    _check_knowledge_quota(
+        user_id,
+        delta_bytes=len(content.encode("utf-8")),
+        delta_files=1,
+    )
+    created_overlay = ensure_user_overlay_file(user_id, topic_dir_name, rel_filename)
+    try:
+        written = _write_versioned_text(
+            created_overlay,
+            content,
+            expected_version=expected_version,
+            require_exists=True,
+            quota_user_id=user_id,
+        )
+    except Exception:
+        created_overlay.unlink(missing_ok=True)
+        cleanup_file_lock(created_overlay)
+        remove_tombstone_entry(user_id, topic_dir_name, rel_filename)
+        raise
+    return True, written
+
+
 @router.put("/knowledge/{topic}/core/{filename:path}")
 async def update_core_knowledge(topic: str, filename: str, body: KnowledgeContentRequest,
                                 user_id: str = Depends(get_current_user)):
@@ -857,28 +1157,82 @@ async def update_core_knowledge(topic: str, filename: str, body: KnowledgeConten
     _check_doc_size(content)
     expected_version = _body_value(body, "expected_version", None)
     user_lock = _get_user_knowledge_lock(user_id)
+    changed = True
     try:
         async with user_lock:
-            filepath = await asyncio.to_thread(
-                ensure_user_overlay_file, user_id, topic_dir_name, rel_filename,
-            ) if is_shared_seed_user(user_id) else source_filepath
-            written = await asyncio.to_thread(
-                _write_versioned_text,
-                filepath,
-                content,
-                expected_version=expected_version,
-                require_exists=True,
-                quota_user_id=user_id,
-            )
+            if is_shared_seed_user(user_id):
+                changed, written = await asyncio.to_thread(
+                    _cow_and_write_shared_file,
+                    user_id,
+                    topic_dir_name,
+                    rel_filename,
+                    content,
+                    expected_version,
+                )
+            else:
+                written = await asyncio.to_thread(
+                    _write_versioned_text,
+                    source_filepath,
+                    content,
+                    expected_version=expected_version,
+                    require_exists=True,
+                    quota_user_id=user_id,
+                )
     except _KnowledgeVersionConflict as exc:
         raise HTTPException(
             409, "File changed since it was loaded; reload before saving."
         ) from exc
     except FileNotFoundError as exc:
         raise HTTPException(404, f"File not found: {rel_filename}") from exc
-    evict_topic_cache(topic, user_id)
-    schedule_index_rebuild(topic, user_id)
+    if changed:
+        evict_topic_cache(topic, user_id)
+        schedule_index_rebuild(topic, user_id)
     return {"ok": True, **written}
+
+
+@router.post("/knowledge/{topic}/core/{filename:path}/restore")
+async def restore_core_knowledge(
+    topic: str,
+    filename: str,
+    user_id: str = Depends(get_current_user),
+    expected_version: Annotated[
+        str | None,
+        Header(alias="If-Match", pattern=r"^[a-f0-9]{64}$"),
+    ] = None,
+):
+    """Restore a modified or hidden built-in file back to the shared seed version."""
+    topics = await asyncio.to_thread(load_topics, user_id)
+    if topic not in topics:
+        raise HTTPException(400, f"Unknown topic: {topic}")
+    if not is_shared_seed_user(user_id):
+        raise HTTPException(400, "Built-in restore is only supported for shared-seed users")
+    topic_dir_name = topics[topic]["dir"]
+    topic_dir = _topic_dir_for_user(user_id, topic_dir_name)
+    rel_filename = _validate_rel_filename(filename, topic_dir)
+    user_lock = _get_user_knowledge_lock(user_id)
+    try:
+        async with user_lock:
+            changed = await asyncio.to_thread(
+                restore_user_topic_file,
+                user_id,
+                topic_dir_name,
+                rel_filename,
+                expected_version=expected_version,
+            )
+    except SeedVersionConflict as exc:
+        raise HTTPException(
+            409, "File changed since it was loaded; reload before restoring."
+        ) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, f"Built-in file not found: {rel_filename}") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    task_id: str | None = None
+    if changed:
+        evict_topic_cache(topic, user_id)
+        task_id = schedule_index_rebuild(topic, user_id)
+    return {"status": "ok", "filename": rel_filename, "task_id": task_id}
 
 
 @router.delete("/knowledge/{topic}/core/{filename:path}")
@@ -902,20 +1256,21 @@ async def delete_core_knowledge(topic: str, filename: str,
         raise HTTPException(404, f"File not found: {rel_filename}")
     try:
         if is_shared_seed_user(user_id):
-            if expected_version is not None and await asyncio.to_thread(
-                _stream_content_version, filepath,
-            ) != expected_version:
-                raise _KnowledgeVersionConflict(rel_filename)
-            deleted = await asyncio.to_thread(
-                delete_user_topic_file, user_id, topic_dir_name, rel_filename,
-            )
+            async with _get_user_knowledge_lock(user_id):
+                deleted = await asyncio.to_thread(
+                    delete_user_topic_file,
+                    user_id,
+                    topic_dir_name,
+                    rel_filename,
+                    expected_version=expected_version,
+                )
             if not deleted:
                 raise FileNotFoundError(filepath)
         else:
             await asyncio.to_thread(
                 _delete_versioned_file, filepath, expected_version,
             )
-    except _KnowledgeVersionConflict as exc:
+    except (SeedVersionConflict, _KnowledgeVersionConflict) as exc:
         raise HTTPException(
             409, "File changed since it was loaded; reload before deleting."
         ) from exc
@@ -1035,7 +1390,46 @@ async def upload_core_knowledge(topic: str, files: list[UploadFile] = File(...),
         for temp_path in temp_paths:
             temp_path.unlink(missing_ok=True)
 
-    return {"ok": True, "saved": saved, "skipped": skipped, "rejected": rejected}
+    payload: dict = {"ok": True, "saved": saved, "skipped": skipped, "rejected": rejected}
+    if saved:
+        payload["saved_items"] = [
+            {
+                "saved_as": saved_as,
+                "original_name": original_name,
+                "renamed": saved_as != original_name,
+            }
+            for (original_name, _temp_path), saved_as in zip(staged, saved)
+        ]
+    return payload
+
+
+def _write_generated_readme(
+    user_id: str,
+    topic_dir_name: str,
+    readme_path: Path,
+    content: str,
+) -> None:
+    if not is_shared_seed_user(user_id):
+        _write_versioned_text(readme_path, content, quota_user_id=user_id)
+        return
+
+    existed_before = readme_path.exists()
+    old_bytes = readme_path.stat().st_size if existed_before else 0
+    new_bytes = len(content.encode("utf-8"))
+    _check_knowledge_quota(
+        user_id,
+        delta_bytes=new_bytes - old_bytes,
+        delta_files=0 if existed_before else 1,
+    )
+    target = ensure_user_overlay_file(user_id, topic_dir_name, "README.md")
+    try:
+        _write_versioned_text(target, content, quota_user_id=user_id)
+    except Exception:
+        if not existed_before:
+            target.unlink(missing_ok=True)
+            cleanup_file_lock(target)
+            remove_tombstone_entry(user_id, topic_dir_name, "README.md")
+        raise
 
 
 @router.post("/knowledge/{topic}/generate")
@@ -1043,7 +1437,8 @@ async def generate_core_knowledge(topic: str, user_id: str = Depends(get_current
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
-    topic_dir = _topic_dir_for_user(user_id, topics[topic]["dir"])
+    topic_dir_name = topics[topic]["dir"]
+    topic_dir = _topic_dir_for_user(user_id, topic_dir_name)
     readme_path = topic_dir / "README.md"
     if not await asyncio.to_thread(readme_path.exists):
         user_lock = _get_user_knowledge_lock(user_id)
@@ -1055,9 +1450,13 @@ async def generate_core_knowledge(topic: str, user_id: str = Depends(get_current
                     delta_bytes=1,
                     delta_files=1,
                 )
-    from langchain_core.messages import SystemMessage, HumanMessage
-    from backend.utils.sse_helpers import stream_llm_sse, streaming_response, sse_event
-    from backend.prompts.core_knowledge import CORE_KNOWLEDGE_SYSTEM, build_core_knowledge_prompt
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    from backend.prompts.core_knowledge import (
+        CORE_KNOWLEDGE_SYSTEM,
+        build_core_knowledge_prompt,
+    )
+    from backend.utils.sse_helpers import sse_event, stream_llm_sse, streaming_response
 
     topic_name = topics[topic].get("name", topic)
     lc_messages = [
@@ -1084,10 +1483,11 @@ async def generate_core_knowledge(topic: str, user_id: str = Depends(get_current
             async with user_lock:
                 _check_doc_size(content)
                 await asyncio.to_thread(
-                    _write_versioned_text,
+                    _write_generated_readme,
+                    user_id,
+                    topic_dir_name,
                     readme_path,
                     content,
-                    quota_user_id=user_id,
                 )
         except HTTPException as exc:
             yield sse_event({"type": "error", "message": str(exc.detail)})
@@ -1261,8 +1661,33 @@ async def rebuild_all_topics(user_id: str = Depends(get_current_user)):
 async def get_rebuild_status(user_id: str = Depends(get_current_user)):
     """Return all rebuild task statuses for the current user (newest first)."""
     queue = get_task_queue()
-    statuses = queue.list_statuses(user_id=user_id, task_id_prefix=f"rebuild:{user_id}:")
-    return {"tasks": [_status_to_dict(s) for s in statuses]}
+    topics = await asyncio.to_thread(load_topics, user_id)
+
+    def _serialize() -> list[dict]:
+        pending_positions, _ = _compute_queue_context(queue)
+        statuses = queue.list_statuses(user_id=user_id, task_id_prefix=f"rebuild:{user_id}:")
+        out = []
+        for st in statuses:
+            info = topics.get(st.topic) if isinstance(topics, dict) else None
+            topic_name = info.get("name", st.topic) if isinstance(info, dict) else st.topic
+            dir_name = info.get("dir", st.topic) if isinstance(info, dict) else st.topic
+            q_pos = pending_positions.get(st.task_id) if st.state == "pending" else None
+            initial = (
+                _is_initial_seed_build(user_id, dir_name)
+                if st.state in {"pending", "running"}
+                else False
+            )
+            out.append(
+                _status_to_dict(
+                    st,
+                    topic_name=topic_name,
+                    queue_position=q_pos,
+                    is_initial_seed_build=initial,
+                )
+            )
+        return out
+
+    return {"tasks": await asyncio.to_thread(_serialize)}
 
 
 @router.get("/knowledge/rebuild-status/{task_id:path}")
@@ -1272,7 +1697,27 @@ async def get_rebuild_task_status(task_id: str, user_id: str = Depends(get_curre
     st = queue.get_status(task_id)
     if not st or st.user_id != user_id:
         raise HTTPException(404, "Task not found")
-    return _status_to_dict(st)
+    topics = await asyncio.to_thread(load_topics, user_id)
+
+    def _serialize() -> dict:
+        pending_positions, _ = _compute_queue_context(queue)
+        info = topics.get(st.topic) if isinstance(topics, dict) else None
+        topic_name = info.get("name", st.topic) if isinstance(info, dict) else st.topic
+        dir_name = info.get("dir", st.topic) if isinstance(info, dict) else st.topic
+        q_pos = pending_positions.get(st.task_id) if st.state == "pending" else None
+        initial = (
+            _is_initial_seed_build(user_id, dir_name)
+            if st.state in {"pending", "running"}
+            else False
+        )
+        return _status_to_dict(
+            st,
+            topic_name=topic_name,
+            queue_position=q_pos,
+            is_initial_seed_build=initial,
+        )
+
+    return await asyncio.to_thread(_serialize)
 
 
 @router.get("/knowledge/{topic}/stats")

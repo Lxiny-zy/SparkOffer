@@ -33,10 +33,23 @@ def cleanup_file_lock(path: Path) -> None:
         pass
 
 
+def _assert_not_seed_tree(path: Path) -> None:
+    """Guard against creating lock sidecars inside the read-only shared seed corpus."""
+    from backend.config import settings
+
+    seed_root = (settings.base_dir / "data" / "knowledge").resolve(strict=False)
+    resolved = Path(path).resolve(strict=False)
+    if resolved == seed_root or seed_root in resolved.parents:
+        raise PermissionError(
+            f"Refusing to create lock sidecar inside read-only seed directory: {path}"
+        )
+
+
 @contextmanager
 def exclusive_file_lock(path: Path, *, timeout: float = 30.0):
     """Cross-process exclusive lock backed by a persistent sidecar file."""
     path = Path(path)
+    _assert_not_seed_tree(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = path.open("a+b")
     deadline = time.monotonic() + timeout

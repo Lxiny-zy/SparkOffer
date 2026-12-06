@@ -20,7 +20,12 @@ from backend.indexer import (
 from backend.utils.files import atomic_write_text, file_mutation_lock_path
 from backend.memory import get_profile, _load_profile, profile_transaction
 from backend.seed_knowledge import (
-    is_shared_seed_user, resolve_user_topic_file, topic_write_dir,
+    _tombstone_path,
+    clear_topic_tombstones,
+    is_shared_seed_user,
+    list_seed_dir_names,
+    resolve_user_topic_file,
+    topic_write_dir,
 )
 from backend.storage.database import get_db
 from backend.storage.sessions import (
@@ -170,12 +175,20 @@ def create_topic(body: TopicCreateRequest, user_id: str = Depends(get_current_us
     if not name:
         raise HTTPException(400, "name is required")
 
-    key = raw_key.strip()
+    seed_dirs = {seed_name.casefold(): seed_name for seed_name in list_seed_dir_names()}
+    raw_trimmed = raw_key.strip()
+    key = re.sub(r"[^a-zA-Z0-9_-]", "", raw_trimmed)
     if not key:
         key = uuid.uuid4().hex[:8]
-    key = re.sub(r'[^a-zA-Z0-9_-]', '', key)
-    if not key:
-        key = uuid.uuid4().hex[:8]
+        while key.casefold() in seed_dirs:
+            key = uuid.uuid4().hex[:8]
+    elif key.casefold() in seed_dirs and (
+        raw_trimmed != key or key != seed_dirs[key.casefold()]
+    ):
+        raise HTTPException(
+            409,
+            f"Topic directory '{key}' collides with built-in seed directory '{seed_dirs[key.casefold()]}'",
+        )
     if key.casefold() in _WINDOWS_RESERVED_TOPIC_KEYS:
         raise HTTPException(400, f"Topic key '{key}' is reserved")
 
@@ -275,6 +288,9 @@ def delete_topic(key: str, user_id: str = Depends(get_current_user)):
     knowledge_root = _tenant_knowledge_root(user_id).resolve()
     tombstone = knowledge_root / f".topic-delete-{uuid.uuid4().hex}"
     topic_dir = None
+    dir_name: str | None = None
+    orig_tombstone: Path | None = None
+    staged_tombstone: Path | None = None
     moved = False
     deleted_display_name: str | None = None
     with index_mutation_lock(key, user_id):
@@ -288,12 +304,20 @@ def delete_topic(key: str, user_id: str = Depends(get_current_user)):
                     if isinstance(topic_info, dict)
                     else key
                 )
-                topic_dir = (knowledge_root / topic_info["dir"]).resolve()
+                dir_name = topic_info["dir"]
+                topic_dir = (knowledge_root / dir_name).resolve()
                 if topic_dir == knowledge_root or knowledge_root not in topic_dir.parents:
                     raise HTTPException(400, "Invalid topic directory")
                 if topic_dir.exists():
                     os.replace(topic_dir, tombstone)
                     moved = True
+                candidate_tombstone = _tombstone_path(user_id, dir_name)
+                if candidate_tombstone.exists() or candidate_tombstone.is_symlink():
+                    orig_tombstone = candidate_tombstone
+                    staged_tombstone = candidate_tombstone.with_name(
+                        f".{dir_name}.json.delete-{uuid.uuid4().hex}"
+                    )
+                    os.replace(orig_tombstone, staged_tombstone)
                 # Drop persisted state while the source can still be restored
                 # if invalidation or topics.json persistence fails.
                 invalidate_topic_index(key, user_id, strict=True)
@@ -327,7 +351,23 @@ def delete_topic(key: str, user_id: str = Depends(get_current_user)):
                 and not topic_dir.exists()
             ):
                 os.replace(tombstone, topic_dir)
+            if (
+                staged_tombstone is not None
+                and orig_tombstone is not None
+                and staged_tombstone.exists()
+                and not orig_tombstone.exists()
+            ):
+                os.replace(staged_tombstone, orig_tombstone)
             raise
+
+    if staged_tombstone is not None:
+        try:
+            if staged_tombstone.exists() or staged_tombstone.is_symlink():
+                staged_tombstone.unlink()
+        except OSError as exc:
+            logger.warning("Unable to remove staged tombstone file %s: %s", staged_tombstone, exc)
+    if dir_name is not None:
+        clear_topic_tombstones(user_id, dir_name)
 
     high_freq_file = settings.user_high_freq_path(user_id) / f"{key}.md"
     for target in (high_freq_file, file_mutation_lock_path(high_freq_file)):

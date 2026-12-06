@@ -83,25 +83,47 @@ def _reject_public_default_owner_password(password_hash: str) -> None:
 
 
 def _init_user_knowledge(user_id: str):
-    """Initialize topic metadata and share the immutable seed corpus when safe."""
+    """Initialize topic metadata and share the immutable seed corpus for a new user."""
     global_knowledge = settings.base_dir / "data" / "knowledge"
     global_topics = settings.base_dir / "data" / "topics.json"
 
     user_knowledge = settings.user_knowledge_path(user_id)
     user_topics = settings.user_topics_path(user_id)
 
-    # A new, empty account opts into a read-only shared seed corpus plus a private
-    # copy-on-write overlay. Populated legacy accounts keep their private source
-    # tree; never infer that their files are disposable seed copies.
+    # Only newly created accounts opt into the read-only shared seed corpus plus
+    # copy-on-write overlay. Existing legacy accounts keep their private source
+    # tree; never infer that missing or empty dirs are disposable seed copies.
     if global_knowledge.exists() and not user_knowledge.exists():
-        from backend.seed_knowledge import enable_shared_seed_for_user
-        if enable_shared_seed_for_user(user_id):
+        from backend.seed_knowledge import (
+            enable_shared_seed_for_user,
+            is_shared_seed_user,
+        )
+
+        if is_shared_seed_user(user_id) or enable_shared_seed_for_user(user_id):
+            user_knowledge.mkdir(parents=True, exist_ok=True)
             logger.info("Initialized shared knowledge view for user %s", user_id)
         else:
             shutil.copytree(global_knowledge, user_knowledge)
             logger.info("Initialized private knowledge copy for user %s", user_id)
 
     # Copy topics.json
+    if global_topics.exists() and not user_topics.exists():
+        user_topics.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(global_topics, user_topics)
+        logger.info(f"Initialized topics.json for user {user_id}")
+
+
+def _repair_existing_user_knowledge(user_id: str) -> None:
+    """Repair partial shared-seed registration state without converting legacy users."""
+    from backend.seed_knowledge import is_shared_seed_user
+
+    global_topics = settings.base_dir / "data" / "topics.json"
+    user_knowledge = settings.user_knowledge_path(user_id)
+    user_topics = settings.user_topics_path(user_id)
+
+    if is_shared_seed_user(user_id):
+        user_knowledge.mkdir(parents=True, exist_ok=True)
+
     if global_topics.exists() and not user_topics.exists():
         user_topics.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(global_topics, user_topics)
@@ -461,7 +483,7 @@ def ensure_default_user():
                 email,
                 migrated,
             )
-        _init_user_knowledge(uid)
+        _repair_existing_user_knowledge(uid)
         return
     collision = conn.execute("SELECT email FROM users WHERE id = ?", (uid,)).fetchone()
     if collision:
@@ -512,7 +534,7 @@ def authenticate_user(email: str, password: str) -> dict | None:
         return None
     if not _verify_password(password, row["password"]):
         return None
-    _init_user_knowledge(row["id"])
+    _repair_existing_user_knowledge(row["id"])
     return {
         "id": row["id"],
         "email": row["email"],
