@@ -85,6 +85,12 @@ services:
       - VECTOR_BACKEND=${VECTOR_BACKEND:-qdrant}
       - QDRANT_URL=${QDRANT_URL:-http://qdrant:6333}
       - QDRANT_API_KEY=${QDRANT_API_KEY:?Set QDRANT_API_KEY in .env}
+      # A synchronous KB build submits bounded parallel batches; retain one
+      # admission slot for interactive query embeddings on the shared host.
+      - EMBEDDING_CONCURRENCY=${EMBEDDING_CONCURRENCY:-3}
+      - EMBEDDING_CHANNEL_CONCURRENCY=${EMBEDDING_CHANNEL_CONCURRENCY:-3}
+      - EMBEDDING_USER_CONCURRENCY=${EMBEDDING_USER_CONCURRENCY:-3}
+      - EMBEDDING_BACKGROUND_CONCURRENCY=${EMBEDDING_BACKGROUND_CONCURRENCY:-2}
       # Trust the frontend and the proxy-network gateway used by host TLS ingress.
       - TRUSTED_PROXY_CIDRS=${TRUSTED_PROXY_CIDRS:-172.30.10.1/32,172.30.10.10/32}
       # ── Resource-shaped knobs ──
@@ -94,12 +100,15 @@ services:
       # only a handful are ever hot, and 50 residents would dominate the memory
       # limit above.
       - INDEX_CACHE_MAX_SIZE=${INDEX_CACHE_MAX_SIZE:-8}
-      # One background embedding worker: with a sub-1.0 CPU quota, a second worker
-      # only adds contention with the event loop serving SSE heartbeats.
+      # One queued index-rebuild task at a time. Its API batches are independently
+      # bounded below and still share global embedding admission with queries.
       - EMBEDDING_QUEUE_WORKERS=${EMBEDDING_QUEUE_WORKERS:-1}
-      # Concurrent embedding batches inside LlamaIndex's own thread pool. The
-      # upstream default (4) is throughput-oriented and assumes spare cores.
+      # Bounded KB-batch thread pool. Sync LlamaIndex indexing does not apply
+      # num_workers itself; indexer.py uses this limit explicitly.
       - EMBED_NUM_WORKERS=${EMBED_NUM_WORKERS:-2}
+      # Keep at the common DashScope-compatible per-request limit unless the
+      # configured embedding provider has been verified to accept a higher cap.
+      - EMBED_BATCH_SIZE=${EMBED_BATCH_SIZE:-10}
     depends_on:
       redis:
         condition: service_healthy

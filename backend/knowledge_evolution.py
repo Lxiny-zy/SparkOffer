@@ -11,6 +11,13 @@ from fastapi import HTTPException
 
 from backend.config import settings
 from backend.llm_provider import get_langchain_llm
+from backend.seed_knowledge import (
+    ensure_user_overlay_file,
+    is_shared_seed_user,
+    topic_read_files,
+    topic_write_dir,
+    user_overlay_topic_dir,
+)
 from backend.utils.files import (
     atomic_write_text,
     exclusive_file_lock,
@@ -86,12 +93,51 @@ def _utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
-def _list_deposit_shards(topic_dir: Path, base_stem: str) -> list[Path]:
-    """Return existing deposit shards in numeric order: stem.md, stem_2.md, ..."""
+def _shared_topic_entries(topic_dir: Path, user_id: str) -> list[tuple[str, Path]] | None:
+    """Effective seed+overlay listing when ``topic_dir`` is a shared-seed overlay.
+
+    Returns None for legacy users (and any directory that is not this user's
+    overlay), whose deposit shards live only in ``topic_dir`` itself.
+    """
+    if not user_id or not is_shared_seed_user(user_id):
+        return None
+    if topic_dir != user_overlay_topic_dir(user_id, topic_dir.name):
+        return None
+    return topic_read_files(user_id, topic_dir.name)
+
+
+def _is_read_only_shard(shard: Path, topic_dir: Path) -> bool:
+    """A shard outside the write dir is an immutable shared seed file.
+
+    Seed files are read without ``exclusive_file_lock``: the lock sidecar is
+    created next to the file, which would write into ``data/knowledge``.
+    """
+    return shard.parent != topic_dir
+
+
+def _list_deposit_shards(topic_dir: Path, base_stem: str, user_id: str = "") -> list[Path]:
+    """Return existing deposit shards in numeric order: stem.md, stem_2.md, ...
+
+    For shared-seed users the listing is the effective view (seed shards not
+    tombstoned, overridden by overlay shards), so returned paths may be seed
+    files that callers must treat as read-only.
+    """
     primary = topic_dir / f"{base_stem}.md"
+    shard_re = re.compile(rf"^{re.escape(base_stem)}_(\d+)\.md$")
+    shared = _shared_topic_entries(topic_dir, user_id)
+    if shared is not None:
+        shared_numbered: list[tuple[int, Path]] = []
+        for relative, path in shared:
+            if relative == primary.name:
+                shared_numbered.append((1, path))
+                continue
+            m = shard_re.match(relative)
+            if m and int(m.group(1)) >= 2:
+                shared_numbered.append((int(m.group(1)), path))
+        shared_numbered.sort(key=lambda item: item[0])
+        return [p for _, p in shared_numbered]
     if not topic_dir.exists():
         return [primary] if primary.exists() else []
-    shard_re = re.compile(rf"^{re.escape(base_stem)}_(\d+)\.md$")
     numbered: list[tuple[int, Path]] = []
     if primary.exists():
         numbered.append((1, primary))
@@ -107,11 +153,16 @@ def _list_deposit_shards(topic_dir: Path, base_stem: str) -> list[Path]:
     return [p for _, p in numbered]
 
 
-def _marker_exists_in_shards_sync(topic_dir: Path, base_stem: str, marker: str) -> bool:
+def _marker_exists_in_shards_sync(
+    topic_dir: Path, base_stem: str, marker: str, user_id: str = "",
+) -> bool:
     if not marker:
         return False
-    for shard in _list_deposit_shards(topic_dir, base_stem):
-        if _marker_exists_sync(shard, marker):
+    for shard in _list_deposit_shards(topic_dir, base_stem, user_id):
+        if _is_read_only_shard(shard, topic_dir):
+            if marker in shard.read_text(encoding="utf-8"):
+                return True
+        elif _marker_exists_sync(shard, marker):
             return True
     return False
 
@@ -124,7 +175,7 @@ async def _marker_exists_in_shards(
     lock = _get_writeback_lock(user_id, topic_dir / f"{base_stem}.md")
     async with lock:
         return await asyncio.to_thread(
-            _marker_exists_in_shards_sync, topic_dir, base_stem, marker,
+            _marker_exists_in_shards_sync, topic_dir, base_stem, marker, user_id,
         )
 
 
@@ -136,17 +187,28 @@ def _append_sharded_deposit_sync(
     user_id: str,
     marker: str = "",
     dedup_text: str = "",
-) -> tuple[bool, Path]:
-    """Append ``block`` into an active shard <= MAX_DEPOSIT_SHARD_BYTES under quota."""
+) -> tuple[bool, Path, bool]:
+    """Append ``block`` into an active shard <= MAX_DEPOSIT_SHARD_BYTES under quota.
+
+    Returns ``(appended, shard, copied_from_seed)``. ``copied_from_seed`` is
+    True when the active shard was an immutable shared seed file that had to
+    be copied into the tenant overlay (and tombstoned) before the append; the
+    whole overlay file is then new to the index, not just ``block``.
+    """
     from backend.routers.knowledge import _check_knowledge_quota
 
     topic_dir.mkdir(parents=True, exist_ok=True)
-    shards = _list_deposit_shards(topic_dir, base_stem)
+    shards = _list_deposit_shards(topic_dir, base_stem, user_id)
     for shard in shards:
+        if _is_read_only_shard(shard, topic_dir):
+            existing = shard.read_text(encoding="utf-8")
+            if (marker and marker in existing) or (dedup_text and dedup_text in existing):
+                return False, shard, False
+            continue
         with exclusive_file_lock(file_mutation_lock_path(shard)):
             existing = shard.read_text(encoding="utf-8") if shard.exists() else ""
             if (marker and marker in existing) or (dedup_text and dedup_text in existing):
-                return False, shard
+                return False, shard, False
 
     block_bytes = len(block.encode("utf-8"))
     if shards:
@@ -166,18 +228,31 @@ def _append_sharded_deposit_sync(
     else:
         candidate = topic_dir / f"{base_stem}.md"
 
+    copied_from_seed = False
+    if _is_read_only_shard(candidate, topic_dir):
+        # Copy-on-write: never append into data/knowledge. Check quota for the
+        # copied seed bytes plus the block before publishing the overlay copy.
+        seed_bytes = candidate.stat().st_size
+        _check_knowledge_quota(
+            user_id,
+            delta_bytes=seed_bytes + block_bytes,
+            delta_files=1,
+        )
+        candidate = ensure_user_overlay_file(user_id, topic_dir.name, candidate.name)
+        copied_from_seed = True
+
     with exclusive_file_lock(file_mutation_lock_path(candidate)):
         exists = candidate.exists()
         existing = candidate.read_text(encoding="utf-8") if exists else ""
         if (marker and marker in existing) or (dedup_text and dedup_text in existing):
-            return False, candidate
+            return False, candidate, copied_from_seed
         _check_knowledge_quota(
             user_id,
             delta_bytes=block_bytes,
             delta_files=0 if exists else 1,
         )
         atomic_write_text(candidate, existing + block)
-        return True, candidate
+        return True, candidate, copied_from_seed
 
 
 async def _append_sharded_deposit(
@@ -188,7 +263,7 @@ async def _append_sharded_deposit(
     user_id: str,
     marker: str = "",
     dedup_text: str = "",
-) -> tuple[bool, Path]:
+) -> tuple[bool, Path, bool]:
     from backend.routers.knowledge import _get_user_knowledge_lock
 
     user_lock = _get_user_knowledge_lock(user_id)
@@ -204,6 +279,20 @@ async def _append_sharded_deposit(
                 marker=marker,
                 dedup_text=dedup_text,
             )
+
+
+def _schedule_copied_seed_rebuild(topic: str, user_id: str) -> None:
+    """Reconcile a copy-on-write overlay file from its durable source.
+
+    An incremental insert would embed only the new fragment while the copied
+    seed text now lives under a tombstoned path; the manifest-based rebuild
+    re-reads the effective seed+overlay view instead (same as a UI edit).
+    """
+    from backend.embedding_tasks import schedule_index_rebuild
+    from backend.indexer import evict_topic_cache
+
+    evict_topic_cache(topic, user_id)
+    schedule_index_rebuild(topic, user_id)
 
 from backend.prompts.knowledge_evolution import KNOWLEDGE_EXTRACT_PROMPT as _EXTRACT_PROMPT  # prompt 已集中到 prompts/
 
@@ -258,7 +347,7 @@ async def extract_and_writeback(
             f"\n\n---\n\n<!-- 自动沉淀 {_utc_stamp()} -->"
             f"{operation_marker}\n\n"
         )
-        appended, target = await _append_sharded_deposit(
+        appended, target, copied_from_seed = await _append_sharded_deposit(
             topics,
             "自动沉淀",
             header + extracted + "\n",
@@ -268,6 +357,10 @@ async def extract_and_writeback(
         if not appended:
             from backend.indexer import mark_topic_index_dirty
             await asyncio.to_thread(mark_topic_index_dirty, topic, user_id)
+            return True
+        if copied_from_seed:
+            _schedule_copied_seed_rebuild(topic, user_id)
+            logger.info("Knowledge writeback: %d items -> %s", len(worthy), target)
             return True
 
         # Background embedding: only embed the new knowledge content (incremental insert).
@@ -333,12 +426,16 @@ async def collect_high_freq(
 
 
 def _get_topic_dir(topic: str, user_id: str) -> Path | None:
-    """Get the knowledge directory for a topic."""
+    """Get the directory where tenant writes for a topic land.
+
+    Shared-seed users write into their overlay (the indexer reads seed +
+    overlay); legacy users keep their private knowledge tree.
+    """
     from backend.indexer import get_topic_map
     topic_map = get_topic_map(user_id)
     if topic not in topic_map:
         return None
-    return settings.user_knowledge_path(user_id) / topic_map[topic]
+    return topic_write_dir(user_id, topic_map[topic])
 
 
 def _resolve_topic_key(raw: str, topics: dict) -> str:
@@ -491,7 +588,7 @@ async def ingest_qa_card_to_knowledge(
         f"{marker_comment}\n\n"
     )
     try:
-        appended, target = await _append_sharded_deposit(
+        appended, target, copied_from_seed = await _append_sharded_deposit(
             topic_dir,
             "用户沉淀_qa",
             header + cleaned + "\n",
@@ -511,6 +608,11 @@ async def ingest_qa_card_to_knowledge(
         from backend.indexer import mark_topic_index_dirty
         await asyncio.to_thread(mark_topic_index_dirty, key, user_id)
         return {"ok": True, "topic": topics[key].get("name", key), "reason": "该内容已在知识库中"}
+
+    if copied_from_seed:
+        _schedule_copied_seed_rebuild(key, user_id)
+        logger.info("QA card ingested into knowledge base: topic=%s user=%s (%d chars)", key, user_id, len(cleaned))
+        return {"ok": True, "topic": topics[key].get("name", key), "reason": "已收录"}
 
     # 4) incremental embed so RAG retrieval can use it without a full rebuild.
     from backend.embedding_tasks import schedule_incremental_insert

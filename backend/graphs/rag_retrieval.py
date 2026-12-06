@@ -7,10 +7,12 @@ expect strong ranking) and the prefix dedup missed paraphrased near-duplicates.
 
 This module:
 1. Issues one RAG query per top-N weak_point, concurrently.
-2. Fuses the ranked results via Reciprocal Rank Fusion (RRF) — a robust
+2. Retrieves tenant/topic-scoped BM25 candidates from the effective corpus
+   (shared seed plus user changes when enabled).
+3. Fuses dense and sparse rankings via Reciprocal Rank Fusion (RRF) — a robust
    parameter-light merge that doesn't require score calibration.
-3. Drops near-duplicate chunks via embedding cosine ≥ ``SIMILARITY_THRESHOLD``.
-4. Caches every embedding hop via Redis so repeat queries hit memory.
+4. Drops near-duplicate chunks via embedding cosine ≥ ``SIMILARITY_THRESHOLD``.
+5. Caches every embedding hop via Redis so repeat queries hit memory.
 """
 from __future__ import annotations
 
@@ -64,6 +66,11 @@ class RetrievalStats:
     dedup_embedding_failures: int = 0
     stage_latency_ms: dict[str, float] | None = None
     final_chunk_details: list[dict] | None = None
+    dense_chunks: int = 0
+    sparse_chunks: int = 0
+    sparse_only_chunks: int = 0
+    sparse_status: str = "off"   # "applied" | "degraded" | "off"
+    sparse_failures: list[dict] = field(default_factory=list)
 
 
 def _chunk_fusion_key(cm: ChunkWithMeta) -> str:
@@ -253,16 +260,93 @@ async def _retrieve_fused(
                 build_if_missing=False,
             )
 
+    async def _load_sparse_topics():
+        from backend.graphs.hybrid_retrieval import load_topic_lexical_index
+
+        load_started = time.perf_counter()
+        results = []
+        # A cold corpus load parses documents and builds term counters. Keep it
+        # sequential within this request, overlapping dense retrieval but not
+        # creating one CPU-heavy worker per topic.
+        for topic in scoped_topics:
+            try:
+                result = await asyncio.to_thread(load_topic_lexical_index, topic, user_id)
+            except Exception as exc:  # noqa: BLE001 - sparse is additive; dense must still return
+                result = exc
+            results.append(result)
+        return results, round((time.perf_counter() - load_started) * 1000, 2)
+
+    sparse_task = asyncio.create_task(_load_sparse_topics())
     raw_results = await asyncio.gather(
         *[_bounded(topic, query) for topic, query in fanout],
         return_exceptions=True,
     )
     stage_latency_ms["dense_fanout"] = round((time.perf_counter() - stage_started) * 1000, 2)
+    sparse_results, sparse_index_latency = await sparse_task
+    stage_latency_ms["sparse_index"] = sparse_index_latency
+
+    topic_lexical: dict[str, tuple] = {}
+    sparse_failures: list[dict] = []
+    for topic, result in zip(scoped_topics, sparse_results):
+        if isinstance(result, BaseException):
+            sparse_failures.append({"topic": topic, "code": type(result).__name__})
+            log_content_failure(
+                logger, "RAG sparse corpus load failed", exc=result,
+                level=logging.WARNING, topic=topic,
+            )
+            continue
+        lexical_index, corpus, disabled_reason = result
+        if disabled_reason:
+            sparse_failures.append({"topic": topic, "code": disabled_reason})
+            logger.warning(
+                "RAG sparse retrieval skipped for topic=%s (%s)", topic, disabled_reason,
+            )
+        if lexical_index is not None:
+            topic_lexical[topic] = (lexical_index, corpus)
+
+    sparse_search_started = time.perf_counter()
+
+    async def _search_sparse_topics():
+        from backend.graphs.hybrid_retrieval import search_topic_queries
+
+        def _search_all_topics():
+            results = {}
+            for topic, (lexical_index, _corpus) in topic_lexical.items():
+                try:
+                    results[topic] = search_topic_queries(
+                        lexical_index, queries, per_query_top_k,
+                    )
+                except Exception as exc:  # noqa: BLE001 - degrade only this topic to dense
+                    results[topic] = exc
+            return results
+
+        return await asyncio.to_thread(_search_all_topics)
+
+    sparse_rankings = await _search_sparse_topics()
+    stage_latency_ms["sparse_search"] = round(
+        (time.perf_counter() - sparse_search_started) * 1000, 2,
+    )
+    for topic, result in sparse_rankings.items():
+        if isinstance(result, BaseException):
+            topic_lexical.pop(topic, None)
+            sparse_failures.append({"topic": topic, "code": type(result).__name__})
+            log_content_failure(
+                logger, "RAG sparse ranking failed", exc=result,
+                level=logging.WARNING, topic=topic,
+            )
+        else:
+            lexical_index, corpus = topic_lexical[topic]
+            topic_lexical[topic] = (lexical_index, corpus, result)
 
     per_query_chunks: list[list[ChunkWithMeta]] = []
     per_query_keys: list[list[str]] = []
     failure_codes: list[str] = []
     failure_details: list[dict] = []
+    sparse_score_map: dict[str, float] = {}
+    sparse_raw_count = 0
+    sparse_keys_seen: set[str] = set()
+    dense_keys_seen: set[str] = set()
+    chunk_meta_map: dict[str, ChunkWithMeta] = {}
     for query_index, ((topic, q), r) in enumerate(zip(fanout, raw_results)):
         if isinstance(r, BaseException):
             code = _retrieval_failure_code(r)
@@ -290,15 +374,33 @@ async def _retrieve_fused(
                     seen_set.add(ck)
                     seen_in_ranking.append(ck)
             per_query_keys.append(seen_in_ranking)
+            dense_keys_seen.update(seen_in_ranking)
+
+        lexical_entry = topic_lexical.get(topic)
+        if lexical_entry is not None:
+            _lexical_index, corpus, rankings = lexical_entry
+            sparse_rows = rankings.get(q, [])
+            sparse_raw_count += len(sparse_rows)
+            sparse_keys: list[str] = []
+            for corpus_index, ck, score in sparse_rows:
+                if ck not in sparse_keys:
+                    sparse_keys.append(ck)
+                sparse_keys_seen.add(ck)
+                sparse_score_map[ck] = max(sparse_score_map.get(ck, 0.0), float(score))
+                if ck not in chunk_meta_map and 0 <= corpus_index < len(corpus):
+                    chunk_meta_map[ck] = corpus[corpus_index]
+            per_query_keys.append(sparse_keys)
+
+    sparse_only_keys = sparse_keys_seen - dense_keys_seen
 
     failed_queries = len(failure_details)
 
-    raw_count = sum(len(r) for r in per_query_chunks)
+    dense_count = sum(len(r) for r in per_query_chunks)
+    raw_count = dense_count + sparse_raw_count
 
     # RRF fusion keyed by chunk identity (node_id or source+header+body) so
     # identical generic subsection bodies (e.g. "### 优缺点" under RDB vs AOF)
     # stay distinct and retain accurate metadata.
-    chunk_meta_map: dict[str, ChunkWithMeta] = {}
     for chunk_list in per_query_chunks:
         for cm in chunk_list:
             ck = _chunk_fusion_key(cm)
@@ -379,7 +481,10 @@ async def _retrieve_fused(
             ),
             "source_file": source_file,
             "header_path": header_path,
-            "dense_score": round(float(cm.score), 6) if cm else None,
+            "dense_score": round(float(cm.score), 6)
+            if cm and ck in dense_keys_seen and cm.score is not None else None,
+            "sparse_score": round(float(sparse_score_map[ck]), 6)
+            if ck in sparse_score_map else None,
             "rrf_score": round(
                 float(fused_score_map.get(ck, 0.0) if ck is not None else 0.0), 8,
             ),
@@ -420,6 +525,15 @@ async def _retrieve_fused(
             "total": round((time.perf_counter() - started) * 1000, 2),
         },
         final_chunk_details=final_chunk_details,
+        dense_chunks=dense_count,
+        sparse_chunks=sparse_raw_count,
+        sparse_only_chunks=len(sparse_only_keys),
+        sparse_status=(
+            "degraded" if sparse_failures and topic_lexical else
+            "applied" if topic_lexical else
+            "degraded" if sparse_failures else "off"
+        ),
+        sparse_failures=sparse_failures,
     )
     return final, stats
 

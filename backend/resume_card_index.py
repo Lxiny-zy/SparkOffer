@@ -44,6 +44,7 @@ from backend.knowledge_training import (
     strip_reasoning_and_fences,
 )
 from backend.prompts.knowledge_training import KNOWLEDGE_TRAINING_SYSTEM
+from backend.seed_knowledge import is_shared_seed_user, topic_read_files, topic_write_dir
 from backend.prompts.resume_card_index import (
     BINDING_VERIFY_SYSTEM,
     GAP_KNOWLEDGE_SYSTEM,
@@ -196,8 +197,19 @@ def knowledge_signature(user_id: str) -> str:
     """
     digest = hashlib.sha256()
     root = settings.user_knowledge_path(user_id)
+    shared = is_shared_seed_user(user_id)
     for key, info in sorted(filter_enabled_topics(load_topics(user_id)).items()):
         digest.update(f"topic:{key}\n".encode("utf-8"))
+        if shared:
+            # Effective view: read-only seed + tenant overlay minus tombstones.
+            for rel, path in topic_read_files(user_id, info.get("dir", key)):
+                if (
+                    not _AUTO_DEPOSIT_FILE_RE.match(path.name)
+                    and path.suffix.lower() in KNOWLEDGE_EXTS
+                ):
+                    stat = path.stat()
+                    digest.update(f"{rel}|{stat.st_size}|{stat.st_mtime_ns}\n".encode())
+            continue
         topic_dir = root / info.get("dir", key)
         if not topic_dir.is_dir():
             continue
@@ -1304,7 +1316,7 @@ def ensure_supplement_topic(user_id: str) -> Path:
     from backend.routers.knowledge import _check_knowledge_quota
     from backend.utils.files import atomic_write_text
 
-    topic_dir = settings.user_knowledge_path(user_id) / SUPPLEMENT_TOPIC_KEY
+    topic_dir = topic_write_dir(user_id, SUPPLEMENT_TOPIC_KEY)
     readme_text = (
         f"# {SUPPLEMENT_TOPIC_NAME}\n\n"
         "> 由「知识训练 · 简历聚合」为知识库缺口自动补写，每个文件对应一个简历追问知识点。"
@@ -1334,15 +1346,19 @@ def ensure_supplement_topic(user_id: str) -> Path:
             }
         elif isinstance(topics[SUPPLEMENT_TOPIC_KEY], dict):
             topics[SUPPLEMENT_TOPIC_KEY]["enabled"] = True
-        out_dir = settings.user_knowledge_path(user_id) / topics[SUPPLEMENT_TOPIC_KEY]["dir"]
+        # Shared-seed users write into their overlay (the indexer and section
+        # collection read seed + overlay); legacy users keep their private tree.
+        out_dir = topic_write_dir(user_id, topics[SUPPLEMENT_TOPIC_KEY]["dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
         return out_dir
 
 
 def _infer_user_id_from_topic_dir(topic_dir: Path) -> str | None:
+    # Legacy tree: data/users/<uid>/knowledge/<dir>;
+    # shared-seed overlay: data/users/<uid>/knowledge_overlay/<dir>.
     parts = Path(topic_dir).parts
     for idx in range(len(parts) - 2):
-        if parts[idx] == "users" and parts[idx + 2] == "knowledge":
+        if parts[idx] == "users" and parts[idx + 2] in {"knowledge", "knowledge_overlay"}:
             return parts[idx + 1]
     return None
 

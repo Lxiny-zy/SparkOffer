@@ -34,6 +34,8 @@ class ResumeInterviewState(TypedDict, total=False):
     system_prompt: str   # frozen STABLE system prefix (built once at init) → prompt-prefix cache hits
     resume_context: str      # legacy checkpoints without a frozen prefix
     knowledge_context: str   # legacy read compatibility; new init does not emit either field
+    resume_topic_keys: list[str]  # enabled topic IDs matched from the frozen resume evidence
+    phase_knowledge_contexts: dict[str, str]  # bounded per-phase RAG additions; never folded into system_prompt
     questions_asked: list[str]
     phase_question_count: int
     is_finished: bool

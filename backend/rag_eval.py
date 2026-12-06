@@ -269,10 +269,21 @@ def _load_topic_nodes(topic: str, user_id: str) -> list:
     (identical file_name / header_path metadata). Runs sync inside to_thread."""
     from llama_index.core import SimpleDirectoryReader
     from backend.config import settings
+    from backend.seed_knowledge import list_user_topic_files
 
     topic_map = get_topic_map(user_id)
     if topic not in topic_map:
         raise ValueError(f"Unknown topic: {topic}")
+    shared = list_user_topic_files(user_id, topic_map[topic])
+    if shared is not None:
+        # Shared-seed tenant: seed + overlay minus tombstones, the same effective
+        # files the indexer builds from (already filtered to .md/.txt/.py).
+        if not shared:
+            return []
+        docs = SimpleDirectoryReader(
+            input_files=[str(path) for _rel, path in shared],
+        ).load_data()
+        return _build_nodes(docs)
     topic_dir = settings.user_knowledge_path(user_id) / topic_map[topic]
     if not topic_dir.exists():
         return []

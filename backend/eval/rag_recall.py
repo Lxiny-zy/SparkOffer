@@ -49,6 +49,7 @@ from pathlib import Path
 
 from backend.config import settings
 from backend.indexer import load_topics, safe_retrieve_topic_context
+from backend.seed_knowledge import is_shared_seed_user, list_user_topic_files
 
 logger = logging.getLogger("uvicorn")
 
@@ -58,12 +59,25 @@ REPORTS_DIR = Path(__file__).parent / "reports"
 
 # ── User discovery ──────────────────────────────────────────────────────────
 
+def _shared_user_has_md(uid: str) -> bool:
+    for info in load_topics(uid).values():
+        dir_name = info.get("dir") if isinstance(info, dict) else None
+        if not isinstance(dir_name, str):
+            continue
+        files = list_user_topic_files(uid, dir_name) or []
+        if any(rel.lower().endswith(".md") for rel, _path in files):
+            return True
+    return False
+
+
 def _discover_user() -> str | None:
     """Find a user whose knowledge dir actually contains indexed docs.
 
     Retrieval is scoped per-user (``user_knowledge_path`` = data/users/{id}/knowledge),
     so the eval needs a user with a populated knowledge base. We pick the first
     user dir that has at least one .md under knowledge/ and a topics.json.
+    Shared-seed users keep knowledge/ empty, so for them the effective
+    seed + overlay view of their topics is checked instead.
     Override with --user-id when you want a specific one.
     """
     users_root = settings.base_dir / "data" / "users"
@@ -76,6 +90,8 @@ def _discover_user() -> str | None:
         knowledge = settings.user_knowledge_path(uid)
         topics = settings.user_topics_path(uid)
         if topics.exists() and knowledge.exists() and any(knowledge.rglob("*.md")):
+            return uid
+        if topics.exists() and is_shared_seed_user(uid) and _shared_user_has_md(uid):
             return uid
     return None
 

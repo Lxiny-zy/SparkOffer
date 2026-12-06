@@ -51,10 +51,12 @@ class Settings(BaseSettings):
     llm_max_waiters: int = Field(default=32, ge=0, le=256)
     image_input_token_estimate: int = Field(default=6000, ge=85, le=100000)
     image_low_detail_token_estimate: int = Field(default=6000, ge=85, le=100000)
-    embedding_concurrency: int = Field(default=2, ge=1, le=16)
-    embedding_channel_concurrency: int = Field(default=2, ge=1, le=16)
-    embedding_user_concurrency: int = Field(default=2, ge=1, le=16)
-    embedding_background_concurrency: int = Field(default=1, ge=1, le=8)
+    # Index batches are concurrent, with two bounded background requests and
+    # one process/channel/user slot left available for an interactive query.
+    embedding_concurrency: int = Field(default=3, ge=1, le=16)
+    embedding_channel_concurrency: int = Field(default=3, ge=1, le=16)
+    embedding_user_concurrency: int = Field(default=3, ge=1, le=16)
+    embedding_background_concurrency: int = Field(default=2, ge=1, le=8)
     embedding_max_waiters: int = Field(default=32, ge=0, le=256)
     embedding_call_timeout_seconds: float = Field(default=45, ge=1, le=300)
     embedding_index_call_timeout_seconds: float = Field(default=180, ge=1, le=600)

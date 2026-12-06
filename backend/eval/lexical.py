@@ -1,13 +1,40 @@
-"""Small BM25 baseline for retrieval experiments; no production policy change."""
+"""Small BM25 implementation shared by offline experiments and production RAG."""
+
 import math
 import re
 from collections import Counter
 
+_IDENTIFIER_RE = re.compile(
+    r"(?<![a-z0-9_])(?:"
+    r"-[a-z0-9_]+(?:(?:::|[.:-])[a-z0-9_]+)*"
+    r"|@?[a-z_][a-z0-9_]*(?:(?:::|[.:-])[a-z0-9_]+)*(?:\+\+)?"
+    r"|\d+(?:(?:::|[.:-])\d+)*"
+    r")",
+    re.IGNORECASE,
+)
+_IDENTIFIER_PART_RE = re.compile(r"[a-z0-9_]+", re.IGNORECASE)
+
 
 def tokens(text: str) -> list[str]:
-    result = re.findall(r"[a-z0-9_]+(?:[.:-][a-z0-9_]+)*", text.casefold())
-    for run in re.findall(r"[\u4e00-\u9fff]+", text):
-        result.extend(run[index:index + 2] for index in range(max(1, len(run) - 1)))
+    """Tokenize prose without losing code identifiers or punctuation-bearing names.
+
+    Keep a whole exact-match token (for example ``-XX:MaxTenuringThreshold``,
+    ``std::vector``, ``C++`` or ``@Transactional``) and also its useful parts.
+    This lets a query match the exact symbol while retaining reasonable recall
+    when a document spells it with surrounding prose or markup.
+    """
+    folded = text.casefold()
+    result: list[str] = []
+    for match in _IDENTIFIER_RE.finditer(folded):
+        identifier = match.group(0)
+        result.append(identifier)
+        result.extend(
+            part
+            for part in _IDENTIFIER_PART_RE.findall(identifier)
+            if part != identifier
+        )
+    for run in re.findall(r"[\u4e00-\u9fff]+", folded):
+        result.extend(run[index : index + 2] for index in range(max(1, len(run) - 1)))
     return result
 
 
@@ -28,8 +55,18 @@ class BM25:
                 frequency = document.get(token, 0)
                 if not frequency:
                     continue
-                inverse = math.log(1 + (n - self.df[token] + 0.5) / (self.df[token] + 0.5))
-                score += inverse * frequency * 2.2 / (frequency + 1.2 * (0.25 + 0.75 * length / max(1, self.avg_length)))
+                inverse = math.log(
+                    1 + (n - self.df[token] + 0.5) / (self.df[token] + 0.5)
+                )
+                score += (
+                    inverse
+                    * frequency
+                    * 2.2
+                    / (
+                        frequency
+                        + 1.2 * (0.25 + 0.75 * length / max(1, self.avg_length))
+                    )
+                )
             if score > 0:
                 scores.append((index, score))
         return sorted(scores, key=lambda item: (-item[1], item[0]))[:top_k]

@@ -34,20 +34,21 @@ _CUSTOM_HEADERS = {"User-Agent": "curl/7.88.1"}
 _EMBED_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)  # 与 vector_memory._EMBED_TIMEOUT_SECONDS 对齐
 
 # Embedding throughput knobs (used by full-KB rebuilds; query embeds send 1 text so
-# they're unaffected). embed_batch_size = texts per HTTP request; num_workers =
-# batches sent concurrently by LlamaIndex's internal thread pool.
+# they're unaffected). embed_batch_size = texts per HTTP request. LlamaIndex's
+# synchronous batch API does not use num_workers; indexer.py explicitly submits
+# separate provider-sized batches through its bounded worker pool.
 # NOTE: many providers HARD-CAP batch size at 10 (e.g. DashScope/通义 returns
-# "batch size ... should not be larger than 10"). So default batch stays 10 and we
-# get throughput from concurrency (num_workers) instead — 10×4 ≈ 40 texts in flight.
-# Only raise EMBED_BATCH_SIZE if your provider allows it. If you hit 429, lower
-# EMBED_NUM_WORKERS first.
+# "batch size ... should not be larger than 10"). So default batch stays 10 and
+# throughput comes from a few concurrent batches instead.
+# Parallel requests remain subject to embedding_admission and per-provider
+# concurrency limits. Only raise EMBED_BATCH_SIZE if the configured provider
+# accepts it. If you hit 429, lower EMBED_NUM_WORKERS first.
 #
 # On a CPU-constrained or shared host, lower EMBED_NUM_WORKERS as well: these
-# batches run on LlamaIndex's own thread pool inside this process, so N concurrent
-# batches compete with the event loop that is serving SSE heartbeats. A rebuild
-# that saturates the cores shows up to the user as slow question generation.
+# batches run in a small indexer thread pool inside this process, so concurrent
+# requests also consume CPU and may compete with the event loop serving SSE heartbeats.
 _EMBED_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "10"))
-_EMBED_NUM_WORKERS = int(os.getenv("EMBED_NUM_WORKERS", "4"))
+_EMBED_NUM_WORKERS = int(os.getenv("EMBED_NUM_WORKERS", "2"))
 # The QUERY embedding instance fails fast (1 text, latency-sensitive, bounded by the
 # outer retrieval timeout). The INDEX instance is for background rebuilds where no one
 # waits synchronously: under num_workers concurrency a provider slows each request, so
@@ -701,8 +702,8 @@ def get_embedding():
 def get_embedding_for_index():
     """Embedding model for background KB rebuilds (separate singleton).
 
-    Long per-request timeout + extra retry + concurrency, since no one waits
-    synchronously and provider requests slow down under num_workers concurrency.
+    Long per-request timeout + extra retry for background rebuild calls; concurrent
+    batches are submitted by indexer.py under the shared admission limits.
     Passed explicitly to VectorStoreIndex at build time so the query path keeps
     using the fast-fail get_embedding() instance.
     """
@@ -772,8 +773,9 @@ def _embedding_channel_client(channel, for_index):
 def _create_embedding(for_index: bool = False):
     """Create a fresh embedding instance — channel-aware.
 
-    ``for_index`` selects the background-rebuild profile (long timeout + retry +
-    concurrency) vs the default query profile (fast-fail).
+    ``for_index`` selects the background-rebuild profile (long timeout + retry)
+    vs the default query profile (fast-fail). Index-batch concurrency is owned
+    by indexer.py and constrained again by the shared admission layer.
     """
     from backend.config import settings
     from backend.channel_manager import get_all_channels

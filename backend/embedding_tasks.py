@@ -183,7 +183,7 @@ _circuit_breaker = EmbeddingCircuitBreaker()
 # so a transient retrieval-path failure would trip it and then silently reject
 # every queued KB rebuild ("嵌入服务持续不可用") WITHOUT issuing a single embedding
 # request — looking exactly like "provider down" when the provider was fine.
-# Higher threshold tolerates short 429 bursts from concurrent (num_workers) rebuilds.
+# Higher threshold tolerates brief 429 bursts from bounded parallel index batches.
 _queue_circuit_breaker = EmbeddingCircuitBreaker(failure_threshold=8, recovery_timeout=60.0)
 
 

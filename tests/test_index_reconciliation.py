@@ -98,6 +98,97 @@ def test_truncated_embedding_batch_fails_before_nodes_are_published():
     assert all(node.embedding is None for node in nodes)
 
 
+def test_index_embedding_runs_bounded_parallel_batches_in_order_and_context(monkeypatch):
+    import contextvars
+    import threading
+    import time
+
+    from llama_index.core.schema import TextNode
+
+    marker = contextvars.ContextVar("index_embedding_test_marker", default="missing")
+    marker.set("request-context")
+    monkeypatch.setattr(indexer, "_EMBED_BATCH_SIZE", 2)
+    monkeypatch.setattr(indexer, "_EMBED_NUM_WORKERS", 2)
+    lock = threading.Lock()
+    active = peak = 0
+    seen_contexts = []
+
+    class ConcurrentEmbedding:
+        api_base = "https://embedding.example/v1"
+
+        def get_text_embedding_batch(self, texts):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                seen_contexts.append(marker.get())
+            time.sleep(0.03)
+            with lock:
+                active -= 1
+            return [[float(text)] for text in texts]
+
+    nodes = [TextNode(text=str(i)) for i in range(5)]
+    progress = []
+    indexer._embed_nodes_with_progress(nodes, ConcurrentEmbedding(), lambda done, total: progress.append((done, total)))
+
+    assert peak == 2
+    assert seen_contexts == ["request-context"] * 3
+    assert [node.embedding for node in nodes] == [[0.0], [1.0], [2.0], [3.0], [4.0]]
+    assert progress[0] == (0, 5) and progress[-1] == (5, 5)
+    assert all(total == 5 for _, total in progress)
+
+
+def test_index_embedding_failure_does_not_assign_partial_node_embeddings(monkeypatch):
+    import time
+
+    from llama_index.core.schema import TextNode
+
+    monkeypatch.setattr(indexer, "_EMBED_BATCH_SIZE", 2)
+    monkeypatch.setattr(indexer, "_EMBED_NUM_WORKERS", 2)
+
+    class OneFailedBatch:
+        api_base = "https://embedding.example/v1"
+
+        def get_text_embedding_batch(self, texts):
+            if texts == ["2", "3"]:
+                raise RuntimeError("provider failed")
+            time.sleep(0.02)
+            return [[float(text)] for text in texts]
+
+    nodes = [TextNode(text=str(i)) for i in range(4)]
+    with pytest.raises(RuntimeError, match="provider failed"):
+        indexer._embed_nodes_with_progress(nodes, OneFailedBatch())
+    assert all(node.embedding is None for node in nodes)
+
+
+def test_local_index_embedding_stays_serial(monkeypatch):
+    import threading
+    import time
+
+    from llama_index.core.schema import TextNode
+
+    monkeypatch.setattr(indexer, "_EMBED_BATCH_SIZE", 1)
+    monkeypatch.setattr(indexer, "_EMBED_NUM_WORKERS", 4)
+    lock = threading.Lock()
+    active = peak = 0
+
+    class LocalEmbedding:
+        def get_text_embedding_batch(self, texts):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.01)
+            with lock:
+                active -= 1
+            return [[1.0] for _ in texts]
+
+    indexer._embed_nodes_with_progress(
+        [TextNode(text=str(i)) for i in range(3)], LocalEmbedding(),
+    )
+    assert peak == 1
+
+
 def test_busy_reads_degrade_without_enqueuing_another_rebuild(monkeypatch):
     def busy(*args, **kwargs):
         raise indexer.IndexBusy("already rebuilding")

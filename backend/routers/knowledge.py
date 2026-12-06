@@ -17,6 +17,14 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from backend.config import settings
+from backend.seed_knowledge import (
+    delete_user_topic_file,
+    ensure_user_overlay_file,
+    is_shared_seed_user,
+    list_user_topic_files,
+    resolve_user_topic_file,
+    user_overlay_topic_dir,
+)
 from backend.indexer import load_topics, evict_topic_cache, topic_chunk_count, is_topic_enabled
 from backend.embedding_tasks import schedule_index_rebuild, try_schedule_index_rebuild, get_task_queue
 from backend.auth import get_current_user
@@ -374,19 +382,24 @@ def _validate_rel_filename(filename: object, topic_dir: Path | None = None) -> s
     return rel
 
 
-def _dedupe_filename(topic_dir: Path, filename: str) -> str:
+def _dedupe_filename(
+    topic_dir: Path,
+    filename: str,
+    reserved_names: set[str] | None = None,
+) -> str:
     """Return a non-colliding filename within topic_dir.
 
     If `filename` already exists, append ' (1)', ' (2)', ... to the stem until a
     free name is found, so uploads never overwrite existing knowledge files.
     """
-    if not (topic_dir / filename).exists():
+    reserved = {name.casefold() for name in (reserved_names or set())}
+    if not (topic_dir / filename).exists() and filename.casefold() not in reserved:
         return filename
     stem, suffix = Path(filename).stem, Path(filename).suffix
     i = 1
     while True:
         candidate = f"{stem} ({i}){suffix}"
-        if not (topic_dir / candidate).exists():
+        if not (topic_dir / candidate).exists() and candidate.casefold() not in reserved:
             return candidate
         i += 1
 
@@ -394,13 +407,14 @@ def _dedupe_filename(topic_dir: Path, filename: str) -> str:
 def _promote_staged_uploads(
     topic_dir: Path,
     staged: list[tuple[str, Path]],
+    reserved_names: set[str] | None = None,
 ) -> list[Path]:
     """Promote a batch and roll every promoted file back on any failure."""
     promoted: list[Path] = []
     try:
         for name, temp_path in staged:
             while True:
-                final_name = _dedupe_filename(topic_dir, name)
+                final_name = _dedupe_filename(topic_dir, name, reserved_names or set())
                 filepath = topic_dir / final_name
                 with exclusive_file_lock(file_mutation_lock_path(filepath)):
                     if filepath.exists():
@@ -408,6 +422,8 @@ def _promote_staged_uploads(
                     os.replace(temp_path, filepath)
                     break
             promoted.append(filepath)
+            if reserved_names is not None:
+                reserved_names.add(final_name)
     except Exception:
         _rollback_promoted_uploads(promoted)
         raise
@@ -453,7 +469,11 @@ def _check_knowledge_quota(
         if over_bytes or over_files:
             raise HTTPException(413, detail)
 
-    root = settings.user_knowledge_path(user_id)
+    root = (
+        settings.user_data_dir(user_id) / "knowledge_overlay"
+        if is_shared_seed_user(user_id)
+        else settings.user_knowledge_path(user_id)
+    )
 
     def fail_scan(exc):
         if isinstance(exc, FileNotFoundError) and Path(getattr(exc, "filename", "")) == root:
@@ -494,7 +514,13 @@ async def _commit_upload_transaction(
     user_id: str,
 ) -> list[str]:
     await asyncio.to_thread(_check_upload_quota, user_id, staged)
-    promoted = await asyncio.to_thread(_promote_staged_uploads, topic_dir, staged)
+    reserved = {
+        Path(relative).name.casefold()
+        for relative, _path in (list_user_topic_files(user_id, topic_dir.name) or [])
+    } if is_shared_seed_user(user_id) else set()
+    promoted = await asyncio.to_thread(
+        _promote_staged_uploads, topic_dir, staged, reserved,
+    )
     try:
         # Queue submission owns asyncio state and must run on the event-loop
         # thread. It is still part of the transaction: failure rolls every
@@ -531,9 +557,34 @@ def _glob_knowledge_files(topic_dir: Path) -> list[Path]:
     return [f for _, f in found]
 
 
-def _count_files(user_id: str, topic_dir_name: str) -> int:
+def _topic_dir_for_user(user_id: str, topic_dir_name: str) -> Path:
+    """Mutation root: the tenant overlay for shared users, legacy tree otherwise."""
+    if is_shared_seed_user(user_id):
+        return user_overlay_topic_dir(user_id, topic_dir_name)
+    return settings.user_knowledge_path(user_id) / topic_dir_name
+
+
+def _effective_topic_files(user_id: str, topic_dir_name: str) -> list[tuple[str, Path]]:
+    """List visible seed+overlay files, retaining virtual names separately."""
+    shared = list_user_topic_files(user_id, topic_dir_name)
+    if shared is not None:
+        return shared
     topic_dir = settings.user_knowledge_path(user_id) / topic_dir_name
-    return len(_glob_knowledge_files(topic_dir))
+    return [(path.relative_to(topic_dir).as_posix(), path) for path in _glob_knowledge_files(topic_dir)]
+
+
+def _effective_topic_file(user_id: str, topic_dir_name: str, relative: str) -> Path | None:
+    shared = resolve_user_topic_file(user_id, topic_dir_name, relative)
+    if shared is not None:
+        return shared
+    if is_shared_seed_user(user_id):
+        return None
+    path = settings.user_knowledge_path(user_id) / topic_dir_name / Path(relative)
+    return path if path.is_file() and not path.is_symlink() else None
+
+
+def _count_files(user_id: str, topic_dir_name: str) -> int:
+    return len(_effective_topic_files(user_id, topic_dir_name))
 
 
 def _status_to_dict(st) -> dict:
@@ -560,7 +611,7 @@ _AUTO_DEPOSIT_MARKER_RE = re.compile(r"<!--\s*自动沉淀\s+[\d\-:\s]+(?:UTC\s*
 
 def _compute_topic_stats(topic: str, topic_info: dict, user_id: str) -> dict:
     """Compute file, char, chunk, auto-evolution and high-freq stats for one topic."""
-    topic_dir = settings.user_knowledge_path(user_id) / topic_info["dir"]
+    topic_dir_name = topic_info["dir"]
     hf_path = settings.user_high_freq_path(user_id) / f"{topic}.md"
 
     last_evolved_at = 0
@@ -570,27 +621,26 @@ def _compute_topic_stats(topic: str, topic_info: dict, user_id: str) -> dict:
     file_count = 0
     total_chars = 0
 
-    if topic_dir.exists():
-        for f in _glob_knowledge_files(topic_dir):
-            file_count += 1
-            try:
-                mtime = int(f.stat().st_mtime * 1000)
-            except OSError:
-                mtime = 0
-            if mtime > last_any_update_at:
-                last_any_update_at = mtime
+    for relative_name, f in _effective_topic_files(user_id, topic_dir_name):
+        file_count += 1
+        try:
+            mtime = int(f.stat().st_mtime * 1000)
+        except OSError:
+            mtime = 0
+        if mtime > last_any_update_at:
+            last_any_update_at = mtime
 
-            try:
-                content = f.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
-                continue
-            total_chars += len(content)
-            hits = _AUTO_DEPOSIT_MARKER_RE.findall(content)
-            if hits:
-                evolution_count += len(hits)
-                if mtime > last_evolved_at:
-                    last_evolved_at = mtime
-                    last_evolved_file = f.relative_to(topic_dir).as_posix()
+        try:
+            content = f.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        total_chars += len(content)
+        hits = _AUTO_DEPOSIT_MARKER_RE.findall(content)
+        if hits:
+            evolution_count += len(hits)
+            if mtime > last_evolved_at:
+                last_evolved_at = mtime
+                last_evolved_file = relative_name
 
     last_high_freq_at = 0
     high_freq_size = 0
@@ -651,20 +701,20 @@ async def get_core_knowledge(topic: str, user_id: str = Depends(get_current_user
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
-    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
+    topic_dir_name = topics[topic]["dir"]
+    topic_dir = _topic_dir_for_user(user_id, topic_dir_name)
 
     def _read_all() -> list[dict]:
         # Synchronous full-text reads of every file — pushed to a worker thread so
         # a topic with many 30万字 files can't stall the event loop while it reads.
         out = []
         budget = MAX_CORE_RESPONSE_BYTES
-        for f in _glob_knowledge_files(topic_dir):
-            rel_name = f.relative_to(topic_dir).as_posix()
+        for rel_name, f in _effective_topic_files(user_id, topic_dir_name):
             try:
                 snapshot = _read_versioned_summary(
                     f,
                     inline_limit=min(MAX_CORE_INLINE_BYTES, max(0, budget)),
-                    topic_dir=topic_dir,
+                    topic_dir=None,
                 )
             except (OSError, UnicodeError):
                 try:
@@ -709,10 +759,11 @@ async def download_core_file_raw(
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
-    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
+    topic_dir_name = topics[topic]["dir"]
+    topic_dir = _topic_dir_for_user(user_id, topic_dir_name)
     rel_filename = _validate_rel_filename(filename, topic_dir)
-    filepath = topic_dir.joinpath(*rel_filename.split("/"))
-    if not await asyncio.to_thread(filepath.is_file):
+    filepath = _effective_topic_file(user_id, topic_dir_name, rel_filename)
+    if filepath is None:
         raise HTTPException(404, f"File not found: {rel_filename}")
     try:
         stat = await asyncio.to_thread(filepath.stat)
@@ -739,10 +790,11 @@ async def get_core_file(
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
-    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
+    topic_dir_name = topics[topic]["dir"]
+    topic_dir = _topic_dir_for_user(user_id, topic_dir_name)
     rel_filename = _validate_rel_filename(filename, topic_dir)
-    filepath = topic_dir.joinpath(*rel_filename.split("/"))
-    if not await asyncio.to_thread(filepath.is_file):
+    filepath = _effective_topic_file(user_id, topic_dir_name, rel_filename)
+    if filepath is None:
         raise HTTPException(404, f"File not found: {rel_filename}")
     if offset is not None or limit is not None:
         try:
@@ -795,10 +847,11 @@ async def update_core_knowledge(topic: str, filename: str, body: KnowledgeConten
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
-    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
+    topic_dir_name = topics[topic]["dir"]
+    topic_dir = _topic_dir_for_user(user_id, topic_dir_name)
     rel_filename = _validate_rel_filename(filename, topic_dir)
-    filepath = topic_dir.joinpath(*rel_filename.split("/"))
-    if not await asyncio.to_thread(filepath.exists):
+    source_filepath = _effective_topic_file(user_id, topic_dir_name, rel_filename)
+    if source_filepath is None:
         raise HTTPException(404, f"File not found: {rel_filename}")
     content = _body_value(body, "content")
     _check_doc_size(content)
@@ -806,6 +859,9 @@ async def update_core_knowledge(topic: str, filename: str, body: KnowledgeConten
     user_lock = _get_user_knowledge_lock(user_id)
     try:
         async with user_lock:
+            filepath = await asyncio.to_thread(
+                ensure_user_overlay_file, user_id, topic_dir_name, rel_filename,
+            ) if is_shared_seed_user(user_id) else source_filepath
             written = await asyncio.to_thread(
                 _write_versioned_text,
                 filepath,
@@ -838,15 +894,27 @@ async def delete_core_knowledge(topic: str, filename: str,
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
-    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
+    topic_dir_name = topics[topic]["dir"]
+    topic_dir = _topic_dir_for_user(user_id, topic_dir_name)
     rel_filename = _validate_rel_filename(filename, topic_dir)
-    filepath = topic_dir.joinpath(*rel_filename.split("/"))
-    if not await asyncio.to_thread(filepath.exists):
+    filepath = _effective_topic_file(user_id, topic_dir_name, rel_filename)
+    if filepath is None:
         raise HTTPException(404, f"File not found: {rel_filename}")
     try:
-        await asyncio.to_thread(
-            _delete_versioned_file, filepath, expected_version,
-        )
+        if is_shared_seed_user(user_id):
+            if expected_version is not None and await asyncio.to_thread(
+                _stream_content_version, filepath,
+            ) != expected_version:
+                raise _KnowledgeVersionConflict(rel_filename)
+            deleted = await asyncio.to_thread(
+                delete_user_topic_file, user_id, topic_dir_name, rel_filename,
+            )
+            if not deleted:
+                raise FileNotFoundError(filepath)
+        else:
+            await asyncio.to_thread(
+                _delete_versioned_file, filepath, expected_version,
+            )
     except _KnowledgeVersionConflict as exc:
         raise HTTPException(
             409, "File changed since it was loaded; reload before deleting."
@@ -867,9 +935,14 @@ async def create_core_knowledge(topic: str, body: KnowledgeCreateRequest,
     filename = _validate_filename(_body_value(body, "filename", None))
     if not any(filename.lower().endswith(ext) for ext in KNOWLEDGE_EXTS):
         raise HTTPException(400, f"Filename must end with one of {', '.join(KNOWLEDGE_EXTS)}")
-    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
+    topic_dir_name = topics[topic]["dir"]
+    topic_dir = _topic_dir_for_user(user_id, topic_dir_name)
     await asyncio.to_thread(topic_dir.mkdir, parents=True, exist_ok=True)
     filepath = topic_dir / filename
+    if is_shared_seed_user(user_id) and _effective_topic_file(
+        user_id, topic_dir_name, filename,
+    ) is not None:
+        raise HTTPException(409, f"File already exists: {filename}")
     content = _body_value(body, "content")
     _check_doc_size(content)
     user_lock = _get_user_knowledge_lock(user_id)
@@ -895,7 +968,7 @@ async def upload_core_knowledge(topic: str, files: list[UploadFile] = File(...),
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
-    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
+    topic_dir = _topic_dir_for_user(user_id, topics[topic]["dir"])
     await asyncio.to_thread(topic_dir.mkdir, parents=True, exist_ok=True)
     if len(files) > MAX_UPLOAD_FILES:
         raise HTTPException(413, f"Upload at most {MAX_UPLOAD_FILES} files per request")
@@ -970,7 +1043,7 @@ async def generate_core_knowledge(topic: str, user_id: str = Depends(get_current
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
-    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
+    topic_dir = _topic_dir_for_user(user_id, topics[topic]["dir"])
     readme_path = topic_dir / "README.md"
     if not await asyncio.to_thread(readme_path.exists):
         user_lock = _get_user_knowledge_lock(user_id)

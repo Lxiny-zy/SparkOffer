@@ -19,6 +19,9 @@ from backend.indexer import (
 )
 from backend.utils.files import atomic_write_text, file_mutation_lock_path
 from backend.memory import get_profile, _load_profile, profile_transaction
+from backend.seed_knowledge import (
+    is_shared_seed_user, resolve_user_topic_file, topic_write_dir,
+)
 from backend.storage.database import get_db
 from backend.storage.sessions import (
     get_session, list_sessions, list_sessions_by_topic,
@@ -97,6 +100,17 @@ def _resolve_topic_names(user_id: str, profile: dict | None = None) -> dict[str,
     return {**_BUILTIN_TOPIC_NAMES, **archived_map, **live_map}
 
 
+def _tenant_knowledge_root(user_id: str) -> Path:
+    """Root of tenant-owned knowledge files.
+
+    Shared-seed users own only their overlay (the seed is read-only and shared);
+    legacy users own their private knowledge tree.
+    """
+    if is_shared_seed_user(user_id):
+        return settings.user_data_dir(user_id) / "knowledge_overlay"
+    return settings.user_knowledge_path(user_id)
+
+
 def _enforce_topic_creation_quota(user_id: str, delta_bytes: int, delta_files: int = 1) -> None:
     """Enforce per-user knowledge upload byte and file quotas before creating README.md."""
     byte_limit = settings.knowledge_upload_quota_bytes
@@ -106,7 +120,7 @@ def _enforce_topic_creation_quota(user_id: str, delta_bytes: int, delta_files: i
     detail = "操作将超过个人知识库的容量或文件数上限"
     if size > byte_limit or count > file_limit:
         raise HTTPException(413, detail)
-    root = settings.user_knowledge_path(user_id)
+    root = _tenant_knowledge_root(user_id)
     if not root.exists():
         return
     for directory, _, files in os.walk(root):
@@ -167,7 +181,9 @@ def create_topic(body: TopicCreateRequest, user_id: str = Depends(get_current_us
 
     readme_content = f"# {name}\n"
     dir_name = key
-    topic_dir = settings.user_knowledge_path(user_id) / dir_name
+    # Shared-seed users' tenant files live in the overlay; the indexer and the
+    # knowledge router never read their (empty) private knowledge tree.
+    topic_dir = topic_write_dir(user_id, dir_name)
     created_dir = False
     try:
         with topics_transaction(user_id) as topics:
@@ -175,14 +191,19 @@ def create_topic(body: TopicCreateRequest, user_id: str = Depends(get_current_us
             if key in topics or any(k.casefold() == key_folded for k in topics):
                 raise HTTPException(409, f"Topic '{key}' already exists")
             readme = topic_dir / "README.md"
-            if not readme.exists():
+            # A visible seed README (re-created built-in dir) must not be shadowed.
+            write_readme = not readme.exists() and not (
+                is_shared_seed_user(user_id)
+                and resolve_user_topic_file(user_id, dir_name, "README.md") is not None
+            )
+            if write_readme:
                 _enforce_topic_creation_quota(
                     user_id, len(readme_content.encode("utf-8")), delta_files=1,
                 )
             if not topic_dir.exists():
                 topic_dir.mkdir(parents=True, exist_ok=False)
                 created_dir = True
-            if not readme.exists():
+            if write_readme:
                 atomic_write_text(readme, readme_content)
             topics[key] = {"name": name, "icon": icon, "dir": dir_name, "enabled": enabled}
     except Exception:
@@ -249,7 +270,9 @@ def update_topic(
 
 @router.delete("/topics/{key}")
 def delete_topic(key: str, user_id: str = Depends(get_current_user)):
-    knowledge_root = settings.user_knowledge_path(user_id).resolve()
+    # Shared-seed users: only the tenant overlay is moved/removed; the shared
+    # read-only seed under data/knowledge is never resolved here.
+    knowledge_root = _tenant_knowledge_root(user_id).resolve()
     tombstone = knowledge_root / f".topic-delete-{uuid.uuid4().hex}"
     topic_dir = None
     moved = False

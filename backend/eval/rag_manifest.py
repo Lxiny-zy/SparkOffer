@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.config import settings
+from backend.seed_knowledge import list_user_topic_files
 
 
 METRIC_SEMANTICS_VERSION = 3  # full evidence replaces legacy character-capped judge inputs
@@ -38,9 +39,20 @@ def hash_topic_corpus(topic: str, user_id: str) -> tuple[str, int]:
     topic_map = get_topic_map(user_id)
     if topic not in topic_map:
         raise ValueError(f"Unknown topic: {topic}")
-    root = settings.user_knowledge_path(user_id) / topic_map[topic]
     digest = hashlib.sha256()
     count = 0
+    shared = list_user_topic_files(user_id, topic_map[topic])
+    if shared is not None:
+        # Shared-seed tenant: hash the effective seed + overlay view (same
+        # relative names and suffix set as the legacy per-user tree).
+        for rel, path in shared:
+            digest.update(rel.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(hash_file(path).encode("ascii"))
+            digest.update(b"\n")
+            count += 1
+        return digest.hexdigest(), count
+    root = settings.user_knowledge_path(user_id) / topic_map[topic]
     if root.exists():
         for path in sorted(
             p for p in root.rglob("*")

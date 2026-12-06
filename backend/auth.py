@@ -83,17 +83,23 @@ def _reject_public_default_owner_password(password_hash: str) -> None:
 
 
 def _init_user_knowledge(user_id: str):
-    """Copy global knowledge base and topics.json to a new user's data directory."""
+    """Initialize topic metadata and share the immutable seed corpus when safe."""
     global_knowledge = settings.base_dir / "data" / "knowledge"
     global_topics = settings.base_dir / "data" / "topics.json"
 
     user_knowledge = settings.user_knowledge_path(user_id)
     user_topics = settings.user_topics_path(user_id)
 
-    # Copy knowledge files if global source exists and user doesn't have them yet
+    # A new, empty account opts into a read-only shared seed corpus plus a private
+    # copy-on-write overlay. Populated legacy accounts keep their private source
+    # tree; never infer that their files are disposable seed copies.
     if global_knowledge.exists() and not user_knowledge.exists():
-        shutil.copytree(global_knowledge, user_knowledge)
-        logger.info(f"Initialized knowledge for user {user_id}")
+        from backend.seed_knowledge import enable_shared_seed_for_user
+        if enable_shared_seed_for_user(user_id):
+            logger.info("Initialized shared knowledge view for user %s", user_id)
+        else:
+            shutil.copytree(global_knowledge, user_knowledge)
+            logger.info("Initialized private knowledge copy for user %s", user_id)
 
     # Copy topics.json
     if global_topics.exists() and not user_topics.exists():

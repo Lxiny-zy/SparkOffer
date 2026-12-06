@@ -10,20 +10,24 @@ import shutil
 import tempfile
 import threading
 import time
-import weakref
 import uuid
+import weakref
+from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from llama_index.core import (
-    SimpleDirectoryReader,
-    VectorStoreIndex,
-    StorageContext,
-    load_index_from_storage,
-    Settings as LlamaSettings,
     Document,
+    SimpleDirectoryReader,
+    StorageContext,
+    VectorStoreIndex,
+    load_index_from_storage,
+)
+from llama_index.core import (
+    Settings as LlamaSettings,
 )
 from llama_index.core.node_parser import MarkdownNodeParser, SentenceSplitter
 from llama_index.core.schema import (
@@ -33,12 +37,15 @@ from llama_index.core.schema import (
     TextNode,
 )
 
-from backend.config import settings
 from backend.ai_config import get_effective
 from backend.channel_manager import get_embedding_epoch
+from backend.config import settings
 from backend.llm_provider import (
-    get_llama_llm, get_embedding, get_embedding_for_index,
-    _EMBED_BATCH_SIZE, _EMBED_NUM_WORKERS,
+    _EMBED_BATCH_SIZE,
+    _EMBED_NUM_WORKERS,
+    get_embedding,
+    get_embedding_for_index,
+    get_llama_llm,
 )
 from backend.utils.files import atomic_write_text
 
@@ -231,6 +238,34 @@ def _cache_set(
 # ── File hash manifest for incremental index rebuilds ──
 # Tracks MD5 hashes of source files so we can diff and only re-embed changed files.
 
+# Shared-seed sources (read-only seed + tenant overlay) are scanned with the
+# same view as ``seed_knowledge``: hidden path components and symlinks are not
+# part of the tenant-visible corpus, so they can never be listed, deleted or
+# masked and must not be indexed either. Legacy per-user trees keep their
+# historical scan. A contextvar rather than a parameter threaded through every
+# manifest/snapshot/parse helper; it is only set by plain (non-generator) code.
+_SHARED_SOURCE_VIEW: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "indexer_shared_source_view", default=False,
+)
+
+
+@contextmanager
+def _shared_source_view():
+    token = _SHARED_SOURCE_VIEW.set(True)
+    try:
+        yield
+    finally:
+        _SHARED_SOURCE_VIEW.reset(token)
+
+
+def _scan_skips(path: Path, root: Path) -> bool:
+    """True when the active source view excludes ``path`` (a file under ``root``)."""
+    if not _SHARED_SOURCE_VIEW.get():
+        return False
+    if path.is_symlink():
+        return True
+    return any(part.startswith(".") for part in path.relative_to(root).parts)
+
 
 def _compute_file_hashes(
     source_dir: Path, required_exts: list[str] | None = None,
@@ -245,7 +280,7 @@ def _compute_file_hashes(
     if not source_dir.exists():
         return hashes
     for f in sorted(source_dir.rglob("*")):
-        if not f.is_file():
+        if not f.is_file() or _scan_skips(f, source_dir):
             continue
         if allowed_exts and f.suffix.lower() not in allowed_exts:
             continue
@@ -264,7 +299,7 @@ def _source_snapshot(
         snapshot_dir = Path(tmp)
         if source_dir.exists():
             for source in sorted(source_dir.rglob("*")):
-                if not source.is_file():
+                if not source.is_file() or _scan_skips(source, source_dir):
                     continue
                 if allowed_exts and source.suffix.lower() not in allowed_exts:
                     continue
@@ -373,6 +408,287 @@ def _embedding_fingerprint() -> str:
             }
     raw = json.dumps(data, sort_keys=True, ensure_ascii=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _user_topic_sources(user_id: str, topic: str, dir_name: str):
+    """Return the explicitly shared seed/tenant overlay source tuple, if enabled.
+
+    Sharing is opt-in and owned by ``seed_knowledge``. A missing helper or an
+    unmarked legacy account deliberately preserves the historical per-user
+    source tree and vector collection.
+    """
+    try:
+        from backend.seed_knowledge import user_topic_sources
+    except ImportError:
+        return None
+    return user_topic_sources(user_id, topic, dir_name)
+
+
+def _shared_seed_identity(dir_name: str) -> str:
+    """Content identity of ONE topic's seed directory (``"missing"`` if absent).
+
+    Per-topic rather than corpus-wide: editing one seed topic must not rename,
+    re-embed and orphan every other topic's shared collection.
+    """
+    from backend.seed_knowledge import seed_topic_identity
+    return str(seed_topic_identity(dir_name) or "")
+
+
+def _shared_seed_namespace(dir_name: str) -> str:
+    """Injective, Qdrant-safe tag for one seed directory's shared artefacts.
+
+    The readable part is sanitized/truncated, so the hash keeps two directories
+    that sanitize alike (``c++`` / ``c__``) from ever sharing a namespace.
+    """
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", dir_name)[:32]
+    digest = hashlib.sha256(dir_name.encode("utf-8")).hexdigest()[:12]
+    return f"{safe}_{digest}"
+
+
+# Exact-shape matchers for retiring superseded shared-seed artefacts. Matching
+# the full name (fixed-length hex tail) keeps one directory's namespace from
+# ever matching another's, and tenant ``kb_{user}_*`` collections cannot match:
+# user ids are hex and ``seed`` is not.
+_SHARED_SEED_COLLECTION_TAIL = re.compile(r"[0-9a-f]{32}")
+_SHARED_SEED_CACHE_DIR_NAME = re.compile(r"[0-9a-f]{24}")
+
+
+def _shared_seed_collection_prefix(dir_name: str) -> str:
+    return f"kb_seed_{_shared_seed_namespace(dir_name)}_"
+
+
+def _shared_seed_collection(dir_name: str, seed_identity: str) -> str:
+    """Return a version- and vector-space-scoped global Qdrant collection name."""
+    raw_identity = f"{seed_identity}\0{_embedding_fingerprint()}"
+    suffix = hashlib.sha256(raw_identity.encode("utf-8")).hexdigest()[:32]
+    return f"{_shared_seed_collection_prefix(dir_name)}{suffix}"
+
+
+def _shared_seed_cache_root(dir_name: str) -> Path:
+    return (
+        settings.base_dir / "data" / ".index_cache" / "_shared_seed"
+        / _shared_seed_namespace(dir_name)
+    )
+
+
+def _shared_seed_cache_dir(dir_name: str, seed_identity: str) -> Path:
+    """Shared index metadata is outside per-user data and never contains user data."""
+    identity = hashlib.sha256(seed_identity.encode("utf-8")).hexdigest()[:24]
+    return _shared_seed_cache_root(dir_name) / identity
+
+
+# namespace -> collection whose superseded siblings were already retired in this
+# process. Retirement runs once per published snapshot (and again after a
+# restart), not on every cache miss.
+_SHARED_SEED_RETIRED: dict[str, str] = {}
+_SHARED_SEED_RETIRED_LOCK = threading.Lock()
+
+
+def _retire_superseded_shared_seed(
+    dir_name: str, current_collection: str, current_cache: Path,
+) -> None:
+    """Delete this seed directory's older shared collections / cache dirs.
+
+    Caller holds the directory's shared-seed lock and has just loaded or
+    published ``current_collection``. Only names of this exact namespace are
+    considered; cached tenant façades bound to a superseded snapshot are evicted
+    before their store is deleted.
+    """
+    namespace = _shared_seed_namespace(dir_name)
+    with _SHARED_SEED_RETIRED_LOCK:
+        if _SHARED_SEED_RETIRED.get(namespace) == current_collection:
+            return
+    prefix = _shared_seed_collection_prefix(dir_name)
+    stale_collections: list[str] = []
+    client = None
+    if _use_qdrant_kb():
+        client = _get_qdrant_client()
+        stale_collections = sorted(
+            c.name for c in client.get_collections().collections
+            if c.name != current_collection
+            and c.name.startswith(prefix)
+            and _SHARED_SEED_COLLECTION_TAIL.fullmatch(c.name[len(prefix):])
+        )
+    root = current_cache.parent
+    stale_dirs = sorted(
+        path for path in (root.iterdir() if root.is_dir() else ())
+        if path.is_dir() and not path.is_symlink()
+        and path.name != current_cache.name
+        and _SHARED_SEED_CACHE_DIR_NAME.fullmatch(path.name)
+    )
+    with _index_cache_lock:
+        for key, (_expire, cached, _fingerprint) in list(_index_cache.items()):
+            if (
+                isinstance(cached, _SharedSeedOverlayIndex)
+                and cached.seed_namespace == namespace
+                and cached.seed_collection != current_collection
+            ):
+                _index_cache.pop(key, None)
+    for name in stale_collections:
+        logger.info("Retiring superseded shared seed collection %s", name)
+        client.delete_collection(name)
+    for path in stale_dirs:
+        logger.info("Retiring superseded shared seed cache %s", path)
+        shutil.rmtree(path)
+    with _SHARED_SEED_RETIRED_LOCK:
+        _SHARED_SEED_RETIRED[namespace] = current_collection
+
+
+def _build_source_index(
+    *, collection: str, source_dir: Path, cache_dir: Path, force_rebuild: bool,
+    required_exts: list[str], progress_cb, build_if_missing: bool,
+) -> VectorStoreIndex:
+    """Build/load one source-only index using the configured vector backend."""
+    if _use_qdrant_kb():
+        return _build_or_load_qdrant_index(
+            collection, source_dir, force_rebuild, required_exts=required_exts,
+            allow_empty=True, progress_cb=progress_cb,
+            build_if_missing=build_if_missing, manifest_dir=cache_dir,
+        )
+    return _build_or_load_local_index(
+        cache_dir, source_dir, force_rebuild, required_exts=required_exts,
+        allow_empty=True, progress_cb=progress_cb,
+        build_if_missing=build_if_missing,
+    )
+
+
+def _tree_stat_signature(root: Path | None, required_exts: list[str]) -> list[tuple[str, int, int]]:
+    if root is None or not root.is_dir():
+        return []
+    allowed = {ext.lower() for ext in required_exts}
+    rows: list[tuple[str, int, int]] = []
+    for path in sorted(root.rglob("*")):
+        if (
+            path.is_symlink() or not path.is_file()
+            or path.suffix.lower() not in allowed or _scan_skips(path, root)
+        ):
+            continue
+        try:
+            stat = path.stat()
+            rows.append((path.relative_to(root).as_posix(), stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            continue
+    return rows
+
+
+def _topic_sources_revision(
+    topic: str,
+    sources: tuple[Path | None, Path, set[str]] | None,
+    required_exts: list[str],
+    dir_name: str,
+) -> str:
+    """Fast source identity for tenant-scoped combined-index/corpus caches."""
+    if sources is None:
+        return "legacy"
+    _seed_dir, overlay_dir, tombstones = sources
+    with _shared_source_view():
+        overlay_signature = _tree_stat_signature(overlay_dir, required_exts)
+    payload = [
+        topic,
+        _shared_seed_identity(dir_name),
+        overlay_signature,
+        sorted(tombstones),
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _queryable_source(collection: str) -> bool:
+    """False when a published side has no vector store to query.
+
+    A clean 0-document Qdrant baseline never creates its collection, so a
+    loaded handle on it would raise "Collection not found" at query time.
+    Local stores always exist (an empty one simply returns no hits).
+    """
+    return not _use_qdrant_kb() or _get_qdrant_client().collection_exists(collection)
+
+
+@_shared_source_view()
+def _build_shared_topic_index(
+    topic: str,
+    user_id: str,
+    index_id: str,
+    dir_name: str,
+    sources: tuple[Path | None, Path, set[str]],
+    force_rebuild: bool,
+    progress_cb,
+    build_if_missing: bool,
+    required_exts: list[str],
+):
+    """Build a global read-only seed index and a tenant-only overlay index."""
+    seed_dir, overlay_dir, tombstones = sources
+    seed_index = None
+    seed_queryable = False
+    seed_needs_index = False
+    namespace = _shared_seed_namespace(dir_name)
+    seed_collection = ""
+    if seed_dir is not None:
+        seed_identity = _shared_seed_identity(dir_name)
+        seed_cache = _shared_seed_cache_dir(dir_name, seed_identity)
+        seed_collection = _shared_seed_collection(dir_name, seed_identity)
+        seed_has_content = bool(_tree_stat_signature(seed_dir, required_exts))
+        seed_needs_index = (
+            seed_has_content
+            and (
+                not _embedding_fingerprint_matches(seed_cache)
+                or _dirty_path(seed_cache).exists()
+                or (
+                    _use_qdrant_kb()
+                    and not _get_qdrant_client().collection_exists(seed_collection)
+                )
+            )
+        )
+        # All tenants converge on the same global collection. One lock per seed
+        # directory serializes its first build/recovery and the retirement of
+        # superseded snapshots without serializing unrelated tenant overlays.
+        # Request-path loads must not queue behind a long background seed build
+        # (they hold this tenant's build lock and an asyncio.to_thread worker).
+        seed_lock = _get_build_lock(("__shared_seed__", namespace))
+        if not seed_lock.acquire(blocking=build_if_missing or force_rebuild):
+            raise IndexBusy(f"shared seed index build in progress: {topic}")
+        try:
+            seed_index = _build_source_index(
+                collection=seed_collection,
+                source_dir=seed_dir,
+                cache_dir=seed_cache,
+                force_rebuild=False,
+                required_exts=required_exts,
+                progress_cb=progress_cb if seed_needs_index else None,
+                build_if_missing=build_if_missing,
+            )
+            # The global corpus may be edited while a rebuild is running. Do not
+            # publish/cache a handle whose versioned collection ID describes a
+            # different seed snapshot.
+            if _shared_seed_identity(dir_name) != seed_identity:
+                with _SHARED_SEED_RETIRED_LOCK:
+                    _SHARED_SEED_RETIRED.pop(namespace, None)
+                raise IndexSnapshotChanged(
+                    f"Shared seed corpus changed during index load: {topic}"
+                )
+            seed_queryable = _queryable_source(seed_collection)
+            _retire_superseded_shared_seed(dir_name, seed_collection, seed_cache)
+        finally:
+            seed_lock.release()
+
+    overlay_cache = settings.user_index_cache_path(user_id) / index_id
+    overlay_collection = _kb_collection_name(user_id, index_id)
+    overlay_index = _build_source_index(
+        collection=overlay_collection,
+        source_dir=overlay_dir,
+        cache_dir=overlay_cache,
+        force_rebuild=force_rebuild,
+        required_exts=required_exts,
+        progress_cb=progress_cb if not seed_needs_index else None,
+        build_if_missing=build_if_missing,
+    )
+    return _SharedSeedOverlayIndex(
+        seed_index, overlay_index, seed_dir=seed_dir, tombstones=tombstones,
+        seed_queryable=seed_queryable,
+        overlay_queryable=_queryable_source(overlay_collection),
+        seed_namespace=namespace,
+        seed_collection=seed_collection,
+    )
 
 
 def embedding_producer_identity(embed_model) -> str:
@@ -1386,6 +1702,8 @@ def reset_qdrant_state() -> None:
         _kb_qdrant_healthy = None
         _kb_qdrant_checked_at = 0.0
         _embed_dim_cache = None
+    with _SHARED_SEED_RETIRED_LOCK:
+        _SHARED_SEED_RETIRED.clear()
     clear_index_cache()
 
 
@@ -1520,10 +1838,12 @@ def _load_nodes_streaming(
         input_files = [
             str(path) for path in sorted(source_dir.rglob("*"))
             if path.is_file() and path.suffix.lower() in allowed
+            and not _scan_skips(path, source_dir)
         ]
     else:
         input_files = [
-            str(path) for path in sorted(source_dir.rglob("*")) if path.is_file()
+            str(path) for path in sorted(source_dir.rglob("*"))
+            if path.is_file() and not _scan_skips(path, source_dir)
         ]
     if not input_files:
         return []
@@ -1548,11 +1868,15 @@ def _load_nodes_streaming(
     return nodes
 
 
+_SOURCE_RELPATH_KEY = "source_relpath"
+
+
 def _remap_snapshot_metadata(
     docs: list, snapshot_dir: Path, source_dir: Path,
 ) -> None:
     """Keep persisted document metadata pointed at the durable source tree."""
     snapshot_root = snapshot_dir.resolve()
+    shared_view = _SHARED_SOURCE_VIEW.get()
     for doc in docs:
         raw_path = (doc.metadata or {}).get("file_path")
         if not raw_path:
@@ -1562,6 +1886,14 @@ def _remap_snapshot_metadata(
         except (OSError, ValueError):
             continue
         doc.metadata["file_path"] = str(source_dir / relative)
+        if shared_view:
+            # Tombstones are source-relative POSIX paths. Persist the exact key
+            # so masking never depends on where the tree lives at query time
+            # (or degrades to basename matching). Not part of embedded/LLM text.
+            doc.metadata[_SOURCE_RELPATH_KEY] = relative.as_posix()
+            for keys in (doc.excluded_embed_metadata_keys, doc.excluded_llm_metadata_keys):
+                if _SOURCE_RELPATH_KEY not in keys:
+                    keys.append(_SOURCE_RELPATH_KEY)
 
 
 def _load_nodes_for_files(
@@ -1602,35 +1934,114 @@ def _load_nodes_for_files(
 
 
 def _embed_nodes_with_progress(nodes, embed_model, progress_cb=None) -> None:
-    """Pre-embed nodes in observable windows, reporting (done, total) progress.
+    """Pre-embed provider-sized batches with bounded, order-preserving concurrency.
 
-    A plain VectorStoreIndex(nodes) embeds internally with no progress signal.
-    Instead we embed here in windows and set node.embedding; LlamaIndex's
-    embed_nodes() then reuses the pre-set embeddings (it only embeds nodes whose
-    .embedding is None), so the subsequent index build does NOT re-embed.
+    LlamaIndex's synchronous ``get_text_embedding_batch`` path is serial even
+    when ``num_workers`` is greater than one. This method submits complete
+    provider-sized batches to a small thread pool; the embedding adapter's
+    shared admission layer remains the final concurrency limit. Results are
+    staged and attached only after every request succeeds, avoiding partial
+    publication on a failed batch.
 
     Uses node.get_content(MetadataMode.EMBED) — the exact text LlamaIndex would
-    embed — so vectors are identical to the opaque path. No-op without a callback
-    (small/early paths skip the windowing overhead and let the index embed).
+    embed — so vectors are identical to the opaque path. A callback is optional,
+    but batching is always used so every build follows the same bounded path.
     """
-    if not progress_cb or not nodes:
+    if not nodes:
         return
+    if progress_cb is None:
+        progress_cb = lambda *_: None
     total = len(nodes)
-    window = max(1, _EMBED_BATCH_SIZE * max(1, _EMBED_NUM_WORKERS))
     done = 0
     progress_cb(0, total)
-    for i in range(0, total, window):
-        batch = nodes[i:i + window]
-        texts = [n.get_content(metadata_mode=MetadataMode.EMBED) for n in batch]
+
+    batch_size = max(1, _EMBED_BATCH_SIZE)
+    batch_starts = range(0, total, batch_size)
+    batch_count = len(batch_starts)
+    worker_count = min(
+        max(1, _EMBED_NUM_WORKERS),
+        max(1, settings.embedding_background_concurrency),
+        max(1, settings.embedding_channel_concurrency),
+        max(1, settings.embedding_user_concurrency),
+        max(1, settings.embedding_concurrency - 1),
+        batch_count,
+    )
+    # API-backed batches wait on network I/O and may overlap safely behind the
+    # adapter's admission limit. Keep local model inference serial: it can be
+    # CPU/GPU-bound and sharing a loaded model across threads can raise memory
+    # use without increasing provider throughput.
+    inner_model = getattr(embed_model, "_inner", embed_model)
+    if not getattr(inner_model, "api_base", None) and not hasattr(embed_model, "_space"):
+        worker_count = 1
+    staged: dict[int, list] = {}
+    batch_latencies_ms: list[float] = []
+    started = time.perf_counter()
+
+    def _embed_batch(batch_nodes):
+        batch_started = time.perf_counter()
+        texts = [n.get_content(metadata_mode=MetadataMode.EMBED) for n in batch_nodes]
         embeddings = embed_model.get_text_embedding_batch(texts)
-        if len(embeddings) != len(batch):
+        if len(embeddings) != len(batch_nodes):
             # Never publish a partially embedded batch (or let LlamaIndex fill
             # the missing rows with a different query-time model).
             raise RuntimeError("Index embedding provider returned an incomplete batch")
-        for n, emb in zip(batch, embeddings):
-            n.embedding = emb
-        done += len(batch)
-        progress_cb(done, total)
+        return embeddings, (time.perf_counter() - batch_started) * 1000
+
+    logger.info(
+        "Index embedding started: nodes=%d batch_size=%d batches=%d workers=%d",
+        total, batch_size, batch_count, worker_count,
+    )
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="kb-embed") as pool:
+        futures = {}
+        remaining_starts = iter(batch_starts)
+
+        def _submit_next() -> bool:
+            try:
+                start = next(remaining_starts)
+            except StopIteration:
+                return False
+            batch_nodes = nodes[start:start + batch_size]
+            # Each thread gets its own context snapshot so request/user/deadline
+            # context remains attached to synchronous provider calls.
+            context = contextvars.copy_context()
+            futures[pool.submit(context.run, _embed_batch, batch_nodes)] = (
+                start, len(batch_nodes),
+            )
+            return True
+
+        for _ in range(worker_count):
+            _submit_next()
+        try:
+            while futures:
+                completed, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    start, batch_len = futures.pop(future)
+                    embeddings, batch_ms = future.result()
+                    staged[start] = embeddings
+                    batch_latencies_ms.append(batch_ms)
+                    done += batch_len
+                    progress_cb(done, total)
+                    _submit_next()
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+
+    # Keep the original node order and avoid mutating any node until all batches
+    # have succeeded and passed the completeness check.
+    for start in batch_starts:
+        batch_nodes = nodes[start:start + batch_size]
+        for node, embedding in zip(batch_nodes, staged[start]):
+            node.embedding = embedding
+
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    logger.info(
+        "Index embedding complete: nodes=%d batches=%d workers=%d elapsed_ms=%.1f "
+        "avg_batch_ms=%.1f max_batch_ms=%.1f",
+        total, batch_count, worker_count, elapsed_ms,
+        sum(batch_latencies_ms) / max(1, len(batch_latencies_ms)),
+        max(batch_latencies_ms, default=0.0),
+    )
 
 
 def _qdrant_delete_kb_points(client, collection: str,
@@ -2194,18 +2605,6 @@ def build_topic_index(topic: str, user_id: str, force_rebuild: bool = False,
     if not build_lock.acquire(blocking=blocking):
         raise IndexBusy(f"index rebuild in progress: {topic}")
     try:
-        # Double-check: a concurrent builder may have populated the cache while we
-        # waited. Only short-circuit for non-forced loads.
-        if force_rebuild:
-            # A cached Qdrant index points at the live collection (not a
-            # snapshot). Don't let it survive a failed in-place rebuild.
-            with _index_cache_lock:
-                _index_cache.pop(cache_key, None)
-        else:
-            cached = _cache_get(cache_key)
-            if cached is not None:
-                return cached
-
         _init_llama_settings()
 
         topic_map = get_topic_map(user_id)
@@ -2216,8 +2615,39 @@ def build_topic_index(topic: str, user_id: str, force_rebuild: bool = False,
         topic_dir = settings.user_knowledge_path(user_id) / dir_name
         cache_dir = settings.user_index_cache_path(user_id) / index_id
         exts = [".md", ".txt", ".py"]
+        sources = _user_topic_sources(user_id, topic, dir_name)
+        source_revision = _topic_sources_revision(topic, sources, exts, dir_name)
 
-        if _use_qdrant_kb():
+        # Double-check: a concurrent builder may have populated the cache while we
+        # waited. Only short-circuit for non-forced loads.
+        if force_rebuild:
+            # A cached Qdrant index points at the live collection (not a
+            # snapshot). Don't let it survive a failed in-place rebuild.
+            with _index_cache_lock:
+                _index_cache.pop(cache_key, None)
+        else:
+            cached = _cache_get(cache_key)
+            if cached is not None:
+                if sources is None or getattr(cached, "_source_revision", None) == source_revision:
+                    return cached
+                # Seed version, tenant overlay or tombstone changed. Discard only
+                # this tenant's façade; never evict or mutate the shared seed store.
+                with _index_cache_lock:
+                    _index_cache.pop(cache_key, None)
+
+        if sources is not None:
+            try:
+                index = _build_shared_topic_index(
+                    topic, user_id, index_id, dir_name, sources, force_rebuild,
+                    progress_cb, build_if_missing, exts,
+                )
+            except (IndexNotReady, IndexSnapshotChanged, ValueError, FileNotFoundError):
+                raise
+            except Exception as e:
+                logger.warning("Shared-seed Qdrant/index operation failed (%s/%s): %s", topic, user_id, e)
+                raise IndexNotReady(f"shared topic index unavailable: {topic}") from e
+            index._source_revision = source_revision
+        elif _use_qdrant_kb():
             # Qdrant-only：配置走 Qdrant 时绝不退本地。任何 Qdrant 错误（缺 collection /
             # 连接失败）都收敛成 IndexNotReady —— 请求路径据此降级空上下文 + 调度后台重建；
             # 后台重建失败则由任务队列重试。全程不读写本地 .index_cache。
@@ -2256,6 +2686,45 @@ def topic_index_exists(topic: str, user_id: str) -> bool:
     """Check the published store, not an old in-memory handle to a collection."""
     index_id = _topic_index_id(topic)
     cache_dir = settings.user_index_cache_path(user_id) / index_id
+    topics = load_topics(user_id)
+    if topic in topics:
+        dir_name = topics[topic]["dir"]
+        sources = _user_topic_sources(user_id, topic, dir_name)
+        if sources is not None:
+            seed_dir, _overlay_dir, _tombstones = sources
+            if _use_qdrant_kb():
+                try:
+                    client = _get_qdrant_client()
+                    # No seed directory means no seed side to wait for (same
+                    # as the local branch below), e.g. a tenant-created topic.
+                    seed_ready = seed_dir is None
+                    if seed_dir is not None:
+                        seed_identity = _shared_seed_identity(dir_name)
+                        seed_cache = _shared_seed_cache_dir(dir_name, seed_identity)
+                        seed_collection = _shared_seed_collection(dir_name, seed_identity)
+                        seed_ready = (
+                            _embedding_fingerprint_matches(seed_cache)
+                            and (
+                                client.collection_exists(seed_collection)
+                                or _is_clean_empty_index(seed_cache, seed_collection)
+                            )
+                        )
+                    overlay_ready = (
+                        _embedding_fingerprint_matches(cache_dir)
+                        and (
+                            client.collection_exists(_kb_collection_name(user_id, index_id))
+                            or _is_clean_empty_index(
+                                cache_dir, _kb_collection_name(user_id, index_id),
+                            )
+                        )
+                    )
+                    return seed_ready and overlay_ready
+                except Exception:
+                    return False
+            seed_ready = seed_dir is None or _embedding_fingerprint_matches(
+                _shared_seed_cache_dir(dir_name, _shared_seed_identity(dir_name))
+            )
+            return seed_ready and _embedding_fingerprint_matches(cache_dir)
     if not _embedding_fingerprint_matches(cache_dir):
         return False
     if _is_published_empty_topic(topic, user_id):
@@ -2272,6 +2741,29 @@ def topic_chunk_count(topic: str, user_id: str) -> int:
     """已索引的 chunk（节点）数量。Qdrant 后端 O(1) 取 collection 点数；本地后端取
     docstore 节点数（不做整索引加载）。取不到 / 未建 返回 0。"""
     index_id = _topic_index_id(topic)
+    topics = load_topics(user_id)
+    if topic in topics:
+        dir_name = topics[topic]["dir"]
+        sources = _user_topic_sources(user_id, topic, dir_name)
+        if sources is not None:
+            # Count only a published effective index, from the stores
+            # themselves (no corpus parse): seed chunks minus tombstoned seed
+            # files, plus the tenant overlay (which keeps same-path replacements).
+            if not topic_index_exists(topic, user_id):
+                return 0
+            seed_dir, _overlay_dir, tombstones = sources
+            total = _stored_chunk_count(
+                _kb_collection_name(user_id, index_id),
+                settings.user_index_cache_path(user_id) / index_id,
+            )
+            if seed_dir is not None:
+                seed_identity = _shared_seed_identity(dir_name)
+                total += _stored_chunk_count(
+                    _shared_seed_collection(dir_name, seed_identity),
+                    _shared_seed_cache_dir(dir_name, seed_identity),
+                    masked=tombstones,
+                )
+            return total
     if _use_qdrant_kb():
         try:
             client = _get_qdrant_client()
@@ -2304,6 +2796,43 @@ def topic_chunk_count(topic: str, user_id: str) -> int:
         except Exception:
             pass
     return 0
+
+
+def _stored_chunk_count(
+    collection: str, cache_dir: Path, *, masked: set[str] | frozenset[str] = frozenset(),
+) -> int:
+    """Chunks in one published shared-mode store, minus nodes of ``masked`` files.
+
+    Shared-mode nodes carry their exact source-relative path, so masking is one
+    filtered count (Qdrant) or a metadata scan of the docstore (local, the same
+    file the legacy path reads).
+    """
+    if _use_qdrant_kb():
+        from qdrant_client import models as qm
+
+        client = _get_qdrant_client()
+        if not client.collection_exists(collection):
+            return 0
+        total = client.count(collection, exact=True).count
+        if masked:
+            total -= client.count(
+                collection,
+                count_filter=qm.Filter(must=[qm.FieldCondition(
+                    key=_SOURCE_RELPATH_KEY, match=qm.MatchAny(any=sorted(masked)),
+                )]),
+                exact=True,
+            ).count
+        return max(0, total)
+    docstore = cache_dir / "docstore.json"
+    if not docstore.is_file():
+        return 0
+    rows = (json.loads(docstore.read_text(encoding="utf-8")).get("docstore/data") or {}).values()
+    if not masked:
+        return len(rows)
+    return sum(
+        1 for row in rows
+        if ((row.get("__data__") or {}).get("metadata") or {}).get(_SOURCE_RELPATH_KEY) not in masked
+    )
 
 
 def retrieve_resume_chunks(question: str, user_id: str, top_k: int = 5) -> list[str]:
@@ -2598,6 +3127,129 @@ class ChunkWithMeta:
     node_id: str = ""
 
 
+class _SharedSeedOverlayRetriever:
+    """Merge read-only seed and one tenant's overlay without crossing tenants."""
+
+    def __init__(self, seed_index, overlay_index, *, seed_dir, tombstones, top_k: int):
+        # ``None`` means "no store on that side" (absent seed dir or a clean
+        # 0-document Qdrant baseline without a collection): skip, don't query.
+        self.seed_index = seed_index
+        self.overlay_index = overlay_index
+        self.seed_dir = seed_dir
+        self.tombstones = set(tombstones or ())
+        self.top_k = max(1, int(top_k))
+
+    def _seed_node_is_masked(self, node) -> bool:
+        return _seed_node_is_masked(node, self.seed_dir, self.tombstones)
+
+    def retrieve(self, query: str):
+        candidates: list[tuple[int, int, object]] = []
+        # Seed tombstones apply only to the shared corpus. A same-path overlay is
+        # the tenant's replacement and must remain visible.
+        if self.seed_index is not None:
+            seed_k = min(200, max(self.top_k * 2, self.top_k + min(len(self.tombstones), 32)))
+            seed_nodes = []
+            while True:
+                seed_nodes = self.seed_index.as_retriever(
+                    similarity_top_k=seed_k,
+                ).retrieve(query)
+                visible = [node for node in seed_nodes if not self._seed_node_is_masked(node)]
+                if len(visible) >= self.top_k or len(seed_nodes) < seed_k or seed_k >= 200:
+                    break
+                seed_k = min(200, seed_k * 2)
+            for position, node in enumerate(visible):
+                candidates.append((1, position, node))
+        if self.overlay_index is not None:
+            for position, node in enumerate(
+                self.overlay_index.as_retriever(similarity_top_k=self.top_k).retrieve(query)
+            ):
+                candidates.append((0, position, node))
+
+        candidates.sort(
+            key=lambda item: (
+                float(item[2].score) if getattr(item[2], "score", None) is not None else float("-inf"),
+                -item[0],
+                -item[1],
+            ),
+            reverse=True,
+        )
+        result = []
+        seen: set[str] = set()
+        for _origin, _position, node in candidates:
+            raw = node.get_content()
+            source_file, header_path = _extract_node_lineage(node)
+            stable = hashlib.sha256(
+                f"{source_file}\0{header_path}\0{raw}".encode("utf-8", errors="replace")
+            ).hexdigest()
+            if stable in seen:
+                continue
+            seen.add(stable)
+            result.append(node)
+            if len(result) >= self.top_k:
+                break
+        return result
+
+    async def aretrieve(self, query):
+        return await asyncio.to_thread(self.retrieve, query)
+
+
+class _SharedSeedOverlayIndex:
+    """Small retrieval façade; all persistent writes target tenant overlay only."""
+
+    def __init__(
+        self, seed_index, overlay_index, *, seed_dir, tombstones,
+        seed_queryable: bool = True, overlay_queryable: bool = True,
+        seed_namespace: str = "", seed_collection: str = "",
+    ):
+        self.seed_index = seed_index
+        self.overlay_index = overlay_index
+        self.seed_dir = seed_dir
+        self.tombstones = set(tombstones or ())
+        self.seed_queryable = seed_queryable
+        self.overlay_queryable = overlay_queryable
+        self.seed_namespace = seed_namespace
+        self.seed_collection = seed_collection
+        self._source_revision = ""
+
+    @property
+    def storage_context(self):
+        return self.overlay_index.storage_context
+
+    @property
+    def docstore(self):
+        raise NotImplementedError(
+            "A shared-seed topic spans the global seed store and a tenant overlay; "
+            "there is no single docstore. Use topic_chunk_count / load_topic_corpus."
+        )
+
+    def insert_nodes(self, nodes, **kwargs):
+        result = self.overlay_index.insert_nodes(nodes, **kwargs)
+        if nodes:
+            # Qdrant creates the overlay collection on the first insert.
+            self.overlay_queryable = True
+        return result
+
+    def as_retriever(self, similarity_top_k: int = 5, **kwargs):
+        if kwargs:
+            raise TypeError(
+                "Shared-seed retriever supports only similarity_top_k; "
+                f"unsupported options: {sorted(kwargs)}"
+            )
+        return _SharedSeedOverlayRetriever(
+            self.seed_index if self.seed_queryable else None,
+            self.overlay_index if self.overlay_queryable else None,
+            seed_dir=self.seed_dir,
+            tombstones=self.tombstones,
+            top_k=similarity_top_k,
+        )
+
+    def as_query_engine(self, similarity_top_k: int = 5, **kwargs):
+        from llama_index.core.query_engine import RetrieverQueryEngine
+        return RetrieverQueryEngine.from_args(
+            self.as_retriever(similarity_top_k=similarity_top_k), **kwargs,
+        )
+
+
 _ORIG_BUILD_TOPIC_INDEX = build_topic_index
 
 
@@ -2605,6 +3257,25 @@ def _is_published_empty_topic(topic: str, user_id: str) -> bool:
     """Return True when a topic has a clean, current 0-document baseline."""
     index_id = _topic_index_id(topic)
     cache_dir = settings.user_index_cache_path(user_id) / index_id
+    topics = load_topics(user_id)
+    if topic in topics:
+        sources = _user_topic_sources(user_id, topic, topics[topic]["dir"])
+        if sources is not None:
+            seed_dir, overlay_dir, tombstones = sources
+            with _shared_source_view():
+                if seed_dir is not None and _tree_stat_signature(seed_dir, [".md", ".txt", ".py"]):
+                    return False
+                if _tree_stat_signature(overlay_dir, [".md", ".txt", ".py"]):
+                    return False
+            if tombstones:
+                # An empty overlay plus tombstones may still expose some seed
+                # documents, so it is not equivalent to an empty topic.
+                return False
+    return _is_clean_empty_index(cache_dir, _kb_collection_name(user_id, index_id))
+
+
+def _is_clean_empty_index(cache_dir: Path, collection: str | None = None) -> bool:
+    """True only for a clean, current 0-document baseline (Qdrant may omit it)."""
     if not _has_valid_manifest(cache_dir) or _load_manifest(cache_dir) != {}:
         return False
     if not _embedding_fingerprint_matches(cache_dir):
@@ -2612,10 +3283,9 @@ def _is_published_empty_topic(topic: str, user_id: str) -> bool:
     floating_sources, floating_files = _load_floating_sources(cache_dir)
     if floating_sources or floating_files:
         return False
-    if _use_qdrant_kb():
+    if _use_qdrant_kb() and collection:
         try:
             client = _get_qdrant_client()
-            collection = _kb_collection_name(user_id, index_id)
             if not client.collection_exists(collection):
                 return True
             return client.count(collection).count == 0
@@ -2631,6 +3301,130 @@ def _extract_node_lineage(node) -> tuple[str, str]:
     segs = [seg.strip() for seg in raw_header.split("/") if seg.strip()]
     header_path = " > ".join(segs)
     return source_file, header_path
+
+
+def _seed_node_is_masked(node, seed_dir: Path | None, tombstones: set[str]) -> bool:
+    """Exact seed-relative path match only.
+
+    Nodes built in the shared view carry ``source_relpath``. Older/foreign
+    nodes fall back to resolving ``file_path`` under the current seed dir; a
+    bare basename is never used (a tombstone for ``a/README.md`` must not hide
+    every ``README.md``).
+    """
+    if not tombstones:
+        return False
+    metadata = getattr(node, "metadata", None) or {}
+    relative = str(metadata.get(_SOURCE_RELPATH_KEY) or "")
+    raw_path = str(metadata.get("file_path") or "")
+    if not relative and seed_dir is not None and raw_path:
+        try:
+            relative = Path(raw_path).resolve().relative_to(seed_dir.resolve()).as_posix()
+        except (OSError, ValueError):
+            relative = ""
+    return bool(relative) and relative in tombstones
+
+
+_CORPUS_CACHE_LOCK = threading.RLock()
+_CORPUS_CACHE: OrderedDict[tuple[str, str, str], tuple[list[ChunkWithMeta], int]] = OrderedDict()
+_CORPUS_CACHE_MAX_ENTRIES = 4
+_CORPUS_CACHE_MAX_BYTES = 12 * 1024 * 1024
+_CORPUS_CACHE_BYTES = 0
+
+
+def topic_corpus_revision(topic: str, user_id: str) -> str:
+    """Cheap, content-change-sensitive identity for a tenant's effective corpus."""
+    topics = load_topics(user_id)
+    if topic not in topics:
+        return "missing"
+    exts = [".md", ".txt", ".py"]
+    sources = _user_topic_sources(user_id, topic, topics[topic]["dir"])
+    if sources is not None:
+        return _topic_sources_revision(topic, sources, exts, topics[topic]["dir"])
+    source_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
+    raw = json.dumps(
+        [topic, _tree_stat_signature(source_dir, exts)],
+        ensure_ascii=True, separators=(",", ":"),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def load_topic_corpus(topic: str, user_id: str) -> list[ChunkWithMeta]:
+    """Load the complete, effective topic chunks for sparse retrieval.
+
+    Shared-mode tenants receive seed chunks except those hidden by a tombstone,
+    followed by their own overlay chunks. Legacy users read only their historical
+    per-user directory. A small byte-bounded LRU avoids reparsing source files on
+    every query without retaining an unbounded copy of the corpus in RAM.
+    """
+    global _CORPUS_CACHE_BYTES
+    topics = load_topics(user_id)
+    if topic not in topics:
+        return []
+    info = topics[topic]
+    exts = [".md", ".txt", ".py"]
+    sources = _user_topic_sources(user_id, topic, info["dir"])
+    revision = topic_corpus_revision(topic, user_id)
+    cache_key = (user_id, topic, revision)
+    with _CORPUS_CACHE_LOCK:
+        cached = _CORPUS_CACHE.get(cache_key)
+        if cached is not None:
+            _CORPUS_CACHE.move_to_end(cache_key)
+            return list(cached[0])
+
+    if sources is None:
+        source_dirs = [(settings.user_knowledge_path(user_id) / info["dir"], None, set())]
+    else:
+        seed_dir, overlay_dir, tombstones = sources
+        source_dirs = []
+        if seed_dir is not None:
+            source_dirs.append((seed_dir, seed_dir, tombstones))
+        source_dirs.append((overlay_dir, None, set()))
+
+    chunks: list[ChunkWithMeta] = []
+    from backend.rag_ids import stable_chunk_id
+    for source_dir, seed_root, tombstones in source_dirs:
+        if not source_dir.is_dir():
+            continue
+        if sources is None:
+            nodes = _load_nodes_streaming(source_dir, required_exts=exts)
+        else:
+            # Same view as the shared index: no hidden/symlinked sources, and
+            # exact source-relative paths for tombstone masking.
+            with _shared_source_view():
+                nodes = _load_nodes_streaming(
+                    source_dir, required_exts=exts, metadata_source_dir=source_dir,
+                )
+        for node in nodes:
+            if seed_root is not None and _seed_node_is_masked(node, seed_root, tombstones):
+                continue
+            source_file, header_path = _extract_node_lineage(node)
+            raw_content = node.get_content()
+            chunks.append(ChunkWithMeta(
+                content=_format_chunk_with_lineage(raw_content, source_file, header_path),
+                score=0.0,
+                source_file=source_file,
+                header_path=header_path,
+                node_id=stable_chunk_id(raw_content, source_file, header_path),
+            ))
+
+    size = sum(len(chunk.content.encode("utf-8", errors="replace")) for chunk in chunks)
+    if size <= _CORPUS_CACHE_MAX_BYTES:
+        with _CORPUS_CACHE_LOCK:
+            # Another request may have populated the same revision while this
+            # thread parsed it. Keep the already-published immutable result.
+            prior = _CORPUS_CACHE.get(cache_key)
+            if prior is not None:
+                _CORPUS_CACHE.move_to_end(cache_key)
+                return list(prior[0])
+            _CORPUS_CACHE[cache_key] = (chunks, size)
+            _CORPUS_CACHE_BYTES += size
+            while (
+                len(_CORPUS_CACHE) > _CORPUS_CACHE_MAX_ENTRIES
+                or _CORPUS_CACHE_BYTES > _CORPUS_CACHE_MAX_BYTES
+            ):
+                _old_key, (_old_chunks, old_size) = _CORPUS_CACHE.popitem(last=False)
+                _CORPUS_CACHE_BYTES -= old_size
+    return list(chunks)
 
 
 def _format_chunk_with_lineage(

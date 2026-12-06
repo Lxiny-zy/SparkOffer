@@ -13,6 +13,7 @@ from typing import Any
 
 from backend.config import settings
 from backend.indexer import load_topics, topic_chunk_count, is_topic_enabled
+from backend.seed_knowledge import list_user_topic_files
 from backend.prompts.knowledge_training import (
     KNOWLEDGE_TRAINING_SYSTEM,
     build_knowledge_training_prompt,
@@ -122,6 +123,22 @@ def _knowledge_files(topic_dir: Path) -> list[Path]:
         f for f in topic_dir.rglob("*")
         if f.is_file() and f.suffix.lower() in KNOWLEDGE_EXTS
     )
+
+
+def _topic_source_files(user_id: str, dir_name: str) -> list[tuple[str, Path]]:
+    """Effective (relative POSIX name, path) source files for one topic.
+
+    Shared-seed users read seed + overlay minus tombstones; legacy users keep
+    reading their private copy with the original ``_knowledge_files`` filter.
+    """
+    shared = list_user_topic_files(user_id, dir_name)
+    if shared is not None:
+        return [(rel, path) for rel, path in shared if path.suffix.lower() in KNOWLEDGE_EXTS]
+    topic_dir = settings.user_knowledge_path(user_id) / dir_name
+    return [
+        (str(path.relative_to(topic_dir)).replace("\\", "/"), path)
+        for path in _knowledge_files(topic_dir)
+    ]
 
 
 def _read_text(path: Path) -> str:
@@ -387,11 +404,9 @@ def collect_topic_sections(user_id: str, topic: str, mode: str = "random") -> li
     if topic not in topics:
         raise ValueError(f"Unknown topic: {topic}")
 
-    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
     sections: list[KnowledgeSection] = []
 
-    for file_path in _knowledge_files(topic_dir):
-        rel_name = str(file_path.relative_to(topic_dir)).replace("\\", "/")
+    for rel_name, file_path in _topic_source_files(user_id, topics[topic]["dir"]):
         sections.extend(split_knowledge_sections(rel_name, _read_text(file_path)))
 
     deduped = _dedupe_sections(sections)
@@ -852,8 +867,7 @@ def topic_availability(user_id: str) -> dict[str, Any]:
     topics = load_topics(user_id)
     result: dict[str, Any] = {}
     for key, info in topics.items():
-        topic_dir = settings.user_knowledge_path(user_id) / info["dir"]
-        file_count = len(_knowledge_files(topic_dir))
+        file_count = len(_topic_source_files(user_id, info["dir"]))
         chunk_count = topic_chunk_count(key, user_id)
         enabled = is_topic_enabled(info)
         result[key] = {
