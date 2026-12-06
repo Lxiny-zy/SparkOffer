@@ -338,6 +338,8 @@ def test_ev09_corpus_limit_cached_and_index_busy_not_in_error_ring(monkeypatch):
     rag_logger = logging.getLogger("uvicorn")
     handler = ErrorCaptureHandler()
     orig_handlers = list(rag_logger.handlers)
+    orig_propagate = rag_logger.propagate
+    orig_level = rag_logger.level
     rag_logger.handlers = [handler]
     rag_logger.propagate = False
     rag_logger.setLevel(logging.INFO)
@@ -353,6 +355,9 @@ def test_ev09_corpus_limit_cached_and_index_busy_not_in_error_ring(monkeypatch):
         assert len(store.list()) == 1
     finally:
         rag_logger.handlers = orig_handlers
+        rag_logger.propagate = orig_propagate
+        rag_logger.setLevel(orig_level)
+        rag_retrieval._sparse_warn_last.clear()
 
     # corpus_limit status cached per (user_id, topic, revision) without reparsing
     monkeypatch.setattr(hybrid_retrieval, "MAX_BM25_TEXT_CHARS", 5)
