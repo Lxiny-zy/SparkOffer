@@ -17,6 +17,7 @@ import pytest
 
 from backend.prompts.roles import ROLE_CARDS, RoleCard, get_role, list_roles
 
+
 class _Captured(Exception):
     """Raised by fakes once the outgoing messages are recorded."""
 
@@ -85,6 +86,7 @@ def _resume_card_prompt(depth: str):
 
 def _review_messages() -> str:
     from langchain_core.messages import AIMessage, HumanMessage
+
     from backend.graphs.review import _build_review_messages
     from backend.models import InterviewMode
     mode = next(iter(InterviewMode))
@@ -96,7 +98,7 @@ def _review_messages() -> str:
 
 
 def _job_prep_stream(kind: str) -> str:
-    import backend.graphs.job_prep as job_prep
+    from backend.graphs import job_prep
     recorded = []
 
     async def fake_stream_llm_sse(messages, **kwargs):
@@ -130,7 +132,7 @@ def _job_prep_stream(kind: str) -> str:
 
 
 def _job_prep_eval() -> str:
-    import backend.graphs.job_prep as job_prep
+    from backend.graphs import job_prep
     from backend.retrieval_identity import jd_identity
     recorded = []
 
@@ -181,7 +183,7 @@ _QUESTIONS = [{"id": 1, "question": "RAG 如何评测？", "difficulty": 3}]
 
 
 def _judge_single_channel() -> str:
-    import backend.eval.judges.llm_judge as llm_judge
+    from backend.eval.judges import llm_judge
     llm = _RecordingLLM()
     with patch.object(llm_judge, "_select_distinct_channels", lambda max_n=3: []), \
          patch("backend.llm_provider.get_langchain_llm", lambda *a, **k: llm):
@@ -193,7 +195,7 @@ def _judge_single_channel() -> str:
 
 
 def _judge_multi_channel() -> str:
-    import backend.eval.judges.llm_judge as llm_judge
+    from backend.eval.judges import llm_judge
     instances = []
 
     class FakeModel(_RecordingLLM):
@@ -208,7 +210,7 @@ def _judge_multi_channel() -> str:
 
 
 def _topic_only() -> str:
-    import backend.eval.strategies.topic_only as topic_only
+    from backend.eval.strategies import topic_only
     llm = _RecordingLLM()
     with patch.object(topic_only, "get_langchain_llm", lambda *a, **k: llm):
         try:
@@ -238,7 +240,7 @@ def _core_knowledge() -> str:
 
 
 def _assistant_dynamic_system() -> str:
-    import backend.assistant as assistant
+    from backend import assistant
     recorded = []
 
     def fake_pack(messages, tools, budget):
@@ -324,6 +326,12 @@ PRODUCERS = {
     # eval_baseline_question_generator
     "eval.topic_only._TOPIC_ONLY_PROMPT": _const("backend.eval.strategies.topic_only", "_TOPIC_ONLY_PROMPT"),
     "eval.topic_only.messages": _topic_only,
+    # resume_interviewer dynamic turn context templates
+    "interviewer.RESUME_TURN_CONTEXT": _const("backend.prompts.interviewer", "RESUME_TURN_CONTEXT"),
+    "interviewer.RESUME_PHASE_KNOWLEDGE_BLOCK": _const("backend.prompts.interviewer", "RESUME_PHASE_KNOWLEDGE_BLOCK"),
+    "interviewer.RESUME_TURN_CONTEXT_WITH_KNOWLEDGE": _const(
+        "backend.prompts.interviewer", "RESUME_TURN_CONTEXT_WITH_KNOWLEDGE",
+    ),
 }
 
 
@@ -377,10 +385,13 @@ EXPECTED_SHA256 = {
     "eval.llm_judge.multi_channel.messages": "d62c6536565ba1771f91454f1144257f2e33596f4e1809873c8f7e4023e9ff05",
     "eval.topic_only._TOPIC_ONLY_PROMPT": "36a7347dabb626c943fd50883fea550702f0b6bf84a9d1b50769ea0a7b12b295",
     "eval.topic_only.messages": "561b12c6e54c554664210ae3b874cf4b976827fa39e3ee0ef93d3526eeb615c5",
+    "interviewer.RESUME_TURN_CONTEXT": "aaa118340aff787a4485f8c038830859e6a4bbb60867353d7461e3652fc5c770",
+    "interviewer.RESUME_PHASE_KNOWLEDGE_BLOCK": "53bbf87bd9617020a2190f03c7c9d01f5bd5651eeb775202fa321b6896d6c727",
+    "interviewer.RESUME_TURN_CONTEXT_WITH_KNOWLEDGE": "3829c58ed5d2e529157b837125a098aecbae8d9866abff498627d2faf71210bf",
 }
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _produced(name: str) -> str:
     return PRODUCERS[name]()
 
@@ -476,8 +487,8 @@ def test_locked_role_identity_mirrors_inline_prompt(role_id):
 
 
 def test_artifact_repair_system_matches_call_site():
-    from backend.prompts.artifacts import ARTIFACT_REPAIR_PROMPT, ARTIFACT_REPAIR_SYSTEM
     from backend.artifact_validation import validate_or_repair
+    from backend.prompts.artifacts import ARTIFACT_REPAIR_PROMPT, ARTIFACT_REPAIR_SYSTEM
     llm = _RecordingLLM()
 
     def validate(value):
@@ -497,7 +508,10 @@ def test_artifact_repair_system_matches_call_site():
 
 
 def test_core_knowledge_builder_matches_original_inline_text():
-    from backend.prompts.core_knowledge import CORE_KNOWLEDGE_SYSTEM, build_core_knowledge_prompt
+    from backend.prompts.core_knowledge import (
+        CORE_KNOWLEDGE_SYSTEM,
+        build_core_knowledge_prompt,
+    )
 
     topic_name = "AI Agent 工程"
     assert CORE_KNOWLEDGE_SYSTEM == "你是一位资深技术面试官，擅长梳理技术领域的核心知识体系。"
@@ -567,7 +581,9 @@ def test_assistant_navigate_enum_and_system_prompt_include_all_core_routes():
 
 def test_weak_point_validator_deduplicates_and_difficulty_validator_handles_default_difficulty():
     from backend.graphs.validators.base import ValidationContext
-    from backend.graphs.validators.difficulty_distribution import DifficultyDistributionValidator
+    from backend.graphs.validators.difficulty_distribution import (
+        DifficultyDistributionValidator,
+    )
     from backend.graphs.validators.weak_point_coverage import WeakPointCoverageValidator
 
     wp_ctx = ValidationContext(topic="python", user_id="u1", weak_points=["GIL"] * 5)
@@ -591,6 +607,7 @@ def test_weak_point_validator_deduplicates_and_difficulty_validator_handles_defa
 
 def test_finalize_marks_degraded_when_validator_fails_with_empty_bad_ids(monkeypatch):
     import json
+
     from backend.graphs import drill_pipeline
     from backend.graphs.validators import ValidationResult
 
