@@ -535,3 +535,85 @@ test("Sidebar cursor reticle stays pixel-centered on interactive buttons under h
 
   expect(errors).toEqual([]);
 });
+
+test("Sidebar header aligns seamlessly with system bar and keeps unified plumb line & legible typography", async ({ page }) => {
+  const errors = await mockApi(page, async (path, route) => {
+    if (path === "/api/profile") {
+      await json(route, {
+        name: "测试用户",
+        summary: "三年后端开发经验",
+        stats: { total_sessions: 3, score_history: [] },
+        topic_mastery: { python: { score: 82, sessions: 3, trend: "up" } },
+        weak_points: [],
+        skills: {},
+      });
+      return true;
+    }
+    if (path === "/api/profile/due-reviews") {
+      await json(route, []);
+      return true;
+    }
+    return false;
+  });
+
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.addInitScript(() => {
+    localStorage.setItem("theme", "light");
+    localStorage.removeItem("sidebar-collapsed");
+  });
+  await page.goto("/profile");
+  await expect(page.locator("aside.sig-sidebar")).toBeVisible();
+  await expect(page.locator(".sig-system-bar")).toBeVisible();
+  await page.waitForTimeout(450);
+
+  const metrics = await page.evaluate(() => {
+    const brand = document.querySelector(".sig-sidebar-brand")!;
+    const sysBar = document.querySelector(".sig-system-bar")!;
+    const subtitle = brand.querySelector(".sig-mono")!;
+    const mascot = brand.querySelector("svg")!;
+    const groupLabel = document.querySelector(".sig-sidebar-group-label")!;
+    const groupIndex = document.querySelector(".sig-sidebar-group-index")!;
+    const profileBtn = Array.from(document.querySelectorAll("aside.sig-sidebar nav button"))
+      .find((el) => el.textContent?.includes("成长报告"))!;
+    const profileIcon = profileBtn.querySelector("svg")!;
+
+    const brandRect = brand.getBoundingClientRect();
+    const sysRect = sysBar.getBoundingClientRect();
+    const mascotRect = mascot.getBoundingClientRect();
+    const labelRect = groupLabel.getBoundingClientRect();
+    const indexRect = groupIndex.getBoundingClientRect();
+    const iconRect = profileIcon.getBoundingClientRect();
+    const asideRect = document.querySelector("aside.sig-sidebar")!.getBoundingClientRect();
+
+    return {
+      brandBottom: brandRect.bottom,
+      sysBottom: sysRect.bottom,
+      brandHeight: brandRect.height,
+      sysHeight: sysRect.height,
+      mascotLeft: mascotRect.left,
+      labelLeft: labelRect.left,
+      iconLeft: iconRect.left,
+      rightEdgeOffset: asideRect.right - indexRect.right,
+      navFontSize: parseFloat(getComputedStyle(profileBtn).fontSize),
+      groupFontSize: parseFloat(getComputedStyle(groupLabel).fontSize),
+      sysFontSize: parseFloat(getComputedStyle(sysBar).fontSize),
+      subtitleFontSize: parseFloat(getComputedStyle(subtitle).fontSize),
+      asideWidth: asideRect.width,
+    };
+  });
+
+  expect(Math.abs(metrics.brandBottom - metrics.sysBottom)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(metrics.brandHeight - metrics.sysHeight)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(metrics.mascotLeft - metrics.labelLeft)).toBeLessThanOrEqual(1);
+  expect(Math.abs(metrics.iconLeft - metrics.labelLeft)).toBeLessThanOrEqual(1);
+  expect(metrics.navFontSize).toBeGreaterThanOrEqual(14);
+  expect(metrics.groupFontSize).toBeGreaterThanOrEqual(12);
+  expect(metrics.sysFontSize).toBeGreaterThanOrEqual(12);
+  expect(metrics.subtitleFontSize).toBeGreaterThanOrEqual(11);
+  expect(metrics.asideWidth).toBeGreaterThanOrEqual(256);
+
+  await page.locator("aside.sig-sidebar").getByRole("button", { name: "Switch to dark mode" }).click();
+  await expect(page.locator("html")).toHaveClass(/dark/);
+
+  expect(errors).toEqual([]);
+});

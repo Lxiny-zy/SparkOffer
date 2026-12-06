@@ -1,5 +1,6 @@
 import AssessmentExperiments from "../components/AssessmentExperiments";
 import { useState, useEffect, useCallback, useRef } from "react";
+import { createPortal } from "react-dom";
 import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import {
@@ -963,9 +964,9 @@ export default function Diagnostics() {
           ))}
         </div>
       </div>
-      {confirmSeedOpen && (
+      {confirmSeedOpen && typeof document !== "undefined" && createPortal(
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          className="sig-root fixed inset-0 z-[100] flex items-center justify-center p-4"
           style={{ background: "var(--sig-overlay)" }}
           onClick={() => { if (busy === "") setConfirmSeedOpen(false); }}
         >
@@ -1015,7 +1016,8 @@ export default function Diagnostics() {
               </Button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

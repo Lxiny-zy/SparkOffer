@@ -47,7 +47,7 @@
   --sig-card-radius: 6px;
   --sig-hard-shadow: 4px 4px 0 var(--sig-fg);
   --sig-soft-shadow: 0 24px 80px rgba(0, 0, 0, 0.14);
-  --sig-bar-height: 36px;
+  --sig-bar-height: 56px;
 
   /* Semantic aliases consumed by Tailwind utility classes & charts */
   --background: var(--sig-bg);

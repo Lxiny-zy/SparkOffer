@@ -157,7 +157,7 @@ function AppShell({ children }: { children: ReactNode }) {
       >
         <div className="sig-system-bar hidden md:flex shrink-0" aria-label="系统状态">
           <div className="flex items-center gap-2 min-w-0">
-            <Cpu size={13} aria-hidden="true" />
+            <Cpu size={16} className="shrink-0 text-[color:var(--sig-accent)]" aria-hidden="true" />
             <span className="truncate">SPARKOFFER / ADAPTIVE INTERVIEW OS</span>
           </div>
           <div className="flex items-center gap-5 shrink-0">

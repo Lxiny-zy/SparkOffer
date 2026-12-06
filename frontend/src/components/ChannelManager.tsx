@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import { createPortal } from "react-dom";
 import {
   Plus, Trash2, ChevronDown, ChevronRight, FlaskConical,
   ArrowUp, ArrowDown, Eye, EyeOff, Loader2, CheckCircle2,
@@ -592,9 +593,9 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
         </Button>
       </div>
 
-      {confirmEmbeddingOpen && (
+      {confirmEmbeddingOpen && typeof document !== "undefined" && createPortal(
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          className="sig-root fixed inset-0 z-[100] flex items-center justify-center p-4"
           style={{ background: "var(--sig-overlay)" }}
           onClick={() => { if (!saving) setConfirmEmbeddingOpen(false); }}
         >
@@ -644,7 +645,8 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
               </div>
             </CardContent>
           </Card>
-        </div>
+        </div>,
+        document.body,
       )}
     </fieldset>
   );

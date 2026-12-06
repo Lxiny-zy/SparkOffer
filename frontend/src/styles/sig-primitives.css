@@ -52,8 +52,8 @@ body ::selection,
 .sig-kicker {
   font-family: "JetBrains Mono", ui-monospace, monospace;
   text-transform: uppercase;
-  letter-spacing: 0.24em;
-  font-size: 11px;
+  letter-spacing: 0.16em;
+  font-size: 12px;
   font-weight: 500;
   color: var(--sig-dim);
 }

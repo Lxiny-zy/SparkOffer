@@ -114,8 +114,8 @@ function SidebarNavList({
       <nav
         ref={navRef}
         className={cn(
-          "flex-1 flex flex-col overflow-y-auto py-2 sig-workspace-scroll",
-          collapsed ? "px-2" : "px-3",
+          "flex-1 flex flex-col overflow-y-auto sig-workspace-scroll",
+          collapsed ? "px-2 py-2.5" : "px-3 py-2.5",
         )}
       >
         {children}
@@ -235,7 +235,8 @@ export default function Sidebar() {
         aria-current={active ? "page" : undefined}
       >
         <Icon
-          size={16}
+          size={18}
+          strokeWidth={1.85}
           className={cn("shrink-0 transition-colors", active && "text-[color:var(--sig-accent)]")}
         />
         {!isCollapsed && <span className="truncate">{label}</span>}
@@ -261,11 +262,11 @@ export default function Sidebar() {
   const renderGroup = (group: NavGroup, index: number, forceExpanded = false) => {
     const isCollapsed = forceExpanded ? false : collapsed;
     return (
-      <div key={group.label} className={cn(index > 0 && (isCollapsed ? "mt-1.5" : "mt-3"))}>
+      <div key={group.label} className={cn(index > 0 && (isCollapsed ? "mt-2" : "mt-3.5"))}>
         {!isCollapsed && (
-          <div className="px-2.5 mb-1.5 flex items-center justify-between sig-kicker">
-            <span>{group.label}</span>
-            <span className="sig-num text-[9px] text-[color:var(--sig-faint)]">0{index + 1}</span>
+          <div className="px-3 mb-1 flex items-center justify-between">
+            <span className="sig-sidebar-group-label">{group.label}</span>
+            <span className="sig-sidebar-group-index">0{index + 1}</span>
           </div>
         )}
         {isCollapsed && index > 0 && <div className="h-1.5" />}
@@ -282,53 +283,52 @@ export default function Sidebar() {
       <aside
         className={cn(
           "sig-sidebar flex flex-col h-full relative transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] overflow-hidden border-r",
-          isCollapsed ? "w-[72px]" : "w-[252px]"
+          isCollapsed ? "w-[72px]" : "w-[260px]"
         )}
         data-collapsed={isCollapsed ? "true" : "false"}
         style={{ background: "var(--sig-bg)", borderColor: "var(--sig-line)" }}
       >
         {/* Brand */}
-        <div className={cn("sig-sidebar-brand flex items-center shrink-0 px-4 py-3 relative z-10", isCollapsed ? "justify-center" : "gap-2.5")}>
-          <CatAvatar size={isCollapsed ? 26 : 30} mood="idle" className="shrink-0" />
+        <div className={cn("sig-sidebar-brand flex items-center shrink-0 relative z-10", isCollapsed ? "justify-center px-0" : "px-6 gap-3")}>
+          <CatAvatar size={isCollapsed ? 28 : 32} mood="idle" className="shrink-0" />
           {!isCollapsed && (
             <div className="min-w-0">
-              <span className="sig-display block text-[17px] leading-tight tracking-[-0.02em]">SparkOffer</span>
-              <span className="sig-mono block mt-0.5 text-[8px] tracking-[0.2em] text-[color:var(--sig-faint)]">INTERVIEW / OS</span>
+              <span className="sig-display block text-[18px] leading-none tracking-[-0.025em]">SparkOffer</span>
+              <span className="sig-mono block mt-1.5 text-[11px] font-medium leading-none tracking-[0.14em] text-[color:var(--sig-dim)]">INTERVIEW / OS</span>
             </div>
           )}
         </div>
-
-        <div className="sig-hr" />
 
         <TooltipProvider delayDuration={0}>
           <SidebarNavList collapsed={isCollapsed}>
             {NAV_GROUPS.map((group, index) => renderGroup(group, index, isMobileDrawer))}
           </SidebarNavList>
 
-          <div className="sig-hr" />
-
           {/* Bottom section */}
-          <div className={cn("py-2 relative z-10 shrink-0", isCollapsed ? "px-2 space-y-0.5" : "px-3 space-y-1.5")}>
+          <div
+            className={cn("border-t relative z-10 shrink-0", isCollapsed ? "px-2 py-2.5 space-y-1" : "px-3 py-2.5 space-y-2")}
+            style={{ borderColor: "var(--sig-line)" }}
+          >
             {/* User card */}
             {user && !isCollapsed && (
-              <div className="sig-card sig-user-card px-2.5 py-2 flex items-center gap-2">
+              <div className="sig-card sig-user-card px-3 py-2 flex items-center gap-2.5">
                 <div
-                  className="w-7 h-7 rounded flex items-center justify-center text-xs font-semibold shrink-0"
+                  className="w-8 h-8 rounded-md flex items-center justify-center text-sm font-semibold shrink-0"
                   style={{ background: "var(--sig-accent)", color: "var(--sig-accent-fg)" }}
                 >
                   {(user.name || user.email).slice(0, 1).toUpperCase()}
                 </div>
                 <div className="flex-1 min-w-0">
-                  <div className="text-xs font-medium text-text truncate flex items-center gap-1.5">
+                  <div className="text-[14px] font-semibold text-text truncate flex items-center gap-1.5">
                     {user.name || user.email.split("@")[0]}
                     <span className="status-dot shrink-0" />
                   </div>
-                  <div className="text-[10px] text-dim truncate leading-tight">{user.email}</div>
+                  <div className="text-xs text-dim truncate leading-tight mt-0.5">{user.email}</div>
                 </div>
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <button type="button" onClick={handleLogout} aria-label="logout" className="text-muted-fg hover:text-[color:var(--sig-danger)] transition-colors p-1 rounded">
-                      <LogOut size={14} />
+                    <button type="button" onClick={handleLogout} aria-label="logout" className="text-muted-fg hover:text-[color:var(--sig-danger)] transition-colors p-1 -mr-1 rounded">
+                      <LogOut size={16} />
                     </button>
                   </TooltipTrigger>
                   <TooltipContent side="top">退出登录</TooltipContent>
@@ -339,7 +339,7 @@ export default function Sidebar() {
               <Tooltip>
                 <TooltipTrigger asChild>
                   <button type="button" onClick={handleLogout} aria-label="logout" className="sig-navitem justify-center px-0 hover:text-[color:var(--sig-danger)]">
-                    <LogOut size={16} />
+                    <LogOut size={18} />
                   </button>
                 </TooltipTrigger>
                 <TooltipContent side="right" sideOffset={8}>退出登录</TooltipContent>
@@ -356,7 +356,7 @@ export default function Sidebar() {
                       aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
                       className="sig-navitem justify-center px-0"
                     >
-                      {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+                      {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
                     </button>
                   </TooltipTrigger>
                   <TooltipContent side="right" sideOffset={8}>{theme === "dark" ? "浅色模式" : "深色模式"}</TooltipContent>
@@ -371,7 +371,7 @@ export default function Sidebar() {
                         className="sig-navitem group justify-center px-0"
                       >
                         <span className="transition-transform duration-300 group-hover:translate-x-0.5">
-                          <ChevronRight size={16} />
+                          <ChevronRight size={18} />
                         </span>
                       </button>
                     </TooltipTrigger>
@@ -380,14 +380,14 @@ export default function Sidebar() {
                 )}
               </>
             ) : (
-              <div className={cn("grid gap-1", isMobileDrawer ? "grid-cols-1" : "grid-cols-2")}>
+              <div className={cn("grid gap-1.5", isMobileDrawer ? "grid-cols-1" : "grid-cols-2")}>
                 <button
                   type="button"
                   onClick={toggleTheme}
                   aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-                  className="sig-navitem px-2.5 text-xs gap-1.5 after:hidden"
+                  className="min-h-[36px] px-2.5 rounded-md border border-[color:var(--sig-line)] hover:border-[color:var(--sig-line-2)] hover:bg-[color:color-mix(in_srgb,var(--sig-fg)_4%,transparent)] flex items-center justify-center gap-1.5 text-[13px] font-medium text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)] transition-colors"
                 >
-                  {theme === "dark" ? <Sun size={15} className="shrink-0" /> : <Moon size={15} className="shrink-0" />}
+                  {theme === "dark" ? <Sun size={16} className="shrink-0" /> : <Moon size={16} className="shrink-0" />}
                   <span className="truncate">{theme === "dark" ? "浅色模式" : "深色模式"}</span>
                 </button>
                 {!isMobileDrawer && (
@@ -395,10 +395,10 @@ export default function Sidebar() {
                     type="button"
                     onClick={() => setCollapsed((c: boolean) => !c)}
                     aria-label="Collapse sidebar"
-                    className="sig-navitem group px-2.5 text-xs gap-1.5 after:hidden"
+                    className="group min-h-[36px] px-2.5 rounded-md border border-[color:var(--sig-line)] hover:border-[color:var(--sig-line-2)] hover:bg-[color:color-mix(in_srgb,var(--sig-fg)_4%,transparent)] flex items-center justify-center gap-1.5 text-[13px] font-medium text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)] transition-colors"
                   >
                     <span className="transition-transform duration-300 group-hover:-translate-x-0.5 shrink-0">
-                      <ChevronLeft size={15} />
+                      <ChevronLeft size={16} />
                     </span>
                     <span className="truncate">收起侧栏</span>
                   </button>
