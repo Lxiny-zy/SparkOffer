@@ -469,8 +469,42 @@ export async function getTopicHistory(topic: string): Promise<any> {
 
 // ── Knowledge management ──
 
+function encodeKnowledgeRelPath(filename: string): string {
+  return filename
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+}
+
 export async function getCoreKnowledge(topic: string): Promise<any> {
   const res = await authFetch(`${API_BASE}/knowledge/${encodeURIComponent(topic)}/core`);
+  if (!res.ok) throw await readApiError(res);
+  return res.json();
+}
+
+export interface HiddenBuiltinFile {
+  filename: string;
+  size: number;
+}
+
+export async function getHiddenBuiltins(topic: string): Promise<{ items: HiddenBuiltinFile[] }> {
+  const res = await authFetch(`${API_BASE}/knowledge/${encodeURIComponent(topic)}/hidden-builtins`);
+  if (!res.ok) throw await readApiError(res);
+  return res.json();
+}
+
+export async function restoreCoreKnowledge(
+  topic: string,
+  filename: string,
+  expectedVersion?: string,
+): Promise<{ status: string; filename: string; task_id?: string | null }> {
+  const res = await authFetch(
+    `${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeKnowledgeRelPath(filename)}/restore`,
+    {
+      method: "POST",
+      headers: expectedVersion ? { "If-Match": expectedVersion } : undefined,
+    },
+  );
   if (!res.ok) throw await readApiError(res);
   return res.json();
 }
@@ -484,7 +518,7 @@ export async function getCoreKnowledgeFile(
   filename: string,
   range?: { offset?: number; limit?: number },
 ): Promise<any> {
-  const baseUrl = `${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeURIComponent(filename)}`;
+  const baseUrl = `${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeKnowledgeRelPath(filename)}`;
   const qs = new URLSearchParams();
   if (range?.offset != null) qs.set("offset", String(range.offset));
   if (range?.limit != null) qs.set("limit", String(range.limit));
@@ -502,7 +536,7 @@ export async function getCoreKnowledgeFile(
 
 export async function downloadCoreKnowledgeRaw(topic: string, filename: string): Promise<void> {
   const res = await authFetch(
-    `${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeURIComponent(filename)}/raw`,
+    `${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeKnowledgeRelPath(filename)}/raw`,
   );
   if (!res.ok) throw await readApiError(res);
   const blob = await res.blob();
@@ -522,7 +556,7 @@ export async function updateCoreKnowledge(
   content: string,
   expectedVersion?: string,
 ): Promise<any> {
-  const res = await authFetch(`${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeURIComponent(filename)}`, {
+  const res = await authFetch(`${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeKnowledgeRelPath(filename)}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content, expected_version: expectedVersion }),
@@ -536,7 +570,7 @@ export async function deleteCoreKnowledge(
   filename: string,
   expectedVersion?: string,
 ): Promise<any> {
-  const res = await authFetch(`${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeURIComponent(filename)}`, {
+  const res = await authFetch(`${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeKnowledgeRelPath(filename)}`, {
     method: "DELETE",
     headers: expectedVersion ? { "If-Match": expectedVersion } : undefined,
   });
@@ -554,7 +588,22 @@ export async function createCoreKnowledge(topic: string, filename: string, conte
   return res.json();
 }
 
-export async function uploadCoreKnowledgeFiles(topic: string, files: File[]): Promise<any> {
+export interface UploadSavedItem {
+  saved_as: string;
+  original_name?: string;
+  renamed?: boolean;
+}
+
+export interface UploadCoreKnowledgeResponse {
+  ok: boolean;
+  saved: (string | UploadSavedItem)[];
+  saved_items?: UploadSavedItem[];
+  items?: UploadSavedItem[];
+  skipped: string[];
+  rejected: string[];
+}
+
+export async function uploadCoreKnowledgeFiles(topic: string, files: File[]): Promise<UploadCoreKnowledgeResponse> {
   const form = new FormData();
   for (const f of files) form.append("files", f);
   const res = await authFetch(`${API_BASE}/knowledge/${encodeURIComponent(topic)}/upload`, {
@@ -577,12 +626,17 @@ export interface RebuildTaskSubmission {
   topic: string;
   file_count: number;
   message: string;
+  submitted?: boolean;
+  status?: string;
+  reason?: string;
 }
 
 export interface RebuildAllSubmission {
   ok: boolean;
   total: number;
-  tasks: { task_id: string; topic: string; file_count: number }[];
+  submitted_count?: number;
+  deduplicated_count?: number;
+  tasks: { task_id: string; topic: string; file_count: number; submitted?: boolean; reason?: string }[];
   message: string;
 }
 
@@ -590,6 +644,7 @@ export interface RebuildTaskStatus {
   task_id: string;
   user_id: string;
   topic: string;
+  topic_name?: string;
   label: string;
   state: "pending" | "running" | "completed" | "failed";
   submitted_at: number;
@@ -597,10 +652,15 @@ export interface RebuildTaskStatus {
   finished_at: number;
   file_count: number;
   retry_count: number;
+  max_retries?: number;
   error: string;
   message: string;
   progress_done: number;
   progress_total: number;
+  queue_position?: number | null;
+  is_initial_seed_build?: boolean;
+  origin_request_id?: string | null;
+  request_id?: string | null;
 }
 
 /** Submit a single-topic rebuild (incremental by default; force=true wipes and re-embeds everything). */
@@ -647,17 +707,26 @@ export async function updateHighFreq(
   return res.json();
 }
 
+export type KnowledgeIndexState = "ready" | "building" | "queued" | "failed";
+
 export interface KnowledgeStats {
   topic: string;
   file_count: number;
   total_chars: number;
   chunk_count: number;
   last_any_update_at: number;
+  last_updated?: number;
+  builtin_updated_at?: number;
   last_evolved_at: number;
   last_evolved_file: string;
   evolution_count: number;
   last_high_freq_at: number;
   high_freq_size: number;
+  index_state?: KnowledgeIndexState;
+  is_shared_seed?: boolean;
+  queue_position?: number | null;
+  last_error_request_id?: string | null;
+  is_initial_seed_build?: boolean;
 }
 
 export async function getKnowledgeStats(topic: string): Promise<KnowledgeStats> {
@@ -695,6 +764,7 @@ export interface KnowledgeOverviewSummary {
 export interface KnowledgeOverviewResponse {
   topics: Record<string, KnowledgeTopicOverview>;
   summary: KnowledgeOverviewSummary;
+  is_shared_seed?: boolean;
 }
 
 export async function getKnowledgeOverview(): Promise<KnowledgeOverviewResponse> {

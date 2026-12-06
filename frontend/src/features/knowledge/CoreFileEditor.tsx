@@ -1,5 +1,5 @@
 import React, { lazy, Suspense, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Eye, Loader2, Pencil } from "lucide-react";
+import { AlertTriangle, Eye, Loader2, Pencil, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { MAX_INLINE_CORE_FILE_BYTES } from "../../api/interview";
@@ -12,6 +12,9 @@ export interface CoreFileEditorProps {
   initialDraft: string | undefined;
   conflict: boolean;
   saving: string | null;
+  canRestore?: boolean;
+  restoring?: boolean;
+  onRestore?: (filename: string) => void;
   onSync: (filename: string, value: string) => void;
   onSave: (filename: string, content: string) => void;
 }
@@ -23,14 +26,29 @@ export const CoreFileEditor = memo(function CoreFileEditor({
   initialDraft,
   conflict,
   saving,
+  canRestore = false,
+  restoring = false,
+  onRestore,
   onSync,
   onSave,
 }: CoreFileEditorProps) {
   const [draft, setDraft] = useState(initialDraft ?? savedContent);
   const [mode, setMode] = useState<"edit" | "preview">("edit");
   const draftRef = useRef(draft);
+  const prevSavedRef = useRef(savedContent);
   const syncTimerRef = useRef<number | null>(null);
   const isMarkdown = filename.toLowerCase().endsWith(".md");
+
+  useEffect(() => {
+    if (prevSavedRef.current !== savedContent) {
+      const wasClean = draftRef.current === prevSavedRef.current;
+      prevSavedRef.current = savedContent;
+      if (wasClean && initialDraft === undefined) {
+        setDraft(savedContent);
+        draftRef.current = savedContent;
+      }
+    }
+  }, [savedContent, initialDraft]);
 
   const cancelPendingSync = useCallback(() => {
     if (syncTimerRef.current) {
@@ -164,8 +182,26 @@ export const CoreFileEditor = memo(function CoreFileEditor({
           )}
         </div>
         <div className="flex gap-2 items-center ml-auto">
+          {canRestore && onRestore && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => onRestore(filename)}
+              disabled={saving !== null || restoring}
+            >
+              {restoring ? (
+                <>
+                  <Loader2 size={14} className="animate-spin" /> 恢复中
+                </>
+              ) : (
+                <>
+                  <RotateCcw size={13} /> 恢复内置版本
+                </>
+              )}
+            </Button>
+          )}
           {dirty && saving !== filename && (
-            <Button variant="ghost" size="sm" onClick={handleReset}>
+            <Button variant="ghost" size="sm" onClick={handleReset} disabled={restoring}>
               撤销修改
             </Button>
           )}
@@ -173,7 +209,7 @@ export const CoreFileEditor = memo(function CoreFileEditor({
             variant={dirty ? "default" : "outline"}
             size="sm"
             onClick={triggerSave}
-            disabled={!dirty || saving !== null || conflict}
+            disabled={!dirty || saving !== null || conflict || restoring}
           >
             {saving === filename ? (
               <>

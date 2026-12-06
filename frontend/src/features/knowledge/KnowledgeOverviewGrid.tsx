@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import {
   AlertCircle,
   ArrowRight,
@@ -35,6 +36,9 @@ import {
   formatAbsoluteTime,
   formatCharCount,
   formatRelativeTime,
+  getIndexStateBadgeInfo,
+  resolveTopicLastUpdated,
+  type TopicIndexState,
 } from "./knowledgeUtils";
 import { RebuildTasksCard, RebuildToolbarMenu } from "./IndexRebuildBar";
 import { TopicToggleSwitch } from "./TopicToggleSwitch";
@@ -51,6 +55,7 @@ export interface KnowledgeOverviewGridProps {
   rebuildTasks: RebuildTaskStatus[];
   submitting: boolean;
   hasActiveTask: boolean;
+  isSharedSeed?: boolean;
   nowSec: number;
   togglingTopics: Record<string, boolean>;
   batchToggling: boolean;
@@ -76,6 +81,7 @@ export function KnowledgeOverviewGrid({
   rebuildTasks,
   submitting,
   hasActiveTask,
+  isSharedSeed: isSharedSeedProp,
   nowSec,
   togglingTopics,
   batchToggling,
@@ -95,6 +101,12 @@ export function KnowledgeOverviewGrid({
   const [sortBy, setSortBy] = useState<SortMode>("default");
   const [query, setQuery] = useState("");
 
+  const isSharedSeed = Boolean(
+    isSharedSeedProp ||
+      overview?.is_shared_seed ||
+      Object.values(overview?.topics ?? {}).some((t) => t.is_shared_seed === true),
+  );
+
   const entries = useMemo(() => {
     const keys = Object.keys(topics);
     return keys.map((key) => {
@@ -110,9 +122,13 @@ export function KnowledgeOverviewGrid({
         totalChars: stats?.total_chars ?? null,
         chunkCount: stats?.chunk_count ?? chunkCounts?.counts?.[key] ?? null,
         evolutionCount: stats?.evolution_count ?? null,
-        lastAnyUpdateAt: stats?.last_any_update_at ?? 0,
-        lastHighFreqAt: stats?.last_high_freq_at ?? 0,
+        lastUpdated: resolveTopicLastUpdated(stats),
+        builtinUpdatedAt: stats?.builtin_updated_at ?? 0,
         highFreqSize: stats?.high_freq_size ?? 0,
+        indexState: stats?.index_state,
+        queuePosition: stats?.queue_position ?? null,
+        lastErrorRequestId: stats?.last_error_request_id ?? null,
+        isInitialSeedBuild: Boolean(stats?.is_initial_seed_build),
       };
     });
   }, [topics, overview, chunkCounts]);
@@ -139,9 +155,7 @@ export function KnowledgeOverviewGrid({
       return true;
     });
     if (sortBy === "updated") {
-      return [...list].sort(
-        (a, b) => Math.max(b.lastAnyUpdateAt, b.lastHighFreqAt) - Math.max(a.lastAnyUpdateAt, a.lastHighFreqAt),
-      );
+      return [...list].sort((a, b) => b.lastUpdated - a.lastUpdated);
     }
     if (sortBy === "files") {
       return [...list].sort((a, b) => (b.fileCount ?? -1) - (a.fileCount ?? -1));
@@ -181,6 +195,7 @@ export function KnowledgeOverviewGrid({
               rebuildTasks={rebuildTasks}
               submitting={submitting}
               hasActiveTask={hasActiveTask}
+              isSharedSeed={isSharedSeed}
               onRebuildAll={onRebuildAll}
             />
             <Button variant="cta" size="sm" onClick={onOpenCreateModal}>
@@ -448,28 +463,82 @@ export function KnowledgeOverviewGrid({
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 md:gap-5 stagger-children">
             {filteredEntries.map((item) => {
+              const topicTask = rebuildTasks.find((t) => t.topic === item.key);
               const isRebuilding = activeTaskByTopic.has(item.key);
               const isToggling = Boolean(togglingTopics[item.key]);
               const isDeleting = deletingTopic === item.key;
-              const latestUpdate = Math.max(item.lastAnyUpdateAt, item.lastHighFreqAt);
+              const latestUpdate = item.lastUpdated;
               const isGapTopic = item.key === "resume_gaps";
-              const needsIndex = (item.fileCount ?? 0) > 0 && item.chunkCount === 0;
+
+              const effectiveState: TopicIndexState | undefined =
+                topicTask?.state === "running"
+                  ? "building"
+                  : topicTask?.state === "pending"
+                    ? "queued"
+                    : item.indexState ?? (topicTask?.state === "failed" ? "failed" : undefined);
+              const effectiveQueuePos =
+                topicTask?.state === "pending"
+                  ? (topicTask.queue_position ?? item.queuePosition)
+                  : item.queuePosition;
+              const errorRequestId =
+                (topicTask?.state === "failed"
+                  ? topicTask.origin_request_id || topicTask.request_id
+                  : null) || item.lastErrorRequestId;
+              const isInitialSeedBuild = Boolean(
+                ((topicTask?.state === "pending" || topicTask?.state === "running") &&
+                  topicTask.is_initial_seed_build) ||
+                  (item.isInitialSeedBuild &&
+                    (effectiveState === "building" || effectiveState === "queued")),
+              );
+
+              const badgeInfo =
+                effectiveState !== undefined
+                  ? getIndexStateBadgeInfo(effectiveState, effectiveQueuePos)
+                  : null;
+
+              const needsLegacyIndex =
+                effectiveState === undefined && (item.fileCount ?? 0) > 0 && item.chunkCount === 0;
               const chunkStatusText =
-                item.chunkCount === null
-                  ? "统计中"
-                  : item.fileCount === 0
-                    ? "暂无文档"
-                    : item.chunkCount === 0
-                      ? "待构建索引"
-                      : "已嵌入检索";
+                badgeInfo !== null
+                  ? effectiveState === "ready"
+                    ? item.chunkCount === null
+                      ? "统计中"
+                      : item.fileCount === 0 && item.chunkCount === 0
+                        ? "暂无文档"
+                        : "可检索"
+                    : effectiveState === "building"
+                      ? isInitialSeedBuild
+                        ? "首次构建内置索引"
+                        : "正在更新索引…"
+                      : effectiveState === "queued"
+                        ? badgeInfo.detail
+                        : "索引失败"
+                  : item.chunkCount === null
+                    ? "统计中"
+                    : item.fileCount === 0
+                      ? "暂无文档"
+                      : item.chunkCount === 0
+                        ? "待构建索引"
+                        : "已嵌入检索";
               const readinessBar =
-                item.chunkCount === null
-                  ? { width: "28%", cls: "bg-dim/30 animate-pulse" }
-                  : item.fileCount === 0
-                    ? { width: "0%", cls: "bg-transparent" }
-                    : item.chunkCount === 0
-                      ? { width: "36%", cls: "bg-orange" }
-                      : { width: "100%", cls: item.enabled ? "bg-green" : "bg-dim/45" };
+                effectiveState !== undefined
+                  ? effectiveState === "ready"
+                    ? {
+                        width: item.fileCount === 0 && item.chunkCount === 0 ? "0%" : "100%",
+                        cls: item.enabled ? "bg-green" : "bg-dim/45",
+                      }
+                    : effectiveState === "building"
+                      ? { width: "60%", cls: "bg-primary animate-pulse" }
+                      : effectiveState === "queued"
+                        ? { width: "36%", cls: "bg-orange" }
+                        : { width: "100%", cls: "bg-red" }
+                  : item.chunkCount === null
+                    ? { width: "28%", cls: "bg-dim/30 animate-pulse" }
+                    : item.fileCount === 0
+                      ? { width: "0%", cls: "bg-transparent" }
+                      : item.chunkCount === 0
+                        ? { width: "36%", cls: "bg-orange" }
+                        : { width: "100%", cls: item.enabled ? "bg-green" : "bg-dim/45" };
 
               return (
                 <Card
@@ -538,13 +607,36 @@ export function KnowledgeOverviewGrid({
                                   已停用
                                 </Badge>
                               )}
-                              {needsIndex && (
+                              {badgeInfo !== null ? (
                                 <Badge
-                                  variant="outline"
-                                  className="text-[10px] bg-orange/10 border-orange/35 text-orange"
+                                  variant={badgeInfo.variant}
+                                  title={badgeInfo.detail}
+                                  className="text-[10px] gap-1"
                                 >
-                                  待建索引
+                                  {effectiveState === "building" && (
+                                    <Loader2 size={9} className="animate-spin" />
+                                  )}
+                                  {badgeInfo.label}
                                 </Badge>
+                              ) : (
+                                <>
+                                  {needsLegacyIndex && (
+                                    <Badge
+                                      variant="outline"
+                                      className="text-[10px] bg-orange/10 border-orange/35 text-orange"
+                                    >
+                                      待建索引
+                                    </Badge>
+                                  )}
+                                  {isRebuilding && (
+                                    <Badge
+                                      variant="outline"
+                                      className="text-[10px] bg-primary/10 border-primary/30 text-primary gap-1"
+                                    >
+                                      <Loader2 size={9} className="animate-spin" /> 准备中
+                                    </Badge>
+                                  )}
+                                </>
                               )}
                               {isGapTopic && (
                                 <Badge
@@ -552,14 +644,6 @@ export function KnowledgeOverviewGrid({
                                   className="text-[10px] bg-primary/10 border-primary/25 text-primary"
                                 >
                                   简历补写
-                                </Badge>
-                              )}
-                              {isRebuilding && (
-                                <Badge
-                                  variant="outline"
-                                  className="text-[10px] bg-primary/10 border-primary/30 text-primary gap-1"
-                                >
-                                  <Loader2 size={9} className="animate-spin" /> 索引构建中
                                 </Badge>
                               )}
                             </div>
@@ -614,8 +698,13 @@ export function KnowledgeOverviewGrid({
                           <div
                             className={cn(
                               "text-[10px] truncate",
-                              needsIndex ? "text-orange font-medium" : "text-dim",
+                              needsLegacyIndex || effectiveState === "queued"
+                                ? "text-orange font-medium"
+                                : effectiveState === "failed"
+                                  ? "text-red font-medium"
+                                  : "text-dim",
                             )}
+                            title={chunkStatusText}
                           >
                             {chunkStatusText}
                           </div>
@@ -638,17 +727,41 @@ export function KnowledgeOverviewGrid({
                           </div>
                         </div>
                       </div>
+
+                      {isInitialSeedBuild && (
+                        <div className="mb-3 rounded-[4px] border border-primary/25 bg-primary/8 px-2.5 py-1.5 text-[11px] text-primary">
+                          首次构建内置知识库索引，约需数分钟
+                        </div>
+                      )}
+                      {effectiveState === "failed" && errorRequestId && (
+                        <div className="mb-3 flex items-center gap-1.5 text-[11px] text-red">
+                          <span>索引构建失败</span>
+                          <Link
+                            to={`/diagnostics?request_id=${encodeURIComponent(errorRequestId)}`}
+                            onClick={(e) => e.stopPropagation()}
+                            className="font-mono text-primary underline underline-offset-2 hover:text-primary/80"
+                          >
+                            诊断号 {errorRequestId}
+                          </Link>
+                        </div>
+                      )}
                     </div>
 
                     {/* Card Footer */}
                     <div className="flex items-center justify-between gap-2 pt-0.5">
                       <div
                         className="flex items-center gap-1.5 text-[11px] text-dim min-w-0"
-                        title={formatAbsoluteTime(latestUpdate)}
+                        title={
+                          latestUpdate
+                            ? formatAbsoluteTime(latestUpdate)
+                            : item.builtinUpdatedAt
+                              ? `内置内容更新于 ${formatAbsoluteTime(item.builtinUpdatedAt)}`
+                              : "尚未更新"
+                        }
                       >
                         <Clock size={11} className="shrink-0" />
                         <span className="truncate">
-                          {latestUpdate ? `更新于 ${formatRelativeTime(latestUpdate)}` : "尚未编辑"}
+                          {latestUpdate ? `更新于 ${formatRelativeTime(latestUpdate)}` : "尚未更新"}
                         </span>
                       </div>
 
@@ -672,8 +785,14 @@ export function KnowledgeOverviewGrid({
                         </button>
                         <button
                           type="button"
-                          disabled={submitting || hasActiveTask || isDeleting}
-                          title={`增量重建「${item.name}」索引`}
+                          disabled={submitting || isRebuilding || isDeleting}
+                          title={
+                            isRebuilding
+                              ? `「${item.name}」正在构建，完成后可再次提交`
+                              : isSharedSeed
+                                ? `重建「${item.name}」个人索引`
+                                : `增量重建「${item.name}」索引`
+                          }
                           aria-label={`重建「${item.name}」索引`}
                           className="p-1.5 rounded text-dim hover:text-primary hover:bg-secondary/80 transition-colors cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
                           onClick={(e) => {

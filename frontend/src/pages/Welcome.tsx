@@ -1,9 +1,24 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowRight, ArrowUpRight, BookOpen, BriefcaseBusiness, CalendarDays, FileText, LayoutDashboard, Play, Target } from "lucide-react";
+import {
+  ArrowRight,
+  ArrowUpRight,
+  BookOpen,
+  BriefcaseBusiness,
+  CalendarDays,
+  FileText,
+  LayoutDashboard,
+  Loader2,
+  Play,
+  Target,
+  X,
+} from "lucide-react";
 import { CatCompanion } from "@/components/CatAvatar";
+import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAuth } from "../contexts/AuthContext";
+import { getKnowledgeOverview, type KnowledgeOverviewResponse } from "../api/interview";
+import { getIndexStateBadgeInfo } from "../features/knowledge/knowledgeUtils";
 import { getWorkspace, localDay, type WorkspaceData } from "../api/workspace";
 import "./welcome.css";
 
@@ -24,6 +39,8 @@ function greeting(hour: number) {
 export default function Welcome() {
   const { user } = useAuth();
   const [data, setData] = useState<WorkspaceData | null>(null);
+  const [overview, setOverview] = useState<KnowledgeOverviewResponse | null>(null);
+  const [kbBannerDismissed, setKbBannerDismissed] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // The welcome page stays fully usable without workspace data; the fetch only
@@ -36,6 +53,13 @@ export default function Welcome() {
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
+    getKnowledgeOverview()
+      .then((res) => {
+        if (!controller.signal.aborted && res && typeof res === "object" && res.topics && !Array.isArray(res.topics)) {
+          setOverview(res);
+        }
+      })
+      .catch(() => {});
     return () => controller.abort();
   }, []);
 
@@ -52,6 +76,32 @@ export default function Welcome() {
   const daysLeft = target?.interview_date
     ? Math.round((Date.parse(`${target.interview_date}T12:00:00`) - Date.parse(`${localDay()}T12:00:00`)) / 86_400_000) : null;
   const allDone = scheduled.length > 0 && done === scheduled.length;
+
+  const kbTopicsWithState = Object.values(overview?.topics ?? {}).filter(
+    (t) => t.enabled !== false && t.index_state !== undefined,
+  );
+  const kbReadyCount = kbTopicsWithState.filter((t) => t.index_state === "ready").length;
+  const kbBuildingCount = kbTopicsWithState.filter((t) => t.index_state === "building").length;
+  const kbQueuedCount = kbTopicsWithState.filter((t) => t.index_state === "queued").length;
+  const kbFailedTopics = kbTopicsWithState.filter((t) => t.index_state === "failed");
+  const kbHasPending = kbBuildingCount > 0 || kbQueuedCount > 0 || kbFailedTopics.length > 0;
+  const kbInitialSeedBuild = Boolean(
+    (overview?.is_shared_seed || kbTopicsWithState.some((t) => t.is_shared_seed)) &&
+      kbTopicsWithState.some(
+        (t) => (t.index_state === "building" || t.index_state === "queued") && (t.chunk_count ?? 0) === 0,
+      ),
+  );
+  const kbPrimaryBadge =
+    kbBuildingCount > 0
+      ? getIndexStateBadgeInfo("building")
+      : kbQueuedCount > 0
+        ? getIndexStateBadgeInfo("queued")
+        : kbFailedTopics.length > 0
+          ? getIndexStateBadgeInfo("failed")
+          : kbReadyCount > 0
+            ? getIndexStateBadgeInfo("ready")
+            : null;
+  const firstFailedReqId = kbFailedTopics.find((t) => t.last_error_request_id)?.last_error_request_id ?? "";
 
   const spotlight = !data ? { kicker: "TODAY", title: "准备好开始今天的训练了吗", detail: "进入工作台查看今日计划" }
     : allDone ? { kicker: "DONE", title: "今天的任务都完成了", detail: `共 ${done} 项训练，可以去复盘看看` }
@@ -107,8 +157,63 @@ export default function Welcome() {
           )}
         </Link>
 
+        {kbHasPending && !kbBannerDismissed && kbPrimaryBadge && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-[6px] border border-border bg-card px-4 py-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+              <Badge variant={kbPrimaryBadge.variant} className="text-[10px] gap-1 shrink-0">
+                {kbBuildingCount > 0 && <Loader2 size={10} className="animate-spin" />}
+                {kbPrimaryBadge.label}
+              </Badge>
+              <span className="text-text/90">
+                {kbFailedTopics.length > 0 && kbBuildingCount === 0 && kbQueuedCount === 0
+                  ? `知识库索引构建失败（${kbFailedTopics.length} 个领域），请前往知识库重试。`
+                  : kbInitialSeedBuild
+                    ? "首次构建内置知识库索引，约需数分钟；现在就可以开始训练，索引就绪后检索会更准。"
+                    : "知识库正在更新索引，现在就可以开始训练，索引就绪后检索会更准。"}
+              </span>
+              {firstFailedReqId && (
+                <Link
+                  to={`/diagnostics?request_id=${encodeURIComponent(firstFailedReqId)}`}
+                  className="font-mono text-primary underline underline-offset-2 shrink-0"
+                >
+                  诊断号 {firstFailedReqId}
+                </Link>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Link to="/knowledge" className="text-primary font-medium hover:underline">
+                查看知识库
+              </Link>
+              <button
+                type="button"
+                aria-label="关闭知识库状态提示"
+                onClick={() => setKbBannerDismissed(true)}
+                className="p-1 rounded text-dim hover:text-text cursor-pointer"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        )}
+
         <section aria-labelledby="welcome-modes">
-          <div className="welcome-section-head"><h2 id="welcome-modes">选择训练方式</h2><span>04 MODES</span></div>
+          <div className="welcome-section-head">
+            <h2 id="welcome-modes">选择训练方式</h2>
+            <div className="flex items-center gap-2.5">
+              {kbTopicsWithState.length > 0 && kbPrimaryBadge && (
+                <Link to="/knowledge" className="inline-flex items-center gap-1.5 text-[11px] text-dim hover:text-text">
+                  <span>知识库</span>
+                  <Badge variant={kbPrimaryBadge.variant} className="text-[10px]">
+                    {kbPrimaryBadge.label}
+                  </Badge>
+                </Link>
+              )}
+              <span>04 MODES</span>
+            </div>
+          </div>
           <div className="welcome-modes">
             {MODES.map(({ to, label, desc, Icon }, index) => <Link key={to} to={to} data-spotlight className="welcome-mode spotlight">
               <span className="welcome-mode-index">{String(index + 1).padStart(2, "0")}</span>

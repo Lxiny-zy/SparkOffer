@@ -5,6 +5,8 @@ import { toast } from "sonner";
 import {
   getTopics,
   getCoreKnowledge,
+  getHiddenBuiltins,
+  restoreCoreKnowledge,
   updateCoreKnowledge,
   createCoreKnowledge,
   getCoreKnowledgeFile,
@@ -20,6 +22,7 @@ import {
   getKnowledgeOverview,
   uploadCoreKnowledgeFiles,
   getChunkCounts,
+  type HiddenBuiltinFile,
   type KnowledgeStats,
   type KnowledgeOverviewResponse,
   type ChunkCounts,
@@ -29,7 +32,11 @@ import { userDraftKey } from "../lib/userDrafts";
 import { safeStorageRemove } from "../lib/utils";
 import { useAuth } from "../contexts/AuthContext";
 import type { TopicInfo } from "../types/api";
-import type { CoreFile } from "../features/knowledge/knowledgeUtils";
+import {
+  ALLOWED_KNOWLEDGE_UPLOAD_EXTS,
+  normalizeUploadSavedItems,
+  type CoreFile,
+} from "../features/knowledge/knowledgeUtils";
 import { CreateTopicModal, type EditingTopicInfo } from "../features/knowledge/CreateTopicModal";
 import { KnowledgeOverviewGrid } from "../features/knowledge/KnowledgeOverviewGrid";
 import {
@@ -90,6 +97,9 @@ export default function Knowledge() {
   const [showNewFile, setShowNewFile] = useState(false);
   const [creatingFile, setCreatingFile] = useState(false);
   const [deletingFile, setDeletingFile] = useState<string | null>(null);
+  const [hiddenBuiltins, setHiddenBuiltins] = useState<HiddenBuiltinFile[]>([]);
+  const [restoringFile, setRestoringFile] = useState<string | null>(null);
+  const [restoreNonce, setRestoreNonce] = useState(0);
   const [generating, setGenerating] = useState(false);
   const [genProgress, setGenProgress] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -97,11 +107,13 @@ export default function Knowledge() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const creatingFileRef = useRef(false);
   const deletingFileRef = useRef<Set<string>>(new Set());
+  const restoringFileRef = useRef<Set<string>>(new Set());
   const deletingTopicRef = useRef<Set<string>>(new Set());
   const generateAbortRef = useRef<AbortController | null>(null);
   const topicGenerationRef = useRef(0);
   const coreFileRequestRef = useRef(0);
   const coreListRequestRef = useRef(0);
+  const hiddenBuiltinsRequestRef = useRef(0);
   const highFreqRequestRef = useRef(0);
   const selectedRef = useRef<string | null>(null);
   const hydratedCoreTopic = useRef<string | null>(null);
@@ -190,6 +202,8 @@ export default function Knowledge() {
                 mtime: data?.mtime ?? file.mtime,
                 size: data?.size ?? file.size,
                 version: data?.version ?? file.version,
+                origin: data?.origin ?? file.origin,
+                restorable: data?.restorable ?? file.restorable,
               }
             : file,
         ),
@@ -302,6 +316,30 @@ export default function Knowledge() {
     }
   }, [userId]);
 
+  const loadHiddenBuiltins = useCallback(async (topic: string, generation = topicGenerationRef.current) => {
+    if (generation !== topicGenerationRef.current || selectedRef.current !== topic) return;
+    const requestId = ++hiddenBuiltinsRequestRef.current;
+    try {
+      const res = await getHiddenBuiltins(topic);
+      if (
+        requestId !== hiddenBuiltinsRequestRef.current ||
+        generation !== topicGenerationRef.current ||
+        selectedRef.current !== topic
+      ) {
+        return;
+      }
+      setHiddenBuiltins(Array.isArray(res?.items) ? res.items : []);
+    } catch {
+      if (
+        requestId === hiddenBuiltinsRequestRef.current &&
+        generation === topicGenerationRef.current &&
+        selectedRef.current === topic
+      ) {
+        setHiddenBuiltins([]);
+      }
+    }
+  }, []);
+
   const loadStats = useCallback(async (topic: string, generation = topicGenerationRef.current) => {
     try {
       const s = await getKnowledgeStats(topic);
@@ -317,12 +355,14 @@ export default function Knowledge() {
     const generation = ++topicGenerationRef.current;
     coreFileRequestRef.current += 1;
     coreListRequestRef.current += 1;
+    hiddenBuiltinsRequestRef.current += 1;
     highFreqRequestRef.current += 1;
     selectedRef.current = selected;
     void loadCore(selected, generation);
+    void loadHiddenBuiltins(selected, generation);
     void loadHighFreq(selected, generation);
     void loadStats(selected, generation);
-  }, [selected, loadCore, loadHighFreq, loadStats]);
+  }, [selected, loadCore, loadHiddenBuiltins, loadHighFreq, loadStats]);
 
   const handleSelectCoreFile = (file: CoreFile) => {
     setActiveFilename(file.filename);
@@ -391,6 +431,8 @@ export default function Knowledge() {
                 version: result.version,
                 mtime: result.mtime,
                 size: result.size,
+                origin: result.origin ?? (f.origin === "builtin" ? "modified" : f.origin),
+                restorable: result.restorable ?? (f.origin === "builtin" ? true : f.restorable),
               }
             : f,
         ),
@@ -403,7 +445,8 @@ export default function Knowledge() {
       });
       void loadStats(topic, generation);
       void loadOverview();
-      toast.success(`${filename} 已保存`);
+      notifyTopicMutation(topic);
+      toast.success(`${filename} 已保存，正在更新索引…`);
     } catch (e: unknown) {
       toast.error("保存失败: " + (e instanceof Error ? e.message : String(e)));
     } finally {
@@ -456,7 +499,8 @@ export default function Knowledge() {
       await loadCore(topic, generation, fname);
       void loadStats(topic, generation);
       void loadOverview();
-      toast.success(`已创建 ${fname}`);
+      notifyTopicMutation(topic);
+      toast.success(`已创建 ${fname}，正在更新索引…`);
     } catch (e: unknown) {
       toast.error("创建失败: " + (e instanceof Error ? e.message : String(e)));
     } finally {
@@ -470,12 +514,13 @@ export default function Knowledge() {
     const topic = selected;
     const generation = topicGenerationRef.current;
     const all = Array.from(fileList);
-    const nonMdNames: string[] = [];
+    const unsupportedNames: string[] = [];
     const oversizedNames: string[] = [];
     const validFiles: File[] = [];
     for (const f of all) {
-      if (!f.name.toLowerCase().endsWith(".md")) {
-        nonMdNames.push(f.name);
+      const lower = f.name.toLowerCase();
+      if (!ALLOWED_KNOWLEDGE_UPLOAD_EXTS.some((ext) => lower.endsWith(ext))) {
+        unsupportedNames.push(f.name);
         continue;
       }
       if (f.size > 32 * 1024 * 1024) {
@@ -484,11 +529,11 @@ export default function Knowledge() {
       }
       validFiles.push(f);
     }
-    if (nonMdNames.length > 0) {
+    if (unsupportedNames.length > 0) {
       toast.error(
-        nonMdNames.length === 1
-          ? `${nonMdNames[0]} 不是 .md 文件，已跳过`
-          : `已跳过 ${nonMdNames.length} 个非 .md 文件`,
+        unsupportedNames.length === 1
+          ? `${unsupportedNames[0]} 不是受支持的格式（仅支持 .md / .txt / .py），已跳过`
+          : `已跳过 ${unsupportedNames.length} 个不支持格式的文件（仅支持 .md / .txt / .py）`,
       );
     }
     if (oversizedNames.length > 0) {
@@ -515,12 +560,29 @@ export default function Knowledge() {
     setUploading(true);
     try {
       const result = await uploadCoreKnowledgeFiles(topic, validFiles);
-      const savedCount = result.saved?.length ?? 0;
+      const savedItems = normalizeUploadSavedItems(
+        result,
+        validFiles.map((f) => f.name),
+      );
+      const savedCount = savedItems.length;
       if (savedCount > 0) {
-        await loadCore(topic, generation, result.saved[0] ?? null);
+        await loadCore(topic, generation, savedItems[0]?.savedAs ?? null);
         void loadStats(topic, generation);
         void loadOverview();
-        toast.success(`已上传 ${savedCount} 个文件`);
+        notifyTopicMutation(topic);
+        const renamedItems = savedItems.filter((item) => item.renamed);
+        if (savedCount === 1 && renamedItems.length === 1) {
+          toast.success(
+            `已存在同名文件，已另存为「${renamedItems[0].savedAs}」，正在更新索引…（如需替换内置文档，请打开原文件编辑）`,
+          );
+        } else {
+          toast.success(`已上传 ${savedCount} 个文件，正在更新索引…`);
+          if (renamedItems.length > 0) {
+            toast.info(
+              `已存在同名文件，已另存为：${renamedItems.map((r) => `「${r.savedAs}」`).join("、")}（如需替换内置文档，请打开原文件编辑）`,
+            );
+          }
+        }
       }
       const extras: string[] = [];
       if (result.skipped?.length) extras.push(`${result.skipped.length} 个已跳过`);
@@ -536,10 +598,17 @@ export default function Knowledge() {
 
   const handleDeleteFile = async (file: CoreFile) => {
     const topic = selected;
+    const generation = topicGenerationRef.current;
     if (!topic) return;
     const lockKey = `${topic}:${file.filename}`;
     if (deletingFileRef.current.has(lockKey)) return;
-    if (!window.confirm(`确定删除「${file.filename}」？此操作不可撤销。`)) return;
+    const confirmMsg =
+      file.origin === "builtin"
+        ? `隐藏内置文档「${file.filename}」？它将不再参与你的出题与检索，可在「已隐藏的内置文档」中恢复。`
+        : file.origin === "modified"
+          ? `删除「${file.filename}」会同时丢弃你的修改并隐藏内置版本。只想撤销修改请用「恢复内置版本」。确定继续吗？`
+          : `确定删除「${file.filename}」？此操作不可撤销。`;
+    if (!window.confirm(confirmMsg)) return;
     deletingFileRef.current.add(lockKey);
     setDeletingFile(file.filename);
     try {
@@ -562,14 +631,67 @@ export default function Knowledge() {
         delete next[file.filename];
         return next;
       });
-      void loadStats(topic);
+      if (file.origin === "builtin" || file.origin === "modified") {
+        void loadHiddenBuiltins(topic, generation);
+      }
+      void loadStats(topic, generation);
       void loadOverview();
-      toast.success("文件已删除");
+      notifyTopicMutation(topic);
+      if (file.origin === "builtin") {
+        toast.success(`已隐藏内置文档「${file.filename}」，正在更新索引…`);
+      } else if (file.origin === "modified") {
+        toast.success(`已删除修改并隐藏内置文档「${file.filename}」，正在更新索引…`);
+      } else {
+        toast.success("文件已删除，正在更新索引…");
+      }
     } catch (e: unknown) {
       toast.error("删除失败: " + (e instanceof Error ? e.message : String(e)));
     } finally {
       deletingFileRef.current.delete(lockKey);
       setDeletingFile((cur) => (cur === file.filename ? null : cur));
+    }
+  };
+
+  const handleRestoreFile = async (filename: string, confirmOverwrite: boolean) => {
+    const topic = selected;
+    const generation = topicGenerationRef.current;
+    if (!topic) return;
+    const lockKey = `${topic}:${filename}`;
+    if (restoringFileRef.current.has(lockKey)) return;
+    if (
+      confirmOverwrite &&
+      !window.confirm(`将丢弃你对「${filename}」的修改并恢复为内置版本，确定吗？`)
+    ) {
+      return;
+    }
+    const currentFile = coreFiles.find((f) => f.filename === filename);
+    restoringFileRef.current.add(lockKey);
+    setRestoringFile(filename);
+    try {
+      await restoreCoreKnowledge(topic, filename, confirmOverwrite ? currentFile?.version : undefined);
+      if (selectedRef.current !== topic || generation !== topicGenerationRef.current) return;
+      setCoreDrafts((prev) => {
+        if (!(filename in prev)) return prev;
+        const next = { ...prev };
+        delete next[filename];
+        return next;
+      });
+      await loadCore(topic, generation, filename);
+      setRestoreNonce((n) => n + 1);
+      void loadHiddenBuiltins(topic, generation);
+      void loadStats(topic, generation);
+      void loadOverview();
+      notifyTopicMutation(topic);
+      toast.success(
+        confirmOverwrite
+          ? `已恢复「${filename}」为内置版本，正在更新索引…`
+          : `已恢复内置文档「${filename}」，正在更新索引…`,
+      );
+    } catch (e: unknown) {
+      toast.error("恢复失败: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      restoringFileRef.current.delete(lockKey);
+      setRestoringFile((cur) => (cur === filename ? null : cur));
     }
   };
 
@@ -603,7 +725,8 @@ export default function Knowledge() {
       await loadCoreFile(topic, "README.md", generation);
       void loadStats(topic, generation);
       void loadOverview();
-      toast.success("AI 已生成基础内容");
+      notifyTopicMutation(topic);
+      toast.success("AI 已生成基础内容，正在更新索引…");
     } catch (e: unknown) {
       if (controller.signal.aborted || (e as { name?: string })?.name === "AbortError") return;
       if (selectedRef.current === topic && generation === topicGenerationRef.current) {
@@ -637,6 +760,8 @@ export default function Knowledge() {
     setHighFreqVersion(undefined);
     setHighFreqLoadError(null);
     setHighFreqLoadedTopic(null);
+    setHiddenBuiltins([]);
+    setRestoringFile(null);
     setStats(null);
     setShowNewFile(false);
     setNewFileName("");
@@ -804,17 +929,33 @@ export default function Knowledge() {
     }
   };
 
-  const { rebuildTasks, submitting, hasActiveTask, nowSec, refreshStatus, rebuildTopic, rebuildAll } =
-    useIndexRebuildPolling({
-      selected,
-      onTopicCompleted: (t) => {
-        void loadStats(t);
-      },
-      onAnyCompleted: () => {
-        void loadChunkCounts();
-        void loadOverview();
-      },
-    });
+  const isSharedSeed = Boolean(
+    overview?.is_shared_seed ||
+      Object.values(overview?.topics ?? {}).some((t) => t.is_shared_seed === true) ||
+      coreFiles.some((f) => f.origin === "builtin" || f.origin === "modified" || f.origin === "custom"),
+  );
+
+  const {
+    rebuildTasks,
+    submitting,
+    hasActiveTask,
+    nowSec,
+    refreshStatus,
+    notifyTopicMutation,
+    rebuildTopic,
+    rebuildAll,
+  } = useIndexRebuildPolling({
+    selected,
+    topics,
+    isSharedSeed,
+    onTopicCompleted: (t) => {
+      void loadStats(t);
+    },
+    onAnyCompleted: () => {
+      void loadChunkCounts();
+      void loadOverview();
+    },
+  });
 
   const visibleCoreFiles = coreLoadedTopic === selected ? coreFiles : [];
   const coreIsEmpty =
@@ -852,16 +993,18 @@ export default function Knowledge() {
           togglingTopic={Boolean(togglingTopics[selected])}
           anyDirty={anyDirty}
           stats={stats}
+          overviewTopic={overview?.topics?.[selected] ?? null}
           chunkCounts={chunkCounts}
           onRefreshStats={() => void loadStats(selected)}
           rebuildTasks={rebuildTasks}
           submitting={submitting}
           hasActiveTask={hasActiveTask}
+          isSharedSeed={isSharedSeed}
           nowSec={nowSec}
           onRebuildCurrent={(force = false) =>
-            void rebuildTopic(selected, topics[selected]?.name || selected, force)
+            void rebuildTopic(selected, topics[selected]?.name || selected, force, isSharedSeed)
           }
-          onRebuildAll={() => void rebuildAll(Object.keys(topics).length)}
+          onRebuildAll={() => void rebuildAll(Object.keys(topics).length, isSharedSeed)}
           onRefreshRebuildStatus={() => void refreshStatus()}
           coreFiles={coreFiles}
           coreLoading={coreLoading}
@@ -880,6 +1023,11 @@ export default function Knowledge() {
           onSaveCoreFile={(fn, c) => void handleSaveCore(fn, c)}
           onDeleteCoreFile={(f) => void handleDeleteFile(f)}
           deletingFile={deletingFile}
+          hiddenBuiltins={hiddenBuiltins}
+          restoringFile={restoringFile}
+          restoreNonce={restoreNonce}
+          onRestoreModifiedFile={(fn) => void handleRestoreFile(fn, true)}
+          onRestoreHiddenBuiltin={(fn) => void handleRestoreFile(fn, false)}
           showNewFile={showNewFile}
           newFileName={newFileName}
           creatingFile={creatingFile}
@@ -921,6 +1069,7 @@ export default function Knowledge() {
           rebuildTasks={rebuildTasks}
           submitting={submitting}
           hasActiveTask={hasActiveTask}
+          isSharedSeed={isSharedSeed}
           nowSec={nowSec}
           togglingTopics={togglingTopics}
           batchToggling={batchToggling}
@@ -938,8 +1087,8 @@ export default function Knowledge() {
           onToggleTopic={(k, next) => void handleToggleTopic(k, next)}
           onBatchToggle={(next) => void handleBatchToggle(next)}
           onDeleteTopic={(k) => void handleDeleteTopic(k)}
-          onRebuildTopic={(k, name) => void rebuildTopic(k, name, false)}
-          onRebuildAll={() => void rebuildAll(Object.keys(topics).length)}
+          onRebuildTopic={(k, name) => void rebuildTopic(k, name, false, isSharedSeed)}
+          onRebuildAll={() => void rebuildAll(Object.keys(topics).length, isSharedSeed)}
           onRefreshRebuildStatus={() => void refreshStatus()}
         />
       )}

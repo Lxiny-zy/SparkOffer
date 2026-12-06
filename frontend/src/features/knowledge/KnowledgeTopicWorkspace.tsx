@@ -2,6 +2,7 @@ import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState } from
 import {
   AlertCircle,
   ArrowLeft,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -15,6 +16,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Upload,
@@ -27,7 +29,9 @@ import {
   downloadCoreKnowledgeRaw,
   getCoreKnowledgeFile,
   type ChunkCounts,
+  type HiddenBuiltinFile,
   type KnowledgeStats,
+  type KnowledgeTopicOverview,
   type RebuildTaskStatus,
 } from "../../api/interview";
 import { cn } from "@/lib/utils";
@@ -42,7 +46,10 @@ import {
   formatCharCount,
   formatFileSize,
   formatRelativeTime,
+  getIndexStateBadgeInfo,
+  resolveTopicLastUpdated,
   type CoreFile,
+  type TopicIndexState,
 } from "./knowledgeUtils";
 import { CoreFileEditor } from "./CoreFileEditor";
 import { RebuildTasksCard, RebuildToolbarMenu } from "./IndexRebuildBar";
@@ -68,12 +75,14 @@ export interface KnowledgeTopicWorkspaceProps {
   anyDirty: boolean;
 
   stats: KnowledgeStats | null;
+  overviewTopic?: KnowledgeTopicOverview | null;
   chunkCounts: ChunkCounts | null;
   onRefreshStats: () => void;
 
   rebuildTasks: RebuildTaskStatus[];
   submitting: boolean;
   hasActiveTask: boolean;
+  isSharedSeed?: boolean;
   nowSec: number;
   onRebuildCurrent: (force?: boolean) => void;
   onRebuildAll: () => void;
@@ -96,6 +105,11 @@ export interface KnowledgeTopicWorkspaceProps {
   onSaveCoreFile: (filename: string, content: string) => void;
   onDeleteCoreFile: (file: CoreFile) => void;
   deletingFile: string | null;
+  hiddenBuiltins?: HiddenBuiltinFile[];
+  restoringFile?: string | null;
+  restoreNonce?: number;
+  onRestoreModifiedFile?: (filename: string) => void;
+  onRestoreHiddenBuiltin?: (filename: string) => void;
 
   showNewFile: boolean;
   newFileName: string;
@@ -138,11 +152,13 @@ export function KnowledgeTopicWorkspace({
   togglingTopic,
   anyDirty,
   stats,
+  overviewTopic = null,
   chunkCounts,
   onRefreshStats,
   rebuildTasks,
   submitting,
   hasActiveTask,
+  isSharedSeed = false,
   nowSec,
   onRebuildCurrent,
   onRebuildAll,
@@ -164,6 +180,11 @@ export function KnowledgeTopicWorkspace({
   onSaveCoreFile,
   onDeleteCoreFile,
   deletingFile,
+  hiddenBuiltins = [],
+  restoringFile = null,
+  restoreNonce = 0,
+  onRestoreModifiedFile,
+  onRestoreHiddenBuiltin,
   showNewFile,
   newFileName,
   creatingFile,
@@ -192,6 +213,7 @@ export function KnowledgeTopicWorkspace({
   const [dragOver, setDragOver] = useState(false);
   const [hfMode, setHfMode] = useState<"edit" | "preview">("edit");
   const [fileQuery, setFileQuery] = useState("");
+  const [hiddenOpen, setHiddenOpen] = useState(false);
   const [largePreviewMode, setLargePreviewMode] = useState<"raw" | "markdown">("markdown");
   const [downloadingRaw, setDownloadingRaw] = useState(false);
   const [windowPreview, setWindowPreview] = useState<{
@@ -306,12 +328,30 @@ export function KnowledgeTopicWorkspace({
   };
   const hfDirty = highFreqDraft !== highFreq;
   const hfLineCount = highFreqDraft === "" ? 0 : highFreqDraft.split("\n").length;
-  const latestUpdate = Math.max(stats?.last_any_update_at || 0, stats?.last_high_freq_at || 0);
+  const latestUpdate = resolveTopicLastUpdated(stats ?? overviewTopic);
+  const builtinUpdatedAt = stats?.builtin_updated_at ?? overviewTopic?.builtin_updated_at ?? 0;
+  const topicTask = rebuildTasks.find((t) => t.topic === selected);
+  const effectiveIndexState: TopicIndexState | undefined =
+    topicTask?.state === "running"
+      ? "building"
+      : topicTask?.state === "pending"
+        ? "queued"
+        : (stats?.index_state ?? overviewTopic?.index_state) ??
+          (topicTask?.state === "failed" ? "failed" : undefined);
+  const effectiveQueuePos =
+    topicTask?.state === "pending"
+      ? (topicTask.queue_position ?? stats?.queue_position ?? overviewTopic?.queue_position)
+      : (stats?.queue_position ?? overviewTopic?.queue_position);
+  const indexBadgeInfo =
+    effectiveIndexState !== undefined
+      ? getIndexStateBadgeInfo(effectiveIndexState, effectiveQueuePos)
+      : null;
 
   const [prevSelected, setPrevSelected] = useState(selected);
   if (prevSelected !== selected) {
     setPrevSelected(selected);
     setFileQuery("");
+    setHiddenOpen(false);
     setHfMode("edit");
   }
 
@@ -369,6 +409,16 @@ export function KnowledgeTopicWorkspace({
               {getTopicIcon(topicInfo?.icon, 15)}
             </div>
             <h1 className="text-sm md:text-base font-semibold text-text truncate">{topicName}</h1>
+            {indexBadgeInfo && (
+              <Badge
+                variant={indexBadgeInfo.variant}
+                title={indexBadgeInfo.detail}
+                className="text-[10px] gap-1 shrink-0"
+              >
+                {effectiveIndexState === "building" && <Loader2 size={10} className="animate-spin" />}
+                {indexBadgeInfo.label}
+              </Badge>
+            )}
             <button
               type="button"
               onClick={() =>
@@ -426,6 +476,7 @@ export function KnowledgeTopicWorkspace({
               rebuildTasks={rebuildTasks}
               submitting={submitting}
               hasActiveTask={hasActiveTask}
+              isSharedSeed={isSharedSeed}
               onRebuildCurrent={() => onRebuildCurrent(false)}
               onForceRebuildCurrent={() => onRebuildCurrent(true)}
               onRebuildAll={onRebuildAll}
@@ -469,7 +520,16 @@ export function KnowledgeTopicWorkspace({
                 <Sparkles size={12} className="text-green/80" />
                 {stats.evolution_count} 次沉淀
               </span>
-              <span className="flex items-center gap-1 whitespace-nowrap shrink-0" title={formatAbsoluteTime(latestUpdate)}>
+              <span
+                className="flex items-center gap-1 whitespace-nowrap shrink-0"
+                title={
+                  latestUpdate
+                    ? `${formatAbsoluteTime(latestUpdate)}${builtinUpdatedAt ? ` · 内置更新于 ${formatAbsoluteTime(builtinUpdatedAt)}` : ""}`
+                    : builtinUpdatedAt
+                      ? `内置更新于 ${formatAbsoluteTime(builtinUpdatedAt)}`
+                      : "尚未更新"
+                }
+              >
                 <Clock size={12} />
                 {latestUpdate ? formatRelativeTime(latestUpdate) : "尚未更新"}
               </span>
@@ -547,7 +607,7 @@ export function KnowledgeTopicWorkspace({
                       <input
                         ref={fileInputRef}
                         type="file"
-                        accept=".md,text/markdown"
+                        accept=".md,.txt,.py,text/markdown,text/plain,text/x-python"
                         multiple
                         className="hidden"
                         onChange={(e) => onUploadFiles(e.target.files)}
@@ -559,7 +619,7 @@ export function KnowledgeTopicWorkspace({
                         onClick={() => fileInputRef.current?.click()}
                         disabled={uploading}
                       >
-                        {uploading ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />} 上传 .md
+                        {uploading ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />} 上传文档
                       </Button>
                     </div>
                   </div>
@@ -605,7 +665,7 @@ export function KnowledgeTopicWorkspace({
                   <div
                     role="button"
                     tabIndex={0}
-                    aria-label="点击或拖拽上传 Markdown 文件"
+                    aria-label="点击或拖拽上传知识文档（.md / .txt / .py）"
                     onClick={() => {
                       if (!uploading) fileInputRef.current?.click();
                     }}
@@ -629,8 +689,8 @@ export function KnowledgeTopicWorkspace({
                     )}
                   >
                     <div className="space-y-0.5">
-                      <div>点击或拖拽 .md 文件到此处上传（单次 ≤ 50 个，单文件 ≤ 32MB）</div>
-                      <div className="text-[10px] text-dim/80">新建支持 .md / .txt / .py · 上传支持 .md</div>
+                      <div>点击或拖拽 .md / .txt / .py 文件到此处上传（单次 ≤ 50 个，单文件 ≤ 32MB）</div>
+                      <div className="text-[10px] text-dim/80">新建与上传均支持 .md / .txt / .py</div>
                     </div>
                   </div>
 
@@ -747,6 +807,23 @@ export function KnowledgeTopicWorkspace({
                                   <FileText size={12} className="shrink-0 text-dim" />
                                 )}
                                 <span className="text-xs font-medium truncate">{f.filename}</span>
+                                {f.origin === "builtin" && (
+                                  <Badge
+                                    variant="secondary"
+                                    className="text-[9px] px-1 py-0 shrink-0"
+                                  >
+                                    内置
+                                  </Badge>
+                                )}
+                                {f.origin === "modified" && (
+                                  <Badge
+                                    variant="warning"
+                                    title="你修改过这份内置文档，之后内置版本的更新不会覆盖你的修改"
+                                    className="text-[9px] px-1 py-0 shrink-0"
+                                  >
+                                    已修改
+                                  </Badge>
+                                )}
                                 {isAutoDeposit && (
                                   <Badge
                                     variant="outline"
@@ -768,7 +845,9 @@ export function KnowledgeTopicWorkspace({
                                 <span>
                                   {f.content === undefined ? formatFileSize(f.size) : `${f.content.length} 字`}
                                 </span>
-                                {f.mtime ? <span>· {formatRelativeTime(f.mtime)}</span> : null}
+                                {f.origin !== "builtin" && f.mtime ? (
+                                  <span>· {formatRelativeTime(f.mtime)}</span>
+                                ) : null}
                               </div>
                             </button>
 
@@ -778,7 +857,7 @@ export function KnowledgeTopicWorkspace({
                                 type="button"
                                 disabled={deletingFile === f.filename || coreSaving === f.filename}
                                 className="text-dim cursor-pointer p-1 rounded opacity-60 hover:text-red hover:opacity-100 transition-all disabled:opacity-30 disabled:pointer-events-none"
-                                title="删除文件"
+                                title={f.origin === "builtin" ? "隐藏内置文档" : "删除文件"}
                                 aria-label={`删除 ${f.filename}`}
                                 onClick={(e: React.MouseEvent) => {
                                   e.stopPropagation();
@@ -791,6 +870,54 @@ export function KnowledgeTopicWorkspace({
                           </div>
                         );
                       })}
+                    </div>
+                  )}
+
+                  {hiddenBuiltins.length > 0 && (
+                    <div className="pt-2 border-t border-border/70">
+                      <button
+                        type="button"
+                        aria-expanded={hiddenOpen}
+                        onClick={() => setHiddenOpen((v) => !v)}
+                        className="w-full flex items-center justify-between gap-2 py-1 text-xs text-dim hover:text-text transition-colors cursor-pointer"
+                      >
+                        <span className="flex items-center gap-1.5 font-medium">
+                          {hiddenOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          已隐藏的内置文档（{hiddenBuiltins.length}）
+                        </span>
+                      </button>
+                      {hiddenOpen && (
+                        <div className="mt-2 flex flex-col gap-1.5">
+                          {hiddenBuiltins.map((item) => (
+                            <div
+                              key={item.filename}
+                              className="flex items-center justify-between gap-2 rounded-[4px] border border-border/60 bg-secondary/20 px-2.5 py-1.5 text-xs"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-text/80">{item.filename}</div>
+                                <div className="text-[10px] text-dim font-mono">
+                                  {formatFileSize(item.size)}
+                                </div>
+                              </div>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-6 px-2 text-[11px] gap-1 shrink-0"
+                                disabled={restoringFile === item.filename || !onRestoreHiddenBuiltin}
+                                onClick={() => onRestoreHiddenBuiltin?.(item.filename)}
+                              >
+                                {restoringFile === item.filename ? (
+                                  <Loader2 size={11} className="animate-spin" />
+                                ) : (
+                                  <RotateCcw size={11} />
+                                )}
+                                恢复
+                              </Button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </CardContent>
@@ -832,6 +959,20 @@ export function KnowledgeTopicWorkspace({
                             <FileText size={15} className="text-primary shrink-0" />
                           )}
                           <span className="text-sm font-semibold truncate">{activeFile.filename}</span>
+                          {activeFile.origin === "builtin" && (
+                            <Badge variant="secondary" className="text-[10px] shrink-0">
+                              内置
+                            </Badge>
+                          )}
+                          {activeFile.origin === "modified" && (
+                            <Badge
+                              variant="warning"
+                              title="你修改过这份内置文档，之后内置版本的更新不会覆盖你的修改"
+                              className="text-[10px] shrink-0"
+                            >
+                              已修改
+                            </Badge>
+                          )}
                           {activeFile.filename === "自动沉淀.md" && (
                             <Badge
                               variant="outline"
@@ -847,7 +988,7 @@ export function KnowledgeTopicWorkspace({
                           ) : (
                             activeFile.content !== undefined && <span>{activeFile.content.length} 字</span>
                           )}
-                          {activeFile.mtime ? (
+                          {activeFile.origin !== "builtin" && activeFile.mtime ? (
                             <span title={formatAbsoluteTime(activeFile.mtime)}>
                               更新于 {formatRelativeTime(activeFile.mtime)}
                             </span>
@@ -1032,12 +1173,17 @@ export function KnowledgeTopicWorkspace({
                                 </div>
                               )}
                               <CoreFileEditor
-                                key={`${selected}:${activeFile.filename}`}
+                                key={`${selected}:${activeFile.filename}:${restoreNonce}`}
                                 filename={activeFile.filename}
                                 savedContent={activeFile.content}
                                 initialDraft={draft?.content}
                                 conflict={conflict}
                                 saving={coreSaving}
+                                canRestore={
+                                  activeFile.origin === "modified" || activeFile.restorable === true
+                                }
+                                restoring={restoringFile === activeFile.filename}
+                                onRestore={onRestoreModifiedFile}
                                 onSync={onSyncCoreDraft}
                                 onSave={onSaveCoreFile}
                               />
