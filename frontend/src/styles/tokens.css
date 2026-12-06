@@ -73,8 +73,8 @@
   --muted: color-mix(in srgb, var(--sig-fg) 6%, transparent);
   --muted-foreground: var(--sig-dim);
   --muted-fg: var(--sig-dim);
-  --tertiary: var(--sig-accent);
-  --tertiary-foreground: var(--sig-accent-fg);
+  --tertiary: var(--sig-info);
+  --tertiary-foreground: #FFFFFF;
 
   --border: var(--sig-line);
   --input: var(--sig-line-2);
@@ -148,6 +148,7 @@
   --sig-success: #6BBF6E;
   --sig-warning: #E0A030;
   --sig-info: #6B9BFF;
+  --tertiary-foreground: #0A0A0B;
 
   --sig-chart-1: #8B6CFF;
   --sig-chart-2: #6B9BFF;

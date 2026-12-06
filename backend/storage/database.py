@@ -47,9 +47,16 @@ def get_db() -> sqlite3.Connection:
     return conn
 
 
+def reset_stale_transaction(conn: sqlite3.Connection) -> sqlite3.Connection:
+    """Roll back an uncommitted transaction left behind on a thread-local connection."""
+    if conn.in_transaction:
+        conn.rollback()
+    return conn
+
+
 def init_all_tables():
     """启动时调用一次，创建所有表、索引、执行迁移。"""
-    conn = get_db()
+    conn = reset_stale_transaction(get_db())
 
     # ── users ──
     conn.execute("""

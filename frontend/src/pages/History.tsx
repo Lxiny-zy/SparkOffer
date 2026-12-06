@@ -294,7 +294,7 @@ export default function History() {
                       {/* Right rail */}
                       <div className="flex items-center gap-2 shrink-0">
                         <ScorePill score={s.avg_score} />
-                        {(s.mode === "topic_drill" || s.mode === "jd_prep") && (
+                        {(s.mode === "topic_drill" || s.mode === "jd_prep" || s.mode === "resume") && (
                           <Button
                             variant="outline"
                             size="sm"
@@ -303,7 +303,15 @@ export default function History() {
                             title="重新生成评估报告"
                             onClick={(e) => {
                               e.stopPropagation();
-                              navigate(`/interview/${s.session_id}`, { state: { autoEvaluate: true } });
+                              navigate(`/interview/${s.session_id}`, {
+                                state: {
+                                  autoEvaluate: true,
+                                  forceReevaluate: true,
+                                  mode: s.mode,
+                                  topic: s.topic,
+                                  topic_name: s.topic_name,
+                                },
+                              });
                             }}
                           >
                             <RotateCcw size={12} /> 重新评估

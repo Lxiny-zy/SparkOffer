@@ -49,20 +49,20 @@ def test_assistant_history_and_favorites_use_items(monkeypatch):
 def test_assistant_knowledge_query_uses_async_thread_offload(monkeypatch):
     called = {}
 
-    async def fake_to_thread(func, *args):
-        called["func"] = func
-        called["args"] = args
+    async def fake_safe_retrieve(
+        topic, query, user_id, top_k=5, timeout=60.0, build_if_missing=True,
+    ):
+        called["args"] = (topic, query, user_id, top_k, timeout, build_if_missing)
         return ["matched chunk"]
 
-    monkeypatch.setattr(assistant.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(assistant, "safe_retrieve_topic_context", fake_safe_retrieve)
     result = asyncio.run(assistant._execute_tool(
         "query_knowledge_base",
         {"topic": "python", "query": "gil"},
         "user-1",
     ))
 
-    assert called["func"] is assistant.retrieve_topic_context
-    assert called["args"] == ("python", "gil", "user-1", 5)
+    assert called["args"] == ("python", "gil", "user-1", 5, 60.0, False)
     assert "matched chunk" in result["data"]
 
 

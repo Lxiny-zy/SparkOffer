@@ -85,7 +85,19 @@ async def execute(run_id, user_id, origin=""):
             raise
         except Exception as exc:
             logger.warning("Training run %s failed (%s)", run_id, type(exc).__name__)
-            await asyncio.to_thread(ai_runs.finish, run_id, user_id, token, error=error or "训练准备未完成，请检查训练记录后重试。")
+            finished_failed = await asyncio.to_thread(
+                ai_runs.finish,
+                run_id,
+                user_id,
+                token,
+                error=error or "训练准备未完成，请检查训练记录后重试。",
+            )
+            if finished_failed and run["request_key"].startswith("action:"):
+                from backend.storage.assistant_actions import record_result
+                try:
+                    await asyncio.to_thread(record_result, run["request_key"][7:], user_id, False, None)
+                except Exception as receipt_exc:
+                    logger.warning("Action failure receipt skipped for run %s (%s)", run_id, type(receipt_exc).__name__)
         else:
             try:
                 finished = await asyncio.to_thread(ai_runs.finish, run_id, user_id, token, result=result)
@@ -93,13 +105,19 @@ async def execute(run_id, user_id, origin=""):
                 raise
             except Exception as exc:
                 logger.warning("Training run %s result commit failed (%s)", run_id, type(exc).__name__)
-                await asyncio.to_thread(
+                finished_failed = await asyncio.to_thread(
                     ai_runs.finish,
                     run_id,
                     user_id,
                     token,
                     error="训练结果保存未完成，请检查训练记录后重试。",
                 )
+                if finished_failed and run["request_key"].startswith("action:"):
+                    from backend.storage.assistant_actions import record_result
+                    try:
+                        await asyncio.to_thread(record_result, run["request_key"][7:], user_id, False, None)
+                    except Exception as receipt_exc:
+                        logger.warning("Action failure receipt skipped for run %s (%s)", run_id, type(receipt_exc).__name__)
                 finished = False
             if finished and run["request_key"].startswith("action:"):
                 from backend.storage.assistant_actions import record_result

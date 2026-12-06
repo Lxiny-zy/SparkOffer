@@ -245,10 +245,17 @@ def prune_orphan_checkpoints(report: MaintenanceReport) -> None:
         return
 
     session_count = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
-    if not session_count:
-        # An empty sessions table next to a populated checkpoint database means
+    user_count = (
+        conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        if _table_exists(conn, "users")
+        else 0
+    )
+    if not session_count and not user_count:
+        # Both sessions and users are empty beside a populated checkpoint DB:
         # the two files are out of sync (restored backup, wiped DB, wrong volume).
-        # Mass-deleting here would be exactly the wrong move.
+        # Mass-deleting here would be the worst move. When users > 0, registered
+        # users legitimately deleted their sessions, so normal grace-period
+        # watching/pruning applies.
         report.skipped.append(
             "checkpoint_orphan_prune: sessions table is empty; refusing to prune"
         )
@@ -460,11 +467,12 @@ def database_sizes() -> dict:
     conn = get_db()
     for table in (
         "sessions", "qa_messages", "qa_sessions", "assistant_chats",
-        "knowledge_cards", "resume_card_indexes", "favorites", "algorithm_cards",
+        "assistant_actions", "knowledge_cards", "resume_card_indexes",
+        "favorites", "algorithm_cards", "job_targets", "training_plans", "training_tasks",
         "memory_vectors", "question_embeddings",
         "rag_metrics", "rag_eval_runs", "audit_logs",
         "llm_usage", "llm_attempts", "ai_runs", "ai_run_events",
-        "assistant_turns", "assistant_turn_steps",
+        "assistant_turns", "assistant_steps",
         "auth_rate_limit_events", "profile_history_archive",
     ):
         if not _table_exists(conn, table):
@@ -487,15 +495,7 @@ def database_sizes() -> dict:
     return out
 
 
-def vacuum_main_db() -> dict:
-    """Full ``VACUUM`` — explicit admin action only.
-
-    Takes an exclusive lock and needs free disk roughly equal to the database
-    size, which is why it is never on the scheduled path. Uses a private
-    connection because VACUUM cannot run inside a transaction and the shared
-    thread-local connection may hold one open.
-    """
-    path = settings.db_path
+def _vacuum_sqlite_file(path: Path) -> tuple[int, int, float]:
     before = _file_size(path)
     conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
     try:
@@ -506,12 +506,55 @@ def vacuum_main_db() -> dict:
     finally:
         conn.close()
     after = _file_size(path)
+    return before, after, elapsed_ms
+
+
+def vacuum_checkpoint_db() -> dict:
+    """Full ``VACUUM`` on LangGraph ``checkpoints.db`` when present."""
+    cp_path = settings.checkpoint_db_path
+    if not cp_path.is_file():
+        return {
+            "ok": True,
+            "before_bytes": 0,
+            "after_bytes": 0,
+            "reclaimed_bytes": 0,
+            "duration_ms": 0.0,
+        }
+    before, after, elapsed_ms = _vacuum_sqlite_file(cp_path)
     return {
         "ok": True,
         "before_bytes": before,
         "after_bytes": after,
         "reclaimed_bytes": max(0, before - after),
         "duration_ms": round(elapsed_ms, 1),
+    }
+
+
+def vacuum_main_db(*, include_checkpoints: bool = True) -> dict:
+    """Full ``VACUUM`` — explicit admin action only.
+
+    Takes an exclusive lock and needs free disk roughly equal to the database
+    size, which is why it is never on the scheduled path. Uses a private
+    connection because VACUUM cannot run inside a transaction and the shared
+    thread-local connection may hold one open. Also vacuums ``checkpoints.db``
+    when present so diagnostics maintenance reclaims checkpoint space too.
+    """
+    before, after, elapsed_ms = _vacuum_sqlite_file(settings.db_path)
+    cp_result = (
+        vacuum_checkpoint_db()
+        if include_checkpoints
+        else {"before_bytes": 0, "after_bytes": 0, "reclaimed_bytes": 0, "duration_ms": 0.0}
+    )
+    return {
+        "ok": True,
+        "before_bytes": before,
+        "after_bytes": after,
+        "reclaimed_bytes": max(0, before - after) + cp_result["reclaimed_bytes"],
+        "main_reclaimed_bytes": max(0, before - after),
+        "checkpoints_before_bytes": cp_result["before_bytes"],
+        "checkpoints_after_bytes": cp_result["after_bytes"],
+        "checkpoints_reclaimed_bytes": cp_result["reclaimed_bytes"],
+        "duration_ms": round(elapsed_ms + cp_result["duration_ms"], 1),
     }
 
 

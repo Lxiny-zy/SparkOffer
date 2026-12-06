@@ -388,7 +388,7 @@ async def index_session_memory(
     if weak_points:
         chunks.extend(await asyncio.to_thread(_weak_vector_chunks, user_id, topic, session_id, weak_points))
 
-    if insight_text:
+    if insight_text and insight_text.strip() != (summary or "").strip():
         chunks.append(("insight", insight_text[:2000], topic, session_id, {}))
 
     if not chunks:
@@ -458,6 +458,12 @@ async def index_session_memory(
     # isn't blocked (the old inline conn.execute path did block).
     store = get_vector_store()
     await asyncio.to_thread(store.add, user_id, records)
+    if getattr(store, "consume_reembed_needed", lambda: False)():
+        try:
+            from backend.memory_reembed import schedule_memory_reembed
+            schedule_memory_reembed("qdrant_dim_self_heal")
+        except Exception as exc:
+            logger.warning("Failed to schedule memory re-embed after dim self-heal: %s", exc)
     logger.info(f"Indexed {len(records)} memory chunks for session {session_id or 'unknown'}.")
 
     # Auto-cleanup oldest beyond the per-user cap.
@@ -524,12 +530,18 @@ async def search_memory(
             })
         results.sort(key=lambda x: x["score"], reverse=True)
         distinct = []
-        seen = set()
+        seen_weak_ids = set()
+        seen_session_texts = set()
         for result in results:
             if (pid := result.get("weak_point_id")) is not None:
-                if pid in seen:
+                if pid in seen_weak_ids:
                     continue
-                seen.add(pid)
+                seen_weak_ids.add(pid)
+            else:
+                dedup_key = (result.get("session_id") or "", result["content"].strip())
+                if dedup_key in seen_session_texts:
+                    continue
+                seen_session_texts.add(dedup_key)
             distinct.append(result)
         return distinct[:top_k]
 

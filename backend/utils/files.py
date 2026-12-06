@@ -20,6 +20,19 @@ def file_mutation_lock_path(path: Path) -> Path:
     return path.with_name(f".{path.name}.lock")
 
 
+def cleanup_file_lock(path: Path) -> None:
+    """Best-effort removal of a file's lock sidecar after the file is deleted.
+
+    Must be called AFTER exiting ``exclusive_file_lock`` so Windows file-handle
+    rules permit unlinking when no other contender holds the sidecar open.
+    """
+    lock_path = file_mutation_lock_path(path)
+    try:
+        lock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 @contextmanager
 def exclusive_file_lock(path: Path, *, timeout: float = 30.0):
     """Cross-process exclusive lock backed by a persistent sidecar file."""

@@ -11,18 +11,19 @@ const toolLabels: Record<string, string> = {
 };
 
 export interface AssistantActionState {
-  status: "running" | "succeeded" | "unknown";
+  status: "running" | "succeeded" | "failed" | "unknown";
   sessionId?: string;
   receiptPending?: boolean;
+  error?: string;
 }
 
-export function AssistantExecutionCard({ tools, status, action, progress, onOpenSession, onOpenHistory }: {
+export function AssistantExecutionCard({ tools, status, action, progress, onOpenSession, onOpenWorkspace }: {
   tools: AssistantToolStatus[];
   status: AssistantTurnStatus | "running" | null;
   action: AssistantActionState | null;
   progress: string | null;
   onOpenSession: (sessionId: string) => void;
-  onOpenHistory: () => void;
+  onOpenWorkspace: () => void;
 }) {
   if (!tools.length && !action && !status) return null;
   const summary = status === "partial" ? "部分查询未完成" : status === "failed" ? "本轮查询未完成"
@@ -40,10 +41,22 @@ export function AssistantExecutionCard({ tools, status, action, progress, onOpen
         </li>)}
       </ul>
       {action && <div role="status" className="border-t border-border pt-2 space-y-2">
-        <p>{action.status === "running" ? progress || "正在创建训练…" : action.status === "succeeded" ? "训练已创建" : "训练创建结果尚未确认，请先查看记录"}</p>
+        <p>
+          {action.status === "running"
+            ? progress || "正在创建训练…"
+            : action.status === "succeeded"
+              ? "训练已创建"
+              : action.status === "failed"
+                ? action.error || "训练创建失败，请查看运行状态或稍后重试"
+                : action.error
+                  ? `${action.error}（执行结果尚未确认，请查看运行状态）`
+                  : "训练创建结果尚未确认，请查看运行状态"}
+        </p>
         {action.receiptPending && <p className="text-dim">训练可正常进入，执行回执暂未同步。</p>}
-        {action.sessionId && <button className="sig-btn text-xs" onClick={() => onOpenSession(action.sessionId!)}>打开本次训练</button>}
-        {action.status === "unknown" && <button className="sig-btn text-xs" onClick={onOpenHistory}>查看训练记录</button>}
+        {action.sessionId && <button type="button" className="sig-btn text-xs" onClick={() => onOpenSession(action.sessionId!)}>打开本次训练</button>}
+        {(action.status === "failed" || action.status === "unknown") && (
+          <button type="button" className="sig-btn text-xs" onClick={onOpenWorkspace}>查看运行状态</button>
+        )}
       </div>}
     </section>
   );

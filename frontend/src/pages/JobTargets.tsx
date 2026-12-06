@@ -7,7 +7,7 @@ import { archiveTarget, getTarget, getTargets, setCurrentTarget, type JobTarget,
 import JobPrep from "./JobPrep";
 
 export default function JobTargets() {
-  const [params] = useSearchParams();
+  const [params, setSearchParams] = useSearchParams();
   const targetId = params.get("target");
   const isNew = params.get("new") === "1";
   const navigate = useNavigate();
@@ -24,11 +24,30 @@ export default function JobTargets() {
     setLoading(true);
     setError("");
     Promise.all([getTargets(controller.signal), targetId ? getTarget(targetId, controller.signal) : Promise.resolve(undefined)])
-      .then(([list, detail]) => { if (!controller.signal.aborted) { setItems(list.items); setTarget(detail); } })
-      .catch((err: Error) => { if (!controller.signal.aborted) setError(err.message); })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+      .then(([list, detail]) => {
+        if (controller.signal.aborted) return;
+        setItems(list.items);
+        if (!targetId && !isNew && list.items.length > 0) {
+          const preferred =
+            list.items.find((i) => i.is_current && i.status === "active") ??
+            list.items.find((i) => i.status === "active") ??
+            list.items[0];
+          if (preferred?.id) {
+            setSearchParams({ target: preferred.id }, { replace: true });
+            return;
+          }
+        }
+        setTarget(detail);
+        setLoading(false);
+      })
+      .catch((err: Error) => {
+        if (!controller.signal.aborted) {
+          setError(err.message);
+          setLoading(false);
+        }
+      });
     return () => controller.abort();
-  }, [targetId, isNew, retry]);
+  }, [targetId, isNew, retry, setSearchParams]);
 
   const changeArchive = async () => {
     if (!target || busy) return;

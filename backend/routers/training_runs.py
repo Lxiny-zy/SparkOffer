@@ -51,6 +51,8 @@ async def durable_response(user_id, kind, payload, request_key=None, action_id=N
 
 async def observe(run_id, user_id, after=0):
     yield sse_event({"type": "run", "run_id": run_id})
+    queued_notified = False
+    has_stage_progress = False
     while True:
         replay = await asyncio.to_thread(ai_runs.read_replay, run_id, user_id, after)
         if not replay:
@@ -60,13 +62,20 @@ async def observe(run_id, user_id, after=0):
         if run["status"] == "deleted":
             yield sse_event({"type": "error", "message": "该训练记录已删除"})
             return
+        forwarded_any = False
         if replay["reset"]:
             yield sse_event({"type": "snapshot", "data": replay["snapshot"], "run_id": run_id,
                              "event_seq": replay["cursor"], "attempt": replay["attempt"]})
+            forwarded_any = True
+            if (replay.get("snapshot") or {}).get("progress"):
+                has_stage_progress = True
         else:
             for event in replay["events"]:
                 if event.get("type") not in {"complete", "done", "error"}:
                     yield sse_event(event)
+                    forwarded_any = True
+                    if event.get("type") == "progress":
+                        has_stage_progress = True
         after = replay["cursor"]
         if run["status"] == "succeeded":
             yield sse_event({"type": "snapshot", "data": replay["snapshot"], "run_id": run_id,
@@ -77,7 +86,12 @@ async def observe(run_id, user_id, after=0):
         if run["status"] in {"failed", "interrupted", "deleted"}:
             yield sse_event({"type": "error", "message": run["error"] or "本次训练准备未完成", "run_id": run_id})
             return
-        yield sse_event({"type": "progress", "message": "正在排队准备训练" if run["status"] == "queued" else "训练准备中，可离开页面后继续查看"})
+        if not forwarded_any:
+            if run["status"] == "queued" and not queued_notified and not has_stage_progress:
+                queued_notified = True
+                yield sse_event({"type": "progress", "message": "正在排队准备训练"})
+            else:
+                yield sse_event({"type": "ping"})
         await asyncio.sleep(1)
 
 

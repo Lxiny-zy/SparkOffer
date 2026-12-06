@@ -968,17 +968,21 @@ def mark_resume_session_initialized(session_id: str, *, user_id: str) -> bool:
 
 
 def list_sessions_by_topic(topic: str, *, user_id: str, limit: int = 50) -> list[dict]:
-    """Get all sessions for a topic with reviews and scores."""
+    """Get the newest `limit` reviewed sessions for a topic, ordered chronologically."""
     conn = get_db()
     rows = conn.execute(
-        "SELECT session_id, mode, topic, review, scores, created_at, updated_at FROM sessions "
-        "WHERE topic = ? AND user_id = ? AND review IS NOT NULL ORDER BY created_at ASC LIMIT ?",
+        "SELECT session_id, mode, topic, questions, review, scores, created_at, updated_at FROM sessions "
+        "WHERE topic = ? AND user_id = ? AND review IS NOT NULL "
+        "ORDER BY created_at DESC, session_id DESC LIMIT ?",
         (topic, user_id, limit),
     ).fetchall()
     results = []
-    for r in rows:
+    for r in reversed(rows):
         results.append({
             "session_id": r["session_id"],
+            "mode": r["mode"],
+            "topic": r["topic"],
+            "questions": json.loads(r["questions"]) if r["questions"] else [],
             "review": r["review"],
             "scores": json.loads(r["scores"]) if r["scores"] else [],
             "created_at": r["created_at"],
@@ -1223,6 +1227,26 @@ def list_sessions(
     return {"items": items, "total": total}
 
 
+def _table_present(conn, table: str) -> bool:
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+    )
+
+
+def _cleanup_deleted_session_checkpoints(session_id: str) -> None:
+    try:
+        from backend.graphs.checkpointer import delete_thread_checkpoints
+        delete_thread_checkpoints(session_id)
+    except Exception as exc:
+        logger.warning(
+            "Could not prune LangGraph checkpoints for deleted session %s: %s",
+            session_id, exc,
+        )
+
+
 def discard_unready_resume(conn, session_id: str, user_id: str) -> bool:
     """Caller owns transaction; only discard an initialization with no user work."""
     row = conn.execute("SELECT mode,meta,transcript,questions,review FROM sessions WHERE session_id=? AND user_id=?", (session_id, user_id)).fetchone()
@@ -1232,13 +1256,18 @@ def discard_unready_resume(conn, session_id: str, user_id: str) -> bool:
         return False
     conn.execute("DELETE FROM live_sessions WHERE session_id=? AND user_id=?", (session_id, user_id))
     conn.execute("DELETE FROM rag_metrics WHERE session_id=? AND user_id=?", (session_id, user_id))
-    conn.execute("UPDATE ai_runs SET session_id=NULL WHERE session_id=? AND user_id=?", (session_id, user_id))
+    if _table_present(conn, "assistant_actions"):
+        conn.execute("UPDATE assistant_actions SET session_id=NULL WHERE session_id=? AND user_id=?", (session_id, user_id))
+    if _table_present(conn, "ai_runs"):
+        conn.execute("UPDATE ai_runs SET session_id=NULL WHERE session_id=? AND user_id=?", (session_id, user_id))
     conn.execute("DELETE FROM sessions WHERE session_id=? AND user_id=?", (session_id, user_id))
     return True
 
 
 def delete_session(session_id: str, *, user_id: str, initialization_failure=False) -> bool:
     conn = get_db()
+    if conn.in_transaction:
+        conn.rollback()
     try:
         # Lock the parent and its dependents together.  The old implementation
         # deleted the parent first, so a failure while deleting a companion row
@@ -1247,9 +1276,11 @@ def delete_session(session_id: str, *, user_id: str, initialization_failure=Fals
         if initialization_failure:
             discarded = discard_unready_resume(conn, session_id, user_id)
             conn.commit()
+            if discarded:
+                _cleanup_deleted_session_checkpoints(session_id)
             return discarded
         parent = conn.execute(
-            "SELECT 1 FROM sessions WHERE session_id = ? AND user_id = ?",
+            "SELECT review FROM sessions WHERE session_id = ? AND user_id = ?",
             (session_id, user_id),
         ).fetchone()
         if parent is None:
@@ -1283,13 +1314,32 @@ def delete_session(session_id: str, *, user_id: str, initialization_failure=Fals
             "DELETE FROM rag_metrics WHERE session_id = ? AND user_id = ?",
             (session_id, user_id),
         )
+        if _table_present(conn, "assistant_actions"):
+            conn.execute(
+                "UPDATE assistant_actions SET session_id = NULL WHERE session_id = ? AND user_id = ?",
+                (session_id, user_id),
+            )
+        if parent["review"] and _table_present(conn, "training_tasks"):
+            # Record completion provenance in task JSON before ON DELETE SET NULL
+            # clears training_tasks.session_id.
+            conn.execute(
+                "UPDATE training_tasks SET data = json_set("
+                "COALESCE(NULLIF(data, ''), '{}'), "
+                "'$.completed_before_session_delete', json('true'), "
+                "'$.deleted_session_id', ?"
+                ") WHERE session_id = ? AND user_id = ?",
+                (session_id, session_id, user_id),
+            )
         # Run events contain previews of this same user artifact. Keep the
         # idempotency tombstone so a replay cannot recreate a deleted session,
         # but remove duplicated content alongside the explicit session delete.
-        conn.execute("DELETE FROM ai_run_events WHERE run_id IN (SELECT run_id FROM ai_runs WHERE session_id=? AND user_id=?)", (session_id, user_id))
-        conn.execute("UPDATE ai_runs SET status='deleted',result=NULL,payload='{}',snapshot='{}',error='该训练记录已删除',updated_at=CURRENT_TIMESTAMP WHERE session_id=? AND user_id=?", (session_id, user_id))
-        from backend.storage.assistant_turns import redact_session
-        redact_session(conn,session_id,user_id)
+        if _table_present(conn, "ai_runs"):
+            if _table_present(conn, "ai_run_events"):
+                conn.execute("DELETE FROM ai_run_events WHERE run_id IN (SELECT run_id FROM ai_runs WHERE session_id=? AND user_id=?)", (session_id, user_id))
+            conn.execute("UPDATE ai_runs SET status='deleted',result=NULL,payload='{}',snapshot='{}',error='该训练记录已删除',updated_at=CURRENT_TIMESTAMP WHERE session_id=? AND user_id=?", (session_id, user_id))
+        if _table_present(conn, "assistant_turns"):
+            from backend.storage.assistant_turns import redact_session
+            redact_session(conn, session_id, user_id)
         cursor = conn.execute(
             "DELETE FROM sessions WHERE session_id = ? AND user_id = ?",
             (session_id, user_id),
@@ -1297,10 +1347,12 @@ def delete_session(session_id: str, *, user_id: str, initialization_failure=Fals
         if cursor.rowcount != 1:
             raise RuntimeError("session disappeared during atomic delete")
         conn.commit()
-        return True
     except Exception:
         conn.rollback()
         raise
+
+    _cleanup_deleted_session_checkpoints(session_id)
+    return True
 
 
 def list_distinct_topics(*, user_id: str) -> list[str]:

@@ -22,7 +22,11 @@ from typing import Iterable
 
 import numpy as np
 
-from backend.indexer import safe_retrieve_topic_context_with_scores, ChunkWithMeta
+from backend.indexer import (
+    safe_retrieve_topic_context_with_scores,
+    ChunkWithMeta,
+    _format_chunk_with_lineage,
+)
 from backend.redis_cache import get_cache
 from backend.vector_store.base import _cosine_similarity
 from backend.utils.safe_logging import log_content_failure
@@ -60,6 +64,15 @@ class RetrievalStats:
     dedup_embedding_failures: int = 0
     stage_latency_ms: dict[str, float] | None = None
     final_chunk_details: list[dict] | None = None
+
+
+def _chunk_fusion_key(cm: ChunkWithMeta) -> str:
+    """Stable identity key so identical generic subsection bodies across
+    distinct sections/files never overwrite each other in RRF or metadata maps.
+    """
+    if cm.node_id:
+        return cm.node_id
+    return f"{cm.source_file}\x00{cm.header_path}\x00{cm.content}"
 
 
 def _retrieval_failure_code(exc: BaseException) -> str:
@@ -247,7 +260,7 @@ async def _retrieve_fused(
     stage_latency_ms["dense_fanout"] = round((time.perf_counter() - stage_started) * 1000, 2)
 
     per_query_chunks: list[list[ChunkWithMeta]] = []
-    per_query_texts: list[list[str]] = []
+    per_query_keys: list[list[str]] = []
     failure_codes: list[str] = []
     failure_details: list[dict] = []
     for query_index, ((topic, q), r) in enumerate(zip(fanout, raw_results)):
@@ -266,27 +279,62 @@ async def _retrieve_fused(
                 level=logging.WARNING, topic=topic, query_index=query_index,
             )
             per_query_chunks.append([])
-            per_query_texts.append([])
+            per_query_keys.append([])
         else:
             per_query_chunks.append(r)
-            per_query_texts.append([c.content for c in r])
+            seen_in_ranking: list[str] = []
+            seen_set: set[str] = set()
+            for cm in r:
+                ck = _chunk_fusion_key(cm)
+                if ck not in seen_set:
+                    seen_set.add(ck)
+                    seen_in_ranking.append(ck)
+            per_query_keys.append(seen_in_ranking)
 
     failed_queries = len(failure_details)
 
-    raw_count = sum(len(r) for r in per_query_texts)
+    raw_count = sum(len(r) for r in per_query_chunks)
 
-    # RRF fusion on text content; build a lookup for metadata
+    # RRF fusion keyed by chunk identity (node_id or source+header+body) so
+    # identical generic subsection bodies (e.g. "### 优缺点" under RDB vs AOF)
+    # stay distinct and retain accurate metadata.
     chunk_meta_map: dict[str, ChunkWithMeta] = {}
     for chunk_list in per_query_chunks:
         for cm in chunk_list:
-            if cm.content not in chunk_meta_map:
-                chunk_meta_map[cm.content] = cm
+            ck = _chunk_fusion_key(cm)
+            prev = chunk_meta_map.get(ck)
+            if prev is None or float(cm.score or 0.0) > float(prev.score or 0.0):
+                chunk_meta_map[ck] = cm
 
     stage_started = time.perf_counter()
-    fused_ranked = _reciprocal_rank_fusion(per_query_texts, k=RRF_K)
+    fused_ranked = _reciprocal_rank_fusion(per_query_keys, k=RRF_K)
     fused_score_map = dict(fused_ranked)
-    chunks_post_fusion = [c for c, _score in fused_ranked]
+    fused_keys = [ck for ck, _score in fused_ranked]
     stage_latency_ms["rrf"] = round((time.perf_counter() - stage_started) * 1000, 2)
+
+    # Map each fused key to a unique text representation. Real retrievals from
+    # indexer already carry "[source_file > header_path]\n<body>"; if a caller
+    # or test passes headless ChunkWithMeta objects whose raw bodies collide,
+    # disambiguate them with their section lineage so neither overwrites the
+    # other in dedup, reranking, or final metadata alignment.
+    raw_text_counts: dict[str, int] = {}
+    for ck in fused_keys:
+        cm = chunk_meta_map[ck]
+        raw_text_counts[cm.content] = raw_text_counts.get(cm.content, 0) + 1
+
+    key_to_text: dict[str, str] = {}
+    text_to_key: dict[str, str] = {}
+    chunks_post_fusion: list[str] = []
+    for idx, ck in enumerate(fused_keys):
+        cm = chunk_meta_map[ck]
+        display = cm.content
+        if raw_text_counts.get(display, 0) > 1:
+            display = _format_chunk_with_lineage(display, cm.source_file, cm.header_path)
+        if display in text_to_key:
+            display = f"{display}\n<!-- chunk:{idx} -->"
+        key_to_text[ck] = display
+        text_to_key[display] = ck
+        chunks_post_fusion.append(display)
 
     # Semantic dedup — now also returns embeddings for metrics computation.
     stage_started = time.perf_counter()
@@ -315,7 +363,8 @@ async def _retrieve_fused(
     dedup_emb_map = {text: emb for text, emb in zip(deduped, dedup_embeddings)}
     from backend.rag_ids import stable_chunk_id
     for rank, chunk_text in enumerate(final, start=1):
-        cm = chunk_meta_map.get(chunk_text)
+        ck = text_to_key.get(chunk_text)
+        cm = chunk_meta_map.get(ck) if ck is not None else None
         src = f"{cm.source_file}" if cm else ""
         if cm and cm.header_path:
             src = f"{src} > {cm.header_path}" if src else cm.header_path
@@ -331,7 +380,9 @@ async def _retrieve_fused(
             "source_file": source_file,
             "header_path": header_path,
             "dense_score": round(float(cm.score), 6) if cm else None,
-            "rrf_score": round(float(fused_score_map.get(chunk_text, 0.0)), 8),
+            "rrf_score": round(
+                float(fused_score_map.get(ck, 0.0) if ck is not None else 0.0), 8,
+            ),
         })
 
     # Compute RAG retrieval quality metrics (embedding-only, zero LLM cost).

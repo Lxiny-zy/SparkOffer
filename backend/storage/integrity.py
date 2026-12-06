@@ -20,12 +20,18 @@ def _quote_identifier(value: str) -> str:
 
 # These are real ownership edges.  Favorites and memory_vectors are excluded:
 # both intentionally retain snapshots/long-term memories after a source
-# interview is deleted.
-_RELATION_CHECKS = (
-    ("live_sessions", "session_id", "sessions", "session_id", "user_id"),
-    ("rag_metrics", "session_id", "sessions", "session_id", "user_id"),
-    ("qa_messages", "session_id", "qa_sessions", "id", "user_id"),
-    ("qa_ingest_requests", "session_id", "qa_sessions", "id", "user_id"),
+# interview is deleted.  Algorithm solver sessions live only in live_sessions
+# (and algorithm_cards when saved), never in sessions.
+_RELATION_CHECKS: tuple[tuple[str, str, str, str, str | None, str | None], ...] = (
+    (
+        "live_sessions", "session_id", "sessions", "session_id",
+        "user_id", "COALESCE(c.session_type, '') <> 'algorithm'",
+    ),
+    ("rag_metrics", "session_id", "sessions", "session_id", "user_id", None),
+    ("qa_messages", "session_id", "qa_sessions", "id", "user_id", None),
+    ("qa_ingest_requests", "session_id", "qa_sessions", "id", "user_id", None),
+    ("assistant_steps", "turn_id", "assistant_turns", "turn_id", None, None),
+    ("ai_run_events", "run_id", "ai_runs", "run_id", None, None),
 )
 
 _USER_SCOPED_TABLES = (
@@ -33,7 +39,13 @@ _USER_SCOPED_TABLES = (
     "favorites",
     "algorithm_cards",
     "live_sessions",
+    "assistant_actions",
     "assistant_chats",
+    "assistant_turns",
+    "ai_runs",
+    "job_targets",
+    "training_plans",
+    "training_tasks",
     "memory_vectors",
     "question_embeddings",
     "qa_sessions",
@@ -52,6 +64,14 @@ _USER_SCOPED_TABLES = (
 _PRIMARY_KEY_FALLBACKS = {
     "sessions": ("session_id",),
     "live_sessions": ("session_id",),
+    "assistant_actions": ("action_id",),
+    "assistant_turns": ("turn_id",),
+    "assistant_steps": ("turn_id", "step_index"),
+    "ai_runs": ("run_id",),
+    "ai_run_events": ("id",),
+    "job_targets": ("id",),
+    "training_plans": ("id",),
+    "training_tasks": ("id",),
     "qa_sessions": ("id",),
     "qa_messages": ("id",),
     "qa_ingest_requests": ("user_id", "session_id", "idempotency_key"),
@@ -69,7 +89,7 @@ def find_orphans(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "SELECT name FROM sqlite_master WHERE type = 'table'"
         )
     }
-    for child, child_key, parent, parent_key, owner in _RELATION_CHECKS:
+    for child, child_key, parent, parent_key, owner, child_filter in _RELATION_CHECKS:
         # Older databases may predate one of the optional feature tables. The
         # checker is also used before application startup creates new tables, so
         # absence means "not applicable", not an integrity failure.
@@ -79,12 +99,17 @@ def find_orphans(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         parent_q = _quote_identifier(parent)
         key_q = _quote_identifier(child_key)
         parent_key_q = _quote_identifier(parent_key)
-        owner_q = _quote_identifier(owner)
+        join_sql = f"c.{key_q} = p.{parent_key_q}"
+        if owner:
+            owner_q = _quote_identifier(owner)
+            join_sql += f" AND c.{owner_q} = p.{owner_q}"
+        where_sql = f"p.{parent_key_q} IS NULL"
+        if child_filter:
+            where_sql += f" AND ({child_filter})"
         count = conn.execute(
             f"SELECT COUNT(*) FROM {child_q} AS c "
-            f"LEFT JOIN {parent_q} AS p ON c.{key_q} = p.{parent_key_q} "
-            f"AND c.{owner_q} = p.{owner_q} "
-            f"WHERE p.{parent_key_q} IS NULL"
+            f"LEFT JOIN {parent_q} AS p ON {join_sql} "
+            f"WHERE {where_sql}"
         ).fetchone()[0]
         if count:
             findings.append({
@@ -189,18 +214,23 @@ def collect_orphan_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "_delete_values": [raw_payload.get(column) for column in key_columns],
         })
 
-    for child, child_key, parent, parent_key, owner in _RELATION_CHECKS:
+    for child, child_key, parent, parent_key, owner, child_filter in _RELATION_CHECKS:
         if child not in existing_tables or parent not in existing_tables:
             continue
         child_q = _quote_identifier(child)
         parent_q = _quote_identifier(parent)
         key_q = _quote_identifier(child_key)
         parent_key_q = _quote_identifier(parent_key)
-        owner_q = _quote_identifier(owner)
+        join_sql = f"c.{key_q} = p.{parent_key_q}"
+        if owner:
+            owner_q = _quote_identifier(owner)
+            join_sql += f" AND c.{owner_q} = p.{owner_q}"
+        where_sql = f"p.{parent_key_q} IS NULL"
+        if child_filter:
+            where_sql += f" AND ({child_filter})"
         for row in conn.execute(
             f"SELECT c.* FROM {child_q} AS c LEFT JOIN {parent_q} AS p "
-            f"ON c.{key_q} = p.{parent_key_q} AND c.{owner_q} = p.{owner_q} "
-            f"WHERE p.{parent_key_q} IS NULL"
+            f"ON {join_sql} WHERE {where_sql}"
         ):
             add(child, row, f"missing_parent:{parent}")
 
@@ -242,6 +272,8 @@ def quarantine_orphans(
     if not apply or not candidates:
         return result
 
+    if conn.in_transaction:
+        conn.rollback()
     ensure_quarantine_table(conn)
     try:
         conn.execute("BEGIN IMMEDIATE")

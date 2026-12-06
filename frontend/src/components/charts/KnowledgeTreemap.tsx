@@ -24,6 +24,41 @@ function scoreToColor(score: number): string {
   return "var(--red)";
 }
 
+const FALLBACK_TOPIC_NAMES: Record<string, string> = {
+  resume_gaps: "简历补充知识",
+};
+
+function resolveTopicLabel(topic: string, topicNames?: Record<string, string>): string {
+  return topicNames?.[topic] || FALLBACK_TOPIC_NAMES[topic] || topic;
+}
+
+function charWidthPx(ch: string): number {
+  const code = ch.codePointAt(0) ?? 0;
+  return code > 0x7f ? 13 : 7.5;
+}
+
+function estimateTextWidthPx(text: string): number {
+  let total = 0;
+  for (const ch of text) total += charWidthPx(ch);
+  return total;
+}
+
+function truncateLabelToCell(text: string, innerW: number): string {
+  const usable = Math.max(0, innerW - 12);
+  if (usable < 16) return "";
+  if (estimateTextWidthPx(text) <= usable) return text;
+  const ellipsisW = 10;
+  let acc = 0;
+  let out = "";
+  for (const ch of text) {
+    const w = charWidthPx(ch);
+    if (acc + w + ellipsisW > usable) break;
+    out += ch;
+    acc += w;
+  }
+  return out ? `${out}…` : "";
+}
+
 interface TreemapCellProps {
   x: number;
   y: number;
@@ -40,8 +75,9 @@ function CustomCell({ x, y, width, height, name, score, depth }: TreemapCellProp
   const inset = 2;
   const innerW = Math.max(0, width - inset * 2);
   const innerH = Math.max(0, height - inset * 2);
-  const showText = innerW > 46 && innerH > 26;
-  const showScore = innerW > 46 && innerH > 42;
+  const showText = innerW > 42 && innerH > 26;
+  const fittedName = showText ? truncateLabelToCell(name, innerW) : "";
+  const showScore = Boolean(fittedName) && innerW > 46 && innerH > 44;
 
   return (
     <g>
@@ -55,20 +91,20 @@ function CustomCell({ x, y, width, height, name, score, depth }: TreemapCellProp
         stroke={`color-mix(in srgb, ${color} 62%, transparent)`}
         strokeWidth={1.25}
       />
-      {showText && (
+      {fittedName && (
         <text
           x={x + width / 2}
           y={y + height / 2 - (showScore ? 7 : 0)}
           textAnchor="middle"
           dominantBaseline="central"
           fill="var(--foreground)"
-          fontSize={Math.min(13, Math.max(10, (innerW / Math.max(1, name.length)) * 1.2))}
+          fontSize={12}
           fontWeight={600}
         >
-          {name.length > innerW / 8 ? name.slice(0, Math.max(1, Math.floor(innerW / 8))) + ".." : name}
+          {fittedName}
         </text>
       )}
-      {showScore && showText && (
+      {showScore && (
         <text
           x={x + width / 2}
           y={y + height / 2 + 11}
@@ -95,14 +131,14 @@ function TreemapTooltip({ active, payload }: CustomTooltipProps) {
   const d = payload[0]?.payload;
   if (!d) return null;
   return (
-    <div className="bg-card border border-border rounded-lg px-3 py-2 shadow-lg text-sm">
+    <div className="bg-card border border-border rounded-[6px] px-3 py-2 shadow-lg text-sm">
       <div className="font-medium">{d.name}</div>
       <div className="flex items-center gap-2 mt-1">
         <div
           className="w-2.5 h-2.5 rounded-sm"
           style={{ backgroundColor: scoreToColor(d.score) }}
         />
-        <span className="font-bold">{d.score}/100</span>
+        <span className="font-bold tabular-nums">{d.score}/100</span>
       </div>
       {d.notes && <div className="text-xs text-dim mt-1">{d.notes}</div>}
     </div>
@@ -111,14 +147,16 @@ function TreemapTooltip({ active, payload }: CustomTooltipProps) {
 
 interface KnowledgeTreemapProps {
   mastery: Record<string, TopicMastery> | undefined;
+  topicNames?: Record<string, string>;
 }
 
-export default function KnowledgeTreemap({ mastery }: KnowledgeTreemapProps) {
+export default function KnowledgeTreemap({ mastery, topicNames }: KnowledgeTreemapProps) {
   const reducedMotion = useReducedMotion();
   if (!mastery || Object.keys(mastery).length === 0) return null;
 
-  const data = Object.entries(mastery).map(([name, info]) => ({
-    name,
+  const data = Object.entries(mastery).map(([key, info]) => ({
+    key,
+    name: resolveTopicLabel(key, topicNames),
     size: Math.max(info.score ?? (info.level ? info.level * 20 : 10), 10),
     score: info.score ?? (info.level ? info.level * 20 : 0),
     notes: info.notes || "",

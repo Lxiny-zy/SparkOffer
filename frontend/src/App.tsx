@@ -46,38 +46,58 @@ function AppBootScreen() {
   );
 }
 
-function ProtectedRoute({ children }: { children: ReactNode }) {
+function AppRoutes() {
   const { token, loading } = useAuth();
-  if (loading) return <AppBootScreen />;
-  if (!token) return <Navigate to="/" replace />;
-  return children;
-}
+  const location = useLocation();
 
-function PublicHome() {
-  const { token, loading } = useAuth();
-  if (loading) return <AppBootScreen />;
-  if (token) {
+  if (location.pathname === "/login") {
+    if (loading) return <AppBootScreen />;
+    if (token) return <Navigate to="/" replace />;
     return (
-      <AppShell>
-        <Welcome />
-      </AppShell>
+      <Suspense fallback={<AppBootScreen />}>
+        <Login />
+      </Suspense>
     );
   }
-  return (
-    <Suspense fallback={<AppBootScreen />}>
-      <Landing />
-    </Suspense>
-  );
-}
 
-function AuthPage() {
-  const { token, loading } = useAuth();
   if (loading) return <AppBootScreen />;
-  if (token) return <Navigate to="/" replace />;
+
+  if (!token) {
+    if (location.pathname === "/") {
+      return (
+        <Suspense fallback={<AppBootScreen />}>
+          <Landing />
+        </Suspense>
+      );
+    }
+    return <Navigate to="/" replace />;
+  }
+
   return (
-    <Suspense fallback={<AppBootScreen />}>
-      <Login />
-    </Suspense>
+    <AppShell>
+      <Routes>
+        <Route path="/" element={<Welcome />} />
+        <Route path="/workspace" element={<Home />} />
+        <Route path="/interview/:sessionId" element={<Interview />} />
+        <Route path="/review/:sessionId" element={<Review />} />
+        <Route path="/history" element={<History />} />
+        <Route path="/profile" element={<Profile />} />
+        <Route path="/profile/topic/:topic" element={<TopicDetail />} />
+        <Route path="/knowledge" element={<Knowledge />} />
+        <Route path="/knowledge-training" element={<KnowledgeTraining />} />
+        <Route path="/graph" element={<Graph />} />
+        <Route path="/job-prep" element={<JobPrep />} />
+        <Route path="/training" element={<Training />} />
+        <Route path="/favorites" element={<Favorites />} />
+        <Route path="/algorithm" element={<AlgorithmSolver />} />
+        <Route path="/algorithm/collection" element={<AlgorithmCollection />} />
+        <Route path="/settings" element={<Settings />} />
+        <Route path="/qa-arena" element={<QAArena />} />
+        <Route path="/rag-dashboard" element={<RAGDashboard />} />
+        <Route path="/diagnostics" element={<Diagnostics />} />
+        <Route path="*" element={<NotFound />} />
+      </Routes>
+    </AppShell>
   );
 }
 
@@ -170,45 +190,6 @@ function AppShell({ children }: { children: ReactNode }) {
   );
 }
 
-function AppRoutes() {
-  return (
-    <Routes>
-      <Route path="/" element={<PublicHome />} />
-      <Route path="/login" element={<AuthPage />} />
-      <Route
-        path="/*"
-        element={
-          <ProtectedRoute>
-            <AppShell>
-              <Routes>
-                <Route path="/workspace" element={<Home />} />
-                <Route path="/interview/:sessionId" element={<Interview />} />
-                <Route path="/review/:sessionId" element={<Review />} />
-                <Route path="/history" element={<History />} />
-                <Route path="/profile" element={<Profile />} />
-                <Route path="/profile/topic/:topic" element={<TopicDetail />} />
-                <Route path="/knowledge" element={<Knowledge />} />
-                <Route path="/knowledge-training" element={<KnowledgeTraining />} />
-                <Route path="/graph" element={<Graph />} />
-                <Route path="/job-prep" element={<JobPrep />} />
-                <Route path="/training" element={<Training />} />
-                <Route path="/favorites" element={<Favorites />} />
-                <Route path="/algorithm" element={<AlgorithmSolver />} />
-                <Route path="/algorithm/collection" element={<AlgorithmCollection />} />
-                <Route path="/settings" element={<Settings />} />
-                <Route path="/qa-arena" element={<QAArena />} />
-                <Route path="/rag-dashboard" element={<RAGDashboard />} />
-                <Route path="/diagnostics" element={<Diagnostics />} />
-                <Route path="*" element={<NotFound />} />
-              </Routes>
-            </AppShell>
-          </ProtectedRoute>
-        }
-      />
-    </Routes>
-  );
-}
-
 function useIsDark() {
   const [dark, setDark] = useState(() => document.documentElement.classList.contains("dark"));
   useEffect(() => {
@@ -223,7 +204,7 @@ function useIsDark() {
 
 function ThemedToaster() {
   const dark = useIsDark();
-  return <Toaster position="top-right" richColors closeButton expand={false} duration={3500} theme={dark ? "dark" : "light"} />;
+  return <Toaster position="top-center" offset={16} richColors closeButton expand={false} duration={3500} theme={dark ? "dark" : "light"} />;
 }
 
 function SessionExpiredModal() {

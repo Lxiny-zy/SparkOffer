@@ -34,7 +34,7 @@ from backend.graphs.seed_pool import draft_from_seed_pool, has_pool
 from backend.graphs.validators import (
     DEFAULT_VALIDATORS, ValidationContext, ValidationResult,
 )
-from backend.indexer import topic_index_exists
+from backend.indexer import load_topics, topic_index_exists
 from backend.llm_provider import get_langchain_llm
 from backend.config import settings
 from backend.ai_config import get_retrieval_setting
@@ -753,9 +753,11 @@ class DrillPipeline:
         })
 
         if self.ctx.get("repair_used"):
+            self.ctx.setdefault("semantic_repaired_ids", set()).update(bad_ids)
             self.ctx["repair_outcome"] = "format repaired; semantic repair budget exhausted"
             return
         self.ctx["repair_used"] = True
+        self.ctx.setdefault("semantic_repaired_ids", set()).update(bad_ids)
         try:
             repaired = None
             async for kind, value in stream_awaitable_sse(
@@ -951,11 +953,12 @@ class DrillPipeline:
         # The generator may attest to its own assigned slot, but cannot choose
         # a point ID. Do not infer a link from text, a seed's position, or a
         # pre-repair version of the question. Missing attestations cost no retry.
-        if (self.ctx.get("uses_sr_slots") and not self.ctx.get("seed_count") and not self.ctx.get("repair_used")
+        repaired_ids = self.ctx.get("semantic_repaired_ids") or set()
+        if (self.ctx.get("uses_sr_slots") and not self.ctx.get("seed_count") and not self.ctx.get("format_repaired")
                 and quality.get("status") == "passed" and len(self.questions) == self.question_count):
             bindings = {}
             for i, (q, slot) in enumerate(zip(self.questions, self.ctx["plan"].slots), 1):
-                if (q["id"] == i and type(q.get("sr_slot")) is int and q["sr_slot"] == i
+                if (i not in repaired_ids and q["id"] == i and type(q.get("sr_slot")) is int and q["sr_slot"] == i
                         and isinstance(slot.weak_point_id, str) and slot.weak_point_id and slot.weak_point):
                     bindings[str(i)] = {"weak_point_id": slot.weak_point_id, "point": slot.weak_point}
             if bindings:
@@ -996,9 +999,27 @@ class DrillPipeline:
             "questions": self.questions,
             "user_id": self.user_id,
         })
+        topic_name = self.ctx.get("topic_name")
+        if not topic_name or topic_name == self.topic:
+            try:
+                topics = await asyncio.to_thread(load_topics, self.user_id) or {}
+                info = topics.get(self.topic)
+                if isinstance(info, dict) and info.get("name"):
+                    topic_name = str(info["name"])
+                elif self.topic == "resume_gaps":
+                    topic_name = "简历补充知识"
+                else:
+                    from backend.memory import _load_profile
+                    archived = (await asyncio.to_thread(_load_profile, self.user_id) or {}).get("archived_topic_names")
+                    if isinstance(archived, dict) and isinstance(archived.get(self.topic), str) and archived[self.topic].strip():
+                        topic_name = archived[self.topic].strip()
+            except Exception:
+                pass
+        topic_name = topic_name or self.topic
         result = {
             "session_id": self.session_id,
             "topic": self.topic,
+            "topic_name": topic_name,
             "mode": self.mode,
             "total": len(self.questions),
             "quality": quality,

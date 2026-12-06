@@ -1,4 +1,4 @@
-import { API_BASE, authFetch, authHeaders, iterSSEFrames, readApiError } from "./client";
+import { API_BASE, authFetch, iterSSEFrames, readApiError } from "./client";
 import { SSETerminalError, withSSETimeout, withSSETimeoutGen } from "./sse";
 
 export interface QASession {
@@ -32,34 +32,33 @@ export interface QASummaryResult {
 export async function createQASession(title?: string): Promise<QASession> {
   const res = await authFetch(`${API_BASE}/qa-arena/sessions`, {
     method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(title ? { title } : {}),
   });
-  if (!res.ok) throw new Error("创建会话失败");
+  if (!res.ok) throw await readApiError(res, "创建会话失败");
   return res.json();
 }
 
 export async function listQASessions(limit = 50, offset = 0): Promise<{ sessions: QASession[]; total: number }> {
   const res = await authFetch(`${API_BASE}/qa-arena/sessions?limit=${limit}&offset=${offset}`);
-  if (!res.ok) throw new Error(`Failed to load sessions (${res.status})`);
+  if (!res.ok) throw await readApiError(res, "加载会话列表失败");
   return res.json();
 }
 
 export async function deleteQASession(sessionId: string): Promise<void> {
   const res = await authFetch(`${API_BASE}/qa-arena/sessions/${sessionId}`, {
     method: "DELETE",
-    headers: authHeaders(),
   });
-  if (!res.ok) throw new Error("删除会话失败");
+  if (!res.ok) throw await readApiError(res, "删除会话失败");
 }
 
 export async function renameQASession(sessionId: string, title: string): Promise<void> {
   const res = await authFetch(`${API_BASE}/qa-arena/sessions/${sessionId}`, {
     method: "PATCH",
-    headers: authHeaders({ "Content-Type": "application/json" }),
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title }),
   });
-  if (!res.ok) throw new Error("重命名失败");
+  if (!res.ok) throw await readApiError(res, "重命名失败");
 }
 
 // ── Messages ──
@@ -76,14 +75,14 @@ export function qaImageUrl(sessionId: string, name: string): string {
 export async function fetchAuthedImage(url: string, signal?: AbortSignal): Promise<string> {
   if (url.startsWith("blob:") || url.startsWith("data:")) return url;
   const res = await authFetch(url, { signal });
-  if (!res.ok) throw new Error(`图片加载失败: ${res.status}`);
+  if (!res.ok) throw await readApiError(res, "图片加载失败");
   const blob = await res.blob();
   return URL.createObjectURL(blob);
 }
 
 export async function loadQAMessages(sessionId: string): Promise<QAMessage[]> {
   const res = await authFetch(`${API_BASE}/qa-arena/sessions/${sessionId}/messages`);
-  if (!res.ok) throw new Error(`Failed to load messages (${res.status})`);
+  if (!res.ok) throw await readApiError(res, "加载对话消息失败");
   const data = await res.json();
   return (data.messages || []).map((m: any) => ({
     ...m,
@@ -95,9 +94,8 @@ export async function loadQAMessages(sessionId: string): Promise<QAMessage[]> {
 export async function clearQAMessages(sessionId: string): Promise<void> {
   const res = await authFetch(`${API_BASE}/qa-arena/sessions/${sessionId}/messages`, {
     method: "DELETE",
-    headers: authHeaders(),
   });
-  if (!res.ok) throw new Error(`Failed to clear messages (${res.status})`);
+  if (!res.ok) throw await readApiError(res, "清空消息失败");
 }
 
 // ── Streaming Chat ──
@@ -106,12 +104,12 @@ export async function* streamQAChat(sessionId: string, message: string, images: 
   yield* withSSETimeoutGen(async function* (innerSignal) {
     const res = await authFetch(`${API_BASE}/qa-arena/sessions/${sessionId}/chat`, {
       method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message, images: images || [] }),
       signal: innerSignal,
     });
 
-    if (!res.ok) throw new Error(`问答演练场错误: ${res.status}`);
+    if (!res.ok) throw await readApiError(res);
 
     let sawDone = false;
     let errorMessage: string | null = null;
@@ -139,11 +137,10 @@ export async function* regenerateQAChat(sessionId: string, signal?: AbortSignal)
   yield* withSSETimeoutGen(async function* (innerSignal) {
     const res = await authFetch(`${API_BASE}/qa-arena/sessions/${sessionId}/regenerate`, {
       method: "POST",
-      headers: authHeaders(),
       signal: innerSignal,
     });
 
-    if (!res.ok) throw new Error(`重新生成失败: ${res.status}`);
+    if (!res.ok) throw await readApiError(res, "重新生成失败");
 
     let sawDone = false;
     let errorMessage: string | null = null;
@@ -174,7 +171,6 @@ export async function generateQASummary(
   return withSSETimeout(async (innerSignal) => {
     const res = await authFetch(`${API_BASE}/qa-arena/sessions/${sessionId}/summary`, {
       method: "POST",
-      headers: authHeaders(),
       signal: innerSignal,
     });
     if (!res.ok) {
@@ -217,10 +213,10 @@ export async function ingestQACardToKnowledge(
 ): Promise<{ ok: boolean; topic: string | null; reason: string }> {
   const res = await authFetch(`${API_BASE}/qa-arena/sessions/${sessionId}/ingest-knowledge`, {
     method: "POST",
-    headers: authHeaders({
+    headers: {
       "Content-Type": "application/json",
       ...(options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : {}),
-    }),
+    },
     body: JSON.stringify({ content }),
     signal: options.signal,
   });

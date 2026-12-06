@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { BriefcaseBusiness, Loader2, Sparkles, FileText, Target, ShieldAlert, ArrowRight, Save, Play } from "lucide-react";
+import { BriefcaseBusiness, ChevronDown, Loader2, Pencil, Sparkles, FileText, Target, ShieldAlert, ArrowRight, Save, Play } from "lucide-react";
 import { getResumeStatus, previewJobPrep, startJobPrep } from "../api/interview";
 import { saveTarget, type JobTarget } from "../api/workspace";
 import { useAuth } from "../contexts/AuthContext";
@@ -55,6 +55,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   const [resumeFile, setResumeFile] = useState<ResumeFile | null>(null);
   const [useResume, setUseResume] = useState(initialTarget?.use_resume ?? false);
   const [preview, setPreview] = useState<any>(initialTarget?.preview ?? null);
+  const [formExpanded, setFormExpanded] = useState<boolean>(() => !initialTarget?.preview);
   const [previewSignature, setPreviewSignature] = useState(() => initialTarget?.preview ? JSON.stringify({ company: initialTarget.company || null, position: initialTarget.position || null, jd_text: initialTarget.jd_text, use_resume: initialTarget.use_resume }) : "");
   const [loadingResume, setLoadingResume] = useState<boolean>(true);
   const [previewing, setPreviewing] = useState<boolean>(false);
@@ -174,6 +175,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
       if (!mountedRef.current || controller.signal.aborted || previewAbortRef.current !== controller) return;
       setPreview(data.preview);
       setPreviewSignature(signature);
+      setFormExpanded(false);
     } catch (err: any) {
       if (controller.signal.aborted || !mountedRef.current || previewAbortRef.current !== controller) return;
       setError("JD 分析失败: " + err.message);
@@ -233,66 +235,84 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
     }
   };
 
+  const showFormOpen = !preview || formExpanded;
+
+  const jdFormFields = (
+    <fieldset disabled={busy || savedTarget?.status === "archived"} className="space-y-5 min-w-0">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="space-y-1.5">
+          <Label htmlFor="target-company" className="text-xs">公司（可选）</Label>
+          <Input id="target-company" maxLength={200} placeholder="公司名称" value={company} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setCompany(e.target.value)} />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="target-position" className="text-xs">岗位</Label>
+          <Input id="target-position" maxLength={200} placeholder="例：AI 后端工程师" value={position} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPosition(e.target.value)} />
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div className="space-y-1.5"><Label htmlFor="target-date" className="text-xs">面试日期（可选）</Label><Input id="target-date" type="date" value={interviewDate} onChange={(event) => setInterviewDate(event.target.value)} /></div>
+        <div className="space-y-1.5"><Label htmlFor="target-budget" className="text-xs">每日预算（分钟）</Label><Input id="target-budget" type="number" min={15} max={180} step={15} value={dailyMinutes} onChange={(event) => setDailyMinutes(Number(event.target.value))} /></div>
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="target-jd" className="text-xs">岗位 JD</Label>
+        <Textarea
+          id="target-jd" maxLength={200000} className="min-h-[200px] resize-y"
+          placeholder="粘贴完整 JD。内容越完整，问题预测和岗位匹配分析越准。"
+          value={jdText}
+          onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setJdText(e.target.value)}
+        />
+        <div className="text-[12px] text-dim">{jdText.trim().length} 字</div>
+      </div>
+
+      <div className="rounded-[6px] border border-border bg-secondary/50 px-4 py-3.5">
+        <label className={cn("flex items-start gap-3 cursor-pointer", !resumeFile && "opacity-70")}>
+          <input
+            type="checkbox"
+            className="mt-1 shrink-0 accent-primary"
+            checked={useResume}
+            disabled={loadingResume}
+            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setUseResume(e.target.checked)}
+          />
+          <div className="flex-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 mb-1">
+              <span className="text-sm font-medium">结合简历生成针对性追问</span>
+              <Badge variant={resumeFile ? "blue" : "secondary"}>
+                {loadingResume ? "检查中" : resumeFile ? "已可用" : "未上传简历"}
+              </Badge>
+            </div>
+            <div className="text-[13px] text-dim leading-relaxed">
+              {resumeFile
+                ? `已检测到简历：${resumeFile.filename}。开启后，问题会直接对照你的项目和岗位要求。`
+                : "当前没有可用简历。你仍然可以只基于 JD 做岗位拆解和定向训练。"}
+            </div>
+          </div>
+        </label>
+      </div>
+    </fieldset>
+  );
+
   return (
     <div className="job-editor">
       <div className="w-full">
-        <div className="mb-8 animate-fade-in">
-          <h2 className="text-xl font-semibold">{savedTarget ? savedTarget.position : "新建目标岗位"}</h2>
-          {savedTarget && <p className="text-xs text-dim mt-2">版本 {savedTarget.version} · {savedTarget.status === "archived" ? "已归档" : "已保存"}</p>}
+        <div className="mb-6 animate-fade-in flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-semibold">{savedTarget ? savedTarget.position : "新建目标岗位"}</h2>
+            {savedTarget && <p className="text-xs text-dim mt-2">版本 {savedTarget.version} · {savedTarget.status === "archived" ? "已归档" : "已保存"}</p>}
+          </div>
+          {preview && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-expanded={showFormOpen}
+              onClick={() => setFormExpanded((prev) => !prev)}
+            >
+              <Pencil size={13} />
+              {showFormOpen ? "收起岗位与 JD 原文" : "编辑岗位与 JD 原文"}
+            </Button>
+          )}
         </div>
-
-        <fieldset disabled={busy || savedTarget?.status === "archived"} className="mb-6 space-y-5 min-w-0">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <Label htmlFor="target-company" className="text-xs">公司（可选）</Label>
-                <Input id="target-company" maxLength={200} placeholder="公司名称" value={company} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setCompany(e.target.value)} />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="target-position" className="text-xs">岗位</Label>
-                <Input id="target-position" maxLength={200} placeholder="例：AI 后端工程师" value={position} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPosition(e.target.value)} />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-1.5"><Label htmlFor="target-date" className="text-xs">面试日期（可选）</Label><Input id="target-date" type="date" value={interviewDate} onChange={(event) => setInterviewDate(event.target.value)} /></div>
-              <div className="space-y-1.5"><Label htmlFor="target-budget" className="text-xs">每日预算（分钟）</Label><Input id="target-budget" type="number" min={15} max={180} step={15} value={dailyMinutes} onChange={(event) => setDailyMinutes(Number(event.target.value))} /></div>
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="target-jd" className="text-xs">岗位 JD</Label>
-              <Textarea
-                id="target-jd" maxLength={200000} className="min-h-[200px] resize-y"
-                placeholder="粘贴完整 JD。内容越完整，问题预测和岗位匹配分析越准。"
-                value={jdText}
-                onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setJdText(e.target.value)}
-              />
-              <div className="text-[12px] text-dim">{jdText.trim().length} 字</div>
-            </div>
-
-            <div className="rounded-xl border border-border bg-secondary/50 px-4 py-3">
-              <label className={cn("flex items-start gap-3", !resumeFile && "opacity-70")}>
-                <input
-                  type="checkbox"
-                  className="mt-0.5"
-                  checked={useResume}
-                  disabled={loadingResume}
-                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => setUseResume(e.target.checked)}
-                />
-                <div className="flex-1">
-                  <div className="flex items-center gap-2 mb-1">
-                    <span className="text-sm font-medium">结合简历生成针对性追问</span>
-                    <Badge variant={resumeFile ? "blue" : "secondary"}>
-                      {loadingResume ? "检查中" : resumeFile ? "已可用" : "未上传简历"}
-                    </Badge>
-                  </div>
-                  <div className="text-[13px] text-dim leading-relaxed">
-                    {resumeFile
-                      ? `已检测到简历：${resumeFile.filename}。开启后，问题会直接对照你的项目和岗位要求。`
-                      : "当前没有可用简历。你仍然可以只基于 JD 做岗位拆解和定向训练。"}
-                  </div>
-                </div>
-              </label>
-            </div>
-        </fieldset>
 
         {error && (
           <div className="mb-4 px-4 py-3 rounded-md border text-sm animate-fade-in" style={{ borderColor: "color-mix(in srgb, var(--sig-danger) 35%, transparent)", background: "color-mix(in srgb, var(--sig-danger) 8%, transparent)", color: "var(--sig-danger)" }}>
@@ -306,8 +326,10 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
           </div>
         )}
 
+        {!preview && <div className="mb-6">{jdFormFields}</div>}
+
         {preview && (
-          <div className="space-y-6 animate-fade-in">
+          <div className="space-y-6 animate-fade-in mb-6">
             <Card>
               <CardContent className="p-5 md:p-6">
                 <div className="flex items-start justify-between gap-4 flex-wrap mb-4">
@@ -435,6 +457,38 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
               </CardContent>
             </Card>
           </div>
+        )}
+
+        {preview && (
+          <Card interactive={false} className="mb-6">
+            <CardContent className="p-0">
+              <button
+                type="button"
+                aria-expanded={showFormOpen}
+                onClick={() => setFormExpanded((prev) => !prev)}
+                className="w-full flex items-center justify-between gap-3 px-4 py-3.5 md:px-5 text-left hover:bg-secondary/40 transition-colors cursor-pointer"
+              >
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <Pencil size={14} className="text-primary shrink-0" />
+                  <span className="text-sm font-semibold text-text">编辑岗位与 JD 原文</span>
+                  <span className="text-xs text-dim font-mono">
+                    {company.trim() ? `${company.trim()} · ` : ""}
+                    {jdText.trim().length} 字 · {dailyMinutes} 分钟/天
+                    {useResume ? " · 结合简历" : ""}
+                  </span>
+                </div>
+                <ChevronDown
+                  size={16}
+                  className={cn("text-dim shrink-0 transition-transform duration-200", showFormOpen && "rotate-180")}
+                />
+              </button>
+              {showFormOpen && (
+                <div className="border-t border-border p-4 md:p-5 animate-fade-in">
+                  {jdFormFields}
+                </div>
+              )}
+            </CardContent>
+          </Card>
         )}
 
         <div className="job-editor-actions">

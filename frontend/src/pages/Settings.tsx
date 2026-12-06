@@ -240,7 +240,7 @@ function AccountSection() {
       <Card>
         <CardHeader>
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-orange/10 flex items-center justify-center">
+            <div className="w-9 h-9 rounded-[6px] bg-orange/10 flex items-center justify-center">
               <Lock className="w-5 h-5 text-orange" />
             </div>
             <div>
@@ -331,7 +331,7 @@ export default function Settings() {
       <Card>
         <CardHeader>
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-primary/10 flex items-center justify-center">
+            <div className="w-9 h-9 rounded-[6px] bg-primary/10 flex items-center justify-center">
               <Bot className="w-5 h-5 text-primary" />
             </div>
             <div>
@@ -349,7 +349,7 @@ export default function Settings() {
       <Card>
         <CardHeader>
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-tertiary/10 flex items-center justify-center">
+            <div className="w-9 h-9 rounded-[6px] bg-tertiary/10 flex items-center justify-center">
               <Database className="w-5 h-5 text-tertiary" />
             </div>
             <div>
@@ -385,7 +385,7 @@ export default function Settings() {
       <Card>
         <CardHeader>
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-primary/10 flex items-center justify-center">
+            <div className="w-9 h-9 rounded-[6px] bg-primary/10 flex items-center justify-center">
               <SlidersHorizontal className="w-5 h-5 text-primary" />
             </div>
             <div>

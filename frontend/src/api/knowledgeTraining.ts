@@ -17,6 +17,7 @@ export interface KnowledgeCardSrState {
   repetitions?: number;
   next_review?: string;
   last_score?: number;
+  last_reviewed_at?: string | null;
 }
 
 export interface KnowledgeTrainingCard {
@@ -34,6 +35,7 @@ export interface KnowledgeTrainingCard {
   // Present on persisted/reviewed cards (absent on freshly-streamed ones).
   familiarity?: Familiarity | "";
   next_review?: string | null;
+  last_reviewed_at?: string | null;
   review_count?: number;
   sr_state?: KnowledgeCardSrState | null;
   depth?: KnowledgeTrainingDepth;
@@ -119,7 +121,12 @@ export type ResumeIndexBuildStatus = "idle" | "building" | "succeeded" | "failed
 
 export interface ResumeIndexState {
   resume: { filename: string } | null;
-  build: { status: ResumeIndexBuildStatus; error: string; started_at: string | null };
+  build: {
+    status: ResumeIndexBuildStatus;
+    error: string;
+    started_at: string | null;
+    kind?: "build" | "supplement" | null;
+  };
   built_at: string | null;
   stale: { resume_changed: boolean; knowledge_changed: boolean };
   index: ResumeIndex | null;

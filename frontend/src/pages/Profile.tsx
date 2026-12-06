@@ -127,6 +127,8 @@ export default function Profile() {
   const hasScoreTrend = (stats.score_history || []).length >= 2;
   const hasDimensionTrend = (stats.score_history || []).some((h: any) => h.dimension_scores);
   const masteryEntries = Object.entries(profile!.topic_mastery || {});
+  const resolveTopicName = (topic: string) =>
+    profile!.topic_names?.[topic] || (topic === "resume_gaps" ? "简历补充知识" : topic);
 
   return (
     <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-5xl mx-auto w-full">
@@ -248,7 +250,7 @@ export default function Profile() {
               </div>
               <Card interactive={false}>
                 <CardContent className="p-4 md:p-6">
-                  <ScoreTrendChart history={stats.score_history!} />
+                  <ScoreTrendChart history={stats.score_history!} topicNames={profile!.topic_names} />
                 </CardContent>
               </Card>
             </div>
@@ -292,14 +294,18 @@ export default function Profile() {
           <div className={cn("grid grid-cols-1 gap-4 mb-4", masteryEntries.length >= 2 && "lg:grid-cols-2")}>
             <Card interactive={false}>
               <CardContent className="p-4 md:p-6">
-                <TopicRadarChart mastery={profile!.topic_mastery} previousMastery={profile!.previous_topic_mastery} />
+                <TopicRadarChart
+                  mastery={profile!.topic_mastery}
+                  previousMastery={profile!.previous_topic_mastery}
+                  topicNames={profile!.topic_names}
+                />
               </CardContent>
             </Card>
             {masteryEntries.length >= 2 && (
               <Card interactive={false}>
                 <CardContent className="p-4 md:p-6">
                   <div className="text-sm font-medium text-dim mb-2">知识掌握全景</div>
-                  <KnowledgeTreemap mastery={profile!.topic_mastery} />
+                  <KnowledgeTreemap mastery={profile!.topic_mastery} topicNames={profile!.topic_names} />
                 </CardContent>
               </Card>
             )}
@@ -314,7 +320,7 @@ export default function Profile() {
                 : undefined;
               const delta = hasScore && prevScore !== undefined ? Math.round(score - prevScore) : 0;
               const band = hasScore ? getScoreBand(score / 10) : getScoreBand(null);
-              const topicLabel = profile!.topic_names?.[topic] ?? topic;
+              const topicLabel = resolveTopicName(topic);
 
               return (
                 <Card
@@ -384,7 +390,7 @@ export default function Profile() {
                     <div className="flex-1 min-w-0">
                       <span className="text-sm block mb-1">{w.point}</span>
                       <div className="flex items-center gap-2 text-xs text-dim">
-                        {w.topic && <Badge variant="default">{profile!.topic_names?.[w.topic] ?? w.topic}</Badge>}
+                        {w.topic && <Badge variant="default">{resolveTopicName(w.topic)}</Badge>}
                         <span>出现 {w.times_seen} 次</span>
                       </div>
                       <WeakPointEvidence point={w} onChanged={loadProfile} />
@@ -408,7 +414,7 @@ export default function Profile() {
                 <Card key={i} interactive={false} className="border-l-[3px] border-l-green">
                   <CardContent className="p-3.5 flex justify-between items-center">
                     <span className="text-sm">{s.point}</span>
-                    {s.topic && <Badge variant="default">{profile!.topic_names?.[s.topic] ?? s.topic}</Badge>}
+                    {s.topic && <Badge variant="default">{resolveTopicName(s.topic)}</Badge>}
                   </CardContent>
                 </Card>
               )} />
@@ -452,14 +458,14 @@ export default function Profile() {
             return (
               <div key={topic} className="mb-5">
                 <div className="flex flex-wrap items-baseline justify-between gap-2 mb-2">
-                  <h3 className="text-sm font-semibold">{profile!.topic_names?.[topic] ?? topic}</h3>
+                  <h3 className="text-sm font-semibold">{resolveTopicName(topic)}</h3>
                   {memory.updated_at && <span className="text-xs text-dim">整理于 {memory.updated_at.slice(0, 10)}</span>}
                 </div>
                 {items.map(item => (
                   <TopicMemoryEvidence
                     key={item.id}
                     topic={topic}
-                    topicName={profile!.topic_names?.[topic] ?? topic}
+                    topicName={resolveTopicName(topic)}
                     item={item}
                     onChanged={loadProfile}
                   />
@@ -469,7 +475,7 @@ export default function Profile() {
                     <summary className="cursor-pointer text-dim">不在最近训练中的已排除观察 · {archived.length} 条</summary>
                     <p className="my-2 text-xs text-dim">恢复只会撤销排除；有可核验的作答依据时，这条观察才可能再次用于训练。</p>
                     {archived.map(item => (
-                      <TopicMemoryEvidence key={item.id} topic={topic} topicName={profile!.topic_names?.[topic] ?? topic}
+                      <TopicMemoryEvidence key={item.id} topic={topic} topicName={resolveTopicName(topic)}
                         item={item} onChanged={loadProfile} />
                     ))}
                   </details>
@@ -489,7 +495,7 @@ export default function Profile() {
               <div>
                 <div className="text-xs font-semibold text-green mb-1.5">优势</div>
                 <CollapsibleList items={profile!.thinking_patterns!.strengths!} limit={3} renderItem={(s, i) => (
-                  <div key={i} className="px-3 py-2 rounded-lg text-sm bg-green/8 border-l-[3px] border-l-green">{s}</div>
+                  <div key={i} className="px-3 py-2 rounded-[6px] text-sm bg-green/8 border-l-[3px] border-l-green">{s}</div>
                 )} />
               </div>
             )}
@@ -497,7 +503,7 @@ export default function Profile() {
               <div>
                 <div className="text-xs font-semibold text-red mb-1.5">短板</div>
                 <CollapsibleList items={profile!.thinking_patterns!.gaps!} limit={3} renderItem={(g, i) => (
-                  <div key={i} className="px-3 py-2 rounded-lg text-sm bg-red/8 border-l-[3px] border-l-red">{g}</div>
+                  <div key={i} className="px-3 py-2 rounded-[6px] text-sm bg-red/8 border-l-[3px] border-l-red">{g}</div>
                 )} />
               </div>
             )}

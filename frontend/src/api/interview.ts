@@ -9,6 +9,38 @@ import type {
   DueReview,
 } from "../types/api";
 
+export const BUILTIN_TOPIC_FALLBACK_NAMES: Record<string, string> = {
+  resume_gaps: "简历补充知识",
+};
+
+export function extractTopicNameMap(raw: unknown): Record<string, string> {
+  const map: Record<string, string> = { ...BUILTIN_TOPIC_FALLBACK_NAMES };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return map;
+  for (const [key, val] of Object.entries(raw as Record<string, any>)) {
+    if (typeof val === "string" && val.trim()) {
+      map[key] = val.trim();
+    } else if (val && typeof val === "object" && typeof val.name === "string" && val.name.trim()) {
+      map[key] = val.name.trim();
+    }
+  }
+  return map;
+}
+
+export function resolveTopicDisplayName(
+  topic: string | null | undefined,
+  explicitTopicName?: string | null,
+  topicNames?: Record<string, string> | null,
+): string {
+  if (!topic) return "";
+  if (explicitTopicName && explicitTopicName.trim() && explicitTopicName !== topic) {
+    return explicitTopicName.trim();
+  }
+  const mapped = topicNames?.[topic] ?? BUILTIN_TOPIC_FALLBACK_NAMES[topic];
+  if (mapped && mapped.trim()) return mapped.trim();
+  if (explicitTopicName && explicitTopicName.trim()) return explicitTopicName.trim();
+  return topic;
+}
+
 export async function getTopics(): Promise<any> {
   const res = await authFetch(`${API_BASE}/topics`);
   if (!res.ok) throw await readApiError(res);
@@ -443,13 +475,45 @@ export async function getCoreKnowledge(topic: string): Promise<any> {
   return res.json();
 }
 
-/** Fetch one knowledge file body. The list endpoint may intentionally omit large bodies. */
-export async function getCoreKnowledgeFile(topic: string, filename: string): Promise<any> {
-  const res = await authFetch(
-    `${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeURIComponent(filename)}`,
-  );
+export const MAX_INLINE_CORE_FILE_BYTES = 768 * 1024;
+export const DEFAULT_CORE_PREVIEW_LIMIT = 200_000;
+
+/** Fetch one knowledge file body. Falls back to windowed preview when a file exceeds inline limit (413). */
+export async function getCoreKnowledgeFile(
+  topic: string,
+  filename: string,
+  range?: { offset?: number; limit?: number },
+): Promise<any> {
+  const baseUrl = `${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeURIComponent(filename)}`;
+  const qs = new URLSearchParams();
+  if (range?.offset != null) qs.set("offset", String(range.offset));
+  if (range?.limit != null) qs.set("limit", String(range.limit));
+  const url = qs.toString() ? `${baseUrl}?${qs.toString()}` : baseUrl;
+  const res = await authFetch(url);
+  if (!range && res.status === 413) {
+    const previewRes = await authFetch(`${baseUrl}?offset=0&limit=${DEFAULT_CORE_PREVIEW_LIMIT}`);
+    if (!previewRes.ok) throw await readApiError(previewRes);
+    const previewData = await previewRes.json();
+    return { ...previewData, truncated: true };
+  }
   if (!res.ok) throw await readApiError(res);
   return res.json();
+}
+
+export async function downloadCoreKnowledgeRaw(topic: string, filename: string): Promise<void> {
+  const res = await authFetch(
+    `${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeURIComponent(filename)}/raw`,
+  );
+  if (!res.ok) throw await readApiError(res);
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(objectUrl);
 }
 
 export async function updateCoreKnowledge(

@@ -21,19 +21,66 @@ from backend.utils.safe_logging import log_content_failure
 logger = logging.getLogger("uvicorn")
 
 
-def _retrieve_all_topic_knowledge(user_id: str, query: str = "") -> str:
-    """Retrieve knowledge snippets across all user topics for resume interview.
+_RESUME_TECH_STOPWORDS = frozenset({
+    "and", "the", "for", "with", "from", "that", "this", "have", "has",
+    "http", "https", "www", "com", "cn", "org", "net", "pdf", "doc",
+    "email", "tel", "github", "gitlab",
+})
+_RESUME_SKILL_LINE_RE = re.compile(r"(?:技术栈|专业技能|核心技能|熟悉|精通|掌握|使用|架构|负责)[:：]?\s*([^\n。；;]{4,80})")
+_RESUME_ASCII_TECH_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+#.\-]{1,24}\b")
 
-    Topics are retrieved concurrently (one shared pool) under a single overall
-    deadline — previously each topic ran in its own max_workers=1 pool, serially,
-    for up to 6×60s.
+
+def _distill_resume_query(resume_text: str) -> str:
+    """Extract concise technical terms from resume chunks for KB retrieval."""
+    if not resume_text.strip():
+        return ""
+    seen: set[str] = set()
+    terms: list[str] = []
+    for token in _RESUME_ASCII_TECH_RE.findall(resume_text):
+        key = token.lower().strip(".-")
+        if len(key) < 2 or key in _RESUME_TECH_STOPWORDS or key.isdigit():
+            continue
+        if key not in seen:
+            seen.add(key)
+            terms.append(token.strip(".-"))
+        if len(terms) >= 18:
+            break
+    phrases: list[str] = []
+    for match in _RESUME_SKILL_LINE_RE.finditer(resume_text):
+        snippet = re.sub(r"\s+", " ", match.group(1)).strip()
+        if snippet and snippet not in phrases:
+            phrases.append(snippet)
+        if len(phrases) >= 4:
+            break
+    combined = " ".join([*terms, *phrases]).strip()
+    return combined[:300]
+
+
+def _retrieve_all_topic_knowledge(
+    user_id: str,
+    query: str = "",
+    resume_chunks: list[str] | None = None,
+) -> str:
+    """Retrieve knowledge snippets across matched enabled topics for resume interview.
+
+    Topics are matched against resume text (falling back to enabled topics when
+    unmatched) and queried concurrently with distilled resume tech terms under a
+    single overall deadline.
     """
     try:
         topics = filter_enabled_topics(load_topics(user_id))
         if not topics:
             return ""
-        q = query or "核心知识点 面试常见问题"
-        topic_keys = list(topics.keys())[:6]
+        resume_text = "\n".join(
+            c for c in (resume_chunks or []) if isinstance(c, str) and c.strip()
+        )
+        matched_keys: list[str] = []
+        match_source = resume_text or query
+        if match_source.strip():
+            from backend.graphs.job_prep import _match_topics_in_text
+            matched_keys = _match_topics_in_text(match_source, topics)
+        topic_keys = (matched_keys or list(topics.keys()))[:6]
+        q = (query or "").strip() or _distill_resume_query(resume_text) or "核心知识点 面试常见问题"
         per_topic = gather_topic_contexts([(k, q) for k in topic_keys], user_id, top_k=2)
         chunks = [c for topic_chunks in per_topic for c in topic_chunks]
         if not chunks:
@@ -54,6 +101,30 @@ PHASE_ORDER = [
     InterviewPhase.PROJECT_DEEP_DIVE.value,
     InterviewPhase.REVERSE_QA.value,
 ]
+
+PHASE_LABELS = {
+    InterviewPhase.GREETING.value: "开场破冰",
+    InterviewPhase.SELF_INTRO.value: "自我介绍",
+    InterviewPhase.TECHNICAL.value: "技术考察",
+    InterviewPhase.PROJECT_DEEP_DIVE.value: "项目深挖",
+    InterviewPhase.REVERSE_QA.value: "候选人反问",
+}
+
+
+def format_resume_progress(
+    phase: str | InterviewPhase | None,
+    *,
+    is_finished: bool = False,
+) -> str:
+    """Format a 1..5 stage progress string aligned with ``PHASE_ORDER``."""
+    raw = phase.value if isinstance(phase, InterviewPhase) else str(phase or "").strip()
+    total = len(PHASE_ORDER)
+    if is_finished or raw == InterviewPhase.END.value:
+        return f"{total}/{total} 面试结束"
+    if raw in PHASE_ORDER:
+        idx = PHASE_ORDER.index(raw) + 1
+        return f"{idx}/{total} {PHASE_LABELS[raw]}"
+    return f"1/{total} {PHASE_LABELS[InterviewPhase.GREETING.value]}"
 
 # Hard ceiling per phase to prevent infinite loops
 HARD_MAX_PER_PHASE = 10
@@ -113,7 +184,7 @@ def _make_init_interview(user_id: str):
         resume_chunks = retrieve_resume_chunks("候选人的项目经历、技能和教育背景", user_id, top_k=8)
         if not resume_chunks:
             raise RuntimeError("简历未提供可用的原文依据，请检查上传与索引状态")
-        knowledge_ctx = _retrieve_all_topic_knowledge(user_id)
+        knowledge_ctx = _retrieve_all_topic_knowledge(user_id, "", resume_chunks)
 
         profile = get_profile_summary(user_id)
         resume_ctx = "\n\n---\n\n".join(resume_chunks)

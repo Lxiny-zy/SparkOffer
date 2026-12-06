@@ -5,8 +5,10 @@
 - 答错了 → 间隔重置到 1 天
 - 每次出题时优先出"到期需要复习"的知识点
 """
+import os
 from datetime import date, datetime, timedelta, timezone
 from contextlib import contextmanager
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from backend.memory_evidence import active_weak_point
 from backend import memory as _memory
@@ -17,6 +19,35 @@ from backend.memory import (
     _save_profile,
     ProfileTransactionAbort,
 )
+
+
+_STDLIB_DATE = date
+_DEFAULT_REVIEW_TIMEZONE = "Asia/Shanghai"
+_FALLBACK_REVIEW_TZ = timezone(timedelta(hours=8))
+
+
+def review_timezone():
+    """Return the configured study/review calendar timezone (defaults to Asia/Shanghai)."""
+    tz_name = (os.environ.get("APP_TIMEZONE") or _DEFAULT_REVIEW_TIMEZONE).strip() or _DEFAULT_REVIEW_TIMEZONE
+    try:
+        return ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return _FALLBACK_REVIEW_TZ
+
+
+def review_today_date() -> date:
+    """Calendar date for SM-2 due/next_review and daily study tracking.
+
+    Honors unit-test monkeypatches when ``spaced_repetition.date`` is replaced.
+    """
+    if date is not _STDLIB_DATE:
+        return date.today()
+    return datetime.now(review_timezone()).date()
+
+
+def review_today_iso() -> str:
+    """YYYY-MM-DD calendar date string in ``APP_TIMEZONE``."""
+    return review_today_date().isoformat()
 
 
 @contextmanager
@@ -73,7 +104,7 @@ def sm2_update(sr_state: dict, score_0_10: float) -> dict:
         "interval_days": interval,
         "ease_factor": round(ef, 2),
         "repetitions": reps,
-        "next_review": (date.today() + timedelta(days=interval)).isoformat(),
+        "next_review": (review_today_date() + timedelta(days=interval)).isoformat(),
         "last_score": score_0_10,
     }
 
@@ -84,7 +115,7 @@ def get_due_reviews(user_id: str, topic: str = None) -> list[dict]:
     Returns list of weak_point dicts sorted by ease_factor (hardest first).
     """
     profile = _load_profile(user_id)
-    today = date.today().isoformat()
+    today = review_today_iso()
     due = []
 
     for wp in profile.get("weak_points", []):
@@ -251,7 +282,7 @@ def init_sr_for_existing_points(user_id: str):
                     "interval_days": 1,
                     "ease_factor": 2.5,
                     "repetitions": 0,
-                    "next_review": date.today().isoformat(),
+                    "next_review": review_today_iso(),
                     "last_score": None,
                     "consecutive_high": 0,
                 }

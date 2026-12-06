@@ -81,14 +81,14 @@
 }
 
 .sig-sidebar-brand {
-  min-height: 72px;
+  min-height: 54px;
 }
 
 .sig-sidebar-brand::after {
   content: "01";
   position: absolute;
   right: 12px;
-  top: 12px;
+  top: 10px;
   font-family: "JetBrains Mono", ui-monospace, monospace;
   font-size: 8px;
   letter-spacing: 0.08em;
@@ -103,10 +103,10 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: 0.7rem;
+  gap: 0.625rem;
   width: 100%;
-  min-height: 38px;
-  padding: 0.6rem 0.85rem;
+  min-height: 32px;
+  padding: 0.35rem 0.75rem;
   border-radius: 4px;
   font-size: 13px;
   font-weight: 500;

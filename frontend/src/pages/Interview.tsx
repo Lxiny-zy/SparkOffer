@@ -9,6 +9,9 @@ import {
   getReferenceAnswer,
   getInterviewSession,
   saveDrillProgress,
+  getTopics,
+  extractTopicNameMap,
+  resolveTopicDisplayName,
   type RAGEvalMetrics,
 } from "../api/interview";
 import { Button } from "@/components/ui/button";
@@ -27,6 +30,63 @@ import { useBatchDraftSync } from "../features/interview/useBatchDraftSync";
 import { BatchInterviewStage } from "../features/interview/BatchInterviewStage";
 import { ResumeInterviewStage } from "../features/interview/ResumeInterviewStage";
 
+function formatResumePhaseProgress(
+  phase?: string | null,
+  explicitProgress?: string | null,
+  isFinished?: boolean,
+): string {
+  if (explicitProgress && explicitProgress.trim()) return explicitProgress.trim();
+  const normalized = (phase || "").trim().toLowerCase();
+  if (normalized === "end") return "5/5 面试结束";
+  switch (normalized) {
+    case "greeting":
+      return "1/5 开场破冰";
+    case "self_intro":
+      return "2/5 自我介绍";
+    case "technical":
+    case "tech_probe":
+      return "3/5 技术考察";
+    case "project_deep_dive":
+      return "4/5 项目深挖";
+    case "reverse_qa":
+    case "candidate_qa":
+      return "5/5 候选人反问";
+    default:
+      return isFinished ? "5/5 面试结束" : "";
+  }
+}
+
+function isFailedReviewText(review: unknown): boolean {
+  return (
+    typeof review === "string" &&
+    (review.includes("复盘报告生成失败") || review.includes("评估失败"))
+  );
+}
+
+function inferTranscriptAnswers(
+  questions: Question[],
+  transcript: { role: string; content: string }[],
+): Record<string, string> {
+  const map: Record<string, string> = {};
+  if (!questions?.length || !transcript?.length) return map;
+  for (const q of questions) {
+    const qText = (q.question || "").trim();
+    let qIdx = transcript.findIndex((m) => m.role === "assistant" && (m.content || "").trim() === qText);
+    if (qIdx < 0 && qText) {
+      qIdx = transcript.findIndex((m) => {
+        if (m.role !== "assistant") return false;
+        const t = (m.content || "").trim();
+        return !!t && (t.includes(qText) || qText.includes(t));
+      });
+    }
+    const next = qIdx >= 0 ? transcript[qIdx + 1] : null;
+    if (next?.role === "user" && next.content) {
+      map[String(q.id)] = next.content;
+    }
+  }
+  return map;
+}
+
 export default function Interview() {
   const { sessionId } = useParams<{ sessionId: string }>();
   // React Router reuses the route when just :sessionId changes. Never reuse
@@ -40,7 +100,11 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
   const resumeRequestRef = useRef<AbortController | null>(null);
 
   const [initData] = useState<Record<string, any>>(() => location.state || {});
+  const initialAutoEval = Boolean(initData.autoEvaluate);
+  const initialForceReeval = Boolean(initData.forceReevaluate || initData.reevaluate);
+  const allowReplaceEvalRef = useRef<boolean>(initialForceReeval);
   const [restoredMeta, setRestoredMeta] = useState<Record<string, any> | null>(null);
+  const [topicNames, setTopicNames] = useState<Record<string, string>>({});
   const effectiveInit: Record<string, any> = restoredMeta ?? initData;
   const isBatchMode = effectiveInit.mode === "topic_drill" || effectiveInit.mode === "jd_prep";
   const isJobPrep = effectiveInit.mode === "jd_prep";
@@ -57,7 +121,14 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
   const [withdrawing, setWithdrawing] = useState(false);
   const [finished, setFinished] = useState(false);
   const [reviewing, setReviewing] = useState(false);
-  const [progress, setProgress] = useState(initData.progress || "");
+  const [progress, setProgress] = useState(() => {
+    const computed = formatResumePhaseProgress(
+      initData.phase ?? initData.resume_state?.phase ?? initData.meta?.resume_phase,
+      initData.progress,
+    );
+    if (computed) return computed;
+    return initData.mode === "resume" && initData.message ? "1/5 开场破冰" : "";
+  });
 
   const [questions, setQuestions] = useState<Question[]>(initData.questions || []);
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -97,6 +168,11 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
 
   useEffect(() => {
     mounted.current = true;
+    getTopics()
+      .then((raw) => {
+        if (mounted.current) setTopicNames(extractTopicNameMap(raw));
+      })
+      .catch(() => {});
     const hintControllers = hintAbortMapRef.current;
     return () => {
       mounted.current = false;
@@ -123,7 +199,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
   const resumeDraftKey = sessionId ? `resume:draft:${sessionId}` : null;
 
   const { saveStatus, lastSavedAt, persistNow, disableAndClearDraft, acceptRestored } = useBatchDraftSync({
-    enabled: isBatchMode && batchReconciled && !finished,
+    enabled: isBatchMode && batchReconciled && !finished && !restoredMeta?.hasReview && !initialAutoEval,
     sessionId,
     draftKey,
     currentIndex,
@@ -174,28 +250,56 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
         const meta = sess.meta || {};
         const prog = meta.progress || {};
         const sessionIsBatch = sess.mode === "topic_drill" || sess.mode === "jd_prep";
+        const hasBrokenScores =
+          Array.isArray(sess.scores) &&
+          sess.scores.some((s: any) => s && !s.skipped && s.assessment !== "未作答" && s.score == null);
+        const hasHealthyReview =
+          Boolean(sess.review && String(sess.review).trim()) &&
+          !isFailedReviewText(sess.review) &&
+          !hasBrokenScores;
+        if (initialAutoEval && (!hasHealthyReview || initialForceReeval)) {
+          allowReplaceEvalRef.current = true;
+        }
         setRestoredMeta({
           mode: sess.mode,
           topic: sess.topic,
+          topic_name: sess.topic_name,
           questions: sess.questions || [],
           company: meta.company,
           position: meta.position,
-          hasReview: Boolean(sess.review),
+          hasReview: hasHealthyReview,
           meta,
         });
         if (sessionIsBatch) setQuestions(sess.questions || []);
-        if (sess.review) setFinished(true);
+        if (hasHealthyReview && !allowReplaceEvalRef.current) setFinished(true);
         if (sess.mode === "resume") {
           const resumeState = sess.resume_state || {};
           if (resumeState.recoverable === false && !sess.review) {
             setRestoreError("该面试的进度数据已丢失，无法继续。请重新开始一场面试。");
             return;
           }
-          if (sess.review || resumeState.is_finished || resumeState.phase === "end") {
+          const restoredProgress = formatResumePhaseProgress(
+            sess.phase ?? resumeState.phase ?? meta.resume_phase,
+            sess.progress ?? resumeState.progress,
+            Boolean(sess.review || resumeState.is_finished || resumeState.phase === "end"),
+          );
+          if (restoredProgress) {
+            setProgress(restoredProgress);
+          } else if (Array.isArray(sess.transcript) && sess.transcript.length > 0 && !sess.review) {
+            setProgress((cur) => cur || "1/5 开场破冰");
+          }
+          if ((hasHealthyReview && !allowReplaceEvalRef.current) || resumeState.is_finished || resumeState.phase === "end") {
             setFinished(true);
           }
         }
-        const restoredAnswers: Record<string | number, string> = { ...(prog.partial_answers || {}) };
+        const transcriptFallbackAnswers =
+          sessionIsBatch && Array.isArray(sess.transcript)
+            ? inferTranscriptAnswers(sess.questions || [], sess.transcript)
+            : {};
+        const restoredAnswers: Record<string | number, string> = {
+          ...transcriptFallbackAnswers,
+          ...(prog.partial_answers || {}),
+        };
         let restoredIndex = typeof prog.current_index === "number" ? prog.current_index : 0;
         let restoredHints = { ...(prog.hints || {}) };
         let localDraft: any = null;
@@ -250,40 +354,45 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
             role: m.role,
             content: m.content,
           }));
-          let pendingTurn = readResumePendingTurn(resumePendingKey);
-          const last = transcript[transcript.length - 1];
-          if (last?.role === "user") {
-            const pendingMessage = String(last.content || "");
-            pendingTurn = {
-              version: 1,
-              message: pendingMessage,
-              transcriptLength: Math.max(0, transcript.length - 1),
-              createdAt: Date.now(),
-            };
-            writeResumePendingTurn(resumePendingKey, pendingMessage, pendingTurn.transcriptLength);
-            if (pendingTurn.message) {
-              setFailedResumeMessage(pendingTurn.message);
-              setResumeSendError("检测到上一轮回复尚未完成");
+          if (sess.review) {
+            clearResumePendingTurn(resumePendingKey);
+            setMessages(transcript);
+          } else {
+            let pendingTurn = readResumePendingTurn(resumePendingKey);
+            const last = transcript[transcript.length - 1];
+            if (last?.role === "user") {
+              const pendingMessage = String(last.content || "");
+              pendingTurn = {
+                version: 1,
+                message: pendingMessage,
+                transcriptLength: Math.max(0, transcript.length - 1),
+                createdAt: Date.now(),
+              };
+              writeResumePendingTurn(resumePendingKey, pendingMessage, pendingTurn.transcriptLength);
+              if (pendingTurn.message) {
+                setFailedResumeMessage(pendingTurn.message);
+                setResumeSendError("检测到上一轮回复尚未完成");
+              }
+            } else if (pendingTurn?.message) {
+              const expectedIndex = pendingTurn.transcriptLength;
+              const hasDurablePair =
+                expectedIndex != null
+                  ? transcript[expectedIndex]?.role === "user" &&
+                    transcript[expectedIndex]?.content === pendingTurn.message &&
+                    transcript[expectedIndex + 1]?.role === "assistant"
+                  : transcript[transcript.length - 2]?.role === "user" &&
+                    transcript[transcript.length - 2]?.content === pendingTurn.message &&
+                    last?.role === "assistant";
+              if (hasDurablePair) {
+                clearResumePendingTurn(resumePendingKey);
+              } else {
+                transcript.push({ role: "user", content: pendingTurn.message });
+                setFailedResumeMessage(pendingTurn.message);
+                setResumeSendError("检测到上一轮回复尚未完成");
+              }
             }
-          } else if (pendingTurn?.message) {
-            const expectedIndex = pendingTurn.transcriptLength;
-            const hasDurablePair =
-              expectedIndex != null
-                ? transcript[expectedIndex]?.role === "user" &&
-                  transcript[expectedIndex]?.content === pendingTurn.message &&
-                  transcript[expectedIndex + 1]?.role === "assistant"
-                : transcript[transcript.length - 2]?.role === "user" &&
-                  transcript[transcript.length - 2]?.content === pendingTurn.message &&
-                  last?.role === "assistant";
-            if (hasDurablePair) {
-              clearResumePendingTurn(resumePendingKey);
-            } else {
-              transcript.push({ role: "user", content: pendingTurn.message });
-              setFailedResumeMessage(pendingTurn.message);
-              setResumeSendError("检测到上一轮回复尚未完成");
-            }
+            setMessages(transcript);
           }
-          setMessages(transcript);
         }
 
       })
@@ -313,7 +422,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
         setBackgroundSyncing(false);
       });
     return () => controller.abort();
-  }, [sessionId, initData.mode, initData.message, draftKey, resumePendingKey, restoreAttempt, hasLocalResumeContent, acceptRestored]);
+  }, [sessionId, initData.mode, initData.message, initialAutoEval, initialForceReeval, draftKey, resumePendingKey, restoreAttempt, hasLocalResumeContent, acceptRestored]);
 
   const handleDrillInputChange = (value: string) => {
     setDrillInput(value);
@@ -433,9 +542,18 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
     }
   };
 
+  const resolvedTopicName = resolveTopicDisplayName(
+    effectiveInit.topic,
+    effectiveInit.topic_name,
+    topicNames,
+  );
+
   const handleEndBatch = async () => {
     if (!batchReconciled || submitting || endingRef.current) return;
-    if (restoredMeta?.hasReview) { navigate(`/review/${sessionId}`, { replace: true }); return; }
+    if (restoredMeta?.hasReview && !allowReplaceEvalRef.current) {
+      navigate(`/review/${sessionId}`, { replace: true });
+      return;
+    }
     endingRef.current = true;
     setShowEndConfirm(false);
     setSubmitting(true);
@@ -470,6 +588,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
           answers: answerList,
           mode: effectiveInit.mode,
           topic: effectiveInit.topic,
+          topic_name: resolvedTopicName || effectiveInit.topic_name,
           company: effectiveInit.company,
           position: effectiveInit.position,
           meta: data.meta || effectiveInit.meta,
@@ -487,16 +606,53 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
   };
 
   useEffect(() => {
-    if (!batchReconciled || restoring || submitting || evalError) return;
-    if (questions.length === 0) return;
+    if (restoring || restoreError || submitting || reviewing || evalError || resumeEvalError) return;
     if (!(location.state as Record<string, any> | null)?.autoEvaluate) return;
-    if (autoEvalDoneRef.current) return;
-    autoEvalDoneRef.current = true;
-    if (finished) { navigate(`/review/${sessionId}`, { replace: true }); return; }
-    navigate(location.pathname, { replace: true, state: null });
-    void handleEndBatch();
+    if (isBatchMode) {
+      if (!batchReconciled || questions.length === 0) return;
+      if (autoEvalDoneRef.current) return;
+      autoEvalDoneRef.current = true;
+      if (restoredMeta?.hasReview && !allowReplaceEvalRef.current) {
+        navigate(`/review/${sessionId}`, { replace: true });
+        return;
+      }
+      navigate(location.pathname, { replace: true, state: null });
+      void handleEndBatch();
+      return;
+    }
+    if (effectiveInit.mode === "resume") {
+      if (sending || withdrawing || resumeSendError || resumeRestoreWarning) return;
+      if (autoEvalDoneRef.current) return;
+      autoEvalDoneRef.current = true;
+      if (restoredMeta?.hasReview && !allowReplaceEvalRef.current) {
+        navigate(`/review/${sessionId}`, { replace: true });
+        return;
+      }
+      navigate(location.pathname, { replace: true, state: null });
+      void handleEndResume();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [batchReconciled, restoring, submitting, evalError, finished, questions.length, navigate, location.pathname, location.state, sessionId]);
+  }, [
+    batchReconciled,
+    restoring,
+    restoreError,
+    submitting,
+    reviewing,
+    evalError,
+    resumeEvalError,
+    isBatchMode,
+    effectiveInit.mode,
+    sending,
+    withdrawing,
+    resumeSendError,
+    resumeRestoreWarning,
+    restoredMeta,
+    questions.length,
+    navigate,
+    location.pathname,
+    location.state,
+    sessionId,
+  ]);
 
   const handleSend = async () => {
     const text = input.trim();
@@ -536,7 +692,12 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
       clearResumePendingTurn(resumePendingKey);
       setResumeRestoreWarning(null);
       setFailedResumeMessage("");
-      if (data.progress) setProgress(data.progress);
+      const nextProgress = formatResumePhaseProgress(
+        data.phase ?? data.resume_state?.phase,
+        data.progress,
+        Boolean(data.is_finished),
+      );
+      if (nextProgress) setProgress(nextProgress);
       if (data.is_finished) setFinished(true);
     } catch (err: any) {
       if (err?.name !== "AbortError") {
@@ -597,6 +758,12 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
       setResumeRestoreWarning(null);
       setResumeSendError(null);
       setFailedResumeMessage("");
+      const regenProgress = formatResumePhaseProgress(
+        data.phase ?? data.resume_state?.phase,
+        data.progress,
+        Boolean(data.is_finished),
+      );
+      if (regenProgress) setProgress(regenProgress);
       setFinished(Boolean(data.is_finished));
       if (data.recovered) toast.info("已恢复服务端完成的面试回复");
     } catch (err: any) {
@@ -648,6 +815,10 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
     ) {
       return;
     }
+    if (restoredMeta?.hasReview && !allowReplaceEvalRef.current) {
+      navigate(`/review/${sessionId}`, { replace: true });
+      return;
+    }
     endingRef.current = true;
     setShowEndConfirm(false);
     setReviewing(true);
@@ -664,10 +835,13 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
       }, controller.signal);
       if (!mounted.current || controller.signal.aborted) return;
       navigate(`/review/${sessionId}`, {
+        replace: true,
         state: {
           review: data.review,
           messages,
           mode: "resume",
+          topic: effectiveInit.topic,
+          topic_name: resolvedTopicName || effectiveInit.topic_name,
           dimension_scores: data.dimension_scores,
           avg_score: data.avg_score,
         },
@@ -779,6 +953,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
           company={effectiveInit.company}
           position={effectiveInit.position}
           topic={effectiveInit.topic}
+          topicName={resolvedTopicName}
           questions={questions}
           currentIndex={currentIndex}
           answers={answers}
@@ -806,6 +981,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
         <ResumeInterviewStage
           modeBadge={modeBadge}
           topic={effectiveInit.topic}
+          topicName={resolvedTopicName}
           progress={progress}
           backgroundSyncing={backgroundSyncing}
           messages={messages}

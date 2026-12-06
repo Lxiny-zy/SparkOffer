@@ -315,7 +315,12 @@ export default function ResumeCardIndexPanel({
               <span className="text-dim">出卡范围：</span>
               <Button
                 size="sm"
-                variant={!scope.anchorId && !scope.pointId ? "default" : "outline"}
+                variant="outline"
+                aria-pressed={!scope.anchorId && !scope.pointId}
+                className={cn(
+                  !scope.anchorId && !scope.pointId &&
+                    "bg-surface text-primary border-primary/50 shadow-xs font-medium",
+                )}
                 onClick={() => onScopeChange({})}
               >
                 整份简历
@@ -359,7 +364,12 @@ export default function ResumeCardIndexPanel({
                       </div>
                       <Button
                         size="sm"
-                        variant={anchorSelected ? "default" : "outline"}
+                        variant="outline"
+                        aria-pressed={anchorSelected}
+                        className={cn(
+                          anchorSelected &&
+                            "bg-surface text-primary border-primary/50 shadow-xs font-medium",
+                        )}
                         disabled={bound === 0}
                         onClick={() => onScopeChange({ anchorId: anchor.id })}
                       >

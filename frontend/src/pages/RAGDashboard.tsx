@@ -573,20 +573,37 @@ export default function RAGDashboard() {
         >
           全部
         </button>
-        {topicKeys.map((k) => (
-          <button
-            type="button"
-            key={k}
-            aria-pressed={selectedTopic === k}
-            className={cn(
-              badgeVariants({ variant: selectedTopic === k ? "default" : "outline" }),
-              "cursor-pointer transition-transform hover:-translate-y-px",
-            )}
-            onClick={() => selectTopic(k)}
-          >
-            {topics[k]?.name || k}
-          </button>
-        ))}
+        {topicKeys.map((k) => {
+          const info = topics[k];
+          const isDisabled = info?.enabled === false;
+          const isResumeGap = k === "resume_gaps";
+          const displayName = info?.name || (isResumeGap ? "简历补充知识" : k);
+          return (
+            <button
+              type="button"
+              key={k}
+              aria-pressed={selectedTopic === k}
+              className={cn(
+                badgeVariants({ variant: selectedTopic === k ? "default" : "outline" }),
+                "cursor-pointer transition-transform hover:-translate-y-px inline-flex items-center gap-1",
+                isDisabled && selectedTopic !== k && "opacity-70",
+              )}
+              onClick={() => selectTopic(k)}
+            >
+              <span>{displayName}</span>
+              {isResumeGap && (
+                <span className="px-1 py-0.5 rounded-[2px] text-[9px] leading-none border border-current/35 opacity-85">
+                  补全
+                </span>
+              )}
+              {isDisabled && (
+                <span className="px-1 py-0.5 rounded-[2px] text-[9px] leading-none border border-current/30 opacity-80">
+                  已停用
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       <OfflineRagBenchmarkSection

@@ -315,8 +315,30 @@ def _ensure_request_id():
         request_context.unbind(tokens)
 
 
+def _topic_exists_for_user(topic: str, user_id: str) -> bool:
+    """Return False when user topics are initialized/mocked and ``topic`` was deleted."""
+    import backend.indexer as _idx
+
+    try:
+        has_user_state = (
+            settings.user_topics_path(user_id).exists()
+            or settings.user_knowledge_path(user_id).exists()
+            or _idx.load_topics is not _idx._ORIG_LOAD_TOPICS
+        )
+        if not has_user_state:
+            return True
+        return topic in _idx.load_topics(user_id)
+    except Exception:
+        return True
+
+
 def _recover_lost_insert(topic: str, user_id: str, *, enqueue: bool = True) -> None:
     """The source append already committed; never silently drop its index update."""
+    if not _topic_exists_for_user(topic, user_id):
+        from backend.storage.rebuild_queue import delete_pending
+        delete_pending(user_id, topic)
+        logger.info("Skipping lost-insert recovery for deleted topic: %s/%s", user_id, topic)
+        return
     from backend.indexer import mark_topic_index_dirty
 
     try:
@@ -1065,7 +1087,7 @@ def schedule_session_memory_index(
 def _do_index_rebuild(topic: str, user_id: str, force_invalidate: bool = False, *, intent_generation: str | None = None):
     """Synchronous index rebuild (runs in thread pool)."""
     from backend.indexer import build_topic_index, invalidate_topic_index
-    from backend.storage.rebuild_queue import clear_pending
+    from backend.storage.rebuild_queue import clear_pending, delete_pending
     # Report embedding progress back to this task's status so the UI shows a real
     # progress bar. task_id is deterministic (see schedule_index_rebuild).
     task_id = f"rebuild:{user_id}:{topic}"
@@ -1073,12 +1095,25 @@ def _do_index_rebuild(topic: str, user_id: str, force_invalidate: bool = False, 
     def _progress(done: int, total: int):
         _task_queue.set_progress(task_id, done, total)
 
+    if not _topic_exists_for_user(topic, user_id):
+        invalidate_topic_index(topic, user_id)
+        delete_pending(user_id, topic)
+        clear_pending(user_id, topic, intent_generation)
+        logger.info("Background index rebuild purged deleted topic: topic=%s, user=%s", topic, user_id)
+        return
+
     if force_invalidate:
         invalidate_topic_index(topic, user_id)
     try:
         build_topic_index(topic, user_id, force_rebuild=True, progress_cb=_progress)
     except (ValueError, FileNotFoundError) as exc:
         msg = str(exc)
+        if msg.startswith("Unknown topic:"):
+            invalidate_topic_index(topic, user_id)
+            delete_pending(user_id, topic)
+            clear_pending(user_id, topic, intent_generation)
+            logger.info("Background index rebuild cleared unknown topic: topic=%s, user=%s", topic, user_id)
+            return
         if msg.startswith("No documents found in ") or msg.startswith("Knowledge directory not found: "):
             invalidate_topic_index(topic, user_id)
             clear_pending(user_id, topic, intent_generation)
@@ -1091,8 +1126,21 @@ def _do_index_rebuild(topic: str, user_id: str, force_invalidate: bool = False, 
 
 def _do_incremental_insert(topic: str, user_id: str, text: str, source: str = "auto_evolution"):
     """Synchronous incremental insert (runs in thread pool)."""
+    if not _topic_exists_for_user(topic, user_id):
+        from backend.storage.rebuild_queue import delete_pending
+        delete_pending(user_id, topic)
+        logger.info("Skipping incremental insert for deleted topic: topic=%s, user=%s", topic, user_id)
+        return
     from backend.indexer import incremental_insert_to_index
-    incremental_insert_to_index(topic, user_id, text, source=source)
+    try:
+        incremental_insert_to_index(topic, user_id, text, source=source)
+    except ValueError as exc:
+        if str(exc).startswith("Unknown topic:"):
+            from backend.storage.rebuild_queue import delete_pending
+            delete_pending(user_id, topic)
+            logger.info("Incremental insert cleared unknown topic: topic=%s, user=%s", topic, user_id)
+            return
+        raise
 
 
 def _do_profile_vector_rebuild(user_id: str):

@@ -2,6 +2,7 @@
 import asyncio
 import codecs
 import hashlib
+import json
 import logging
 import os
 import re
@@ -11,7 +12,8 @@ from pathlib import Path
 from typing import Annotated
 from weakref import WeakValueDictionary
 
-from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Header
+from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Header, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from backend.config import settings
@@ -21,6 +23,7 @@ from backend.auth import get_current_user
 from backend.utils.durable_task import finish_durable
 from backend.utils.files import (
     atomic_write_text,
+    cleanup_file_lock,
     exclusive_file_lock,
     file_mutation_lock_path,
 )
@@ -62,6 +65,8 @@ MAX_CORE_RESPONSE_BYTES = 2 * 1024 * 1024
 # Align inline read and JSON save limits inside the 1 MiB request-body ceiling
 # (leaving room for JSON framing/escaping) so any readable file can be saved.
 MAX_SINGLE_CORE_READ_BYTES = 960 * 1024
+MAX_INLINE_EDIT_BYTES = 768 * 1024
+DEFAULT_PREVIEW_WINDOW_CHARS = 200_000
 MAX_DOC_CHARS = MAX_SINGLE_CORE_READ_BYTES
 
 
@@ -79,10 +84,22 @@ class KnowledgeCreateRequest(KnowledgeContentRequest):
 def _check_doc_size(content: str) -> None:
     if not isinstance(content, str):
         raise HTTPException(422, "content must be a string")
-    if len(content.encode("utf-8")) > MAX_SINGLE_CORE_READ_BYTES:
+    raw_bytes = len(content.encode("utf-8"))
+    if raw_bytes > MAX_SINGLE_CORE_READ_BYTES:
         raise HTTPException(
             413,
             f"内容过大（>{MAX_SINGLE_CORE_READ_BYTES // 1024}KB），请拆分或改用文件上传后再保存",
+        )
+    wire_bytes = len(
+        json.dumps(
+            {"content": content, "expected_version": "0" * 64},
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    if wire_bytes > settings.max_request_body_bytes:
+        raise HTTPException(
+            413,
+            f"内容经 JSON 编码后超过请求上限（建议在线编辑不超过 {MAX_INLINE_EDIT_BYTES // 1024}KB），请拆分或改用文件上传后再保存",
         )
 
 
@@ -114,8 +131,18 @@ def _stream_content_version(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _read_versioned_summary(path: Path, *, inline_limit: int) -> dict:
+def _read_versioned_summary(
+    path: Path,
+    *,
+    inline_limit: int,
+    topic_dir: Path | None = None,
+) -> dict:
     """Return one stable list snapshot, streaming the hash when not inlining."""
+    rel_name = (
+        path.relative_to(topic_dir).as_posix()
+        if topic_dir is not None
+        else path.name
+    )
     with exclusive_file_lock(file_mutation_lock_path(path)):
         if not path.exists():
             raise FileNotFoundError(path)
@@ -129,12 +156,90 @@ def _read_versioned_summary(path: Path, *, inline_limit: int) -> dict:
             version = _stream_content_version(path)
             loaded = False
         return {
-            "filename": path.name,
+            "filename": rel_name,
             "content": content,
             "mtime": int(stat.st_mtime * 1000),
             "size": stat.st_size,
             "content_loaded": loaded,
             "version": version,
+        }
+
+
+def _read_versioned_window(
+    path: Path,
+    *,
+    offset: int = 0,
+    limit: int = DEFAULT_PREVIEW_WINDOW_CHARS,
+    allow_missing: bool = False,
+) -> dict:
+    """Stream one UTF-8 character window while hashing the full file version."""
+    safe_offset = max(0, int(offset))
+    safe_limit = max(1, min(int(limit), MAX_SINGLE_CORE_READ_BYTES))
+    with exclusive_file_lock(file_mutation_lock_path(path)):
+        if not path.exists():
+            if allow_missing:
+                return {
+                    "content": "",
+                    "version": _content_version(""),
+                    "mtime": 0,
+                    "size": 0,
+                    "truncated": False,
+                    "offset": safe_offset,
+                    "limit": safe_limit,
+                    "total_chars": 0,
+                }
+            raise FileNotFoundError(path)
+        stat = path.stat()
+        if stat.st_size > MAX_UPLOAD_BYTES:
+            raise OverflowError(path)
+        digest = hashlib.sha256()
+        pieces: list[str] = []
+        collected_chars = 0
+        collected_bytes = 0
+        total_chars = 0
+        with path.open("r", encoding="utf-8", newline=None) as handle:
+            while chunk := handle.read(64 * 1024):
+                digest.update(chunk.encode("utf-8"))
+                chunk_start = total_chars
+                chunk_end = chunk_start + len(chunk)
+                total_chars = chunk_end
+                if (
+                    collected_chars < safe_limit
+                    and collected_bytes < MAX_SINGLE_CORE_READ_BYTES
+                    and chunk_end > safe_offset
+                ):
+                    slice_start = max(0, safe_offset - chunk_start)
+                    remaining_chars = safe_limit - collected_chars
+                    sub = chunk[slice_start : slice_start + remaining_chars]
+                    if sub:
+                        sub_bytes = len(sub.encode("utf-8"))
+                        if collected_bytes + sub_bytes > MAX_SINGLE_CORE_READ_BYTES:
+                            budget = MAX_SINGLE_CORE_READ_BYTES - collected_bytes
+                            trimmed: list[str] = []
+                            used = 0
+                            for ch in sub:
+                                cb = len(ch.encode("utf-8"))
+                                if used + cb > budget:
+                                    break
+                                trimmed.append(ch)
+                                used += cb
+                            sub = "".join(trimmed)
+                            sub_bytes = used
+                        if sub:
+                            pieces.append(sub)
+                            collected_chars += len(sub)
+                            collected_bytes += sub_bytes
+        window_text = "".join(pieces)
+        truncated = (safe_offset > 0) or (total_chars > safe_offset + len(window_text))
+        return {
+            "content": window_text,
+            "version": digest.hexdigest(),
+            "mtime": int(stat.st_mtime * 1000),
+            "size": stat.st_size,
+            "truncated": truncated,
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "total_chars": total_chars,
         }
 
 
@@ -215,6 +320,7 @@ def _delete_versioned_file(path: Path, expected_version: str | None = None) -> N
             if _stream_content_version(path) != expected_version:
                 raise _KnowledgeVersionConflict(path.name)
         path.unlink()
+    cleanup_file_lock(path)
 
 
 def _validate_filename(filename: object) -> str:
@@ -239,6 +345,33 @@ def _validate_filename(filename: object) -> str:
     ):
         raise HTTPException(400, f"Invalid filename: {filename}")
     return name
+
+
+def _validate_rel_filename(filename: object, topic_dir: Path | None = None) -> str:
+    """Validate a flat or nested relative POSIX filename under ``topic_dir``."""
+    if not isinstance(filename, str):
+        raise HTTPException(422, "filename must be a string")
+    raw = filename.strip()
+    if not raw or "\\" in raw or raw.startswith("/") or raw.endswith("/") or len(raw) > 512:
+        raise HTTPException(400, f"Invalid filename: {filename}")
+    segments = raw.split("/")
+    validated: list[str] = []
+    for seg in segments:
+        clean_seg = _validate_filename(seg)
+        if clean_seg.startswith("."):
+            raise HTTPException(400, f"Invalid filename: {filename}")
+        validated.append(clean_seg)
+    rel = "/".join(validated)
+    if topic_dir is not None:
+        resolved_root = topic_dir.resolve(strict=False)
+        candidate = topic_dir.joinpath(*validated)
+        if candidate.is_symlink():
+            raise HTTPException(400, f"Invalid filename: {filename}")
+        try:
+            candidate.resolve(strict=False).relative_to(resolved_root)
+        except ValueError as exc:
+            raise HTTPException(400, f"Invalid filename: {filename}") from exc
+    return rel
 
 
 def _dedupe_filename(topic_dir: Path, filename: str) -> str:
@@ -379,14 +512,23 @@ async def _commit_upload_transaction(
 
 
 def _glob_knowledge_files(topic_dir: Path) -> list[Path]:
-    """Return all knowledge files sorted by name, matching KNOWLEDGE_EXTS."""
+    """Return all knowledge files sorted by relative POSIX path, matching KNOWLEDGE_EXTS."""
     if not topic_dir.exists():
         return []
     allowed = {ext.lower() for ext in KNOWLEDGE_EXTS}
-    return sorted(
-        f for f in topic_dir.iterdir()
-        if f.is_file() and f.suffix.lower() in allowed
-    )
+    found: list[tuple[str, Path]] = []
+    for f in topic_dir.rglob("*"):
+        if f.is_symlink() or not f.is_file() or f.suffix.lower() not in allowed:
+            continue
+        try:
+            rel_parts = f.relative_to(topic_dir).parts
+        except ValueError:
+            continue
+        if any(part.startswith(".") for part in rel_parts):
+            continue
+        found.append(("/".join(rel_parts), f))
+    found.sort(key=lambda item: item[0])
+    return [f for _, f in found]
 
 
 def _count_files(user_id: str, topic_dir_name: str) -> int:
@@ -413,7 +555,7 @@ def _status_to_dict(st) -> dict:
     }
 
 
-_AUTO_DEPOSIT_MARKER_RE = re.compile(r"<!--\s*自动沉淀\s+[\d\-:\s]+-->")
+_AUTO_DEPOSIT_MARKER_RE = re.compile(r"<!--\s*自动沉淀\s+[\d\-:\s]+(?:UTC\s*)?-->")
 
 
 def _compute_topic_stats(topic: str, topic_info: dict, user_id: str) -> dict:
@@ -448,7 +590,7 @@ def _compute_topic_stats(topic: str, topic_info: dict, user_id: str) -> dict:
                 evolution_count += len(hits)
                 if mtime > last_evolved_at:
                     last_evolved_at = mtime
-                    last_evolved_file = f.name
+                    last_evolved_file = f.relative_to(topic_dir).as_posix()
 
     last_high_freq_at = 0
     high_freq_size = 0
@@ -517,10 +659,12 @@ async def get_core_knowledge(topic: str, user_id: str = Depends(get_current_user
         out = []
         budget = MAX_CORE_RESPONSE_BYTES
         for f in _glob_knowledge_files(topic_dir):
+            rel_name = f.relative_to(topic_dir).as_posix()
             try:
                 snapshot = _read_versioned_summary(
                     f,
                     inline_limit=min(MAX_CORE_INLINE_BYTES, max(0, budget)),
+                    topic_dir=topic_dir,
                 )
             except (OSError, UnicodeError):
                 try:
@@ -531,7 +675,7 @@ async def get_core_knowledge(topic: str, user_id: str = Depends(get_current_user
                     mtime = 0
                     size = 0
                 snapshot = {
-                    "filename": f.name,
+                    "filename": rel_name,
                     "content": "",
                     "mtime": mtime,
                     "size": size,
@@ -546,17 +690,82 @@ async def get_core_knowledge(topic: str, user_id: str = Depends(get_current_user
     return await asyncio.to_thread(_read_all)
 
 
-@router.get("/knowledge/{topic}/core/{filename}")
-async def get_core_file(topic: str, filename: str,
-                        user_id: str = Depends(get_current_user)):
-    """Read one file on demand; the aggregate endpoint never returns huge files."""
+def _core_media_type(filename: str) -> str:
+    low = filename.lower()
+    if low.endswith(".md"):
+        return "text/markdown; charset=utf-8"
+    if low.endswith(".py"):
+        return "text/x-python; charset=utf-8"
+    return "text/plain; charset=utf-8"
+
+
+@router.get("/knowledge/{topic}/core/{filename:path}/raw")
+async def download_core_file_raw(
+    topic: str,
+    filename: str,
+    user_id: str = Depends(get_current_user),
+):
+    """Stream raw UTF-8 source file up to MAX_UPLOAD_BYTES so large files never 413."""
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
-    filename = _validate_filename(filename)
-    filepath = settings.user_knowledge_path(user_id) / topics[topic]["dir"] / filename
-    if not filepath.is_file():
-        raise HTTPException(404, f"File not found: {filename}")
+    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
+    rel_filename = _validate_rel_filename(filename, topic_dir)
+    filepath = topic_dir.joinpath(*rel_filename.split("/"))
+    if not await asyncio.to_thread(filepath.is_file):
+        raise HTTPException(404, f"File not found: {rel_filename}")
+    try:
+        stat = await asyncio.to_thread(filepath.stat)
+    except OSError as exc:
+        raise HTTPException(500, "Unable to stat file") from exc
+    if stat.st_size > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "File exceeds maximum downloadable size")
+    return FileResponse(
+        path=filepath,
+        media_type=_core_media_type(rel_filename),
+        filename=Path(rel_filename).name,
+    )
+
+
+@router.get("/knowledge/{topic}/core/{filename:path}")
+async def get_core_file(
+    topic: str,
+    filename: str,
+    user_id: str = Depends(get_current_user),
+    offset: Annotated[int | None, Query(ge=0)] = None,
+    limit: Annotated[int | None, Query(ge=1, le=MAX_SINGLE_CORE_READ_BYTES)] = None,
+):
+    """Read one file on demand, with optional ?offset=&limit= preview for >960KB files."""
+    topics = await asyncio.to_thread(load_topics, user_id)
+    if topic not in topics:
+        raise HTTPException(400, f"Unknown topic: {topic}")
+    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
+    rel_filename = _validate_rel_filename(filename, topic_dir)
+    filepath = topic_dir.joinpath(*rel_filename.split("/"))
+    if not await asyncio.to_thread(filepath.is_file):
+        raise HTTPException(404, f"File not found: {rel_filename}")
+    if offset is not None or limit is not None:
+        try:
+            window = await asyncio.to_thread(
+                _read_versioned_window,
+                filepath,
+                offset=offset or 0,
+                limit=limit or DEFAULT_PREVIEW_WINDOW_CHARS,
+            )
+        except FileNotFoundError:
+            raise HTTPException(404, f"File not found: {rel_filename}")
+        except OverflowError:
+            raise HTTPException(413, "File exceeds maximum previewable size")
+        except UnicodeError as exc:
+            raise HTTPException(422, "File is not valid UTF-8") from exc
+        except OSError as exc:
+            raise HTTPException(500, "Unable to read file") from exc
+        return {
+            "filename": rel_filename,
+            **window,
+            "content_loaded": not window["truncated"],
+            "max_inline_edit_bytes": MAX_INLINE_EDIT_BYTES,
+        }
     try:
         snapshot = await asyncio.to_thread(
             _read_versioned_text,
@@ -564,7 +773,7 @@ async def get_core_file(topic: str, filename: str,
             max_bytes=MAX_SINGLE_CORE_READ_BYTES,
         )
     except FileNotFoundError:
-        raise HTTPException(404, f"File not found: {filename}")
+        raise HTTPException(404, f"File not found: {rel_filename}")
     except OverflowError:
         raise HTTPException(413, "File is too large for inline reading")
     except UnicodeError as exc:
@@ -572,22 +781,25 @@ async def get_core_file(topic: str, filename: str,
     except OSError as exc:
         raise HTTPException(500, "Unable to read file") from exc
     return {
-        "filename": filename, **snapshot,
+        "filename": rel_filename,
+        **snapshot,
         "content_loaded": True,
+        "truncated": False,
+        "max_inline_edit_bytes": MAX_INLINE_EDIT_BYTES,
     }
 
 
-@router.put("/knowledge/{topic}/core/{filename}")
+@router.put("/knowledge/{topic}/core/{filename:path}")
 async def update_core_knowledge(topic: str, filename: str, body: KnowledgeContentRequest,
                                 user_id: str = Depends(get_current_user)):
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
-    filename = _validate_filename(filename)
     topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
-    filepath = topic_dir / filename
+    rel_filename = _validate_rel_filename(filename, topic_dir)
+    filepath = topic_dir.joinpath(*rel_filename.split("/"))
     if not await asyncio.to_thread(filepath.exists):
-        raise HTTPException(404, f"File not found: {filename}")
+        raise HTTPException(404, f"File not found: {rel_filename}")
     content = _body_value(body, "content")
     _check_doc_size(content)
     expected_version = _body_value(body, "expected_version", None)
@@ -607,13 +819,13 @@ async def update_core_knowledge(topic: str, filename: str, body: KnowledgeConten
             409, "File changed since it was loaded; reload before saving."
         ) from exc
     except FileNotFoundError as exc:
-        raise HTTPException(404, f"File not found: {filename}") from exc
+        raise HTTPException(404, f"File not found: {rel_filename}") from exc
     evict_topic_cache(topic, user_id)
     schedule_index_rebuild(topic, user_id)
     return {"ok": True, **written}
 
 
-@router.delete("/knowledge/{topic}/core/{filename}")
+@router.delete("/knowledge/{topic}/core/{filename:path}")
 async def delete_core_knowledge(topic: str, filename: str,
                                 user_id: str = Depends(get_current_user),
                                 expected_version: Annotated[
@@ -626,11 +838,11 @@ async def delete_core_knowledge(topic: str, filename: str,
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
-    filename = _validate_filename(filename)
     topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
-    filepath = topic_dir / filename
+    rel_filename = _validate_rel_filename(filename, topic_dir)
+    filepath = topic_dir.joinpath(*rel_filename.split("/"))
     if not await asyncio.to_thread(filepath.exists):
-        raise HTTPException(404, f"File not found: {filename}")
+        raise HTTPException(404, f"File not found: {rel_filename}")
     try:
         await asyncio.to_thread(
             _delete_versioned_file, filepath, expected_version,
@@ -640,7 +852,7 @@ async def delete_core_knowledge(topic: str, filename: str,
             409, "File changed since it was loaded; reload before deleting."
         ) from exc
     except FileNotFoundError as exc:
-        raise HTTPException(404, f"File not found: {filename}") from exc
+        raise HTTPException(404, f"File not found: {rel_filename}") from exc
     evict_topic_cache(topic, user_id)
     schedule_index_rebuild(topic, user_id)
     return {"ok": True}
@@ -699,7 +911,7 @@ async def upload_core_knowledge(topic: str, files: list[UploadFile] = File(...),
             except HTTPException:
                 rejected.append(file.filename)
                 continue
-            if not name.lower().endswith(".md"):
+            if not any(name.lower().endswith(ext) for ext in KNOWLEDGE_EXTS):
                 skipped.append(name)
                 continue
             temp_path = topic_dir / f".{uuid.uuid4().hex}.upload"
@@ -817,15 +1029,40 @@ async def generate_core_knowledge(topic: str, user_id: str = Depends(get_current
 
 
 @router.get("/knowledge/{topic}/high_freq")
-async def get_high_freq(topic: str, user_id: str = Depends(get_current_user)):
+async def get_high_freq(
+    topic: str,
+    user_id: str = Depends(get_current_user),
+    offset: Annotated[int | None, Query(ge=0)] = None,
+    limit: Annotated[int | None, Query(ge=1, le=MAX_SINGLE_CORE_READ_BYTES)] = None,
+):
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
     filepath = settings.user_high_freq_path(user_id) / f"{topic}.md"
+    if offset is not None or limit is not None:
+        try:
+            return await asyncio.to_thread(
+                _read_versioned_window,
+                filepath,
+                offset=offset or 0,
+                limit=limit or DEFAULT_PREVIEW_WINDOW_CHARS,
+                allow_missing=True,
+            )
+        except OverflowError:
+            raise HTTPException(413, "High-frequency file exceeds maximum previewable size")
+        except UnicodeError as exc:
+            raise HTTPException(422, "High-frequency file is not valid UTF-8") from exc
+        except OSError as exc:
+            raise HTTPException(500, "Unable to read high-frequency file") from exc
     try:
         return await asyncio.to_thread(
-            _read_versioned_text, filepath, allow_missing=True,
+            _read_versioned_text,
+            filepath,
+            allow_missing=True,
+            max_bytes=MAX_SINGLE_CORE_READ_BYTES,
         )
+    except OverflowError:
+        raise HTTPException(413, "High-frequency file is too large for inline reading")
     except UnicodeError as exc:
         raise HTTPException(422, "High-frequency file is not valid UTF-8") from exc
     except OSError as exc:

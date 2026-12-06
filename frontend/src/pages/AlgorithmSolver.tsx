@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import {
-  Code2, Send, Save, Play, Library, Loader2, X,
+  AlertTriangle, Code2, Send, Save, Play, Library, Loader2, RefreshCw, X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiError } from "../api/client";
@@ -66,6 +66,7 @@ export default function AlgorithmSolver() {
   // Loading states
   const [solving, setSolving] = useState(false);
   const [solveProgress, setSolveProgress] = useState("");
+  const [solveError, setSolveError] = useState<string | null>(null);
   const [chatLoading, setChatLoading] = useState(false);
   const [chatProgress, setChatProgress] = useState("");
   const [saving, setSaving] = useState(false);
@@ -94,6 +95,7 @@ export default function AlgorithmSolver() {
       setProblemText(s.problemText);
       setSourceUrl(s.sourceUrl || "");
       setLanguage(s.language || "python");
+      setSolveError(null);
       // Restore the full saved flow so re-opening a collected card shows the
       // original solve + chat (read-only review), not just the problem text.
       // No sessionId is set, so the save/chat/restart actions stay hidden.
@@ -128,6 +130,7 @@ export default function AlgorithmSolver() {
     if (!problemText.trim() || solving) return;
     setSolving(true);
     setSolveProgress("");
+    setSolveError(null);
     setChatLoading(false);
     setChatProgress("");
     setSolution("");
@@ -150,8 +153,11 @@ export default function AlgorithmSolver() {
       clearProblemDraft(); // Problem committed — clear draft
     } catch (e) {
       if (controller.signal.aborted || !mountedRef.current || solveRequestRef.current !== requestId) return;
+      const errMsg = e instanceof Error && e.message ? e.message : "解题请求失败，请检查模型配置或稍后重试。";
       console.error("解题失败:", e);
-      setSolution("解题请求失败，请检查后端服务是否正常运行。");
+      setSolution("");
+      setSolveError(errMsg);
+      toast.error(errMsg);
     } finally {
       if (solveAbortRef.current === controller) {
         solveAbortRef.current = null;
@@ -195,11 +201,15 @@ export default function AlgorithmSolver() {
       });
     } catch (e) {
       if (controller.signal.aborted || !mountedRef.current || chatRequestRef.current !== requestId) return;
+      const errMsg = e instanceof Error && e.message ? e.message : "请求失败，请重试。";
       console.error("对话失败:", e);
+      toast.error(errMsg);
       setChatMessages((prev) => {
         const next = [...prev];
         const last = next[next.length - 1];
-        if (last && last.role === "assistant") next[next.length - 1] = { role: "assistant", content: "请求失败，请重试。" };
+        if (last && last.role === "assistant" && !last.content.trim()) {
+          next[next.length - 1] = { role: "assistant", content: errMsg };
+        }
         return next;
       });
     } finally {
@@ -241,6 +251,7 @@ export default function AlgorithmSolver() {
     chatAbortRef.current = null;
     setSolving(false);
     setSolveProgress("");
+    setSolveError(null);
     setChatLoading(false);
     setChatProgress("");
     setProblemText("");
@@ -318,6 +329,27 @@ export default function AlgorithmSolver() {
           </div>
         </CardContent>
       </Card>
+
+      {solveError && !solving && (
+        <div
+          role="alert"
+          className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-[6px] border border-red/30 bg-red/8 px-4 py-3 text-sm text-red animate-fade-in"
+        >
+          <div className="flex items-start gap-2 min-w-0 flex-1">
+            <AlertTriangle size={16} className="shrink-0 mt-0.5" />
+            <span className="break-words">{solveError}</span>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            className="shrink-0 gap-1.5"
+            disabled={!problemText.trim()}
+            onClick={() => void handleSolve()}
+          >
+            <RefreshCw size={13} /> 重试解题
+          </Button>
+        </div>
+      )}
 
       {/* Solution Display */}
       {(solution || solving || reviewing) && (

@@ -23,7 +23,12 @@ from backend.storage.algorithm import list_algorithm_cards
 from backend.storage.assistant_chats import save_message
 from backend.spaced_repetition import get_due_reviews
 from backend.vector_memory import search_memory
-from backend.indexer import filter_enabled_topics, load_topics, retrieve_topic_context, is_topic_enabled
+from backend.indexer import (
+    filter_enabled_topics,
+    is_topic_enabled,
+    load_topics,
+    safe_retrieve_topic_context,
+)
 from backend.utils.sse_helpers import (
     chunk_text,
     chunk_reasoning,
@@ -295,6 +300,39 @@ TOOLS = [
 
 TOOL_VALIDATORS = build_tool_validators(TOOLS)
 
+_BUILTIN_TOPIC_NAMES = {
+    "resume_gaps": "简历补充知识",
+}
+
+
+def _topic_display_map(user_id: str, profile: dict | None = None) -> dict[str, str]:
+    """Build {topic_key: display_name} from topics.json + archived_topic_names."""
+    names: dict[str, str] = dict(_BUILTIN_TOPIC_NAMES)
+    if profile is None:
+        try:
+            profile = _load_profile(user_id) or {}
+        except Exception:
+            profile = {}
+    archived = (profile or {}).get("archived_topic_names")
+    if isinstance(archived, dict):
+        for k, v in archived.items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                names[k] = v.strip()
+    try:
+        topics = load_topics(user_id) or {}
+    except Exception:
+        topics = {}
+    for k, info in topics.items():
+        if isinstance(info, dict) and info.get("name"):
+            names[k] = str(info["name"])
+    return names
+
+
+def _topic_label(topic: str | None, names: dict[str, str], default: str = "-") -> str:
+    if not topic:
+        return default
+    return names.get(topic, topic)
+
 
 async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
     """Execute a tool and return the result."""
@@ -324,6 +362,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         profile = get_profile(user_id)
         if not profile:
             return {"data": "用户还没有训练记录，建议先进行一次面试训练。"}
+        names = _topic_display_map(user_id, profile)
         stats = profile.get("stats", {})
         mastery = profile.get("topic_mastery", {})
         from backend.memory_evidence import active_weak_point
@@ -332,7 +371,9 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         summary = f"总训练 {stats.get('total_sessions', 0)} 次，综合均分 {avg_val if avg_val is not None else '-'}"
         if mastery:
             top = sorted(mastery.items(), key=lambda x: x[1].get("score", 0), reverse=True)[:3]
-            summary += "。掌握度最高: " + ", ".join(f"{t}({d.get('score',0)}分)" for t, d in top)
+            summary += "。掌握度最高: " + ", ".join(
+                f"{_topic_label(t, names, t)}({d.get('score',0)}分)" for t, d in top
+            )
         if weak:
             pts = [w.get("point", str(w)) if isinstance(w, dict) else str(w) for w in weak]
             summary += "。薄弱点: " + ", ".join(pts)
@@ -343,9 +384,11 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         sessions = result.get("items", []) if isinstance(result, dict) else result
         if not sessions:
             return {"data": "没有找到匹配的面试记录。"}
+        names = _topic_display_map(user_id)
         lines = []
         for s in sessions:
-            line = f"- {s.get('created_at', '?')[:10]} | {s.get('mode', '?')} | {s.get('topic', '-')}"
+            topic_disp = s.get("topic_name") or _topic_label(s.get("topic"), names, "-")
+            line = f"- {s.get('created_at', '?')[:10]} | {s.get('mode', '?')} | {topic_disp}"
             if s.get("avg_score") is not None:
                 line += f" | 得分 {s['avg_score']}"
             lines.append(line)
@@ -386,7 +429,9 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         session = get_session(args.get("session_id"), user_id=user_id)
         if not session:
             return {"data": "未找到该面试记录。"}
-        lines = [f"面试详情 — {session.get('mode', '?')} | {session.get('topic', '-')} | {session.get('created_at', '?')[:10]}"]
+        names = _topic_display_map(user_id)
+        topic_disp = session.get("topic_name") or _topic_label(session.get("topic"), names, "-")
+        lines = [f"面试详情 — {session.get('mode', '?')} | {topic_disp} | {session.get('created_at', '?')[:10]}"]
         overall = session.get("overall", {})
         if overall.get("avg_score") is not None:
             lines.append(f"综合得分: {overall['avg_score']}")
@@ -422,11 +467,13 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             history = [h for h in history if h.get("topic") == topic]
         if not history:
             return {"data": f"{'该领域' if topic else ''}没有得分记录。"}
+        names = _topic_display_map(user_id, profile)
         lines = ["得分趋势:"]
         for h in history[-15:]:
             raw_avg = h.get("avg_score")
             avg_disp = raw_avg if raw_avg is not None else "-"
-            line = f"- {h.get('date', '?')[:10]} | {h.get('mode', '?')} | {h.get('topic') or '-'} | 得分 {avg_disp}"
+            topic_disp = _topic_label(h.get("topic"), names, "-")
+            line = f"- {h.get('date', '?')[:10]} | {h.get('mode', '?')} | {topic_disp} | 得分 {avg_disp}"
             lines.append(line)
         if len(history) >= 2:
             first_score = history[0].get("avg_score", 0)
@@ -452,13 +499,14 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             f"  · JD 备面: {stats.get('job_prep_sessions', 0)} 次",
             f"- 综合均分: {avg_val if avg_val is not None else '-'}",
         ]
+        names = _topic_display_map(user_id, profile)
         if mastery:
             lines.append("\n各领域掌握度:")
             sorted_m = sorted(mastery.items(), key=lambda x: x[1].get("score", 0), reverse=True)
-            for topic_name, data in sorted_m:
+            for topic_key, data in sorted_m:
                 score = data.get("score", 0)
                 level = data.get("level", "?")
-                lines.append(f"  · {topic_name}: {score}分 (L{level})")
+                lines.append(f"  · {_topic_label(topic_key, names, topic_key)}: {score}分 (L{level})")
         from backend.memory_evidence import active_weak_point
         weak = [point for point in profile.get("weak_points", []) if active_weak_point(point)]
         if weak:
@@ -476,11 +524,12 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         total = result.get("total", len(favs)) if isinstance(result, dict) else len(favs)
         if not favs:
             return {"data": "没有找到匹配的收藏题目。"}
+        names = _topic_display_map(user_id)
         lines = [f"收藏题目详情 (共 {total} 条，显示前 {len(favs)} 条):"]
         for i, f in enumerate(favs, 1):
             lines.append(f"\n{i}. {f.get('question', '?')}")
             if f.get("topic"):
-                lines.append(f"   领域: {f['topic']}")
+                lines.append(f"   领域: {_topic_label(f['topic'], names, f['topic'])}")
             if f.get("score") is not None:
                 lines.append(f"   得分: {f['score']}")
             if f.get("difficulty"):
@@ -495,11 +544,14 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         topics = list_distinct_topics(user_id=user_id)
         if not topics:
             return {"data": "还没有任何训练记录。"}
-        return {"data": "已训练过的领域: " + ", ".join(topics)}
+        names = _topic_display_map(user_id)
+        labels = [_topic_label(t, names, t) for t in topics]
+        return {"data": "已训练过的领域: " + ", ".join(labels)}
 
     elif name == "get_due_reviews":
         topic = args.get("topic")
         topics = load_topics(user_id)
+        names = _topic_display_map(user_id)
         due = get_due_reviews(user_id, topic=topic)
         disabled_note = ""
         if not topic:
@@ -514,7 +566,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             sr = wp.get("sr", {})
             line = f"- {wp.get('point', '?')}"
             if wp.get("topic"):
-                line += f" [{wp['topic']}]"
+                line += f" [{_topic_label(wp['topic'], names, wp['topic'])}]"
             line += f" (出现{wp.get('times_seen', 1)}次"
             if sr.get("last_score") is not None:
                 line += f", 上次得分{sr['last_score']}"
@@ -582,11 +634,12 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
                 lines.append("  建议: " + "; ".join(comm["suggestions"][:5]))
 
         # Topic mastery details
+        names = _topic_display_map(user_id, profile)
         mastery = profile.get("topic_mastery", {})
         if mastery:
             lines.append("\n各领域掌握度详情:")
-            for topic_name, data in sorted(mastery.items(), key=lambda x: x[1].get("score", 0), reverse=True):
-                line = f"  · {topic_name}: {data.get('score', 0)}分"
+            for topic_key, data in sorted(mastery.items(), key=lambda x: x[1].get("score", 0), reverse=True):
+                line = f"  · {_topic_label(topic_key, names, topic_key)}: {data.get('score', 0)}分"
                 if data.get("notes"):
                     line += f" — {data['notes'][:60]}"
                 lines.append(line)
@@ -597,14 +650,22 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         if improved:
             lines.append(f"\n已改善的薄弱点 ({len(improved)} 个):")
             for w in improved[:8]:
-                lines.append(f"  [已掌握] {w.get('point', '?')}" + (f" [{w.get('topic', '')}]" if w.get("topic") else ""))
+                w_topic = w.get("topic", "")
+                lines.append(
+                    f"  [已掌握] {w.get('point', '?')}"
+                    + (f" [{_topic_label(w_topic, names, w_topic)}]" if w_topic else "")
+                )
 
         # Strong points
         strong = profile.get("strong_points", [])
         if strong:
             lines.append(f"\n强项 ({len(strong)} 个):")
             for s in strong[:8]:
-                lines.append(f"  [强项] {s.get('point', '?')}" + (f" [{s.get('topic', '')}]" if s.get("topic") else ""))
+                s_topic = s.get("topic", "")
+                lines.append(
+                    f"  [强项] {s.get('point', '?')}"
+                    + (f" [{_topic_label(s_topic, names, s_topic)}]" if s_topic else "")
+                )
 
         # Stats summary
         stats = profile.get("stats", {})
@@ -637,13 +698,14 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             "weak_point": "薄弱点",
             "insight": "洞察",
         }
+        names = _topic_display_map(user_id)
         lines = [f"语义搜索结果 (与「{query}」最相关的 {len(results)} 条记忆):"]
         for i, r in enumerate(results, 1):
             label = type_labels.get(r["chunk_type"], r["chunk_type"])
             line = f"\n{i}. [{label}] {r['content']}"
             meta_parts = []
             if r.get("topic"):
-                meta_parts.append(r["topic"])
+                meta_parts.append(_topic_label(r["topic"], names, r["topic"]))
             if r.get("created_at"):
                 meta_parts.append(r["created_at"][:10])
             meta_parts.append(f"相关度 {r['score']:.2f}")
@@ -658,8 +720,10 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         transcript = session.get("transcript", [])
         if not transcript:
             return {"data": "该面试记录没有对话内容。"}
+        names = _topic_display_map(user_id)
+        topic_disp = session.get("topic_name") or _topic_label(session.get("topic"), names, "-")
         lines = [
-            f"面试对话记录 — {session.get('mode', '?')} | {session.get('topic', '-')} | {session.get('created_at', '?')[:10]}",
+            f"面试对话记录 — {session.get('mode', '?')} | {topic_disp} | {session.get('created_at', '?')[:10]}",
             f"共 {len(transcript)} 条消息:",
             "",
         ]
@@ -688,6 +752,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         if not weak_points:
             return {"data": f"{'该领域' if topic else ''}没有{'未改善的' if not include_improved else ''}薄弱点。"}
 
+        names = _topic_display_map(user_id, profile)
         lines = [f"薄弱点详情 (共 {len(weak_points)} 个):"]
         for i, wp in enumerate(weak_points, 1):
             line = f"\n{i}. {wp.get('point', '?')}"
@@ -696,7 +761,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
             lines.append(line)
             details = []
             if wp.get("topic"):
-                details.append(f"领域: {wp['topic']}")
+                details.append(f"领域: {_topic_label(wp['topic'], names, wp['topic'])}")
             details.append(f"出现次数: {wp.get('times_seen', 1)}")
             if wp.get("first_seen"):
                 details.append(f"首次发现: {wp['first_seen'][:10]}")
@@ -726,24 +791,13 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         topics = load_topics(user_id)
         if (topics or settings.user_topics_path(user_id).exists()) and topic not in topics:
             return tool_error("invalid_topic", "该知识领域不存在，请先查询可用领域。", retryable=False)
-        try:
-            results = await asyncio.wait_for(
-                asyncio.to_thread(
-                    retrieve_topic_context, topic, query, user_id, 5,
-                ),
-                timeout=60.0,
-            )
-        except ValueError:
-            return tool_error("invalid_topic", "该知识领域不存在，请先查询可用领域。", retryable=False)
-        except asyncio.TimeoutError:
-            logger.warning(f"Knowledge base query timed out (60s) for topic={topic}")
-            return tool_error("retrieval_timeout", "知识库查询超时，请稍后重试。", retryable=True)
-        except Exception as e:
-            logger.warning(f"Knowledge base query failed: {e}")
-            return tool_error("retrieval_failed", "知识库查询失败，请检查知识库状态。", retryable=True)
+        topic_disp = topics.get(topic, {}).get("name", topic) if isinstance(topics, dict) else topic
+        results = await safe_retrieve_topic_context(
+            topic, query, user_id, top_k=5, timeout=60.0, build_if_missing=False,
+        )
         if not results:
-            return {"data": f"在「{topic}」知识库中没有找到与「{query}」相关的内容。"}
-        lines = [f"「{topic}」知识库检索结果 (共 {len(results)} 条):"]
+            return {"data": f"在「{topic_disp}」知识库中没有找到与「{query}」相关的内容（若索引正在后台构建，可稍后再试）。"}
+        lines = [f"「{topic_disp}」知识库检索结果 (共 {len(results)} 条):"]
         for i, chunk in enumerate(results, 1):
             lines.append(f"\n--- 片段 {i} ---\n{chunk}")
         return {"data": "\n".join(lines)}
@@ -1047,6 +1101,7 @@ def generate_welcome_back(user_id: str) -> str | None:
         return None
 
     parts = []
+    names = _topic_display_map(user_id, profile)
 
     # Last session info
     result = list_sessions(user_id=user_id, limit=1)
@@ -1057,7 +1112,8 @@ def generate_welcome_back(user_id: str) -> str | None:
         score = last.get("avg_score")
         date_str = last.get("created_at", "")[:10]
         if topic:
-            line = f"上次你练习了「{topic}」"
+            topic_disp = last.get("topic_name") or _topic_label(topic, names, topic)
+            line = f"上次你练习了「{topic_disp}」"
             if score is not None:
                 line += f"，得了 {score} 分"
             if date_str:

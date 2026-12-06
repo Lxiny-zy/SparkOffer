@@ -22,6 +22,7 @@ from backend.prompts.qa_arena import (
     SUMMARY_USER_TEMPLATE,
 )
 from backend.utils import request_context
+from backend.utils.files import atomic_write_text
 from backend.utils.sse_helpers import chunk_text as _chunk_text, chunk_reasoning as _chunk_reasoning, iter_chunks_with_idle
 
 logger = logging.getLogger("uvicorn")
@@ -777,10 +778,50 @@ async def stream_qa_regenerate(
             yield event
 
 
+def _qa_notes_dirs(user_id: str) -> tuple[Path, Path]:
+    """Return (canonical_notes_dir, legacy_notes_dir) for a user."""
+    return (
+        settings.user_data_dir(user_id) / "qa_notes",
+        settings.base_dir / "data" / "qa_notes" / user_id,
+    )
+
+
 def _write_summary_file(user_id: str, filename: str, content: str) -> None:
-    notes_dir = settings.base_dir / "data" / "qa_notes" / user_id
+    if not _SAFE_NAME_RE.match(filename):
+        raise ValueError(f"Unsafe QA summary filename: {filename!r}")
+    notes_dir, _legacy = _qa_notes_dirs(user_id)
     notes_dir.mkdir(parents=True, exist_ok=True)
-    (notes_dir / filename).write_text(content, encoding="utf-8")
+    atomic_write_text(notes_dir / filename, content)
+
+
+def delete_session_notes(session_id: str, user_id: str) -> int:
+    """Remove persisted QA summary markdown files for one session from both
+    canonical (`data/users/<uid>/qa_notes`) and legacy (`data/qa_notes/<uid>`)."""
+    if not isinstance(session_id, str) or not _SAFE_NAME_RE.match(session_id):
+        return 0
+    if not isinstance(user_id, str) or not _SAFE_NAME_RE.match(user_id):
+        return 0
+    suffix = f"-{session_id}.md"
+    removed = 0
+    for notes_dir in _qa_notes_dirs(user_id):
+        try:
+            resolved_dir = notes_dir.resolve()
+        except OSError:
+            continue
+        if not resolved_dir.is_dir():
+            continue
+        for candidate in resolved_dir.glob("*.md"):
+            if not candidate.name.endswith(suffix) or candidate.is_symlink():
+                continue
+            try:
+                resolved_file = candidate.resolve()
+                if resolved_dir not in resolved_file.parents:
+                    continue
+                resolved_file.unlink()
+                removed += 1
+            except OSError:
+                continue
+    return removed
 
 
 async def stream_generate_summary(
@@ -862,7 +903,7 @@ async def stream_generate_summary(
             from backend.embedding_tasks import schedule_session_memory_index
             schedule_session_memory_index(
                 session_id=session_id, topic=topic, summary=content[:4000],
-                weak_points=[], user_id=user_id, insight_text=content[:4000],
+                weak_points=[], user_id=user_id, insight_text="",
             )
         except Exception as e:
             logger.warning("Failed to schedule QA summary indexing: %s", e)
@@ -875,17 +916,20 @@ async def stream_generate_summary(
 
 
 def get_summary_file(session_id: str, user_id: str) -> tuple[str, str] | None:
-    """Find the most recent summary file for a session. Returns (content, filename) or None."""
-    notes_dir = settings.base_dir / "data" / "qa_notes" / user_id
-    if not notes_dir.exists():
+    """Find the most recent summary file for a session across canonical and legacy dirs."""
+    if not isinstance(session_id, str) or not _SAFE_NAME_RE.match(session_id):
         return None
     suffix = f"-{session_id}.md"
-    files = sorted(
-        (f for f in notes_dir.glob("*.md") if f.name.endswith(suffix)),
-        key=lambda f: f.stat().st_mtime,
-        reverse=True,
-    )
-    if not files:
+    candidates: list[Path] = []
+    for notes_dir in _qa_notes_dirs(user_id):
+        if not notes_dir.exists() or not notes_dir.is_dir():
+            continue
+        candidates.extend(
+            f for f in notes_dir.glob("*.md")
+            if f.name.endswith(suffix) and not f.is_symlink()
+        )
+    if not candidates:
         return None
-    f = files[0]
+    candidates.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+    f = candidates[0]
     return f.read_text(encoding="utf-8"), f.name

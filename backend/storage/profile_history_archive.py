@@ -348,6 +348,25 @@ def merge_profile_history(profile: dict, archived: dict[str, dict[str, list[Any]
     return profile
 
 
+def has_uncompacted_history(profile: dict, *, limit: int = PROFILE_HISTORY_LIMIT) -> bool:
+    """Return True if any weak-point history array exceeds the hot JSON window."""
+    points = profile.get("weak_points")
+    if isinstance(points, list):
+        for point in points:
+            if not isinstance(point, dict):
+                continue
+            for field in HISTORY_FIELDS:
+                items = point.get(field)
+                if isinstance(items, list) and len(items) > limit:
+                    return True
+    disputed = profile.get(DISPUTED_OBSERVATIONS)
+    if isinstance(disputed, dict):
+        for items in disputed.values():
+            if isinstance(items, list) and len(items) > limit:
+                return True
+    return False
+
+
 def compact_profile_history(profile: dict, *, limit: int = PROFILE_HISTORY_LIMIT) -> dict:
     """Build the JSON write projection without serializing the cold history."""
     def recent(items):

@@ -1,7 +1,8 @@
-import React, { lazy, Suspense, memo, useCallback, useEffect, useRef, useState } from "react";
-import { Eye, Loader2, Pencil } from "lucide-react";
+import React, { lazy, Suspense, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Eye, Loader2, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { MAX_INLINE_CORE_FILE_BYTES } from "../../api/interview";
 
 const Markdown = lazy(() => import("../../components/ChatBubble").then((m) => ({ default: m.Markdown })));
 
@@ -50,13 +51,23 @@ export const CoreFileEditor = memo(function CoreFileEditor({
 
   const dirty = draft !== savedContent;
   const lineCount = draft === "" ? 0 : draft.split("\n").length;
+  const draftByteSize = useMemo(() => new TextEncoder().encode(draft).length, [draft]);
+  const exceedsInlineLimit = draftByteSize > MAX_INLINE_CORE_FILE_BYTES;
 
   const triggerSave = useCallback(() => {
     if (!dirty || saving !== null || conflict) return;
+    if (
+      exceedsInlineLimit &&
+      !window.confirm(
+        `当前文档体积约 ${(draftByteSize / 1024).toFixed(1)} KB，超过 768 KB 在线直编阈值。保存后再次打开将切换为分段只读预览模式，确定继续保存吗？`,
+      )
+    ) {
+      return;
+    }
     cancelPendingSync();
     onSync(filename, draftRef.current);
     onSave(filename, draftRef.current);
-  }, [dirty, saving, conflict, cancelPendingSync, onSync, filename, onSave]);
+  }, [dirty, saving, conflict, exceedsInlineLimit, draftByteSize, cancelPendingSync, onSync, filename, onSave]);
 
   useEffect(() => {
     if (!dirty || saving !== null || conflict) return;
@@ -87,6 +98,17 @@ export const CoreFileEditor = memo(function CoreFileEditor({
 
   return (
     <div className="animate-fade-in">
+      {exceedsInlineLimit && (
+        <div
+          role="status"
+          className="mb-3 flex items-start gap-2 rounded-[6px] border border-orange/35 bg-orange/8 px-3.5 py-2.5 text-xs text-text"
+        >
+          <AlertTriangle size={14} className="text-orange shrink-0 mt-0.5" />
+          <span>
+            当前内容约 {(draftByteSize / 1024).toFixed(1)} KB，已超过 768 KB 在线直编阈值。保存后再次打开将进入分段只读预览模式，建议按章节拆分为多个文档。
+          </span>
+        </div>
+      )}
       {isMarkdown && (
         <div className="flex items-center gap-1 mb-2.5">
           <button

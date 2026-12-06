@@ -51,7 +51,7 @@ const MAX_RESUME_SIZE_BYTES = 30 * 1024 * 1024;
 
 type StudyMode = "new" | "review" | "saved";
 type SavedFilter = "all" | Familiarity | "unmarked";
-/** 散落 = one user-picked topic; 聚合 = resume-anchored index across all topics. */
+/** 按领域抽卡 (scatter) = one user-picked topic; 按简历出卡 (resume) = resume-anchored index across all topics. */
 type CardSource = "scatter" | "resume";
 type ResumeIndexJob = { kind: "build" } | { kind: "supplement"; pointIds?: string[] };
 
@@ -299,10 +299,15 @@ export default function KnowledgeTraining() {
     }
     if (source !== "resume") return;
     loadResumeIndex().then((state) => {
-      // The build endpoint attaches to any running index job (build or supplement).
-      if (state?.build.status === "building") runBuild();
+      if (state?.build?.status === "building") {
+        if (state.build.kind === "supplement") {
+          void runSupplement();
+        } else {
+          void runBuild();
+        }
+      }
     });
-  }, [source, loadResumeIndex, runBuild]);
+  }, [source, loadResumeIndex, runBuild, runSupplement]);
 
   // A rebuild can drop the anchor/point the user had scoped to; fall back to
   // the whole resume instead of sending ids the backend no longer knows.
@@ -642,8 +647,15 @@ export default function KnowledgeTraining() {
     try {
       const res = await reviewKnowledgeCard(cardId, value);
       const updated = res?.card;
+      const stampedAt = updated?.last_reviewed_at || new Date().toISOString();
       if (updated && updated.id) {
-        setCards((prev) => prev.map((c) => (c.id === cardId ? { ...c, ...updated } : c)));
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === cardId
+              ? { ...c, ...updated, last_reviewed_at: stampedAt }
+              : c,
+          ),
+        );
         if (
           updated.familiarity === "known" ||
           updated.familiarity === "uncertain" ||
@@ -651,6 +663,10 @@ export default function KnowledgeTraining() {
         ) {
           setFamiliarity((prev) => ({ ...prev, [cardId]: updated.familiarity as Familiarity }));
         }
+      } else {
+        setCards((prev) =>
+          prev.map((c) => (c.id === cardId ? { ...c, last_reviewed_at: stampedAt } : c)),
+        );
       }
       toast.success(formatReviewToast(value, updated, preview));
       loadAvailability(); // due/saved counts shifted
@@ -881,36 +897,43 @@ export default function KnowledgeTraining() {
               <button
                 type="button"
                 className={cn(
-                  "flex items-center gap-1 rounded px-3 py-1 transition-colors",
-                  !isResume ? "bg-primary text-primary-foreground" : "text-dim hover:text-text",
+                  "flex items-center gap-1 rounded px-3 py-1 border transition-colors cursor-pointer",
+                  !isResume
+                    ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
+                    : "border-transparent text-dim hover:text-text",
                 )}
                 onClick={() => switchSource("scatter")}
                 disabled={generating}
                 aria-pressed={!isResume}
-                title="散落：自选一个知识库，按该库生成卡片"
+                title="按领域抽卡：自选一个知识库，按该库原文生成卡片"
               >
-                <Layers size={13} /> 散落
+                <Layers size={13} /> 按领域抽卡
               </button>
               <button
                 type="button"
+                aria-label="按简历出卡（简历聚合）"
                 className={cn(
-                  "flex items-center gap-1 rounded px-3 py-1 transition-colors",
-                  isResume ? "bg-primary text-primary-foreground" : "text-dim hover:text-text",
+                  "flex items-center gap-1 rounded px-3 py-1 border transition-colors cursor-pointer",
+                  isResume
+                    ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
+                    : "border-transparent text-dim hover:text-text",
                 )}
                 onClick={() => switchSource("resume")}
                 disabled={generating}
                 aria-pressed={isResume}
-                title="聚合：按简历深度分析结果，跨全部知识库生成针对性卡片"
+                title="按简历出卡：基于简历深度分析结果，跨全部知识库聚合生成针对性卡片"
               >
-                <Target size={13} /> 聚合
+                <Target size={13} /> 按简历出卡
               </button>
             </div>
             <div className="flex rounded-md border border-[color:var(--sig-line-2)] p-0.5 text-sm">
               <button
                 type="button"
                 className={cn(
-                  "rounded px-3 py-1 transition-colors",
-                  studyMode === "new" ? "bg-primary text-primary-foreground" : "text-dim hover:text-text",
+                  "rounded px-3 py-1 border transition-colors cursor-pointer",
+                  studyMode === "new"
+                    ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
+                    : "border-transparent text-dim hover:text-text",
                 )}
                 onClick={() => setStudyMode("new")}
                 disabled={generating}
@@ -921,8 +944,10 @@ export default function KnowledgeTraining() {
               <button
                 type="button"
                 className={cn(
-                  "flex items-center gap-1 rounded px-3 py-1 transition-colors",
-                  studyMode === "review" ? "bg-primary text-primary-foreground" : "text-dim hover:text-text",
+                  "flex items-center gap-1 rounded px-3 py-1 border transition-colors cursor-pointer",
+                  studyMode === "review"
+                    ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
+                    : "border-transparent text-dim hover:text-text",
                 )}
                 onClick={() => setStudyMode("review")}
                 disabled={generating}
@@ -930,17 +955,18 @@ export default function KnowledgeTraining() {
               >
                 到期复习
                 {dueCount > 0 && (
-                  <span className={cn(
-                    "rounded-full px-1.5 text-[10px] font-mono",
-                    studyMode === "review" ? "bg-primary-foreground/20" : "bg-red/15 text-red",
-                  )}>{dueCount}</span>
+                  <span className="rounded-full px-1.5 text-[10px] font-mono bg-red/15 text-red">
+                    {dueCount}
+                  </span>
                 )}
               </button>
               <button
                 type="button"
                 className={cn(
-                  "flex items-center gap-1 rounded px-3 py-1 transition-colors",
-                  studyMode === "saved" ? "bg-primary text-primary-foreground" : "text-dim hover:text-text",
+                  "flex items-center gap-1 rounded px-3 py-1 border transition-colors cursor-pointer",
+                  studyMode === "saved"
+                    ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
+                    : "border-transparent text-dim hover:text-text",
                 )}
                 onClick={() => setStudyMode("saved")}
                 disabled={generating}
@@ -950,7 +976,7 @@ export default function KnowledgeTraining() {
                 {savedCount > 0 && (
                   <span className={cn(
                     "rounded-full px-1.5 text-[10px] font-mono",
-                    studyMode === "saved" ? "bg-primary-foreground/20" : "bg-secondary text-dim",
+                    studyMode === "saved" ? "bg-primary/15 text-primary" : "bg-secondary text-dim",
                   )}>{savedCount}</span>
                 )}
               </button>
@@ -1027,7 +1053,7 @@ export default function KnowledgeTraining() {
             <>
               <span className="flex items-center gap-1.5 text-text">
                 <Target size={13} className="text-dim" />
-                简历聚合
+                按简历出卡
               </span>
               <span className="flex items-center gap-1">
                 <FileText size={13} /> {resumeState?.resume?.filename || "未上传简历"}
@@ -1276,7 +1302,7 @@ export default function KnowledgeTraining() {
           )}
         </section>
 
-        <aside className="sig-workspace-rail min-w-0 xl:sticky xl:top-0 xl:self-start">
+        <aside className="sig-workspace-rail min-w-0 xl:self-start">
           <Card interactive={false}>
             <CardContent className="p-4">
               <div className="mb-2 flex items-center justify-between gap-2">
@@ -1344,9 +1370,9 @@ export default function KnowledgeTraining() {
                       onClick={() => handleSavedFilterChange(item.value)}
                       aria-pressed={savedFilter === item.value && retryWeakIds === null}
                       className={cn(
-                        "rounded border px-2 py-0.5 text-[11px] transition-colors",
+                        "rounded border px-2 py-0.5 text-[11px] transition-colors cursor-pointer",
                         savedFilter === item.value && retryWeakIds === null
-                          ? "border-primary bg-primary/15 text-primary font-medium"
+                          ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
                           : "border-border text-dim hover:text-text",
                       )}
                     >
@@ -1365,7 +1391,7 @@ export default function KnowledgeTraining() {
                   当前筛选下暂无卡片。
                 </div>
               ) : (
-                <div className="max-h-[52vh] space-y-1.5 overflow-y-auto pr-1">
+                <div className="space-y-1.5">
                   {stageCards.map((card, stageIdx) => {
                     const cardFam = familiarity[card.id];
                     const due = isCardDue(card);

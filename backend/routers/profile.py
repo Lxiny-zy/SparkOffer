@@ -1,10 +1,12 @@
 """Profile, topics, and history routes."""
+import asyncio
 import logging
 import os
 import re
 import shutil
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Depends, Query
@@ -15,8 +17,9 @@ from backend.indexer import (
     _touch_context_revision, filter_enabled_topics, index_mutation_lock,
     invalidate_topic_index, is_topic_enabled, load_topics, topics_transaction,
 )
-from backend.utils.files import atomic_write_text
+from backend.utils.files import atomic_write_text, file_mutation_lock_path
 from backend.memory import get_profile, _load_profile, profile_transaction
+from backend.storage.database import get_db
 from backend.storage.sessions import (
     get_session, list_sessions, list_sessions_by_topic,
     delete_session, list_distinct_topics, save_drill_progress,
@@ -45,6 +48,79 @@ class TopicUpdateRequest(BaseModel):
 class TopicBatchEnabledRequest(BaseModel):
     enabled: bool = Field(strict=True)
     keys: list[str] | None = Field(default=None, max_length=500)
+
+
+_WINDOWS_RESERVED_TOPIC_KEYS = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+_KNOWLEDGE_QUOTA_EXTS = frozenset({".md", ".txt", ".pdf", ".py"})
+_BUILTIN_TOPIC_NAMES = {"resume_gaps": "简历补充知识"}
+_RESUME_PHASE_PROGRESS = {
+    "greeting": "1/5 开场破冰",
+    "self_intro": "2/5 自我介绍",
+    "technical": "3/5 技术考察",
+    "tech_probe": "3/5 技术考察",
+    "project_deep_dive": "4/5 项目深挖",
+    "reverse_qa": "5/5 候选人反问",
+    "candidate_qa": "5/5 候选人反问",
+}
+
+
+def _format_resume_progress(
+    phase: object, *, is_finished: bool = False, reviewed: bool = False,
+) -> str:
+    raw = getattr(phase, "value", phase)
+    phase_str = str(raw).strip().lower() if raw is not None else ""
+    if "." in phase_str:
+        phase_str = phase_str.rsplit(".", 1)[-1]
+    if reviewed or is_finished or phase_str == "end":
+        return "5/5 面试结束"
+    return _RESUME_PHASE_PROGRESS.get(phase_str, "1/5 开场破冰")
+
+
+def _resolve_topic_names(user_id: str, profile: dict | None = None) -> dict[str, str]:
+    """Merge built-in, archived (deleted), and live topic key -> display-name maps."""
+    prof = profile if isinstance(profile, dict) else _load_profile(user_id)
+    archived = prof.get("archived_topic_names") if isinstance(prof, dict) else None
+    archived_map = {
+        str(k): str(v)
+        for k, v in (archived.items() if isinstance(archived, dict) else ())
+        if isinstance(k, str) and isinstance(v, str) and v.strip()
+    }
+    live_map = {
+        k: v.get("name", k)
+        for k, v in load_topics(user_id).items()
+        if isinstance(v, dict)
+    }
+    return {**_BUILTIN_TOPIC_NAMES, **archived_map, **live_map}
+
+
+def _enforce_topic_creation_quota(user_id: str, delta_bytes: int, delta_files: int = 1) -> None:
+    """Enforce per-user knowledge upload byte and file quotas before creating README.md."""
+    byte_limit = settings.knowledge_upload_quota_bytes
+    file_limit = settings.knowledge_upload_max_files_per_user
+    size = max(0, delta_bytes)
+    count = max(0, delta_files)
+    detail = "操作将超过个人知识库的容量或文件数上限"
+    if size > byte_limit or count > file_limit:
+        raise HTTPException(413, detail)
+    root = settings.user_knowledge_path(user_id)
+    if not root.exists():
+        return
+    for directory, _, files in os.walk(root):
+        for filename in files:
+            path = Path(directory) / filename
+            if path.suffix.lower() not in _KNOWLEDGE_QUOTA_EXTS or path.is_symlink():
+                continue
+            try:
+                size += path.stat().st_size
+            except FileNotFoundError:
+                continue
+            count += 1
+            if size > byte_limit or count > file_limit:
+                raise HTTPException(413, detail)
 
 
 # ── Topics ──
@@ -86,20 +162,28 @@ def create_topic(body: TopicCreateRequest, user_id: str = Depends(get_current_us
     key = re.sub(r'[^a-zA-Z0-9_-]', '', key)
     if not key:
         key = uuid.uuid4().hex[:8]
+    if key.casefold() in _WINDOWS_RESERVED_TOPIC_KEYS:
+        raise HTTPException(400, f"Topic key '{key}' is reserved")
 
+    readme_content = f"# {name}\n"
     dir_name = key
     topic_dir = settings.user_knowledge_path(user_id) / dir_name
     created_dir = False
     try:
         with topics_transaction(user_id) as topics:
-            if key in topics:
+            key_folded = key.casefold()
+            if key in topics or any(k.casefold() == key_folded for k in topics):
                 raise HTTPException(409, f"Topic '{key}' already exists")
+            readme = topic_dir / "README.md"
+            if not readme.exists():
+                _enforce_topic_creation_quota(
+                    user_id, len(readme_content.encode("utf-8")), delta_files=1,
+                )
             if not topic_dir.exists():
                 topic_dir.mkdir(parents=True, exist_ok=False)
                 created_dir = True
-            readme = topic_dir / "README.md"
             if not readme.exists():
-                atomic_write_text(readme, f"# {name}\n")
+                atomic_write_text(readme, readme_content)
             topics[key] = {"name": name, "icon": icon, "dir": dir_name, "enabled": enabled}
     except Exception:
         if created_dir and topic_dir.exists():
@@ -169,12 +253,18 @@ def delete_topic(key: str, user_id: str = Depends(get_current_user)):
     tombstone = knowledge_root / f".topic-delete-{uuid.uuid4().hex}"
     topic_dir = None
     moved = False
+    deleted_display_name: str | None = None
     with index_mutation_lock(key, user_id):
         try:
             with topics_transaction(user_id) as topics:
                 if key not in topics:
                     raise HTTPException(404, f"Topic '{key}' not found")
                 topic_info = topics[key]
+                deleted_display_name = (
+                    str(topic_info.get("name") or key).strip() or key
+                    if isinstance(topic_info, dict)
+                    else key
+                )
                 topic_dir = (knowledge_root / topic_info["dir"]).resolve()
                 if topic_dir == knowledge_root or knowledge_root not in topic_dir.parents:
                     raise HTTPException(400, "Invalid topic directory")
@@ -185,6 +275,26 @@ def delete_topic(key: str, user_id: str = Depends(get_current_user)):
                 # if invalidation or topics.json persistence fails.
                 invalidate_topic_index(key, user_id, strict=True)
                 delete_topic_cards(user_id=user_id, topic=key)
+                conn = get_db()
+                if conn.in_transaction:
+                    conn.rollback()
+                with conn:
+                    for table in ("pending_index_rebuilds", "question_embeddings"):
+                        has_tbl = conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                            (table,),
+                        ).fetchone()
+                        if has_tbl:
+                            conn.execute(
+                                f'DELETE FROM "{table}" WHERE user_id = ? AND topic = ?',
+                                (user_id, key),
+                            )
+                with profile_transaction(user_id, include_history=False) as prof:
+                    archived = prof.setdefault("archived_topic_names", {})
+                    if not isinstance(archived, dict):
+                        archived = {}
+                        prof["archived_topic_names"] = archived
+                    archived[key] = deleted_display_name
                 del topics[key]
         except Exception:
             if (
@@ -195,6 +305,14 @@ def delete_topic(key: str, user_id: str = Depends(get_current_user)):
             ):
                 os.replace(tombstone, topic_dir)
             raise
+
+    high_freq_file = settings.user_high_freq_path(user_id) / f"{key}.md"
+    for target in (high_freq_file, file_mutation_lock_path(high_freq_file)):
+        try:
+            if target.exists() or target.is_symlink():
+                target.unlink()
+        except OSError as exc:
+            logger.warning("Unable to remove deleted topic high_freq artifact %s: %s", target, exc)
 
     if tombstone.exists():
         try:
@@ -306,7 +424,7 @@ def get_user_profile(user_id: str = Depends(get_current_user)):
     # Profile stores topic *keys* (e.g. the hash key of a manually-created topic).
     # Attach a key→display-name map so the frontend renders 「大厂题库」 instead of
     # `cb8f7fc8`. Shallow-copied into the response so the stored profile isn't mutated.
-    names = {k: v.get("name", k) for k, v in load_topics(user_id).items()}
+    names = _resolve_topic_names(user_id, profile)
     return {**profile, "topic_names": names}
 
 
@@ -318,7 +436,7 @@ def export_user_profile(user_id: str = Depends(get_current_user)):
         return {"markdown": "# SparkOffer 学习画像\n\n暂无训练数据。", "filename": "profile.md"}
 
     # key→display-name：画像里存的是 topic key，导出时映射成可读名称。
-    names = {k: v.get("name", k) for k, v in load_topics(user_id).items()}
+    names = _resolve_topic_names(user_id, profile)
 
     lines = [
         "# SparkOffer 学习画像",
@@ -461,24 +579,27 @@ def generate_retrospective(topic: str, user_id: str = Depends(get_current_user))
         raise HTTPException(400, "该领域暂无训练记录")
 
     profile = _load_profile(user_id)
-    topic_display = {k: v["name"] for k, v in load_topics(user_id).items()}
+    topic_display = _resolve_topic_names(user_id, profile)
     topic_name = topic_display.get(topic, topic)
     mastery = profile.get("topic_mastery", {}).get(topic, {})
 
     # Short-circuit if the cached retrospective is already up-to-date (no newer sessions).
     retrospective_at = mastery.get("retrospective_at")
     if retrospective_at:
-        def _parse_dt(value: str | None) -> datetime | None:
+        def _parse_utc_dt(value: str | None) -> datetime | None:
             if not value:
                 return None
             try:
-                return datetime.fromisoformat(value)
+                dt = datetime.fromisoformat(value)
             except ValueError:
                 return None
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
 
-        retrospective_dt = _parse_dt(retrospective_at)
+        retrospective_dt = _parse_utc_dt(retrospective_at)
         session_update_times = [
-            dt for dt in (_parse_dt(s.get("updated_at") or s.get("created_at")) for s in sessions)
+            dt for dt in (_parse_utc_dt(s.get("updated_at") or s.get("created_at")) for s in sessions)
             if dt is not None
         ]
         newest_session_at = max(session_update_times, default=None)
@@ -550,11 +671,15 @@ def generate_retrospective(topic: str, user_id: str = Depends(get_current_user))
             yield sse_event({"type": "error", "message": "生成内容为空，请稍后重试。"})
             return
 
-        # Re-read under the lock: the pre-stream `profile` snapshot is minutes
-        # old by now and saving it would clobber any updates made meanwhile.
-        with profile_transaction(user_id) as fresh:
-            fresh.setdefault("topic_mastery", {}).setdefault(topic, {})["retrospective"] = retrospective
-            fresh["topic_mastery"][topic]["retrospective_at"] = datetime.now().isoformat()
+        # Re-read under the lock off the event loop: the pre-stream `profile`
+        # snapshot is minutes old by now and saving it would clobber concurrent
+        # updates; retrospective_at uses UTC to match SQLite session timestamps.
+        def _save_retrospective() -> None:
+            with profile_transaction(user_id, include_history=False) as fresh:
+                fresh.setdefault("topic_mastery", {}).setdefault(topic, {})["retrospective"] = retrospective
+                fresh["topic_mastery"][topic]["retrospective_at"] = datetime.now(timezone.utc).isoformat()
+
+        await asyncio.to_thread(_save_retrospective)
 
         yield sse_event({"type": "complete", "data": {
             "topic": topic, "topic_name": topic_name,
@@ -574,6 +699,10 @@ def get_review(session_id: str, user_id: str = Depends(get_current_user)):
         raise HTTPException(404, "Session not found.")
     if not session.get("review"):
         raise HTTPException(400, "Interview not yet reviewed.")
+    key = session.get("topic")
+    if key:
+        names = _resolve_topic_names(user_id)
+        session = {**session, "topic_name": names.get(key, key)}
     return session
 
 
@@ -594,7 +723,7 @@ def get_history(
     # created module. Attach the display name so 时光机 renders 「大厂题库」 instead
     # of the hash. Mirrors get_user_profile()'s topic_names handling; `topic`
     # stays the key for any key-based consumer.
-    names = {k: v.get("name", k) for k, v in load_topics(user_id).items()}
+    names = _resolve_topic_names(user_id)
     for item in result.get("items", []):
         key = item.get("topic")
         if key:
@@ -604,26 +733,35 @@ def get_history(
 
 @router.get("/interview/session/{session_id}")
 async def get_interview_session(session_id: str, user_id: str = Depends(get_current_user)):
-    """Full session state for resuming an in-progress drill / job_prep."""
-    import asyncio
+    """Full session state for resuming an in-progress drill / job_prep / resume."""
     session = await asyncio.to_thread(get_session, session_id, user_id=user_id)
     if not session:
         raise HTTPException(404, "Session not found.")
+    session = dict(session)
+    topic_key = session.get("topic")
+    if topic_key:
+        names = await asyncio.to_thread(_resolve_topic_names, user_id)
+        session["topic_name"] = names.get(topic_key, topic_key)
+    mode = session.get("mode")
     # Completed sessions (review written) are read-only history: do NOT
     # re-populate live_store, or /interview/end could re-evaluate them and
     # overwrite the original review + double-count profile/SR stats.
     if session.get("review"):
+        if mode == "resume":
+            session["progress"] = _format_resume_progress(None, reviewed=True)
         return session
     # Re-populate live_store if the backend has been restarted since session start
     from backend.live_store import drill_sessions, job_prep_sessions, save_live
-    mode = session.get("mode")
     if mode == "resume":
         meta = session.get("meta", {}) or {}
         if "resume_phase" in meta and "resume_is_finished" in meta:
+            raw_phase = getattr(meta.get("resume_phase"), "value", meta.get("resume_phase"))
+            is_done = bool(meta.get("resume_is_finished"))
             session["resume_state"] = {
-                "phase": meta.get("resume_phase"),
-                "is_finished": bool(meta.get("resume_is_finished")),
+                "phase": raw_phase,
+                "is_finished": is_done,
             }
+            session["progress"] = _format_resume_progress(raw_phase, is_finished=is_done)
         else:
             try:
                 from backend.graphs.resume_interview import compile_resume_interview
@@ -639,15 +777,25 @@ async def get_interview_session(session_id: str, user_id: str = Depends(get_curr
                         # (deleted checkpoints.db / cleaned thread). Chatting
                         # against an empty checkpoint would re-run init from
                         # START — surface it as unrecoverable instead.
-                        return {"phase": None, "is_finished": False,
-                                "recoverable": False}
+                        return {
+                            "phase": None,
+                            "is_finished": False,
+                            "recoverable": False,
+                        }
+                    raw_phase = getattr(values.get("phase"), "value", values.get("phase"))
+                    is_done = bool(values.get("is_finished"))
                     return {
-                        "phase": values.get("phase"),
-                        "is_finished": bool(values.get("is_finished")),
+                        "phase": raw_phase,
+                        "is_finished": is_done,
                         "recoverable": True,
                     }
 
-                session["resume_state"] = await asyncio.to_thread(_load_resume_state)
+                resume_state = await asyncio.to_thread(_load_resume_state)
+                session["resume_state"] = resume_state
+                session["progress"] = _format_resume_progress(
+                    resume_state.get("phase"),
+                    is_finished=bool(resume_state.get("is_finished")),
+                )
             except Exception as exc:
                 logger.warning(
                     "Could not restore resume graph state for %s: %s",
@@ -713,5 +861,5 @@ def get_interview_topics(user_id: str = Depends(get_current_user)):
     # Return {key, name} so the 时光机 filter shows 「大厂题库」 while still filtering
     # by the stored topic key (a hash for manually-created modules).
     keys = list_distinct_topics(user_id=user_id)
-    names = {k: v.get("name", k) for k, v in load_topics(user_id).items()}
+    names = _resolve_topic_names(user_id)
     return [{"key": k, "name": names.get(k, k)} for k in keys]

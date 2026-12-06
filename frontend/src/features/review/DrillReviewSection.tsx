@@ -23,6 +23,7 @@ export interface DrillReviewProps {
   questions: Question[] | null | undefined;
   answers: { question_id: number | string; answer: string }[] | null | undefined;
   topic: string | null | undefined;
+  topicName?: string | null;
   sessionId: string | undefined;
   cachedRefAnswers: Record<string, string>;
   ragEvalMetrics?: RAGEvalMetrics | null;
@@ -66,6 +67,7 @@ export function DrillReviewSection({
   questions,
   answers,
   topic,
+  topicName,
   sessionId,
   cachedRefAnswers,
   ragEvalMetrics,
@@ -87,7 +89,7 @@ export function DrillReviewSection({
     <>
       <HeroOverview
         eyebrow="DRILL REVIEW"
-        title={topic ? `${topic} · 训练复盘` : "训练复盘"}
+        title={(topicName || topic) ? `${topicName || topic} · 训练复盘` : "训练复盘"}
         subtitle="逐题点评、改进建议与参考答案，按时间线查看"
         summary={overall?.summary}
         avgScore={avgScore}

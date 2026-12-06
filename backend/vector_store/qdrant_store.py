@@ -87,7 +87,14 @@ class QdrantVectorStore(AbstractVectorStore):
         self._exists_cached = False      # collection 是否已确认存在（True 后不再查）
         self._dim: int | None = None     # collection 的向量维度（确认存在后缓存）
         self._space_index_ensured = False  # embedding_space 索引本进程是否已确认
+        self._reembed_needed = False     # 维度自愈后是否存在待后台重嵌入的存量记录
         self._lock = threading.Lock()
+
+    def consume_reembed_needed(self) -> bool:
+        with self._lock:
+            needed = self._reembed_needed
+            self._reembed_needed = False
+            return needed
 
     # ── collection 存在性 / 维度（懒探测 + 缓存） ──
 
@@ -125,6 +132,27 @@ class QdrantVectorStore(AbstractVectorStore):
         self._dim = int(size)
         return self._dim
 
+    def _create_collection_unlocked(self, dim: int) -> None:
+        self.client.create_collection(
+            self.collection_name,
+            vectors_config=low_memory_vector_params(dim),
+        )
+        # 在过滤字段上建 payload index，加速 multitenant 检索。
+        for field in ("user_id", "chunk_type", "topic", EMBEDDING_SPACE_KEY):
+            try:
+                self.client.create_payload_index(
+                    self.collection_name, field, PayloadSchemaType.KEYWORD,
+                )
+            except Exception as e:  # index 已存在等非致命错误
+                logger.debug("create_payload_index(%s) skipped: %s", field, e)
+        self._dim = dim
+        self._exists_cached = True
+        self._space_index_ensured = True
+        logger.info(
+            "Qdrant collection '%s' created (dim=%d, cosine)",
+            self.collection_name, dim,
+        )
+
     def _ensure_collection(self, dim: int) -> None:
         """确保 collection 存在并按 `dim` 建表。仅由 add() 调用（此时有真实向量维度）。"""
         if self._exists():
@@ -132,25 +160,60 @@ class QdrantVectorStore(AbstractVectorStore):
         with self._lock:
             if self._exists():  # double-checked：避免多线程并发重复建表
                 return
-            self.client.create_collection(
-                self.collection_name,
-                vectors_config=low_memory_vector_params(dim),
-            )
-            # 在过滤字段上建 payload index，加速 multitenant 检索。
-            for field in ("user_id", "chunk_type", "topic", EMBEDDING_SPACE_KEY):
-                try:
-                    self.client.create_payload_index(
-                        self.collection_name, field, PayloadSchemaType.KEYWORD,
+            self._create_collection_unlocked(dim)
+
+    def _self_heal_dimension_mismatch(
+        self, old_dim: int, new_dim: int, incoming_ids: set[str],
+    ) -> int:
+        """Scroll existing payloads, recreate collection at `new_dim`, and park
+        non-superseded historical points as stale (`embedding_space` omitted) so
+        zero tenant memories are lost and `memory_reembed` re-encodes them."""
+        with self._lock:
+            current_dim = self._collection_dim()
+            if current_dim is None:
+                self._create_collection_unlocked(new_dim)
+                return 0
+            if current_dim == new_dim:
+                return 0
+            existing_points = self._scroll_all(Filter(must=[]), True)
+            preserved: list[tuple[str, dict]] = []
+            for p in existing_points:
+                pid = str(p.id)
+                if pid in incoming_ids:
+                    continue
+                pl = dict(p.payload or {})
+                if not pl.get("user_id") or not pl.get("content"):
+                    continue
+                # Strip embedding_space so filtered search/iter_embeddings ignore
+                # the placeholder vector until memory_reembed re-encodes content.
+                pl.pop(EMBEDDING_SPACE_KEY, None)
+                preserved.append((pid, pl))
+
+            self.client.delete_collection(self.collection_name)
+            self._exists_cached = False
+            self._dim = None
+            self._space_index_ensured = False
+            self._create_collection_unlocked(new_dim)
+
+            if preserved:
+                placeholder = [1.0] + [0.0] * (new_dim - 1)
+                for start in range(0, len(preserved), _SCROLL_BATCH):
+                    chunk = preserved[start:start + _SCROLL_BATCH]
+                    self.client.upsert(
+                        self.collection_name,
+                        points=[
+                            PointStruct(id=pid, vector=placeholder, payload=pl)
+                            for pid, pl in chunk
+                        ],
                     )
-                except Exception as e:  # index 已存在等非致命错误
-                    logger.debug("create_payload_index(%s) skipped: %s", field, e)
-            self._dim = dim
-            self._exists_cached = True
-            self._space_index_ensured = True
-            logger.info(
-                "Qdrant collection '%s' created (dim=%d, cosine)",
-                self.collection_name, dim,
+                self._reembed_needed = True
+
+            logger.warning(
+                "Qdrant collection '%s' self-healed dimension mismatch (%d -> %d); "
+                "preserved %d historical payload(s) for background re-embedding.",
+                self.collection_name, old_dim, new_dim, len(preserved),
             )
+            return len(preserved)
 
     @staticmethod
     def _user_filter(user_id: str, chunk_type: str | None = None,
@@ -206,15 +269,6 @@ class QdrantVectorStore(AbstractVectorStore):
             return
         dim = len(records[0].embedding)
         self._ensure_collection(dim)
-        # 维度守卫：collection 已存在但维度与待写向量不符 —— 多半是换过 embedding
-        # 模型。此时静默 upsert 会被 Qdrant 拒绝（难懂的 400），故主动抛清晰错误。
-        existing = self._collection_dim()
-        if existing is not None and existing != dim:
-            raise RuntimeError(
-                f"Qdrant collection '{self.collection_name}' 维度={existing} 与待写 embedding "
-                f"维度={dim} 不一致（embedding 模型可能已变更）。请删除该 collection 后重新生成"
-                f"向量，或运行 `python -m scripts.migrate_memory_to_qdrant --recreate` 重建。"
-            )
         points = [
             PointStruct(
                 id=make_point_id(user_id, r.session_id, r.chunk_type, r.content, topic=r.topic, metadata=r.metadata),
@@ -223,6 +277,11 @@ class QdrantVectorStore(AbstractVectorStore):
             )
             for r in records
         ]
+        existing = self._collection_dim()
+        if existing is not None and existing != dim:
+            self._self_heal_dimension_mismatch(
+                existing, dim, {str(p.id) for p in points},
+            )
         self.client.upsert(self.collection_name, points=points)
 
     @staticmethod

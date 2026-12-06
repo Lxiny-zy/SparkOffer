@@ -94,7 +94,7 @@ export default function AdminAuditPanel() {
       <Card>
         <CardHeader>
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-tertiary/10 flex items-center justify-center">
+            <div className="w-9 h-9 rounded-[6px] bg-tertiary/10 flex items-center justify-center">
               <Users className="w-5 h-5 text-tertiary" />
             </div>
             <div>
@@ -156,7 +156,7 @@ export default function AdminAuditPanel() {
         <CardHeader>
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-primary/10 flex items-center justify-center">
+              <div className="w-9 h-9 rounded-[6px] bg-primary/10 flex items-center justify-center">
                 <ShieldCheck className="w-5 h-5 text-primary" />
               </div>
               <div>

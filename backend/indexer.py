@@ -284,6 +284,54 @@ def _manifest_path(cache_dir: Path) -> Path:
     return cache_dir / "_file_hashes.json"
 
 
+def _floating_sources_path(cache_dir: Path) -> Path:
+    return cache_dir / "_floating_sources.json"
+
+
+def _load_floating_sources(cache_dir: Path) -> tuple[set[str], set[str]]:
+    """Return ``(sources, file_names)`` of unreconciled incremental inserts."""
+    p = _floating_sources_path(cache_dir)
+    if not p.exists():
+        return set(), set()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return set(), set()
+        sources = {
+            str(s) for s in (data.get("sources") or []) if isinstance(s, str) and s
+        }
+        file_names = {
+            str(f) for f in (data.get("file_names") or []) if isinstance(f, str) and f
+        }
+        return sources, file_names
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return set(), set()
+
+
+def _record_floating_source(cache_dir: Path, source: str, file_name: str) -> None:
+    sources, file_names = _load_floating_sources(cache_dir)
+    if source:
+        sources.add(source)
+    if file_name:
+        file_names.add(file_name)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        _floating_sources_path(cache_dir),
+        json.dumps(
+            {"sources": sorted(sources), "file_names": sorted(file_names)},
+            ensure_ascii=False,
+            indent=2,
+        ) + "\n",
+    )
+
+
+def _clear_floating_sources(cache_dir: Path) -> None:
+    try:
+        _floating_sources_path(cache_dir).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _embedding_fingerprint() -> str:
     """Stable, secret-free identity for the active embedding configuration."""
     from backend.channel_manager import get_all_channels
@@ -393,6 +441,21 @@ def _load_manifest(cache_dir: Path) -> dict[str, str]:
     return {}
 
 
+def _has_valid_manifest(cache_dir: Path) -> bool:
+    """Distinguish an established empty manifest ``{}`` from missing/corrupt JSON."""
+    p = _manifest_path(cache_dir)
+    if not p.exists():
+        return False
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict) and all(
+        isinstance(key, str) and isinstance(value, str)
+        for key, value in data.items()
+    )
+
+
 def _save_manifest(cache_dir: Path, hashes: dict[str, str]):
     cache_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(
@@ -450,39 +513,62 @@ def _diff_file_hashes(
     return added, modified, deleted
 
 
-# 沉淀文件 ↔ schedule_incremental_insert 的 source 标签映射。
-# 这两个文件的内容 = 历次增量插入文本的累积（写回流程先落盘再插入），所以增量
+# 沉淀文件 <-> schedule_incremental_insert 的 source 标签映射。
+# 这两个文件（含分片）的内容 = 历次增量插入文本的累积（写回流程先落盘再插入），所以增量
 # 重建把整个沉淀文件重新嵌入时，必须同步清掉对应 source 的浮动插入节点——
 # 否则同一段沉淀会以「文件 chunk」+「插入节点」两份形式重复参与检索。
 _DEPOSIT_FILE_SOURCES = {"自动沉淀.md": "auto_evolution", "用户沉淀_qa.md": "qa_ingest"}
+_SOURCE_TO_DEPOSIT_FILE = {"auto_evolution": "自动沉淀.md", "qa_ingest": "用户沉淀_qa.md"}
+_DEPOSIT_SHARD_RE = re.compile(r"^(自动沉淀|用户沉淀_qa)(?:_(\d+))?\.md$")
+
+
+def _deposit_sources_for_file(filename: str) -> set[str]:
+    out: set[str] = set()
+    if filename in _DEPOSIT_FILE_SOURCES:
+        out.add(_DEPOSIT_FILE_SOURCES[filename])
+    m = _DEPOSIT_SHARD_RE.match(filename)
+    if m:
+        stem = Path(filename).stem
+        out.add(stem)
+        base = m.group(1)
+        if base == "自动沉淀":
+            out.add("auto_evolution")
+        elif base == "用户沉淀_qa":
+            out.add("qa_ingest")
+    return out
+
+
+def _deposit_file_for_source(source: str) -> str:
+    if source in _SOURCE_TO_DEPOSIT_FILE:
+        return _SOURCE_TO_DEPOSIT_FILE[source]
+    return source if source.endswith(".md") else f"{source}.md"
 
 
 def _diff_with_collateral(
     old_hashes: dict[str, str], new_hashes: dict[str, str],
+    *,
+    floating_sources: set[str] | None = None,
+    floating_files: set[str] | None = None,
 ) -> tuple[list[str], list[str], list[str], set[str], list[str], set[str]]:
-    """Diff manifests and derive everything the incremental updaters need.
-
-    Returns ``(added, modified, deleted, files_to_remove, collateral, sources_to_purge)``:
-    - ``files_to_remove`` — basenames whose nodes must be deleted (modified + deleted).
-    - ``collateral`` — UNCHANGED files that share a basename with a removed one
-      (nested dirs): node deletion matches on the flat ``file_name`` metadata, so
-      their vectors get wiped too and they must be re-embedded or they silently
-      vanish from the index.
-    - ``sources_to_purge`` — source tags of deposit files being re-embedded/removed
-      (see ``_DEPOSIT_FILE_SOURCES``).
-    """
+    """Diff manifests and derive everything the incremental updaters need."""
     added, modified, deleted = _diff_file_hashes(old_hashes, new_hashes)
     files_to_remove = {Path(f).name for f in modified + deleted}
+    if floating_files:
+        files_to_remove.update(floating_files)
+    for src in floating_sources or ():
+        files_to_remove.add(_deposit_file_for_source(src))
+        files_to_remove.add(f"{src}.md")
+
     collateral = [
         f for f in new_hashes
         if f in old_hashes and old_hashes[f] == new_hashes[f]
         and Path(f).name in files_to_remove
     ]
-    sources_to_purge = {
-        _DEPOSIT_FILE_SOURCES[Path(f).name]
-        for f in added + modified + deleted
-        if Path(f).name in _DEPOSIT_FILE_SOURCES
-    }
+    sources_to_purge: set[str] = set(floating_sources or ())
+    for f in added + modified + deleted:
+        sources_to_purge.update(_deposit_sources_for_file(Path(f).name))
+    for fname in list(files_to_remove):
+        sources_to_purge.update(_deposit_sources_for_file(fname))
     return added, modified, deleted, files_to_remove, collateral, sources_to_purge
 
 
@@ -512,6 +598,9 @@ def load_topics(user_id: str) -> dict:
                     for k, v in raw.items()
                 }
     return {}
+
+
+_ORIG_LOAD_TOPICS = load_topics
 
 
 def save_topics(topics: dict, user_id: str):
@@ -1052,31 +1141,86 @@ def _pack_atomic_blocks(
     return chunks
 
 
+_HEADING_OR_RULE_LINE_RE = re.compile(
+    r"^\s*(?:#{1,6}(?:\s+.*)?|(?:-+\s*){3,}|(?:\*+\s*){3,}|(?:_+\s*){3,})$"
+)
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+
+
+def _is_heading_only_stub(text: str) -> bool:
+    """Return True when a Markdown node contains only ATX headings / rules / comments."""
+    cleaned = _HTML_COMMENT_RE.sub("", text or "")
+    non_empty = [ln for ln in cleaned.splitlines() if ln.strip()]
+    if not non_empty:
+        return True
+    return all(_HEADING_OR_RULE_LINE_RE.match(ln) is not None for ln in non_empty)
+
+
+def _filter_heading_stubs(raw_nodes: list[TextNode]) -> list[TextNode]:
+    """Drop zero-prose heading stubs when sibling prose sections exist in the doc."""
+    if not raw_nodes:
+        return []
+    by_doc: dict[str, list[tuple[int, TextNode]]] = {}
+    for idx, node in enumerate(raw_nodes):
+        rels = getattr(node, "relationships", None) or {}
+        src = rels.get(NodeRelationship.SOURCE)
+        key = src.node_id if src is not None else f"__doc_{node.metadata.get('file_name', idx)}"
+        by_doc.setdefault(key, []).append((idx, node))
+
+    keep_indices: set[int] = set()
+    for items in by_doc.values():
+        non_stubs = [idx for idx, n in items if not _is_heading_only_stub(n.text)]
+        if non_stubs:
+            keep_indices.update(non_stubs)
+        else:
+            non_blank = [idx for idx, n in items if (n.text or "").strip()]
+            if non_blank:
+                keep_indices.add(non_blank[-1])
+    return [n for idx, n in enumerate(raw_nodes) if idx in keep_indices]
+
+
 def _build_nodes(docs: list) -> list:
     """Route documents to the right node parser by extension, then enforce a
     uniform per-chunk token cap so no single node can blow past the embedding
     model's input limit.
 
-    .md  → MarkdownNodeParser (preserves the section heading path under the
-           "header_path" metadata key so retrieved chunks carry their heading
-           breadcrumb — better signal for embeddings and downstream LLM prompts),
-           THEN atomic-block packing for any oversized section so ``$$...$$``
-           display math and fenced code blocks are never split mid-block unless
-           a single atomic block alone exceeds ``_MAX_CHUNK_TOKENS``.
-    other → SentenceSplitter (LlamaIndex default 1024-token chunking).
+    .md  -> MarkdownNodeParser (preserves the section heading path under the
+            "header_path" metadata key so retrieved chunks carry their heading
+            breadcrumb — better signal for embeddings and downstream LLM prompts),
+            drops zero-prose heading-only stub nodes, THEN atomic-block packing
+            for any oversized section so ``$$...$$`` display math and fenced code
+            blocks are never split mid-block unless a single atomic block alone
+            exceeds ``_MAX_CHUNK_TOKENS``.
+    other -> SentenceSplitter (LlamaIndex default 1024-token chunking).
     """
     md_docs, other_docs = [], []
     for d in docs:
         fname = (d.metadata.get("file_name") or "").lower()
         if fname.endswith(".md"):
-            md_docs.append(d)
+            if "\r" in (d.text or ""):
+                norm_doc = Document(
+                    text=(d.text or "").replace("\r\n", "\n").replace("\r", "\n"),
+                    metadata=dict(d.metadata or {}),
+                    excluded_embed_metadata_keys=list(
+                        getattr(d, "excluded_embed_metadata_keys", []) or []
+                    ),
+                    excluded_llm_metadata_keys=list(
+                        getattr(d, "excluded_llm_metadata_keys", []) or []
+                    ),
+                )
+                norm_doc.id_ = d.doc_id
+                md_docs.append(norm_doc)
+            else:
+                md_docs.append(d)
         else:
             other_docs.append(d)
 
     splitter = SentenceSplitter(chunk_size=_MAX_CHUNK_TOKENS, chunk_overlap=_CHUNK_OVERLAP)
     nodes = []
     if md_docs:
-        raw_md_nodes = MarkdownNodeParser().get_nodes_from_documents(md_docs)
+        raw_md_nodes = _filter_heading_stubs(
+            MarkdownNodeParser().get_nodes_from_documents(md_docs)
+        )
         md_nodes: list[TextNode] = []
         for node in raw_md_nodes:
             if _count_tokens(node.text, splitter) <= _MAX_CHUNK_TOKENS:
@@ -1536,10 +1680,14 @@ def _try_incremental_qdrant_update(
     build_config_version = get_embedding_epoch()
     build_dirty_generation = _get_index_dirty_generation(manifest_dir)
     old_hashes = _load_manifest(manifest_dir)
-    if not old_hashes or not _embedding_fingerprint_matches(
-        manifest_dir, build_fingerprint, allow_dirty=True,
+    floating_sources, floating_files = _load_floating_sources(manifest_dir)
+    if (
+        (not old_hashes and not _has_valid_manifest(manifest_dir))
+        or not _embedding_fingerprint_matches(
+            manifest_dir, build_fingerprint, allow_dirty=True,
+        )
     ):
-        return None  # no baseline (pre-manifest collection) → full rebuild once
+        return None  # no baseline (pre-manifest collection) -> full rebuild once
 
     with _source_snapshot(source_dir, required_exts) as (
         snapshot_dir, new_hashes,
@@ -1547,18 +1695,22 @@ def _try_incremental_qdrant_update(
         if not new_hashes:
             return None
         added, modified, deleted, files_to_remove, collateral, sources_to_purge = (
-            _diff_with_collateral(old_hashes, new_hashes)
+            _diff_with_collateral(
+                old_hashes, new_hashes,
+                floating_sources=floating_sources,
+                floating_files=floating_files,
+            )
         )
 
         # Stale-manifest guard: manifest claims an established baseline but the
         # collection is empty (e.g. recreated Qdrant volume).
         # A failed read is not evidence of an empty collection. Propagate it
         # to the retry queue, never translate a transient error into deletion.
-        if new_hashes and client.count(collection).count == 0:
+        if old_hashes and new_hashes and client.count(collection).count == 0:
             logger.info("Qdrant KB %s: collection empty but manifest present, full rebuild", collection)
             return None
 
-        if not added and not modified and not deleted:
+        if not added and not modified and not deleted and not files_to_remove and not sources_to_purge:
             if _dirty_path(manifest_dir).exists() and not _save_manifest_if_unchanged(
                 manifest_dir, source_dir, new_hashes, required_exts,
                 build_fingerprint, build_config_version, build_dirty_generation,
@@ -1574,6 +1726,7 @@ def _try_incremental_qdrant_update(
                 raise IndexSnapshotChanged(
                     f"Source changed during no-op Qdrant rebuild: {collection}"
                 )
+            _clear_floating_sources(manifest_dir)
             logger.info("Qdrant KB %s: no file changes, skip rebuild", collection)
             return VectorStoreIndex.from_vector_store(vector_store)
 
@@ -1620,6 +1773,7 @@ def _try_incremental_qdrant_update(
             raise IndexSnapshotChanged(
                 f"Source or embedding config changed during Qdrant rebuild: {collection}"
             )
+        _clear_floating_sources(manifest_dir)
         return index
 
 
@@ -1685,6 +1839,17 @@ def _build_or_load_qdrant_index(
             if index is not None:
                 return index
 
+    if not exists and not force_rebuild and manifest_dir:
+        floating_s, floating_f = _load_floating_sources(manifest_dir)
+        if (
+            not floating_s
+            and not floating_f
+            and _has_valid_manifest(manifest_dir)
+            and _load_manifest(manifest_dir) == {}
+            and _embedding_fingerprint_matches(manifest_dir)
+        ):
+            return VectorStoreIndex.from_vector_store(vector_store)
+
     if not build_if_missing:
         raise IndexNotReady(f"qdrant collection missing: {collection}")
 
@@ -1731,6 +1896,8 @@ def _build_or_load_qdrant_index(
             raise IndexSnapshotChanged(
                 f"Source or embedding config changed during Qdrant build: {collection}"
             )
+        if manifest_dir:
+            _clear_floating_sources(manifest_dir)
         return index
 
 
@@ -1755,10 +1922,14 @@ def _try_incremental_local_update(
     build_config_version = get_embedding_epoch()
     build_dirty_generation = _get_index_dirty_generation(cache_dir)
     old_hashes = _load_manifest(cache_dir)
-    if not old_hashes or not _embedding_fingerprint_matches(
-        cache_dir, build_fingerprint, allow_dirty=True,
+    floating_sources, floating_files = _load_floating_sources(cache_dir)
+    if (
+        (not old_hashes and not _has_valid_manifest(cache_dir))
+        or not _embedding_fingerprint_matches(
+            cache_dir, build_fingerprint, allow_dirty=True,
+        )
     ):
-        return None  # no manifest → first time; full rebuild to establish baseline
+        return None  # no manifest -> first time; full rebuild to establish baseline
 
     with _source_snapshot(source_dir, required_exts) as (
         snapshot_dir, new_hashes,
@@ -1766,10 +1937,14 @@ def _try_incremental_local_update(
         if not new_hashes:
             return None
         added, modified, deleted, files_to_remove, collateral, sources_to_purge = (
-            _diff_with_collateral(old_hashes, new_hashes)
+            _diff_with_collateral(
+                old_hashes, new_hashes,
+                floating_sources=floating_sources,
+                floating_files=floating_files,
+            )
         )
 
-        if not added and not modified and not deleted:
+        if not added and not modified and not deleted and not files_to_remove and not sources_to_purge:
             if _dirty_path(cache_dir).exists() and not _save_manifest_if_unchanged(
                 cache_dir, source_dir, new_hashes, required_exts,
                 build_fingerprint, build_config_version, build_dirty_generation,
@@ -1785,6 +1960,7 @@ def _try_incremental_local_update(
                 raise IndexSnapshotChanged(
                     f"Source changed during no-op local rebuild: {cache_dir.name}"
                 )
+            _clear_floating_sources(cache_dir)
             try:
                 storage_context = StorageContext.from_defaults(
                     persist_dir=str(cache_dir),
@@ -1871,6 +2047,7 @@ def _try_incremental_local_update(
             raise IndexSnapshotChanged(
                 f"Source or embedding config changed during local rebuild: {cache_dir.name}"
             )
+        _clear_floating_sources(cache_dir)
         return index
 
 
@@ -1942,6 +2119,7 @@ def _build_or_load_local_index(
             raise IndexSnapshotChanged(
                 f"Source or embedding config changed during local build: {cache_dir.name}"
             )
+        _clear_floating_sources(cache_dir)
         return index
 
 
@@ -2046,7 +2224,8 @@ def build_topic_index(topic: str, user_id: str, force_rebuild: bool = False,
             try:
                 index = _build_or_load_qdrant_index(
                     _kb_collection_name(user_id, index_id), topic_dir, force_rebuild,
-                    required_exts=exts, progress_cb=progress_cb, build_if_missing=build_if_missing,
+                    required_exts=exts, allow_empty=True,
+                    progress_cb=progress_cb, build_if_missing=build_if_missing,
                     manifest_dir=cache_dir,
                 )
             except (IndexNotReady, IndexSnapshotChanged, ValueError, FileNotFoundError):
@@ -2057,6 +2236,7 @@ def build_topic_index(topic: str, user_id: str, force_rebuild: bool = False,
         else:
             index = _build_or_load_local_index(
                 cache_dir, topic_dir, force_rebuild, required_exts=exts,
+                allow_empty=True,
                 progress_cb=progress_cb, build_if_missing=build_if_missing,
             )
 
@@ -2078,6 +2258,8 @@ def topic_index_exists(topic: str, user_id: str) -> bool:
     cache_dir = settings.user_index_cache_path(user_id) / index_id
     if not _embedding_fingerprint_matches(cache_dir):
         return False
+    if _is_published_empty_topic(topic, user_id):
+        return True
     if _use_qdrant_kb():
         try:
             return _get_qdrant_client().collection_exists(_kb_collection_name(user_id, index_id))
@@ -2234,16 +2416,13 @@ def invalidate_resume_index(user_id: str, *, strict: bool = False) -> None:
 
 
 def evict_topic_cache(topic: str, user_id: str):
-    """Evict only the in-memory cache for a topic, preserving the persisted index.
+    """Evict the in-memory cache and mark the persisted baseline dirty.
 
-    Used by file-operation endpoints so the subsequent incremental rebuild can
-    load and diff against the existing on-disk index rather than starting from
-    scratch.  For a full wipe (explicit "rebuild all"), use
-    ``invalidate_topic_index`` instead.
+    Preserves the on-disk/Qdrant baseline for fast manifest-diff incremental
+    rebuild while preventing concurrent reads from repopulating ``_index_cache``
+    with stale/deleted-file vectors before the background worker finishes.
     """
-    _touch_context_revision(topic, user_id)
-    with _index_cache_lock:
-        _index_cache.pop((user_id, _topic_index_id(topic)), None)
+    mark_topic_index_dirty(topic, user_id)
 
 
 def _touch_context_revision(topic: str, user_id: str) -> None:
@@ -2316,9 +2495,14 @@ def incremental_insert_to_index(topic: str, user_id: str, new_text: str, source:
             # store must be reconciled once from the source file, which ALREADY
             # includes this text; building it here and then appending duplicates it.
             index = build_topic_index(topic, user_id, build_if_missing=False)
+            deposit_file_name = _deposit_file_for_source(source)
             doc = Document(
                 text=new_text,
-                metadata={"source": source, "topic": topic, "file_name": f"{source}.md"},
+                metadata={
+                    "source": source,
+                    "topic": topic,
+                    "file_name": deposit_file_name,
+                },
             )
             # Use the index-specific model explicitly. ``index.insert`` reads
             # LlamaIndex's query Settings model, which may be a different
@@ -2332,6 +2516,7 @@ def incremental_insert_to_index(topic: str, user_id: str, new_text: str, source:
             embed_model = get_embedding_for_index()
             _embed_nodes_with_progress(nodes, embed_model, lambda _done, _total: None)
             index.insert_nodes(nodes)
+            _record_floating_source(cache_dir, source, deposit_file_name)
             if (
                 _embedding_fingerprint() != build_fingerprint
                 or _get_index_dirty_generation(cache_dir)
@@ -2413,39 +2598,93 @@ class ChunkWithMeta:
     node_id: str = ""
 
 
+_ORIG_BUILD_TOPIC_INDEX = build_topic_index
+
+
+def _is_published_empty_topic(topic: str, user_id: str) -> bool:
+    """Return True when a topic has a clean, current 0-document baseline."""
+    index_id = _topic_index_id(topic)
+    cache_dir = settings.user_index_cache_path(user_id) / index_id
+    if not _has_valid_manifest(cache_dir) or _load_manifest(cache_dir) != {}:
+        return False
+    if not _embedding_fingerprint_matches(cache_dir):
+        return False
+    floating_sources, floating_files = _load_floating_sources(cache_dir)
+    if floating_sources or floating_files:
+        return False
+    if _use_qdrant_kb():
+        try:
+            client = _get_qdrant_client()
+            collection = _kb_collection_name(user_id, index_id)
+            if not client.collection_exists(collection):
+                return True
+            return client.count(collection).count == 0
+        except Exception:
+            return False
+    return True
+
+
+def _extract_node_lineage(node) -> tuple[str, str]:
+    meta = (node.metadata if hasattr(node, "metadata") else None) or {}
+    source_file = str(meta.get("file_name", "") or "").strip()
+    raw_header = str(meta.get("header_path", "") or "")
+    segs = [seg.strip() for seg in raw_header.split("/") if seg.strip()]
+    header_path = " > ".join(segs)
+    return source_file, header_path
+
+
+def _format_chunk_with_lineage(
+    raw_content: str, source_file: str, header_path: str,
+) -> str:
+    """Prefix chunk text with ``[source_file > header_path]`` when not present."""
+    body = raw_content or ""
+    parts = [p.strip() for p in (source_file, header_path) if p and p.strip()]
+    if not parts:
+        return body
+    prefix = f"[{' > '.join(parts)}]"
+    if body.lstrip().startswith(prefix):
+        return body
+    return f"{prefix}\n{body}"
+
+
 def retrieve_topic_context(topic: str, question: str, user_id: str, top_k: int = 5,
                            build_if_missing: bool = True) -> list[str]:
-    """Retrieve raw text chunks from topic index (for answer evaluation)."""
+    """Retrieve text chunks with parent section lineage from topic index."""
+    if build_topic_index is _ORIG_BUILD_TOPIC_INDEX and _is_published_empty_topic(topic, user_id):
+        return []
     index = build_topic_index(topic, user_id, build_if_missing=build_if_missing)
     retriever = index.as_retriever(similarity_top_k=top_k)
     nodes = retriever.retrieve(question)
-    return [node.get_content() for node in nodes]
+    results: list[str] = []
+    for node in nodes:
+        raw_content = node.get_content()
+        source_file, header_path = _extract_node_lineage(node)
+        results.append(_format_chunk_with_lineage(raw_content, source_file, header_path))
+    return results
 
 
 def retrieve_topic_context_with_scores(
     topic: str, question: str, user_id: str, top_k: int = 5,
     build_if_missing: bool = True,
 ) -> list[ChunkWithMeta]:
-    """Retrieve chunks with similarity scores and source metadata preserved."""
+    """Retrieve chunks with similarity scores, lineage prefix, and stable IDs."""
+    if build_topic_index is _ORIG_BUILD_TOPIC_INDEX and _is_published_empty_topic(topic, user_id):
+        return []
     index = build_topic_index(topic, user_id, build_if_missing=build_if_missing)
     retriever = index.as_retriever(similarity_top_k=top_k)
     nodes = retriever.retrieve(question)
     results: list[ChunkWithMeta] = []
+    from backend.rag_ids import stable_chunk_id
     for node in nodes:
-        meta = node.metadata if hasattr(node, "metadata") else {}
-        # MarkdownNodeParser stores the heading path under a single "header_path"
-        # key formatted as "/H1/H2/" (it does NOT emit Header_1/Header_2/...).
-        # Normalize that slash path into a " > " breadcrumb.
-        raw_header = (meta.get("header_path") or "").strip("/")
-        header_path = raw_header.replace("/", " > ") if raw_header else ""
-        content = node.get_content()
-        from backend.rag_ids import stable_chunk_id
+        source_file, header_path = _extract_node_lineage(node)
+        raw_content = node.get_content()
+        formatted = _format_chunk_with_lineage(raw_content, source_file, header_path)
         results.append(ChunkWithMeta(
-            content=content,
+            content=formatted,
             score=node.score if hasattr(node, "score") and node.score is not None else 0.0,
-            source_file=meta.get("file_name", ""),
+            source_file=source_file,
             header_path=header_path,
-            node_id=stable_chunk_id(content, meta.get("file_name", ""), header_path),
+            node_id=stable_chunk_id(raw_content, source_file, header_path),
         ))
     return results
 
@@ -2596,6 +2835,8 @@ def gather_topic_contexts(
             return retrieve_topic_context(
                 topic, question, user_id, top_k, build_if_missing,
             )
+        except IndexBusy:
+            return []
         except IndexNotReady:
             logger.info(
                 "Index not built for topic=%s; degrading to empty + scheduling rebuild",

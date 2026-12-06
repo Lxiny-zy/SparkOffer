@@ -1,8 +1,11 @@
-import React, { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
   Clock,
+  Download,
   Eye,
   FileCode,
   FileText,
@@ -17,10 +20,15 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import type {
-  ChunkCounts,
-  KnowledgeStats,
-  RebuildTaskStatus,
+import { toast } from "sonner";
+import {
+  DEFAULT_CORE_PREVIEW_LIMIT,
+  MAX_INLINE_CORE_FILE_BYTES,
+  downloadCoreKnowledgeRaw,
+  getCoreKnowledgeFile,
+  type ChunkCounts,
+  type KnowledgeStats,
+  type RebuildTaskStatus,
 } from "../../api/interview";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -184,6 +192,16 @@ export function KnowledgeTopicWorkspace({
   const [dragOver, setDragOver] = useState(false);
   const [hfMode, setHfMode] = useState<"edit" | "preview">("edit");
   const [fileQuery, setFileQuery] = useState("");
+  const [largePreviewMode, setLargePreviewMode] = useState<"raw" | "markdown">("markdown");
+  const [downloadingRaw, setDownloadingRaw] = useState(false);
+  const [windowPreview, setWindowPreview] = useState<{
+    key: string;
+    offset: number;
+    content: string;
+    hasMore: boolean;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
 
   const topicInfo = topics[selected];
   const topicName = topicInfo?.name || selected;
@@ -202,6 +220,90 @@ export function KnowledgeTopicWorkspace({
   const activeFile = activeFilename
     ? visibleCoreFiles.find((f) => f.filename === activeFilename) ?? null
     : null;
+  const activeFileKey = activeFile ? `${selected}:${activeFile.filename}` : "";
+  const activeLoadedBytes = useMemo(
+    () => (activeFile?.content !== undefined ? new TextEncoder().encode(activeFile.content).length : 0),
+    [activeFile?.content],
+  );
+  const isLargeReadOnlyFile = Boolean(
+    activeFile &&
+      (activeFile.size ?? 0) > MAX_INLINE_CORE_FILE_BYTES &&
+      (activeFile.content === undefined || activeLoadedBytes < (activeFile.size ?? 0)),
+  );
+
+  const loadWindowSlice = useCallback(
+    async (topicKey: string, filename: string, nextOffset: number) => {
+      const sliceKey = `${topicKey}:${filename}`;
+      setWindowPreview((prev) => ({
+        key: sliceKey,
+        offset: nextOffset,
+        content: prev?.key === sliceKey ? prev.content : "",
+        hasMore: prev?.key === sliceKey ? prev.hasMore : false,
+        loading: true,
+        error: null,
+      }));
+      try {
+        const data = await getCoreKnowledgeFile(topicKey, filename, {
+          offset: nextOffset,
+          limit: DEFAULT_CORE_PREVIEW_LIMIT,
+        });
+        const text = typeof data?.content === "string" ? data.content : "";
+        const hasMore =
+          typeof data?.has_more === "boolean"
+            ? data.has_more
+            : text.length >= DEFAULT_CORE_PREVIEW_LIMIT;
+        setWindowPreview({
+          key: sliceKey,
+          offset: nextOffset,
+          content: text,
+          hasMore,
+          loading: false,
+          error: null,
+        });
+      } catch (err: unknown) {
+        setWindowPreview((prev) => ({
+          key: sliceKey,
+          offset: nextOffset,
+          content: prev?.key === sliceKey ? prev.content : "",
+          hasMore: false,
+          loading: false,
+          error: err instanceof Error ? err.message : "加载预览片段失败",
+        }));
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!activeFile || !isLargeReadOnlyFile) return;
+    if (windowPreview?.key === activeFileKey) return;
+    if (activeFile.content !== undefined) {
+      setWindowPreview({
+        key: activeFileKey,
+        offset: 0,
+        content: activeFile.content,
+        hasMore: activeFile.content.length >= DEFAULT_CORE_PREVIEW_LIMIT || activeLoadedBytes < (activeFile.size ?? 0),
+        loading: false,
+        error: null,
+      });
+      return;
+    }
+    if (coreLoadingFile !== activeFile.filename) {
+      void loadWindowSlice(selected, activeFile.filename, 0);
+    }
+  }, [activeFile, activeFileKey, activeLoadedBytes, coreLoadingFile, isLargeReadOnlyFile, loadWindowSlice, selected, windowPreview?.key]);
+
+  const handleDownloadRaw = async (filename: string) => {
+    if (downloadingRaw) return;
+    setDownloadingRaw(true);
+    try {
+      await downloadCoreKnowledgeRaw(selected, filename);
+    } catch (err: unknown) {
+      toast.error(`下载失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setDownloadingRaw(false);
+    }
+  };
   const hfDirty = highFreqDraft !== highFreq;
   const hfLineCount = highFreqDraft === "" ? 0 : highFreqDraft.split("\n").length;
   const latestUpdate = Math.max(stats?.last_any_update_at || 0, stats?.last_high_freq_at || 0);
@@ -293,7 +395,7 @@ export function KnowledgeTopicWorkspace({
                 aria-label="切换知识领域"
                 value={selected}
                 onChange={(e) => onSelectTopic(e.target.value)}
-                className="hidden md:inline-block h-7 max-w-[160px] rounded-[4px] border border-border bg-bg px-2 text-xs text-dim focus:outline-none focus:border-primary"
+                className="inline-block h-7 max-w-[136px] sm:max-w-[160px] rounded-[4px] border border-border bg-bg px-2 text-xs text-dim focus:outline-none focus:border-primary"
               >
                 {topicKeys.map((k) => (
                   <option key={k} value={k}>
@@ -422,16 +524,18 @@ export function KnowledgeTopicWorkspace({
           {tab === "core" ? (
             <div key="tab-core" className="animate-fade-in flex flex-col lg:flex-row gap-4 items-start">
               {/* Left Column: File Directory + Upload Dropzone */}
-              <Card interactive={false} className="w-full lg:w-[320px] shrink-0 overflow-hidden lg:sticky lg:top-0">
+              <Card interactive={false} className="w-full lg:w-[320px] shrink-0 overflow-hidden">
                 <CardContent className="p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <div className="text-xs font-semibold text-text">知识文档</div>
-                      <div className="text-[11px] text-dim mt-0.5">
-                        新建支持 .md / .txt / .py · 上传支持 .md
-                      </div>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-xs font-semibold text-text whitespace-nowrap">知识文档</span>
+                      {visibleCoreFiles.length > 0 && (
+                        <Badge variant="outline" className="sig-num text-[10px] px-1.5 py-0">
+                          {visibleCoreFiles.length}
+                        </Badge>
+                      )}
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <Button
                         variant="outline"
                         size="sm"
@@ -524,7 +628,10 @@ export function KnowledgeTopicWorkspace({
                         : "border-border/80 bg-secondary/20 hover:border-primary/60 hover:bg-primary/[0.03]",
                     )}
                   >
-                    <span>点击或拖拽 .md 文件到此处上传（单次 ≤ 50 个，单文件 ≤ 32MB，批 ≤ 45MB）</span>
+                    <div className="space-y-0.5">
+                      <div>点击或拖拽 .md 文件到此处上传（单次 ≤ 50 个，单文件 ≤ 32MB）</div>
+                      <div className="text-[10px] text-dim/80">新建支持 .md / .txt / .py · 上传支持 .md</div>
+                    </div>
                   </div>
 
                   {coreIsEmpty && (
@@ -603,7 +710,7 @@ export function KnowledgeTopicWorkspace({
                       </Button>
                     </div>
                   ) : (
-                    <div className="flex flex-col gap-1.5 max-h-[520px] overflow-y-auto pr-0.5">
+                    <div className="flex flex-col gap-1.5">
                       {filteredCoreFiles.map((f) => {
                         const draft = coreDrafts[f.filename];
                         const fileDirty = Boolean(draft && draft.content !== f.content);
@@ -735,16 +842,159 @@ export function KnowledgeTopicWorkspace({
                           )}
                         </div>
                         <div className="text-[11px] text-dim font-mono tabular-nums flex items-center gap-3">
-                          {activeFile.content !== undefined && <span>{activeFile.content.length} 字</span>}
+                          {isLargeReadOnlyFile ? (
+                            <span>{formatFileSize(activeFile.size)}</span>
+                          ) : (
+                            activeFile.content !== undefined && <span>{activeFile.content.length} 字</span>
+                          )}
                           {activeFile.mtime ? (
                             <span title={formatAbsoluteTime(activeFile.mtime)}>
                               更新于 {formatRelativeTime(activeFile.mtime)}
                             </span>
                           ) : null}
+                          {isLargeReadOnlyFile && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2.5 text-xs gap-1"
+                              disabled={downloadingRaw}
+                              onClick={() => void handleDownloadRaw(activeFile.filename)}
+                            >
+                              {downloadingRaw ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                              下载原文件
+                            </Button>
+                          )}
                         </div>
                       </div>
 
-                      {activeFile.content === undefined ? (
+                      {isLargeReadOnlyFile ? (
+                        (() => {
+                          const currentSlice = windowPreview?.key === activeFileKey ? windowPreview : null;
+                          const sliceText = currentSlice?.content ?? activeFile.content ?? "";
+                          const sliceOffset = currentSlice?.offset ?? 0;
+                          const sliceLoading = Boolean(currentSlice?.loading || coreLoadingFile === activeFile.filename);
+                          const isMd = activeFile.filename.toLowerCase().endsWith(".md");
+                          return (
+                            <div className="space-y-3 animate-fade-in">
+                              <div
+                                role="status"
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-primary/30 bg-primary/5 px-3.5 py-2.5 text-xs text-text"
+                              >
+                                <div className="space-y-0.5 min-w-0 flex-1">
+                                  <div className="font-medium">
+                                    大文档分段只读预览（总大小 {formatFileSize(activeFile.size)}，超过 768 KB 在线直编阈值）
+                                  </div>
+                                  <div className="text-dim">
+                                    当前显示第 {sliceOffset.toLocaleString()} – {(sliceOffset + sliceText.length).toLocaleString()} 字；完整查看或离线编辑请点击「下载原文件」。
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 px-2 text-xs"
+                                    disabled={sliceLoading || sliceOffset <= 0}
+                                    onClick={() =>
+                                      void loadWindowSlice(
+                                        selected,
+                                        activeFile.filename,
+                                        Math.max(0, sliceOffset - DEFAULT_CORE_PREVIEW_LIMIT),
+                                      )
+                                    }
+                                  >
+                                    <ChevronLeft size={12} /> 上一段
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 px-2 text-xs"
+                                    disabled={sliceLoading || !(currentSlice?.hasMore ?? true)}
+                                    onClick={() =>
+                                      void loadWindowSlice(
+                                        selected,
+                                        activeFile.filename,
+                                        sliceOffset + DEFAULT_CORE_PREVIEW_LIMIT,
+                                      )
+                                    }
+                                  >
+                                    下一段 <ChevronRight size={12} />
+                                  </Button>
+                                </div>
+                              </div>
+
+                              {isMd && (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setLargePreviewMode("markdown")}
+                                    className={cn(
+                                      "inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium border transition-colors cursor-pointer",
+                                      largePreviewMode === "markdown"
+                                        ? "bg-surface text-primary border-primary/50 shadow-xs"
+                                        : "text-dim border-transparent hover:text-text hover:bg-secondary/60",
+                                    )}
+                                  >
+                                    <Eye size={12} /> 排版预览
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setLargePreviewMode("raw")}
+                                    className={cn(
+                                      "inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium border transition-colors cursor-pointer",
+                                      largePreviewMode === "raw"
+                                        ? "bg-surface text-primary border-primary/50 shadow-xs"
+                                        : "text-dim border-transparent hover:text-text hover:bg-secondary/60",
+                                    )}
+                                  >
+                                    <FileText size={12} /> 源码预览
+                                  </button>
+                                </div>
+                              )}
+
+                              {sliceLoading && !sliceText ? (
+                                <div className="min-h-[320px] flex items-center justify-center gap-2 text-sm text-dim">
+                                  <Loader2 size={18} className="animate-spin text-primary" />
+                                  <span>正在加载文档预览片段...</span>
+                                </div>
+                              ) : currentSlice?.error && !sliceText ? (
+                                <div className="min-h-[280px] flex flex-col items-center justify-center gap-3 text-sm text-dim">
+                                  <span className="text-red">预览加载失败：{currentSlice.error}</span>
+                                  <div className="flex items-center gap-2">
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      onClick={() => void loadWindowSlice(selected, activeFile.filename, sliceOffset)}
+                                    >
+                                      <RefreshCw size={13} /> 重试预览
+                                    </Button>
+                                    <Button
+                                      variant="default"
+                                      size="sm"
+                                      disabled={downloadingRaw}
+                                      onClick={() => void handleDownloadRaw(activeFile.filename)}
+                                    >
+                                      <Download size={13} /> 下载原文件
+                                    </Button>
+                                  </div>
+                                </div>
+                              ) : isMd && largePreviewMode === "markdown" ? (
+                                <div className="w-full min-h-[360px] p-4 rounded-md border border-border bg-bg text-text text-sm leading-relaxed md-content">
+                                  <Suspense fallback={<div className="text-xs text-dim">正在渲染预览…</div>}>
+                                    <Markdown>{sliceText || "*（空白片段）*"}</Markdown>
+                                  </Suspense>
+                                </div>
+                              ) : (
+                                <pre className="w-full min-h-[360px] p-3.5 rounded-md border border-border bg-bg text-text text-[12px] font-mono leading-relaxed whitespace-pre-wrap break-words overflow-x-auto">
+                                  {sliceText}
+                                </pre>
+                              )}
+                            </div>
+                          );
+                        })()
+                      ) : activeFile.content === undefined ? (
                         <div className="min-h-[360px] flex flex-col items-center justify-center gap-3 text-sm text-dim">
                           {coreLoadingFile === activeFile.filename ? (
                             <>

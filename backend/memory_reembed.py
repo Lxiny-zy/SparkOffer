@@ -114,6 +114,12 @@ async def _reembed_pass(reason: str) -> dict:
                 counts["stopped"] = "store_rejected"
                 return counts
             counts["reembedded"] += len(replacements)
+            # If Qdrant self-healed a dimension change during add(), clear its
+            # flag and request one follow-up pass if any users still have parked
+            # placeholder rows outside `users`.
+            if getattr(store, "consume_reembed_needed", lambda: False)():
+                global _rerun_requested
+                _rerun_requested = True
             # A row removed by a concurrent cap cleanup may have been re-added.
             await asyncio.to_thread(store.cleanup_oldest, user_id, MAX_VECTORS_PER_USER)
 

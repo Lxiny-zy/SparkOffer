@@ -1,12 +1,13 @@
 """题目关联图谱 — 从历史 drill 题目构建语义相似度图。"""
 import hashlib
 import json
+import math
 import sqlite3
 from datetime import datetime, timezone
 
 import numpy as np
 
-from backend.vector_store.base import _serialize, _deserialize, _cosine_similarity
+from backend.vector_store.base import _serialize, _deserialize
 from backend.storage.database import get_db
 
 SIMILARITY_THRESHOLD = 0.65
@@ -53,9 +54,9 @@ def _extract_questions(conn: sqlite3.Connection, topic: str, user_id: str) -> tu
             sessions_without_review += 1
         questions = json.loads(row["questions"] or "[]")
         score_map = {
-            s["question_id"]: s
+            str(s["question_id"]): s
             for s in scores
-            if isinstance(s, dict) and "question_id" in s
+            if isinstance(s, dict) and s.get("question_id") is not None
         }
 
         for q in questions:
@@ -65,10 +66,12 @@ def _extract_questions(conn: sqlite3.Connection, topic: str, user_id: str) -> tu
             if not text:
                 continue
             qid = q.get("id")
-            sc = score_map.get(qid, {})
+            sc = score_map.get(str(qid), {}) if qid is not None else {}
+            if sc.get("skipped"):
+                continue
             score_val = sc.get("score")
             # Only include questions that were actually answered and scored
-            if not isinstance(score_val, (int, float)):
+            if isinstance(score_val, bool) or not isinstance(score_val, (int, float)) or not math.isfinite(score_val):
                 continue
 
             question_order += 1
@@ -141,19 +144,24 @@ def _get_or_compute_embeddings(
 
     # Batch embed missing
     if to_embed:
-        vectors = embed_model.get_text_embedding_batch(to_embed)
+        batch_size = 64
+        vectors: list = []
+        for start in range(0, len(to_embed), batch_size):
+            vectors.extend(embed_model.get_text_embedding_batch(to_embed[start:start + batch_size]))
         now = datetime.now(timezone.utc).isoformat()
-        for text, vec, idx in zip(to_embed, vectors, to_embed_idx):
-            vec_np = np.array(vec, dtype=np.float32)
-            h = hashes[idx]
-            cached[h] = vec_np
-            conn.execute(
-                "INSERT OR REPLACE INTO question_embeddings "
-                "(question_hash, topic, question_text, embedding, user_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (h, topic, text, _serialize(vec_np), user_id, now),
-            )
-        conn.commit()
+        if conn.in_transaction:
+            conn.rollback()
+        with conn:
+            for text, vec, idx in zip(to_embed, vectors, to_embed_idx):
+                vec_np = np.array(vec, dtype=np.float32)
+                h = hashes[idx]
+                cached[h] = vec_np
+                conn.execute(
+                    "INSERT OR REPLACE INTO question_embeddings "
+                    "(question_hash, topic, question_text, embedding, user_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (h, topic, text, _serialize(vec_np), user_id, now),
+                )
 
     # Build matrix in order
     matrix = np.stack([cached[h] for h in hashes])
@@ -192,17 +200,21 @@ def build_graph(topic: str, user_id: str) -> dict:
             "session_id": q["session_id"],
         })
 
-    # Compute pairwise similarity → links
-    links = []
-    n = len(questions)
-    for i in range(n):
-        for j in range(i + 1, n):
-            sim = float(_cosine_similarity(embeddings[i], embeddings[j].reshape(1, -1))[0])
-            if sim >= SIMILARITY_THRESHOLD:
-                links.append({
-                    "source": i,
-                    "target": j,
-                    "similarity": round(sim, 3),
-                })
+    # Vectorized pairwise cosine similarity -> links
+    mat = np.asarray(embeddings, dtype=np.float32)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    safe_norms = np.where(norms > 1e-12, norms, 1.0)
+    normed = np.where(norms > 1e-12, mat / safe_norms, 0.0)
+    sim_matrix = normed @ normed.T
+    tri_i, tri_j = np.triu_indices(len(questions), k=1)
+    mask = sim_matrix[tri_i, tri_j] >= SIMILARITY_THRESHOLD
+    links = [
+        {
+            "source": int(i),
+            "target": int(j),
+            "similarity": round(float(sim_matrix[i, j]), 3),
+        }
+        for i, j in zip(tri_i[mask], tri_j[mask])
+    ]
 
     return {"nodes": nodes, "links": links, "meta": meta}

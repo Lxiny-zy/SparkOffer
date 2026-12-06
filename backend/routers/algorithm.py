@@ -31,8 +31,8 @@ class AlgorithmCardUpdateRequest(BaseModel):
     title: str | None = Field(default=None, max_length=500)
     difficulty: str | None = Field(default=None, max_length=100)
     tags: list[str] | None = Field(default=None, max_length=50)
-    note: str | None = Field(default=None, max_length=1_000_000)
-    solution: str | None = Field(default=None, max_length=2_000_000)
+    note: str | None = Field(default=None, max_length=350_000)
+    solution: str | None = Field(default=None, max_length=450_000)
 
     @model_validator(mode="after")
     def require_change(self):
@@ -92,6 +92,10 @@ def algorithm_solve(req: AlgorithmSolveRequest, user_id: str = Depends(get_curre
                 else:
                     solution = value
 
+            if not solution.strip():
+                yield sse_event({"type": "error", "message": "解题生成结果为空，请稍后重试。"})
+                return
+
             await asyncio.to_thread(save_live, algorithm_sessions, session_id, "algorithm", user_id, {
                 "user_id": user_id,
                 "problem_text": req.problem_text,
@@ -127,9 +131,9 @@ def algorithm_chat(req: AlgorithmChatRequest, user_id: str = Depends(get_current
                     yield sse_event({"type": "error", "message": "Algorithm session not found."})
                     yield sse_event({"type": "done"})
                     return
-                current["messages"].append(HumanMessage(content=req.message))
+                user_msg = HumanMessage(content=req.message)
                 chat_system = ALGORITHM_CHAT_SYSTEM.format(language=current["language"])
-                call_messages = [SystemMessage(content=chat_system)] + current["messages"][1:]
+                call_messages = [SystemMessage(content=chat_system), *current["messages"][1:], user_msg]
 
                 ai_reply = ""
                 async for kind, value in stream_llm_sse(
@@ -138,12 +142,15 @@ def algorithm_chat(req: AlgorithmChatRequest, user_id: str = Depends(get_current
                     if kind == "sse":
                         yield value
                     elif kind == "error":
-                        current["messages"].pop()  # roll back the unanswered user turn
                         return
                     else:
                         ai_reply = value
 
-                current["messages"].append(AIMessage(content=ai_reply))
+                if not ai_reply.strip():
+                    yield sse_event({"type": "error", "message": "回复内容为空，请稍后重试。"})
+                    return
+
+                current["messages"] = [*current["messages"], user_msg, AIMessage(content=ai_reply)]
                 await asyncio.to_thread(
                     save_live, algorithm_sessions, req.session_id, "algorithm", user_id, current,
                 )

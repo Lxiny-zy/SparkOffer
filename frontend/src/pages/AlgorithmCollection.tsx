@@ -290,7 +290,7 @@ export default function AlgorithmCollection() {
       {/* Cards */}
       {loading ? (
         <div className="flex flex-col gap-4">
-          {[1, 2, 3].map((i) => <Skeleton key={i} className="h-32 rounded-xl" />)}
+          {[1, 2, 3].map((i) => <Skeleton key={i} className="h-32 rounded-[6px]" />)}
         </div>
       ) : items.length === 0 ? (
         <div className="text-center py-20 text-dim">
@@ -398,7 +398,7 @@ export default function AlgorithmCollection() {
                     {item.problem_text && (
                       <div>
                         <div className="text-xs font-semibold text-dim mb-1">题目描述</div>
-                        <div className="bg-secondary rounded-lg px-3 py-2.5 text-sm leading-relaxed whitespace-pre-wrap">
+                        <div className="bg-secondary rounded-[6px] px-3 py-2.5 text-sm leading-relaxed whitespace-pre-wrap">
                           {item.problem_text}
                         </div>
                       </div>
@@ -406,7 +406,7 @@ export default function AlgorithmCollection() {
                     {item.solution && (
                       <div>
                         <div className="text-xs font-semibold text-dim mb-1">解答</div>
-                        <div className="md-content bg-secondary rounded-lg px-3.5 py-3 text-sm leading-[1.8]">
+                        <div className="md-content bg-secondary rounded-[6px] px-3.5 py-3 text-sm leading-[1.8]">
                           <Markdown>{item.solution}</Markdown>
                         </div>
                       </div>
@@ -416,7 +416,7 @@ export default function AlgorithmCollection() {
                         <div className="text-xs font-semibold text-dim mb-1">
                           对话记录 ({item.conversation_history.length} 条)
                         </div>
-                        <div className="bg-secondary rounded-lg px-3 py-2.5 space-y-2 max-h-[300px] overflow-y-auto">
+                        <div className="bg-secondary rounded-[6px] px-3 py-2.5 space-y-2 max-h-[300px] overflow-y-auto">
                           {item.conversation_history.map((msg, i) => (
                             <div key={i} className="text-sm">
                               <span className={`font-medium ${msg.role === "user" ? "text-primary" : "text-text"}`}>

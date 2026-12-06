@@ -5,6 +5,7 @@ import ForceGraph2D from "react-force-graph-2d";
 import { getTopics, getGraphData } from "../api/interview";
 import { getTopicIcon } from "../utils/topicIcons";
 import { getScoreBand } from "@/lib/badge-presets";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import type { TopicInfo } from "../types/api";
@@ -84,6 +85,7 @@ export default function Graph() {
   );
   const loadGenerationRef = useRef(0);
   const zoomTimerRef = useRef<number | null>(null);
+  const clampTimerRef = useRef<number | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number }>({ width: 800, height: 500 });
 
   const repaintCanvas = useCallback(() => {
@@ -140,10 +142,22 @@ export default function Graph() {
       if (generation !== loadGenerationRef.current) return;
       setGraphData(data);
       if (zoomTimerRef.current) window.clearTimeout(zoomTimerRef.current);
-      zoomTimerRef.current = window.setTimeout(
-        () => fgRef.current?.zoomToFit(reducedMotionRef.current ? 0 : 400, 40),
-        300,
-      );
+      if (clampTimerRef.current) window.clearTimeout(clampTimerRef.current);
+      zoomTimerRef.current = window.setTimeout(() => {
+        const duration = reducedMotionRef.current ? 0 : 400;
+        fgRef.current?.zoomToFit(duration, 48);
+        const clampZoom = () => {
+          const z = fgRef.current?.zoom?.();
+          if (typeof z === "number" && Number.isFinite(z) && z > 2.2) {
+            fgRef.current.zoom(2.2, 0);
+          }
+        };
+        if (duration === 0) {
+          clampZoom();
+        } else {
+          clampTimerRef.current = window.setTimeout(clampZoom, duration + 30);
+        }
+      }, 300);
     } catch {
       if (generation !== loadGenerationRef.current) return;
       setGraphData({ nodes: [], links: [] });
@@ -156,6 +170,7 @@ export default function Graph() {
   // at best and a console error at worst.
   useEffect(() => () => {
     if (zoomTimerRef.current) window.clearTimeout(zoomTimerRef.current);
+    if (clampTimerRef.current) window.clearTimeout(clampTimerRef.current);
   }, []);
 
   // Auto-refresh when user returns (e.g. after training).
@@ -173,7 +188,7 @@ export default function Graph() {
   // A [hoveredNode] dep rebuilt it on every hover, changing the nodeCanvasObject
   // prop and forcing ForceGraph2D to re-process the whole graph. handleNodeHover
   // calls fgRef.refresh() to repaint the highlight without a prop change.
-  const paintNode = useCallback((node: any, ctx: CanvasRenderingContext2D) => {
+  const paintNode = useCallback((node: any, ctx: CanvasRenderingContext2D, globalScale: number = 1) => {
     const isHovered = hoveredNodeRef.current === node;
     const r = 5 + (node.difficulty || 3) * 1.2;
     const palette = paletteRef.current;
@@ -193,16 +208,19 @@ export default function Graph() {
 
     if (isHovered) {
       ctx.strokeStyle = textColor;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.5 / Math.max(globalScale, 0.75);
       ctx.stroke();
     }
 
-    const label = node.focus_area || node.question.slice(0, 20);
-    ctx.font = `${isHovered ? 12 : 10}px Inter, "Noto Sans SC", sans-serif`;
+    const rawLabel = String(node.focus_area || node.question || "").trim();
+    const label = rawLabel.length > 18 ? `${rawLabel.slice(0, 18)}…` : rawLabel;
+    const baseSize = isHovered ? 12.5 : 11.5;
+    const fontSize = Math.min(13, Math.max(9.5, baseSize / Math.max(globalScale, 0.6)));
+    ctx.font = `${isHovered ? 600 : 500} ${fontSize}px Inter, "Noto Sans SC", sans-serif`;
     ctx.textAlign = "center";
     ctx.fillStyle = textColor;
-    ctx.globalAlpha = isHovered ? 1 : 0.7;
-    ctx.fillText(label, node.x, node.y - r - 5);
+    ctx.globalAlpha = isHovered ? 1 : 0.78;
+    ctx.fillText(label, node.x, node.y - r - 5 / Math.max(globalScale, 0.75));
     ctx.globalAlpha = 1;
   }, []);
 
@@ -245,17 +263,34 @@ export default function Graph() {
       </div>
 
       <div className="flex flex-wrap gap-2 mb-6 animate-fade-in-up items-center">
-        {topicEntries.map(([key, info]) => (
-          <Button
-            key={key}
-            variant={selectedTopic === key ? "secondary" : "ghost"}
-            size="sm"
-            style={selectedTopic === key ? { borderColor: "var(--sig-accent)", borderWidth: 1, borderStyle: "solid" } : undefined}
-            onClick={() => handleSelectTopic(key)}
-          >
-            <span className="inline-flex align-middle mr-1">{getTopicIcon(info.icon, 14)}</span>{info.name}
-          </Button>
-        ))}
+        {topicEntries.map(([key, info]) => {
+          const isDisabled = info.enabled === false;
+          const isResumeGap = key === "resume_gaps";
+          const displayName = info.name || (isResumeGap ? "简历补充知识" : key);
+          return (
+            <Button
+              key={key}
+              variant={selectedTopic === key ? "secondary" : "ghost"}
+              size="sm"
+              className={cn(isDisabled && selectedTopic !== key && "opacity-70")}
+              style={selectedTopic === key ? { borderColor: "var(--sig-accent)", borderWidth: 1, borderStyle: "solid" } : undefined}
+              onClick={() => handleSelectTopic(key)}
+            >
+              <span className="inline-flex align-middle mr-1">{getTopicIcon(info.icon, 14)}</span>
+              <span>{displayName}</span>
+              {isResumeGap && (
+                <span className="ml-1 px-1 py-0.5 rounded-[3px] text-[10px] leading-none border border-primary/35 text-primary bg-primary/8">
+                  补全
+                </span>
+              )}
+              {isDisabled && (
+                <span className="ml-1 px-1 py-0.5 rounded-[3px] text-[10px] leading-none border border-border text-dim">
+                  已停用
+                </span>
+              )}
+            </Button>
+          );
+        })}
         {selectedTopic && !loading && (
           <Button variant="ghost" size="sm" onClick={() => handleSelectTopic(selectedTopic)} className="shrink-0">
             <RefreshCw size={14} /> 刷新
@@ -312,6 +347,8 @@ export default function Graph() {
               graphData={graphData}
               width={dimensions.width}
               height={dimensions.height}
+              minZoom={0.35}
+              maxZoom={2.4}
               backgroundColor="transparent"
               nodeCanvasObject={paintNode}
               nodePointerAreaPaint={(node: any, color: string, ctx: CanvasRenderingContext2D) => {
@@ -348,7 +385,7 @@ export default function Graph() {
                 role="region"
                 aria-live="polite"
                 aria-label="当前节点详情"
-                className="absolute top-3 right-3 bg-card border border-border rounded-lg px-4 py-3 max-w-[280px] text-sm pointer-events-none animate-fade-in z-10 shadow-lg"
+                className="absolute top-3 right-3 bg-card border border-border rounded-[6px] px-4 py-3 max-w-[280px] text-sm pointer-events-none animate-fade-in z-10 shadow-lg"
               >
                 <h2 className="sr-only">当前节点详情</h2>
                 <div className="font-medium text-text leading-snug mb-2">{activeNode.question}</div>
@@ -369,7 +406,7 @@ export default function Graph() {
       </Card>
 
       {selectedTopic && graphData && graphData.nodes.length > 0 && (
-        <details className="mt-4 border border-border rounded-lg overflow-hidden animate-fade-in">
+        <details className="mt-4 border border-border rounded-[6px] overflow-hidden animate-fade-in">
           <summary className="cursor-pointer px-4 py-3 text-sm font-medium hover:bg-[color-mix(in_srgb,var(--sig-fg)_4%,transparent)]">
             题目列表
             <span className="ml-2 text-xs text-dim font-normal">{graphData.nodes.length} 题，可用键盘选择</span>

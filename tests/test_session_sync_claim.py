@@ -282,9 +282,15 @@ def test_initial_degraded_batch_retains_answers_for_later_reevaluation(isolated_
         assert get_session(sid, user_id="u")["transcript"][-1]["content"] == "draft"
         return [json.loads(frame[6:]) async for frame in response.body_iterator]
 
-    assert any(f["type"] == "complete" for f in asyncio.run(run()))
+    frames = asyncio.run(run())
+    assert not any(f.get("type") == "complete" for f in frames)
+    assert any(f.get("type") == "error" and "作答已保存" in f.get("message", "") for f in frames)
+    assert frames[-1]["terminal"] == "error"
     stored = get_session(sid, user_id="u")
-    assert stored["scores"][0]["score"] is None and stored["review"] and "synced_at" not in stored["meta"]
+    assert stored["transcript"][-1]["content"] == "draft"
+    assert not stored.get("review")
+    assert "synced_at" not in stored["meta"]
+    assert not stored["meta"].get("evaluation_claim_token")
 
 
 @pytest.mark.parametrize("report,partial", [("复盘报告生成失败，请重试。", False), ("半份报告", True), ("", False)])

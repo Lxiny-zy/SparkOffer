@@ -2,9 +2,14 @@
 from collections import Counter
 from datetime import date
 from backend.memory_evidence import active_weak_point
+from backend import spaced_repetition as _sr
 
 
-def recommend_tasks(topics: dict, profile: dict, target: dict | None, day: date, minutes: int):
+def recommend_tasks(topics: dict, profile: dict, target: dict | None, day: date | None = None, minutes: int = 60):
+    if day is None:
+        day = _sr.review_today_date()
+    elif isinstance(day, str):
+        day = date.fromisoformat(day)
     due = Counter()
     weak = Counter()
     for point in profile.get("weak_points", []):

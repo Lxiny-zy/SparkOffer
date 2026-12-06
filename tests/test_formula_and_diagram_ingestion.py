@@ -411,7 +411,7 @@ def test_build_nodes_relinks_prev_next_per_document_and_incremental_insert_uses_
         "# 自动沉淀\n\n## 雅可比推导\n\n$$E = mc^2$$\n",
         source="auto_evolution",
     )
-    assert len(inserted_nodes) == 2
-    assert all(n.metadata["file_name"] == "auto_evolution.md" for n in inserted_nodes)
+    assert len(inserted_nodes) == 1
+    assert all(n.metadata["file_name"] == "自动沉淀.md" for n in inserted_nodes)
     assert all("header_path" in n.metadata for n in inserted_nodes)
-    assert "/自动沉淀/" in (inserted_nodes[1].metadata.get("header_path") or "")
+    assert "/自动沉淀/" in (inserted_nodes[0].metadata.get("header_path") or "")

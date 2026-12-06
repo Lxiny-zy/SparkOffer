@@ -530,11 +530,13 @@ async def stream_blocking_sse(
     *args: Any,
     progress_msg: str = "正在处理中",
     heartbeat_interval: float = 5.0,
+    error_mapper: Callable[[BaseException], str | None] | None = None,
 ) -> AsyncGenerator[tuple[str, Any], None]:
     """Run a sync function in a thread pool, yielding heartbeat SSE while waiting.
 
     Same yield convention as ``stream_llm_sse``:
     - ("sse", sse_line)   — forward to client
+    - ("error", message)  — emitted after an error SSE frame when sync_callable fails
     - ("result", value)   — the return value of sync_callable
     """
     yield ("sse", sse_event({"type": "progress", "message": f"{progress_msg}..."}))
@@ -553,11 +555,22 @@ async def stream_blocking_sse(
 
     error = task.exception()
     if error is not None:
-        logger.error("stream_blocking_sse failed (%s)", type(error).__name__)
+        if isinstance(error, (ContextBudgetExceeded, AIDeadlineExceeded, AIQueueFull)):
+            msg = str(error).strip() or "AI 服务暂时不可用，请稍后重试"
+            logger.warning("stream_blocking_sse bounded/rejected (%s): %s", type(error).__name__, msg)
+        else:
+            mapped = error_mapper(error) if error_mapper is not None else None
+            if mapped:
+                msg = mapped
+                logger.warning("stream_blocking_sse user-facing error (%s): %s", type(error).__name__, msg)
+            else:
+                msg = "请求处理失败，请稍后重试"
+                logger.error("stream_blocking_sse failed (%s)", type(error).__name__)
         yield (
             "sse",
-            sse_error("请求处理失败，请稍后重试"),
+            sse_error(msg),
         )
+        yield ("error", msg)
         return
 
     yield ("result", task.result())

@@ -140,6 +140,22 @@ def clear_pending(user_id: str, topic: str, generation: str | None) -> None:
         logger.warning("Could not clear pending rebuild %s/%s: %s", user_id, topic, exc)
 
 
+def delete_pending(user_id: str, topic: str) -> None:
+    """Remove any pending or failed rebuild row for a deleted/unknown topic."""
+    if not user_id or not topic:
+        return
+    conn = get_db()
+    try:
+        conn.execute(
+            "DELETE FROM pending_index_rebuilds WHERE user_id = ? AND topic = ?",
+            (user_id, topic),
+        )
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        logger.warning("Could not delete pending rebuild %s/%s: %s", user_id, topic, exc)
+
+
 def record_failure(user_id: str, topic: str, error: str, *, generation: str | None = None) -> None:
     """Charge one terminal queue execution, not each in-process attempt."""
     if not user_id or not topic:

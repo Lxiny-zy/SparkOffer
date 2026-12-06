@@ -150,7 +150,6 @@ export default function Login() {
 
   return (
     <div className="sig-root min-h-screen relative overflow-hidden flex flex-col">
-      <div className="sig-aurora" aria-hidden="true" />
       <div className="sig-grid fixed inset-0 pointer-events-none" aria-hidden />
 
       <div className="sig-hr" />
@@ -186,7 +185,7 @@ export default function Login() {
             <div>
               <div className="sig-kicker">// CONTINUOUS INTERVIEW INTELLIGENCE</div>
               <h2 className="sig-display mt-8 text-[clamp(4rem,7vw,7.5rem)] leading-[0.84]">
-                ONE<br />SESSION<br /><span className="sig-shine">AHEAD.</span>
+                ONE<br />SESSION<br /><span className="sig-accent-c">AHEAD.</span>
               </h2>
               <p className="mt-8 max-w-xl text-[15px] leading-relaxed text-[color:var(--sig-dim)]">
                 不是清空上下文后重新开始。训练、评估、画像与复习调度组成同一个持续演进的系统。

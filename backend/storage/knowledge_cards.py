@@ -5,9 +5,9 @@
 SM-2 间隔重复：到期（next_review <= 今天）的卡进入「到期复习」队列，遗忘曲线由此生效。
 """
 import json
-from datetime import date
 
 from backend.storage.database import get_db
+from backend import spaced_repetition as _sr
 from backend.spaced_repetition import sm2_update
 
 # 三档熟悉度 → 0-10 分，喂给 SM-2（quality = min(5, score//2)）：
@@ -46,39 +46,41 @@ def upsert_cards(user_id: str, topic: str, depth: str, cards: list[dict]) -> lis
     if not cards:
         return []
     conn = get_db()
+    if conn.in_transaction:
+        conn.rollback()
     ids = []
-    for card in cards:
-        cid = card.get("id")
-        if not cid:
-            continue
-        ids.append(cid)
-        src_file, src_header = _first_ref(card.get("source_refs") or [])
-        link = card.get("resume_link") or None
-        conn.execute(
-            "INSERT INTO knowledge_cards "
-            "(id, user_id, topic, title, knowledge, example, question, answer, "
-            " mnemonic, tags, source_refs, source_file, source_header, depth, "
-            " resume_point_id, resume_link) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(user_id, id) DO UPDATE SET "
-            " resume_point_id = excluded.resume_point_id, "
-            " resume_link = excluded.resume_link, "
-            " updated_at = CURRENT_TIMESTAMP "
-            "WHERE COALESCE(knowledge_cards.resume_point_id, '') = '' "
-            "  AND excluded.resume_point_id <> ''",
-            (
-                cid, user_id, card.get("topic") or topic,
-                card.get("title", ""), card.get("knowledge", ""),
-                card.get("example", ""), card.get("question", ""), card.get("answer", ""),
-                card.get("mnemonic", ""),
-                json.dumps(card.get("tags") or [], ensure_ascii=False),
-                json.dumps(card.get("source_refs") or [], ensure_ascii=False),
-                src_file, src_header, depth,
-                (link or {}).get("point_id", "") if link else "",
-                json.dumps(link, ensure_ascii=False) if link else "",
-            ),
-        )
-    conn.commit()
+    with conn:
+        for card in cards:
+            cid = card.get("id")
+            if not cid:
+                continue
+            ids.append(cid)
+            src_file, src_header = _first_ref(card.get("source_refs") or [])
+            link = card.get("resume_link") or None
+            conn.execute(
+                "INSERT INTO knowledge_cards "
+                "(id, user_id, topic, title, knowledge, example, question, answer, "
+                " mnemonic, tags, source_refs, source_file, source_header, depth, "
+                " resume_point_id, resume_link) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(user_id, id) DO UPDATE SET "
+                " resume_point_id = excluded.resume_point_id, "
+                " resume_link = excluded.resume_link, "
+                " updated_at = CURRENT_TIMESTAMP "
+                "WHERE COALESCE(knowledge_cards.resume_point_id, '') = '' "
+                "  AND excluded.resume_point_id <> ''",
+                (
+                    cid, user_id, card.get("topic") or topic,
+                    card.get("title", ""), card.get("knowledge", ""),
+                    card.get("example", ""), card.get("question", ""), card.get("answer", ""),
+                    card.get("mnemonic", ""),
+                    json.dumps(card.get("tags") or [], ensure_ascii=False),
+                    json.dumps(card.get("source_refs") or [], ensure_ascii=False),
+                    src_file, src_header, depth,
+                    (link or {}).get("point_id", "") if link else "",
+                    json.dumps(link, ensure_ascii=False) if link else "",
+                ),
+            )
     if not ids:
         return []
     placeholders = ",".join("?" for _ in ids)
@@ -115,7 +117,7 @@ def list_cards(
         params.append(familiarity)
     if due_only:
         where.append("next_review IS NOT NULL AND next_review <= ?")
-        params.append(date.today().isoformat())
+        params.append(_sr.review_today_iso())
     where_sql = " AND ".join(where)
     total = conn.execute(
         f"SELECT COUNT(*) FROM knowledge_cards WHERE {where_sql}", params
@@ -143,6 +145,9 @@ def record_review(*, user_id: str, card_id: str, familiarity: str) -> dict | Non
     if familiarity not in FAMILIARITY_SCORE:
         raise ValueError(f"unknown familiarity: {familiarity}")
     conn = get_db()
+    if conn.in_transaction:
+        conn.rollback()
+    today_iso = _sr.review_today_iso()
     try:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
@@ -158,7 +163,7 @@ def record_review(*, user_id: str, card_id: str, familiarity: str) -> dict | Non
         if (
             row["familiarity"] == familiarity
             and row["next_review"]
-            and str(row["next_review"]) > date.today().isoformat()
+            and str(row["next_review"]) > today_iso
         ):
             conn.rollback()
             return _row_to_dict(row)
@@ -268,7 +273,7 @@ def resume_point_stats(user_id: str) -> dict[str, dict[str, int]]:
         " SUM(CASE WHEN next_review IS NOT NULL AND next_review <= ? THEN 1 ELSE 0 END) AS due "
         "FROM knowledge_cards WHERE user_id = ? AND COALESCE(resume_point_id, '') <> '' "
         "GROUP BY resume_point_id",
-        (date.today().isoformat(), user_id),
+        (_sr.review_today_iso(), user_id),
     ).fetchall()
     return {
         r["pid"]: {"cards": r["total"], "known": r["known"] or 0, "due": r["due"] or 0}
@@ -283,7 +288,7 @@ def topic_due_counts(user_id: str) -> dict[str, int]:
         "SELECT topic, COUNT(*) AS n FROM knowledge_cards "
         "WHERE user_id = ? AND next_review IS NOT NULL AND next_review <= ? "
         "GROUP BY topic",
-        (user_id, date.today().isoformat()),
+        (user_id, _sr.review_today_iso()),
     ).fetchall()
     return {r["topic"]: r["n"] for r in rows}
 

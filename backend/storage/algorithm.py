@@ -1,7 +1,7 @@
 """算法题知识卡片持久化 (SQLite)."""
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 from backend.storage.database import get_db
 
@@ -22,7 +22,7 @@ def add_algorithm_card(*, user_id: str, title: str, problem_text: str,
     card_id = uuid.uuid4().hex[:12]
     tags_json = json.dumps(tags or [], ensure_ascii=False)
     history_json = json.dumps(conversation_history or [], ensure_ascii=False)
-    now = datetime.now().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
     conn.execute(
         "INSERT INTO algorithm_cards "
         "(id, user_id, title, problem_text, difficulty, tags, solution, "
@@ -97,7 +97,7 @@ def update_algorithm_card(card_id: str, *, user_id: str, **kwargs) -> bool:
     if not updates:
         return False
     updates.append("updated_at = ?")
-    params.append(datetime.now().isoformat())
+    params.append(datetime.now(timezone.utc).isoformat())
     params.extend([card_id, user_id])
     cursor = conn.execute(
         f"UPDATE algorithm_cards SET {', '.join(updates)} WHERE id = ? AND user_id = ?",

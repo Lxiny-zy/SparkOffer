@@ -13,7 +13,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from backend.auth import get_current_user
-from backend.indexer import load_topics, is_topic_enabled
+from backend.config import settings
+from backend.indexer import load_topics, is_topic_enabled, filter_enabled_topics
 from backend.knowledge_training import (
     SUPPORTED_DEPTHS,
     SUPPORTED_MODES,
@@ -102,9 +103,24 @@ async def get_due(
     user_id: str = Depends(get_current_user),
 ):
     _check_origin(origin)
-    cards = await asyncio.to_thread(
-        get_due_cards, user_id=user_id, topic=topic, origin=origin, limit=100,
-    )
+    if topic is None:
+        def _load_enabled_due():
+            topics_map = load_topics(user_id)
+            if topics_map or settings.user_topics_path(user_id).exists():
+                enabled_keys = set(filter_enabled_topics(topics_map))
+                raw_cards = get_due_cards(
+                    user_id=user_id, topic=None, origin=origin, limit=500,
+                )
+                return [c for c in raw_cards if c.get("topic") in enabled_keys][:100]
+            return get_due_cards(
+                user_id=user_id, topic=None, origin=origin, limit=100,
+            )
+
+        cards = await asyncio.to_thread(_load_enabled_due)
+    else:
+        cards = await asyncio.to_thread(
+            get_due_cards, user_id=user_id, topic=topic, origin=origin, limit=100,
+        )
     return {"cards": cards, "total": len(cards)}
 
 
@@ -215,7 +231,9 @@ def _resume_index_state(user_id: str) -> dict:
     if index:
         stale["resume_changed"] = fingerprint is None or fingerprint[1] != row["resume_sha256"]
         stale["knowledge_changed"] = rci.knowledge_signature(user_id) != row["kb_signature"]
-    if resume_index_jobs.current_job(user_id) is not None:
+        index = rci.prune_inactive_bindings(user_id, index)
+    current = resume_index_jobs.current_job(user_id)
+    if current is not None:
         status = index_store.BUILD_RUNNING
     else:
         status = row["build_status"] if row else index_store.BUILD_IDLE
@@ -223,6 +241,7 @@ def _resume_index_state(user_id: str) -> dict:
         "resume": {"filename": fingerprint[0]} if fingerprint else None,
         "build": {
             "status": status,
+            "kind": current.kind if current is not None else None,
             "error": (row or {}).get("build_error") or "",
             "started_at": (row or {}).get("build_started_at"),
         },

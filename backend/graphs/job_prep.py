@@ -485,8 +485,14 @@ async def stream_evaluate_job_prep_answers(
     """Stream SSE events while evaluating JD prep answers."""
     try:
         set_stage("jd_prep:evaluate")
-        answer_map = {a["question_id"]: a.get("answer", "") for a in answers if a.get("question_id")}
-        answered_questions = [q for q in questions if answer_map.get(q["id"])]
+        answer_map = {
+            str(a["question_id"]): str(a.get("answer") or "")
+            for a in answers
+            if isinstance(a, dict) and a.get("question_id") is not None
+        }
+        answered_questions = [
+            q for q in questions if answer_map.get(str(q["id"]), "").strip()
+        ]
 
         yield f"data: {json.dumps({'type': 'eval_start', 'total': len(answered_questions)}, ensure_ascii=False)}\n\n"
 
@@ -497,7 +503,7 @@ async def stream_evaluate_job_prep_answers(
                 f"### Q{qid} | {q.get('category', '未分类')} | 难度 {q.get('difficulty', 3)}/5\n"
                 f"**考察点**: {q.get('focus_area', '')}\n"
                 f"**题目**: {q['question']}\n"
-                f"**回答**: {answer_map[qid]}"
+                f"**回答**: {answer_map[str(qid)]}"
             )
 
         jd_text = preview.get("jd_text") or preview.get("jd_excerpt", "")

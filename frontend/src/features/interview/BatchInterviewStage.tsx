@@ -52,6 +52,7 @@ export interface BatchInterviewStageProps {
   company?: string;
   position?: string;
   topic?: string;
+  topicName?: string;
   questions: Question[];
   currentIndex: number;
   answers: Record<string | number, string>;
@@ -82,6 +83,7 @@ export function BatchInterviewStage({
   company,
   position,
   topic,
+  topicName,
   questions,
   currentIndex,
   answers,
@@ -157,7 +159,7 @@ export function BatchInterviewStage({
               {position || "目标岗位"}
             </span>
           ) : (
-            topic && <span className="text-sm text-dim truncate">{topic}</span>
+            (topicName || topic) && <span className="text-sm text-dim truncate">{topicName || topic}</span>
           )}
           <span className="text-[13px] text-dim whitespace-nowrap">
             {answeredCount}/{totalQ} 已答

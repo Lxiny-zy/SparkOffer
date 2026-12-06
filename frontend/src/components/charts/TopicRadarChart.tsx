@@ -20,6 +20,14 @@ function useReducedMotion(): boolean {
   return reduced;
 }
 
+const FALLBACK_TOPIC_NAMES: Record<string, string> = {
+  resume_gaps: "简历补充知识",
+};
+
+function resolveTopicLabel(topic: string, topicNames?: Record<string, string>): string {
+  return topicNames?.[topic] || FALLBACK_TOPIC_NAMES[topic] || topic;
+}
+
 interface CustomTooltipProps {
   active?: boolean;
   payload?: any[];
@@ -33,7 +41,7 @@ function CustomTooltip({ active, payload }: CustomTooltipProps) {
   const prev = d.prev;
   const diff = prev != null ? current - prev : null;
   return (
-    <div className="bg-card border border-border rounded-lg px-3 py-2 shadow-lg text-sm">
+    <div className="bg-card border border-border rounded-[6px] px-3 py-2 shadow-lg text-sm">
       <div className="font-medium">{d.topic}</div>
       <div className="font-bold text-primary mt-0.5">
         {prev != null ? (
@@ -50,16 +58,18 @@ function CustomTooltip({ active, payload }: CustomTooltipProps) {
 interface TopicRadarChartProps {
   mastery: Record<string, TopicMastery> | undefined;
   previousMastery?: Record<string, TopicMastery>;
+  topicNames?: Record<string, string>;
 }
 
-export default function TopicRadarChart({ mastery, previousMastery }: TopicRadarChartProps) {
+export default function TopicRadarChart({ mastery, previousMastery, topicNames }: TopicRadarChartProps) {
   const reducedMotion = useReducedMotion();
   if (!mastery || Object.keys(mastery).length === 0) return null;
 
-  const data = Object.entries(mastery).map(([topic, info]) => ({
-    topic,
+  const data = Object.entries(mastery).map(([topicKey, info]) => ({
+    key: topicKey,
+    topic: resolveTopicLabel(topicKey, topicNames),
     score: info.score ?? (info.level ? info.level * 20 : 0),
-    prev: previousMastery?.[topic]?.score ?? null,
+    prev: previousMastery?.[topicKey]?.score ?? null,
     notes: info.notes || "",
   }));
 
@@ -67,13 +77,13 @@ export default function TopicRadarChart({ mastery, previousMastery }: TopicRadar
     return (
       <div className="flex items-end gap-2 h-[200px] px-4">
         {data.map((d) => (
-          <div key={d.topic} className="flex-1 flex flex-col items-center gap-1">
-            <div className="text-xs font-bold text-primary">{d.score}</div>
+          <div key={d.key} className="flex-1 flex flex-col items-center gap-1 min-w-0">
+            <div className="text-xs font-bold text-primary tabular-nums">{d.score}</div>
             <div
-              className="w-full rounded-t-lg bg-gradient-to-t from-primary/60 to-primary transition-all duration-500"
+              className="w-full rounded-t-[4px] bg-gradient-to-t from-primary/60 to-primary transition-all duration-500"
               style={{ height: `${Math.max(d.score * 1.6, 8)}px` }}
             />
-            <div className="text-xs text-dim text-center truncate w-full">{d.topic}</div>
+            <div className="text-xs text-dim text-center truncate w-full" title={d.topic}>{d.topic}</div>
           </div>
         ))}
       </div>
@@ -97,9 +107,10 @@ export default function TopicRadarChart({ mastery, previousMastery }: TopicRadar
           tick={{ fill: "var(--muted-foreground)", fontSize: 12 }}
         />
         <PolarRadiusAxis
+          angle={90}
           domain={[0, 100]}
-          tick={{ fill: "var(--muted-foreground)", fontSize: 10 }}
-          tickCount={5}
+          tick={false}
+          axisLine={false}
         />
         <Tooltip content={<CustomTooltip />} />
         {hasPrev && (

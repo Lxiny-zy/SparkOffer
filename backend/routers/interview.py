@@ -30,7 +30,7 @@ from backend.storage.sessions import (
     renew_resume_turn_claim, RESUME_TURN_CLAIM_TTL_SECONDS,
     new_session_id, delete_session, mark_resume_session_initialized,
 )
-from backend.graphs.resume_interview import compile_resume_interview
+from backend.graphs.resume_interview import compile_resume_interview, format_resume_progress
 from backend.graphs.topic_drill import stream_evaluate_drill_answers
 from backend.graphs.job_prep import stream_evaluate_job_prep_answers
 from backend.graphs.review import stream_generate_review
@@ -94,6 +94,38 @@ def _unusable_replacement(scores: list) -> bool:
     # with an empty evaluation or a batch missing a grade for an answered item.
     answered = [row for row in scores if not row.get("skipped")]
     return not answered or any(row.get("score") is None for row in answered)
+
+
+def _missing_answered_scores(scores: list) -> bool:
+    """True when >=1 question was answered, yet at least one answered item has score=None."""
+    answered = [row for row in scores if not row.get("skipped")]
+    return bool(answered) and any(row.get("score") is None for row in answered)
+
+
+_BUILTIN_TOPIC_NAMES = {
+    "resume_gaps": "简历补充知识",
+}
+
+
+def _resolve_topic_name(user_id: str, topic: str | None) -> str | None:
+    """Resolve human-readable display name for a topic key without mutating the key."""
+    if not topic:
+        return None
+    try:
+        topics = load_topics(user_id) or {}
+    except Exception:
+        topics = {}
+    info = topics.get(topic)
+    if isinstance(info, dict) and info.get("name"):
+        return str(info["name"])
+    try:
+        from backend.memory import _load_profile
+        archived = (_load_profile(user_id) or {}).get("archived_topic_names")
+        if isinstance(archived, dict) and isinstance(archived.get(topic), str) and archived[topic].strip():
+            return archived[topic].strip()
+    except Exception:
+        pass
+    return _BUILTIN_TOPIC_NAMES.get(topic, topic)
 
 
 async def _prepare_batch_evaluation(session_id, user_id, body, questions):
@@ -325,6 +357,21 @@ _RESUME_TURN_ERROR_MESSAGES = {
     "Resume interview is already complete":
         "本场面试已经结束，请点击「查看复盘」。",
 }
+
+
+_RESUME_INIT_SAFE_MESSAGES = frozenset({
+    "简历未提供可用的原文依据，请检查上传与索引状态",
+    "面试初始化超时，未提交过期结果",
+})
+
+
+def _resume_init_error_message(exc: BaseException) -> str | None:
+    if isinstance(exc, ResumeTranscriptConflict):
+        return str(exc)
+    text = str(exc).strip()
+    if text in _RESUME_INIT_SAFE_MESSAGES:
+        return text
+    return None
 
 
 def _resume_turn_error_message(exc: Exception, fallback: str) -> str:
@@ -1280,8 +1327,29 @@ async def get_session_rag_metrics(
 
 @router.post("/interview/start")
 async def start_interview(req: StartInterviewRequest, user_id: str = Depends(get_current_user)):
+    topics = None
+    if req.mode == InterviewMode.TOPIC_DRILL:
+        topics = await asyncio.to_thread(load_topics, user_id)
+        if not req.topic or not req.topic.strip():
+            raise HTTPException(
+                400,
+                "该薄弱点未关联训练领域，请先选择有效的知识领域"
+                if req.weak_point_id
+                else "请选择训练领域",
+            )
+        if req.topic not in topics:
+            raise HTTPException(
+                400,
+                "该薄弱点关联的训练领域不存在或已删除，请重新选择可用的知识领域"
+                if req.weak_point_id
+                else "训练领域不存在",
+            )
+        if not is_topic_enabled(topics[req.topic]):
+            raise HTTPException(400, "该知识领域当前未启用训练，请先在知识库中开启")
     target = None
     if req.weak_point_id:
+        if req.mode == InterviewMode.TOPIC_DRILL and (not req.topic or not req.topic.strip()):
+            raise HTTPException(400, "该薄弱点未关联训练领域，请先选择有效的知识领域")
         from backend.practice import resolve_target
         try:
             target = await asyncio.to_thread(resolve_target, user_id, req.weak_point_id, req.topic)
@@ -1293,12 +1361,6 @@ async def start_interview(req: StartInterviewRequest, user_id: str = Depends(get
     if current_claim() is None:
         if req.mode not in {InterviewMode.TOPIC_DRILL, InterviewMode.RESUME}:
             raise HTTPException(400, "Unsupported training mode")
-        if req.mode == InterviewMode.TOPIC_DRILL:
-            topics = await asyncio.to_thread(load_topics, user_id)
-            if req.topic not in topics:
-                raise HTTPException(400, "训练领域不存在")
-            if not is_topic_enabled(topics[req.topic]):
-                raise HTTPException(400, "该知识领域当前未启用训练，请先在知识库中开启")
         from backend.routers.training_runs import durable_response
         return await durable_response(user_id, "interview", req.model_dump(mode="json"), req.request_key, req.action_id)
     session_id = new_session_id()
@@ -1306,16 +1368,12 @@ async def start_interview(req: StartInterviewRequest, user_id: str = Depends(get
     set_session_id(session_id)
 
     if req.mode == InterviewMode.TOPIC_DRILL:
-        topics = await asyncio.to_thread(load_topics, user_id)
-        if not req.topic or req.topic not in topics:
-            raise HTTPException(400, f"Invalid topic. Available: {list(topics.keys())}")
-        if not is_topic_enabled(topics[req.topic]):
-            raise HTTPException(400, "该知识领域当前未启用训练，请先在知识库中开启")
         # Assistant and free training share validation, quality, and persistence.
         # fetchSSE accepts this streaming response while JSON history restores
         # still use the persisted session endpoint.
         from backend.graphs.drill_pipeline import DrillPipeline
         from backend.utils.sse_helpers import streaming_response, sse_event
+        topic_name = _resolve_topic_name(user_id, req.topic)
         pipeline = DrillPipeline(req.topic, user_id, question_count=req.question_count,
                                  **({"session_meta": {"practice_target": target}} if target else {}))
 
@@ -1325,6 +1383,7 @@ async def start_interview(req: StartInterviewRequest, user_id: str = Depends(get
                     event = json.loads(frame[6:])
                     if event.get("type") == "complete":
                         event["data"]["questions"] = pipeline.questions
+                        event["data"].setdefault("topic_name", topic_name)
                         yield sse_event(event)
                         continue
                 yield frame
@@ -1340,6 +1399,7 @@ async def start_interview(req: StartInterviewRequest, user_id: str = Depends(get
 
         async def _gen():
             try:
+                saw_error = False
                 ai_message = None
                 async for kind, value in stream_blocking_sse(
                     _initialize_resume_interview,
@@ -1351,19 +1411,34 @@ async def start_interview(req: StartInterviewRequest, user_id: str = Depends(get
                     req.topic,
                     user_id,
                     progress_msg="正在准备面试",
+                    error_mapper=_resume_init_error_message,
                 ):
                     if kind == "sse":
                         yield value
+                    elif kind == "error":
+                        saw_error = True
                     else:
                         ai_message = value
 
-                if ai_message is None:
+                if saw_error:
+                    return
+                if ai_message is None or not str(ai_message).strip():
                     yield sse_event({"type": "error", "message": "面试初始化未返回有效问题，请稍后重试"})
                     return
-                yield sse_event({"type": "complete", "data": {
-                    "session_id": session_id, "mode": req.mode.value,
-                    "topic": req.topic, "message": ai_message,
-                }})
+                init_phase = InterviewPhase.GREETING.value
+                complete_payload = {
+                    "session_id": session_id,
+                    "mode": req.mode.value,
+                    "topic": req.topic,
+                    "message": ai_message,
+                    "phase": init_phase,
+                    "progress": format_resume_progress(init_phase),
+                }
+                if req.topic:
+                    complete_payload["topic_name"] = await asyncio.to_thread(
+                        _resolve_topic_name, user_id, req.topic,
+                    )
+                yield sse_event({"type": "complete", "data": complete_payload})
                 yield sse_event({"type": "done"})
             except Exception as e:
                 import logging as _log
@@ -1383,8 +1458,20 @@ async def start_interview_stream(req: StartInterviewRequest, user_id: str = Depe
         raise HTTPException(400, "Streaming is only supported for topic_drill mode.")
 
     topics = await asyncio.to_thread(load_topics, user_id)
-    if not req.topic or req.topic not in topics:
-        raise HTTPException(400, f"Invalid topic. Available: {list(topics.keys())}")
+    if not req.topic or not req.topic.strip():
+        raise HTTPException(
+            400,
+            "该薄弱点未关联训练领域，请先选择有效的知识领域"
+            if req.weak_point_id
+            else "请选择训练领域",
+        )
+    if req.topic not in topics:
+        raise HTTPException(
+            400,
+            "该薄弱点关联的训练领域不存在或已删除，请重新选择可用的知识领域"
+            if req.weak_point_id
+            else "训练领域不存在",
+        )
     if not is_topic_enabled(topics[req.topic]):
         raise HTTPException(400, "该知识领域当前未启用训练，请先在知识库中开启")
     from backend.routers.training_runs import durable_response
@@ -1450,14 +1537,22 @@ async def chat(req: ChatRequest, user_id: str = Depends(get_current_user)):
             return
 
         is_finished = False
+        phase_str = ""
         if isinstance(result, dict):
-            is_finished = result.get("is_finished", False)
-            phase = result.get("phase", "")
-            if phase in (InterviewPhase.END.value, "end"):
+            is_finished = bool(result.get("is_finished", False))
+            raw_phase = result.get("phase", "")
+            phase_str = (
+                raw_phase.value if isinstance(raw_phase, InterviewPhase) else str(raw_phase or "")
+            )
+            if phase_str in (InterviewPhase.END.value, "end"):
                 is_finished = True
 
         yield sse_event({"type": "complete", "data": {
-            "session_id": req.session_id, "message": ai_message, "is_finished": is_finished,
+            "session_id": req.session_id,
+            "message": ai_message,
+            "is_finished": is_finished,
+            "phase": phase_str,
+            "progress": format_resume_progress(phase_str, is_finished=is_finished),
         }})
         yield sse_event({"type": "done"})
 
@@ -1528,15 +1623,22 @@ async def regenerate_resume_reply(
             return
 
         is_finished = False
+        phase_str = ""
         if isinstance(result, dict):
             is_finished = bool(result.get("is_finished", False))
-            if result.get("phase") in (InterviewPhase.END.value, "end"):
+            raw_phase = result.get("phase", "")
+            phase_str = (
+                raw_phase.value if isinstance(raw_phase, InterviewPhase) else str(raw_phase or "")
+            )
+            if phase_str in (InterviewPhase.END.value, "end"):
                 is_finished = True
 
         yield sse_event({"type": "complete", "data": {
             "session_id": session_id,
             "message": ai_message,
             "is_finished": is_finished,
+            "phase": phase_str,
+            "progress": format_resume_progress(phase_str, is_finished=is_finished),
             "recovered": bool(isinstance(result, dict) and result.get("_recovered")),
             "regenerated": body.force,
         }})
@@ -1681,6 +1783,9 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
 
             if replacing and _unusable_replacement(scores):
                 yield sse_event({"type": "error", "message": "本次重评未得到完整有效评分，已保留原复盘和作答记录。"})
+                return
+            if not replacing and _missing_answered_scores(scores):
+                yield sse_event({"type": "error", "message": "评估服务暂时不可用，作答已保存，请点击重试。"})
                 return
 
             # Clamp LLM-emitted RAG scores to 0-10 (or drop) before they feed
@@ -1847,9 +1952,12 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                 yield sse_event({"type": "done"})
                 return
 
+            topic_name = await asyncio.to_thread(_resolve_topic_name, user_id, topic)
             result = {
                 "session_id": session_id,
                 "mode": "topic_drill",
+                "topic": topic,
+                "topic_name": topic_name,
                 "review": review,
                 "scores": scores,
                 "overall": overall,
@@ -1896,6 +2004,9 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
 
             if replacing and _unusable_replacement(scores):
                 yield sse_event({"type": "error", "message": "本次重评未得到完整有效评分，已保留原复盘和作答记录。"})
+                return
+            if not replacing and _missing_answered_scores(scores):
+                yield sse_event({"type": "error", "message": "评估服务暂时不可用，作答已保存，请点击重试。"})
                 return
 
             # Shielded persistence — see _persist_drill. Survives a client disconnect.
@@ -2069,10 +2180,20 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                 except (json.JSONDecodeError, KeyError):
                     pass
 
-        if (existing or {}).get("review") and (
-            partial_review or not review_text.strip() or review_text == "复盘报告生成失败，请重试。"
+        if (
+            partial_review
+            or not review_text.strip()
+            or review_text.strip() == "复盘报告生成失败，请重试。"
         ):
-            yield sse_event({"type": "error", "message": "本次重评未生成完整报告，已保留原复盘。"})
+            has_existing = bool((existing or {}).get("review"))
+            yield sse_event({
+                "type": "error",
+                "message": (
+                    "本次重评未生成完整报告，已保留原复盘。"
+                    if has_existing
+                    else "复盘报告生成失败，对话记录已保留，请点击重试。"
+                ),
+            })
             return
 
         # Shielded persistence — see _persist_drill. The profile extraction (an LLM call)
@@ -2668,7 +2789,8 @@ async def _update_job_prep_profile(overall: dict, scores: list, total_questions:
         if score is not None:
             valid.append(score)
 
-    topic = meta.get("position") or "JD 备面"
+    matched_topics = await asyncio.to_thread(_match_jd_to_topics, meta or {}, user_id)
+    topic = matched_topics[0] if matched_topics else ""
     coverage = len(valid) / total_questions if total_questions else 0
     session_weight = max(0.25, coverage * 0.5)
     summary = overall.get("summary", "")

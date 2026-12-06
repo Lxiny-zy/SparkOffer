@@ -8,7 +8,6 @@ import {
 } from "lucide-react";
 import CatAvatar from "@/components/CatAvatar";
 import GeometricNetwork from "@/components/GeometricNetwork";
-import ParticleField from "@/components/ParticleField";
 import { safeStorageGet, safeStorageSet, scrollToElement } from "@/lib/utils";
 
 /* ─────────────────────────────────────────────────────────────
@@ -351,8 +350,6 @@ export default function Landing() {
     <div className="sig-root min-h-screen relative overflow-hidden">
       {/* 顶部滚动进度 */}
       <div className="sig-scrollbar" aria-hidden="true"><span ref={progressRef} /></div>
-      {/* Aurora 氛围光晕 */}
-      <div className="sig-aurora" aria-hidden="true" />
       {/* Blueprint grid */}
       <div className="sig-grid fixed inset-0 pointer-events-none" aria-hidden />
 
@@ -380,7 +377,6 @@ export default function Landing() {
 
       {/* Hero */}
       <section className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 pt-16 md:pt-28 pb-16 md:pb-24">
-        <ParticleField density={16000} max={120} parallax={18} />
         <div className="sig-landing-field hidden lg:block" aria-hidden="true">
           <GeometricNetwork />
           <span className="sig-mono">MEMORY FIELD / LIVE</span>
@@ -392,7 +388,7 @@ export default function Landing() {
             </div>
             <h1 className="sig-display mt-6 text-[clamp(2.75rem,8.5vw,6.5rem)]">
               <span className="sig-linemask"><span style={{ animationDelay: "0.05s" }}>越练越懂你的</span></span>
-              <span className="sig-linemask"><span style={{ animationDelay: "0.18s" }}>AI 面试<span className="sig-shine">教练</span><span className="sig-accent-c">.</span></span></span>
+              <span className="sig-linemask"><span style={{ animationDelay: "0.18s" }}>AI 面试<span className="sig-accent-c">教练.</span></span></span>
             </h1>
             <p className="sig-rise mt-8 max-w-xl text-[15px] md:text-base leading-relaxed text-[color:var(--sig-dim)]" style={{ animationDelay: "0.35s" }}>
               不是一次性问答，而是跨会话的训练闭环 —— 作答、评估、画像更新、复习调度自动完成。
@@ -569,7 +565,6 @@ export default function Landing() {
 
       {/* Final CTA */}
       <section className="sig-final relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-24 md:py-32 text-center overflow-hidden">
-        <ParticleField density={24000} max={64} parallax={10} />
         <div className="sig-reveal sig-kicker mb-6">// 免费 · 无广告 · 数据归你</div>
         <h2 className="sig-reveal sig-display text-[clamp(2.25rem,7vw,5.5rem)]" style={{ transitionDelay: "80ms" }}>
           成为下一个 <span className="sig-stroke">OFFER</span>

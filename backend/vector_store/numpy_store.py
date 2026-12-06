@@ -67,34 +67,36 @@ class NumpyVectorStore(AbstractVectorStore):
         if not records:
             return
         conn = get_db()
-        for r in records:
-            # Idempotent on the same identity tuple QdrantVectorStore keys its
-            # point id on (user_id|session_id|chunk_type|content): delete any
-            # existing row first so a re-indexed session doesn't accumulate
-            # duplicate vectors here while the qdrant backend stays deduped.
-            where = "user_id=? AND chunk_type=? AND COALESCE(session_id,'')=COALESCE(?,'')"
-            params = [user_id, r.chunk_type, r.session_id]
-            meta = r.metadata or {}
-            if r.chunk_type == "weak_point":
-                # Corrupt legacy metadata should neither break an unrelated
-                # write nor be claimed as a current bound record.
-                where += " AND COALESCE(topic,'')=COALESCE(?,'') AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.weak_point_id') END IS ? AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.weak_point_binding') END IS ?"
-                params.extend((r.topic, meta.get("weak_point_id"), meta.get("weak_point_binding")))
-            if r.chunk_type != "weak_point" or not meta.get("weak_point_id"):
-                where += " AND content=?"
-                params.append(r.content)
-            conn.execute(f"DELETE FROM memory_vectors WHERE {where}", params)
-            conn.execute(
-                "INSERT INTO memory_vectors "
-                "(chunk_type, content, topic, session_id, metadata, embedding, user_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    r.chunk_type, r.content, r.topic, r.session_id,
-                    _metadata_json(r),
-                    _serialize(r.embedding), user_id, r.created_at,
-                ),
-            )
-        conn.commit()
+        if conn.in_transaction:
+            conn.rollback()
+        with conn:
+            for r in records:
+                # Idempotent on the same identity tuple QdrantVectorStore keys its
+                # point id on (user_id|session_id|chunk_type|content): delete any
+                # existing row first so a re-indexed session doesn't accumulate
+                # duplicate vectors here while the qdrant backend stays deduped.
+                where = "user_id=? AND chunk_type=? AND COALESCE(session_id,'')=COALESCE(?,'')"
+                params = [user_id, r.chunk_type, r.session_id]
+                meta = r.metadata or {}
+                if r.chunk_type == "weak_point":
+                    # Corrupt legacy metadata should neither break an unrelated
+                    # write nor be claimed as a current bound record.
+                    where += " AND COALESCE(topic,'')=COALESCE(?,'') AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.weak_point_id') END IS ? AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.weak_point_binding') END IS ?"
+                    params.extend((r.topic, meta.get("weak_point_id"), meta.get("weak_point_binding")))
+                if r.chunk_type != "weak_point" or not meta.get("weak_point_id"):
+                    where += " AND content=?"
+                    params.append(r.content)
+                conn.execute(f"DELETE FROM memory_vectors WHERE {where}", params)
+                conn.execute(
+                    "INSERT INTO memory_vectors "
+                    "(chunk_type, content, topic, session_id, metadata, embedding, user_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        r.chunk_type, r.content, r.topic, r.session_id,
+                        _metadata_json(r),
+                        _serialize(r.embedding), user_id, r.created_at,
+                    ),
+                )
 
     def search(
         self,

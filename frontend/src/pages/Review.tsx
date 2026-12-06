@@ -1,11 +1,19 @@
 import { useState, useEffect, useRef } from "react";
 import { useParams, useLocation, useNavigate } from "react-router-dom";
 import * as Dialog from "@radix-ui/react-dialog";
-import { BookOpen, BriefcaseBusiness, Sparkles, RefreshCw, Check } from "lucide-react";
+import { AlertTriangle, BookOpen, BriefcaseBusiness, Sparkles, RefreshCw, RotateCcw, Check } from "lucide-react";
 import { toast } from "sonner";
 import PracticeComparison from "../components/PracticeComparison";
 import { Markdown } from "../components/ChatBubble";
-import { getReview, getSessionRAGMetrics, syncSession, type RAGEvalMetrics } from "../api/interview";
+import {
+  getReview,
+  getSessionRAGMetrics,
+  syncSession,
+  getTopics,
+  extractTopicNameMap,
+  resolveTopicDisplayName,
+  type RAGEvalMetrics,
+} from "../api/interview";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import type { Question, Score, Overall } from "../types/api";
@@ -53,6 +61,8 @@ export default function Review() {
   const [messages, setMessages] = useState<{ role: string; content: string }[]>(stateData.messages || []);
   const [mode, setMode] = useState<string | null>(stateData.mode || null);
   const [topic, setTopic] = useState<string | null>(stateData.topic || null);
+  const [topicName, setTopicName] = useState<string | null>(stateData.topic_name || null);
+  const [topicNames, setTopicNames] = useState<Record<string, string>>({});
   const [topicsCovered, setTopicsCovered] = useState<any[]>(stateData.topics_covered || []);
   const [meta, setMeta] = useState<Record<string, any>>(stateData.meta || {});
   const [showTranscript, setShowTranscript] = useState(false);
@@ -65,6 +75,18 @@ export default function Review() {
   const [showSyncConfirm, setShowSyncConfirm] = useState(false);
 
   useLearningActivity(sessionId, "review", !loading && !loadError);
+
+  useEffect(() => {
+    let active = true;
+    getTopics()
+      .then((raw) => {
+        if (active) setTopicNames(extractTopicNameMap(raw));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const fetchedRef = useRef<string | null>(null);
   const reviewRouteRef = useRef<{ sessionId: string | undefined; locationKey: string }>({
@@ -92,6 +114,7 @@ export default function Review() {
     setMessages(nextState.messages || []);
     setMode(nextState.mode || null);
     setTopic(nextState.topic || null);
+    setTopicName(nextState.topic_name || null);
     setTopicsCovered(nextState.topics_covered || []);
     setMeta(nextState.meta || {});
     setShowTranscript(false);
@@ -128,6 +151,7 @@ export default function Review() {
         if (data.transcript) setMessages(data.transcript);
         if (data.mode) setMode(data.mode);
         if (data.topic) setTopic(data.topic);
+        if (data.topic_name) setTopicName(data.topic_name);
         if (data.overall && Object.keys(data.overall).length) {
           setOverall(data.overall);
         } else if (data.weak_points) {
@@ -154,7 +178,9 @@ export default function Review() {
 
   useEffect(() => {
     const locState = (location.state as Record<string, any>) || {};
+    const resolvedMode = mode || locState.mode;
     if (ragEvalMetrics || !sessionId || locState.ragEvalMetrics) return;
+    if (!resolvedMode || resolvedMode === "resume" || resolvedMode === "recording") return;
     const requestSessionId = sessionId;
     const requestLocationKey = location.key;
     const generation = ++ragRequestGenerationRef.current;
@@ -182,7 +208,7 @@ export default function Review() {
         }
       })
       .catch(() => {});
-  }, [sessionId, location.key, location.state, ragEvalMetrics]);
+  }, [sessionId, location.key, location.state, ragEvalMetrics, mode]);
 
   if (loading) {
     return (
@@ -236,6 +262,55 @@ export default function Review() {
   const isRecordingDual = isRecording && (stateData.recording_mode === "dual" || questions.length > 0);
   const showDrill = currentMode === "topic_drill" || isRecordingDual;
   const title = isRecording ? "录音复盘" : isJobPrep ? "JD 备面复盘" : showDrill ? "训练复盘" : "面试复盘";
+  const displayTopicName = resolveTopicDisplayName(topic, topicName, topicNames);
+
+  const failedReviewPlaceholder =
+    typeof review === "string" &&
+    (review.includes("复盘报告生成失败") || review.includes("评估失败"));
+  const hasNullScoredAnswer = (() => {
+    if (currentMode !== "topic_drill" && currentMode !== "jd_prep") return false;
+    if (
+      Array.isArray(scores) &&
+      scores.some((s: any) => s && !s.skipped && s.assessment !== "未作答" && s.score == null)
+    ) {
+      return true;
+    }
+    const answeredIds = new Set(
+      (answers || [])
+        .filter((a) => (a.answer || "").trim().length > 0)
+        .map((a) => String(a.question_id)),
+    );
+    if (answeredIds.size === 0 || !Array.isArray(scores)) return false;
+    const scoreById = new Map((scores || []).map((s) => [String(s.question_id), s]));
+    for (const qid of answeredIds) {
+      const matched = scoreById.get(qid);
+      if (!matched || matched.score == null) return true;
+    }
+    return false;
+  })();
+  const needsReevaluation =
+    !isRecording &&
+    Boolean(
+      sessionId &&
+        (failedReviewPlaceholder ||
+          hasNullScoredAnswer ||
+          (currentMode === "resume" && (!review || !review.trim()))),
+    );
+
+  const handleReevaluate = () => {
+    if (!sessionId) return;
+    navigate(`/interview/${sessionId}`, {
+      state: {
+        autoEvaluate: true,
+        forceReevaluate: true,
+        mode: currentMode,
+        topic,
+        topic_name: displayTopicName || topicName,
+        company: meta?.company,
+        position: meta?.position,
+      },
+    });
+  };
 
   const canSync = currentMode === "topic_drill" || isJobPrep;
   const synced = !!meta?.synced_at;
@@ -275,6 +350,27 @@ export default function Review() {
       {meta.question_quality && (
         <div className="mb-4">
           <QuestionQualityNotice quality={meta.question_quality} />
+        </div>
+      )}
+      {needsReevaluation && (
+        <div
+          role="alert"
+          className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-[6px] border border-orange/35 bg-orange/8 px-4 py-3 text-sm animate-fade-in"
+        >
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <AlertTriangle size={16} className="text-orange shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="font-medium text-text">
+                {failedReviewPlaceholder ? "复盘评估未完成" : "部分已作答题目缺少有效评分"}
+              </div>
+              <p className="text-xs text-dim mt-0.5 leading-relaxed">
+                你的原始作答记录已完整保留，可直接重新触发评估以生成完整评分与复盘。
+              </p>
+            </div>
+          </div>
+          <Button variant="default" size="sm" className="gap-1.5 shrink-0" onClick={handleReevaluate}>
+            <RotateCcw size={14} /> 重新评估
+          </Button>
         </div>
       )}
       <div className="mb-8 animate-fade-in flex items-start justify-between gap-3">
@@ -336,6 +432,7 @@ export default function Review() {
             questions={questions}
             answers={answers}
             topic={topic}
+            topicName={displayTopicName}
             sessionId={sessionId}
             cachedRefAnswers={refAnswersCache}
             ragEvalMetrics={ragEvalMetrics}

@@ -42,10 +42,24 @@ KNOWLEDGE_SIGNAL_RE = re.compile(
     r"命令|参数|示例|代码|实现|源码|协议|事务|索引|缓存|锁|并发|线程|进程|内存|网络|"
     r"公式|推导|矩阵|证明|收敛|雅可比|奇异值|变换|滤波|标定|算子|量化|对齐|缓存行|寄存器|内存模型|"
     r"Docker|Linux|Python|Java|Redis|SQL|Kubernetes|Service|Ingress|Volume|tmpfs|grep|sed|awk|"
-    r"C\+\+|CUDA|SIMD|TensorRT|ONNX|Eigen|OpenCV|SLAM|PnP|ADMM|RANSAC|FFT|MTF|OTF|CMake"
+    r"C\+\+|CUDA|SIMD|TensorRT|ONNX|Eigen|OpenCV|SLAM|PnP|ADMM|RANSAC|FFT|MTF|OTF|CMake|"
+    r"definition|principle|mechanism|difference|trade-?off|boundary|edge\s+case|complexity|"
+    r"protocol|transaction|isolation|index|cache|lock|mutex|semaphore|concurrency|thread|"
+    r"process|coroutine|goroutine|async|await|memory|heap|stack|garbage\s+collection|"
+    r"network|socket|epoll|latency|throughput|architecture|algorithm|consensus|replication|"
+    r"sharding|partition|pipeline|vector|embedding|compiler|pointer|raii"
     r")",
     re.IGNORECASE,
 )
+
+_MD_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+_HF_STRIP_RE = re.compile(r"<!--[\s\S]*?-->|^(?:得分|评估)\s*:\s*.*$", re.MULTILINE)
+_HF_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+#._-]{1,24}|[\u4e00-\u9fff]{2,8}")
+_HF_STOPWORDS = {
+    "什么", "为什么", "如何", "怎么", "哪些", "区别", "问题", "说明", "解释",
+    "分析", "实现", "原理", "机制", "场景", "使用", "未作答", "回答", "概念",
+    "what", "why", "how", "when", "where", "which", "explain", "describe",
+}
 
 
 @dataclass
@@ -151,7 +165,12 @@ def _section_quality_score(section: KnowledgeSection) -> int:
     score += min(6, len(signals))
     if re.search(r"```|\|.+\||\$\$", section.content):
         score += 2
-    if re.search(r"(是什么|为什么|如何|怎么|用于|表示|意味着|区别|对比)", section.content):
+    if re.search(
+        r"(是什么|为什么|如何|怎么|用于|表示|意味着|区别|对比"
+        r"|what\s+is|why\s+|how\s+to|versus|\bvs\.?\b|compared\s+to|used\s+for|means\s+that|trade-?off)",
+        section.content,
+        re.IGNORECASE,
+    ):
         score += 2
     if len(compact) >= 220:
         score += 1
@@ -186,6 +205,26 @@ def _split_long_plain_text(text: str, filename: str) -> list[KnowledgeSection]:
     return sections
 
 
+def _advance_fence_state(
+    line: str, fence_char: str | None, fence_len: int,
+) -> tuple[bool, str | None, int]:
+    """Track CommonMark backtick/tilde code fences without single-line toggling.
+
+    Returns ``(is_fence_delimiter_line, next_fence_char, next_fence_len)``.
+    """
+    if fence_char is not None:
+        stripped = line.strip()
+        if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+            return True, None, 0
+        return False, fence_char, fence_len
+    m = _MD_FENCE_OPEN_RE.match(line)
+    if m:
+        marker, rest = m.group(1), m.group(2)
+        if marker[0] == "~" or "`" not in rest:
+            return True, marker[0], len(marker)
+    return False, None, 0
+
+
 def split_knowledge_sections(filename: str, text: str) -> list[KnowledgeSection]:
     """Split one knowledge file into trainable sections."""
     if not text.strip():
@@ -198,7 +237,8 @@ def split_knowledge_sections(filename: str, text: str) -> list[KnowledgeSection]
     current_path = Path(filename).stem
     current_lines: list[str] = []
     sections: list[KnowledgeSection] = []
-    in_fence = False
+    fence_char: str | None = None
+    fence_len = 0
 
     def flush() -> None:
         content = "\n".join(current_lines).strip()
@@ -206,12 +246,12 @@ def split_knowledge_sections(filename: str, text: str) -> list[KnowledgeSection]
             sections.append(KnowledgeSection(filename, current_path, content))
 
     for line in text.splitlines():
-        if line.strip().startswith("```"):
-            in_fence = not in_fence
+        is_delim, fence_char, fence_len = _advance_fence_state(line, fence_char, fence_len)
+        if is_delim or fence_char is not None:
             current_lines.append(line)
             continue
 
-        m = heading_re.match(line) if not in_fence else None
+        m = heading_re.match(line)
         if m:
             flush()
             level = len(m.group(1))
@@ -239,8 +279,6 @@ def _dedupe_sections(sections: list[KnowledgeSection]) -> list[KnowledgeSection]
             continue
         seen.add(key)
         out.append(section)
-        if len(out) >= MAX_CANDIDATE_SECTIONS:
-            break
     return out
 
 
@@ -263,8 +301,32 @@ def _coherent_section_sample(
     for section in sections:
         groups.setdefault(_section_group_key(section), []).append(section)
 
-    grouped = list(groups.values())
-    rnd.shuffle(grouped)
+    by_file: dict[str, list[list[KnowledgeSection]]] = {}
+    for key, grp in groups.items():
+        by_file.setdefault(key[0], []).append(grp)
+
+    if len(by_file) <= 1:
+        grouped = list(groups.values())
+        rnd.shuffle(grouped)
+    else:
+        # Stratify across files in round-robin order so large multi-file topics
+        # (e.g. 45 Java files + CJK deposit files) give every file equal reach.
+        file_names = list(by_file.keys())
+        rnd.shuffle(file_names)
+        for fname in file_names:
+            rnd.shuffle(by_file[fname])
+        grouped = []
+        round_idx = 0
+        while True:
+            added_any = False
+            for fname in file_names:
+                file_grps = by_file[fname]
+                if round_idx < len(file_grps):
+                    grouped.append(file_grps[round_idx])
+                    added_any = True
+            if not added_any:
+                break
+            round_idx += 1
 
     selected: list[KnowledgeSection] = []
     seen: set[int] = set()
@@ -289,6 +351,37 @@ def _coherent_section_sample(
     return selected[:count]
 
 
+def _extract_high_freq_terms(user_id: str, topic: str) -> list[str]:
+    """Extract technical keywords from ``high_freq/{topic}.md`` to prioritize core sections."""
+    high_freq_path = settings.user_high_freq_path(user_id) / f"{topic}.md"
+    if not high_freq_path.exists():
+        return []
+    raw = _HF_STRIP_RE.sub(" ", _read_text(high_freq_path))
+    terms: list[str] = []
+    seen: set[str] = set()
+    for match in _HF_TOKEN_RE.finditer(raw):
+        token = match.group(0).strip().lower()
+        if len(token) < 2 or token in _HF_STOPWORDS or token in seen:
+            continue
+        seen.add(token)
+        terms.append(token)
+    return terms[:80]
+
+
+def _high_freq_relevance(section: KnowledgeSection, hf_terms: list[str]) -> int:
+    if not hf_terms:
+        return 0
+    header = section.header_path.lower()
+    body = section.content.lower()
+    score = 0
+    for term in hf_terms:
+        if term in header:
+            score += 2
+        elif term in body:
+            score += 1
+    return score
+
+
 def collect_topic_sections(user_id: str, topic: str, mode: str = "random") -> list[KnowledgeSection]:
     topics = load_topics(user_id)
     if topic not in topics:
@@ -297,16 +390,9 @@ def collect_topic_sections(user_id: str, topic: str, mode: str = "random") -> li
     topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
     sections: list[KnowledgeSection] = []
 
-    if mode == "high_freq":
-        high_freq_path = settings.user_high_freq_path(user_id) / f"{topic}.md"
-        if high_freq_path.exists():
-            sections.extend(split_knowledge_sections(high_freq_path.name, _read_text(high_freq_path)))
-
     for file_path in _knowledge_files(topic_dir):
         rel_name = str(file_path.relative_to(topic_dir)).replace("\\", "/")
         sections.extend(split_knowledge_sections(rel_name, _read_text(file_path)))
-        if len(sections) >= MAX_CANDIDATE_SECTIONS:
-            break
 
     deduped = _dedupe_sections(sections)
     trainable = [section for section in deduped if _is_trainable_section(section)]
@@ -320,6 +406,29 @@ def collect_topic_sections(user_id: str, topic: str, mode: str = "random") -> li
     for section in selected:
         section.duplicate_ref = counts[_section_ref_key(section)] > 1
     return selected
+
+
+def _sample_from_pool(
+    pool: list[KnowledgeSection],
+    count: int,
+    rnd: random.Random,
+    hf_terms: list[str],
+) -> list[KnowledgeSection]:
+    if not pool or count <= 0:
+        return []
+    if not hf_terms:
+        return _coherent_section_sample(pool, count, rnd)
+    scored = [(s, _high_freq_relevance(s, hf_terms), rnd.random()) for s in pool]
+    matched = [item for item in scored if item[1] > 0]
+    if not matched:
+        return _coherent_section_sample(pool, count, rnd)
+    matched.sort(key=lambda item: (-item[1], item[2]))
+    chosen = [item[0] for item in matched[:count]]
+    if len(chosen) < count:
+        chosen_ids = {id(s) for s in chosen}
+        rest = [s for s in pool if id(s) not in chosen_ids]
+        chosen.extend(_coherent_section_sample(rest, count - len(chosen), rnd))
+    return chosen[:count]
 
 
 def sample_topic_sections(
@@ -336,6 +445,7 @@ def sample_topic_sections(
     seed_value = seed or f"{topic}:{time.time_ns()}"
     sections = collect_topic_sections(user_id, topic, mode=mode)
     rnd = random.Random(hashlib.sha256(seed_value.encode("utf-8")).hexdigest())
+    hf_terms = _extract_high_freq_terms(user_id, topic) if mode == "high_freq" else []
 
     # Section-coverage dedup: steer sampling toward sections that haven't been
     # turned into cards yet, so each round covers new ground. Only fall back to
@@ -346,15 +456,15 @@ def sample_topic_sections(
             if not _section_is_covered(s, exclude_section_keys)
         ]
         if len(uncovered) >= count:
-            sampled = _coherent_section_sample(uncovered, count, rnd)
+            sampled = _sample_from_pool(uncovered, count, rnd, hf_terms)
             return sampled, seed_value
         if uncovered:
             covered = [s for s in sections if s not in uncovered]
-            fill = _coherent_section_sample(covered, count - len(uncovered), rnd)
-            return (_coherent_section_sample(uncovered, len(uncovered), rnd) + fill)[:count], seed_value
-        # Everything is already covered → allow re-coverage (review-by-regeneration).
+            fill = _sample_from_pool(covered, count - len(uncovered), rnd, hf_terms)
+            return (_sample_from_pool(uncovered, len(uncovered), rnd, hf_terms) + fill)[:count], seed_value
+        # Everything is already covered -> allow re-coverage (review-by-regeneration).
 
-    sampled = _coherent_section_sample(sections, count, rnd)
+    sampled = _sample_from_pool(sections, count, rnd, hf_terms)
     return sampled, seed_value
 
 
@@ -575,15 +685,27 @@ def _fallback_section(
 def _answer_lacks_depth(answer: str) -> bool:
     """讲清原理的硬校验：answer 必须呈现分层结构，不能是单层结论。
 
-    Prompt 强制要求 **结论**/**机制**(推导)/**易错点**(边界) 加粗标记；这里检查
-    宽松一档——只认关键词出现，不认加粗格式。对完全没按标记输出但明显多层展开
-    的长回答（≥120 字且 ≥3 个句段）放行，避免换 LLM 通道后整批卡片被误杀。
+    兼容中文标记（结论/机制/推导/边界/易错/原理）、英文分层标记
+    （Conclusion/Mechanism/Boundary/Edge case/Pitfall）以及多句段展开回答。
     """
-    has_conclusion = "结论" in answer
-    has_depth = any(k in answer for k in ("机制", "推导", "边界", "易错", "原理"))
+    low = answer.lower()
+    has_conclusion = "结论" in answer or any(
+        k in low for k in ("conclusion", "summary", "takeaway", "short answer", "tl;dr")
+    )
+    has_depth = any(k in answer for k in ("机制", "推导", "边界", "易错", "原理")) or any(
+        k in low
+        for k in (
+            "mechanism", "how it works", "under the hood", "derivation",
+            "rationale", "boundary", "edge case", "pitfall", "caveat",
+            "trade-off", "tradeoff",
+        )
+    )
     if has_conclusion and has_depth:
         return False
-    segments = [s for s in re.split(r"\n+|(?<=[。；;])", answer) if s.strip()]
+    segments = [
+        s for s in re.split(r"\n+|(?<=[。；;！？])|(?<=[.!?])\s+", answer)
+        if s.strip()
+    ]
     return not (len(answer) >= 120 and len(segments) >= 3)
 
 
@@ -593,25 +715,21 @@ def _looks_like_low_quality_card(title: str, knowledge: str, example: str, quest
         return True
     if len(SCHEDULE_CONTENT_RE.findall(text)) >= 2:
         return True
-    # Answer floor raised 18→40: the prompt now demands 结论→机制→边界 layered
-    # answers (~80-200 chars when the source supports it); a sub-40-char answer
-    # is a bare conclusion with no recall value when reviewed against question.
     if len(answer) < 40 or len(question) < 10:
         return True
     if _answer_lacks_depth(answer):
         return True
 
-    # 完整过滤代码块
-    in_code_block = False
+    # 完整过滤代码块（兼容 ```、```` 与 ~~~）
+    fence_char: str | None = None
+    fence_len = 0
     lines = []
     for line in knowledge.splitlines():
         stripped = line.strip()
+        is_delim, fence_char, fence_len = _advance_fence_state(line, fence_char, fence_len)
+        if is_delim or fence_char is not None:
+            continue
         if not stripped:
-            continue
-        if stripped.startswith("```"):
-            in_code_block = not in_code_block
-            continue
-        if in_code_block:
             continue
         lines.append(stripped)
 

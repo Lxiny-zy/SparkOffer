@@ -9,6 +9,7 @@ import type { ChatMessage } from "../../types/api";
 export interface ResumeInterviewStageProps {
   modeBadge: { text: string; variant: string };
   topic?: string;
+  topicName?: string;
   progress: string;
   backgroundSyncing: boolean;
   messages: ChatMessage[];
@@ -34,6 +35,7 @@ export interface ResumeInterviewStageProps {
 export function ResumeInterviewStage({
   modeBadge,
   topic,
+  topicName,
   progress,
   backgroundSyncing,
   messages,
@@ -77,12 +79,11 @@ export function ResumeInterviewStage({
       <div className="sig-workspace-header flex items-center justify-between px-4 py-3 md:px-6 border-b border-border/50">
         <div className="flex items-center gap-2 md:gap-3 flex-wrap">
           <Badge variant={modeBadge.variant as any}>{modeBadge.text}</Badge>
-          {topic && <span className="text-sm text-dim">{topic}</span>}
+          {(topicName || topic) && <span className="text-sm text-dim">{topicName || topic}</span>}
           {progress && (
-            <span className="text-[13px] text-dim flex items-center gap-1.5">
-              <span className="text-border">|</span>
-              进度: {progress}
-            </span>
+            <Badge variant="outline" className="text-[11px] font-mono text-dim border-border/80">
+              进度 · {progress}
+            </Badge>
           )}
           {backgroundSyncing && (
             <span className="text-[11px] text-dim flex items-center gap-1 whitespace-nowrap">

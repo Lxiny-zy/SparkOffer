@@ -602,53 +602,67 @@ class ResilientChatModel:
         channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         while channel:
             probe_token = channel.get("_probe_token")
-            committed = False
-            started = time.perf_counter()
-            last_probe_renew = 0.0
-            try:
-                budget.attempt()
-                with attempt_trace(budget, channel, "astream") as trace:
-                    admitted_user = await admission.acquire(channel["id"], budget)
-                    iterator = None
-                    try:
-                        trace.admitted()
-                        _align_probe_if_needed(channel, budget)
-                        llm = self._bound_for_budget(channel, budget)
-                        iterator = llm.astream(messages, **kwargs).__aiter__()
-                        while True:
-                            try:
-                                chunk = await budget.wait(iterator.__anext__())
-                            except StopAsyncIteration:
-                                break
-                            now_mono = time.perf_counter()
-                            if probe_token is not None and (not committed or now_mono - last_probe_renew >= 15.0):
-                                _align_probe_if_needed(channel, budget, force_renew=True)
-                                last_probe_renew = now_mono
-                            trace.absorb(chunk)
-                            committed = True
-                            yield chunk
-                    finally:
-                        admission.release(channel["id"], admitted_user)
-                        if iterator is not None and hasattr(iterator, "aclose"):
-                            try:
-                                await iterator.aclose()
-                            except Exception:
-                                logger.debug("Failed to close LLM stream iterator", exc_info=True)
-                if trace.usage:
-                    _record_usage_fields(trace.usage, channel, "astream", started)
-                report_success("llm", channel["id"], probe_token, generation=channel.get("_generation"), key_index=channel.get("_key_index"))
-                return
-            except (AIDeadlineExceeded, AIQueueFull, ContextBudgetExceeded, asyncio.CancelledError, GeneratorExit):
-                _release_unreported_probe("llm", channel)
-                raise
-            except Exception as exc:
-                _reraise_if_fatal(exc, channel)
-                _record_llm_failure(exc, channel, tried, rotated)
-                if committed:
-                    # Never append a second model's answer to already emitted text.
+            for attempt in range(_MAX_SAME_CHANNEL_ATTEMPTS):
+                committed = False
+                started = time.perf_counter()
+                last_probe_renew = 0.0
+                try:
+                    budget.attempt()
+                    with attempt_trace(budget, channel, "astream") as trace:
+                        admitted_user = await admission.acquire(channel["id"], budget)
+                        iterator = None
+                        try:
+                            trace.admitted()
+                            _align_probe_if_needed(channel, budget)
+                            llm = self._bound_for_budget(channel, budget)
+                            iterator = llm.astream(messages, **kwargs).__aiter__()
+                            while True:
+                                try:
+                                    chunk = await budget.wait(iterator.__anext__())
+                                except StopAsyncIteration:
+                                    break
+                                now_mono = time.perf_counter()
+                                if probe_token is not None and (not committed or now_mono - last_probe_renew >= 15.0):
+                                    _align_probe_if_needed(channel, budget, force_renew=True)
+                                    last_probe_renew = now_mono
+                                trace.absorb(chunk)
+                                committed = True
+                                yield chunk
+                        finally:
+                            admission.release(channel["id"], admitted_user)
+                            if iterator is not None and hasattr(iterator, "aclose"):
+                                try:
+                                    await iterator.aclose()
+                                except Exception:
+                                    logger.debug("Failed to close LLM stream iterator", exc_info=True)
+                    if trace.usage:
+                        _record_usage_fields(trace.usage, channel, "astream", started)
+                    report_success("llm", channel["id"], probe_token, generation=channel.get("_generation"), key_index=channel.get("_key_index"))
+                    return
+                except (AIDeadlineExceeded, AIQueueFull, ContextBudgetExceeded, asyncio.CancelledError, GeneratorExit):
+                    _release_unreported_probe("llm", channel)
                     raise
-                logger.warning("LLM channel '%s' failed before first chunk: %s", channel["name"], _redact_channel_error(exc, channel))
-                channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
+                except Exception as exc:
+                    _reraise_if_fatal(exc, channel)
+                    if not committed and attempt + 1 < _MAX_SAME_CHANNEL_ATTEMPTS and _is_transient_error(exc):
+                        logger.warning(
+                            "LLM channel '%s' transient stream error (attempt %d/%d), retrying same channel: %s",
+                            channel["name"], attempt + 1, _MAX_SAME_CHANNEL_ATTEMPTS,
+                            _redact_channel_error(exc, channel),
+                        )
+                        try:
+                            await budget.backoff(_SAME_CHANNEL_BACKOFF_SECONDS)
+                        except (AIDeadlineExceeded, asyncio.CancelledError):
+                            _release_unreported_probe("llm", channel)
+                            raise
+                        continue
+                    _record_llm_failure(exc, channel, tried, rotated)
+                    if committed:
+                        # Never append a second model's answer to already emitted text.
+                        raise
+                    logger.warning("LLM channel '%s' failed before first chunk: %s", channel["name"], _redact_channel_error(exc, channel))
+                    break
+            channel = self._select_for_request(tried, messages, kwargs.get("max_tokens"))
         raise RuntimeError("All LLM channels exhausted")
 
 

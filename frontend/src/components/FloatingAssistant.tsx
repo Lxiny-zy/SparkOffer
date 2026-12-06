@@ -58,6 +58,8 @@ export default function FloatingAssistant() {
   const location = useLocation();
 
   const isAnswerRoute = /^\/(interview|review|qa-arena|knowledge-training|knowledge)(?:\/|$)/.test(location.pathname);
+  const hasBottomBarRoute = /^\/(interview|qa-arena|knowledge|algorithm)(?:\/|$)/.test(location.pathname);
+  const minBottomClearance = hasBottomBarRoute && !userMoved ? 92 : 16;
   const effectivePeeking = isPeeking || (isMobile && isAnswerRoute && !userMoved);
 
   useEffect(() => {
@@ -98,10 +100,11 @@ export default function FloatingAssistant() {
   const handlePointerDown = useCallback(
     (e: React.PointerEvent) => {
       (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
-      dragStartRef.current = { x: btnPos.x, y: btnPos.y, px: e.clientX, py: e.clientY };
+      const startY = Math.max(minBottomClearance - 16, btnPos.y);
+      dragStartRef.current = { x: btnPos.x, y: startY, px: e.clientX, py: e.clientY };
       didDragRef.current = false;
     },
-    [btnPos]
+    [btnPos, minBottomClearance]
   );
 
   const handlePointerMove = useCallback((e: React.PointerEvent) => {
@@ -163,7 +166,7 @@ export default function FloatingAssistant() {
         <Suspense
           fallback={
             isOpen ? (
-              <div className="sig-root sig-card fixed bottom-6 right-6 z-50 w-[360px] max-w-[calc(100vw-2rem)] p-4 flex items-center justify-between">
+              <div className="sig-root sig-card fixed bottom-6 right-6 z-[55] w-[360px] max-w-[calc(100vw-2rem)] p-4 flex items-center justify-between">
                 <div className="flex items-center gap-2 text-xs text-dim">
                   <Loader2 size={14} className="animate-spin text-primary" />
                   <span>正在唤醒小鱼学姐…</span>
@@ -181,14 +184,14 @@ export default function FloatingAssistant() {
 
       {effectivePeeking && !isOpen && (() => {
         const vh = typeof window !== "undefined" ? window.innerHeight : 800;
-        const peekBottom = Math.max(0, Math.min(vh - 80, btnPos.y + 16));
+        const peekBottom = Math.max(0, Math.min(vh - 80, Math.max(minBottomClearance, btnPos.y + 16)));
         return (
           <button
             type="button"
             onClick={handlePeekClick}
             onMouseEnter={() => setIsPeekHovered(true)}
             onMouseLeave={() => setIsPeekHovered(false)}
-            className="fixed right-0 z-50 flex items-end overflow-x-clip cursor-pointer group transition-[bottom] duration-200"
+            className="fixed right-0 z-40 flex items-end overflow-x-clip cursor-pointer group transition-[bottom] duration-200"
             aria-label="Open assistant"
             style={{ height: "80px", bottom: peekBottom }}
           >
@@ -223,7 +226,10 @@ export default function FloatingAssistant() {
         );
       })()}
 
-      {!isOpen && !effectivePeeking && (
+      {!isOpen && !effectivePeeking && (() => {
+        const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+        const triggerBottom = Math.max(16, Math.min(vh - BTN_SIZE - 16, Math.max(minBottomClearance, btnPos.y + 16)));
+        return (
         <button
           type="button"
           onClick={handleButtonClick}
@@ -234,7 +240,7 @@ export default function FloatingAssistant() {
           onMouseEnter={() => setIsHovered(true)}
           onMouseLeave={() => setIsHovered(false)}
           className={cn(
-            "fixed z-50 w-16 h-16 rounded-full",
+            "fixed z-40 w-16 h-16 rounded-full",
             "flex items-center justify-center group bg-card border",
             "hover:border-[color:var(--sig-fg)]",
             isDragging ? "cursor-grabbing scale-105" : "cursor-grab",
@@ -242,7 +248,7 @@ export default function FloatingAssistant() {
           )}
           style={{
             right: btnPos.x,
-            bottom: btnPos.y + 16,
+            bottom: triggerBottom,
             borderColor: "var(--sig-line-2)",
             boxShadow: isHovered ? "var(--sig-hard-shadow)" : "0 6px 20px rgba(0,0,0,0.14)",
             transition: isDragging
@@ -260,7 +266,8 @@ export default function FloatingAssistant() {
           />
           <span className="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-primary border-2 border-card animate-pulse-dot" />
         </button>
-      )}
+        );
+      })()}
     </>
   );
 }

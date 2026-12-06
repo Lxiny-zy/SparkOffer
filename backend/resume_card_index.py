@@ -81,8 +81,8 @@ LEXICAL_CANDIDATE_MIN_SCORE = 2.0
 # evidence that a section actually teaches the point.
 LEXICAL_FALLBACK_MIN_SCORE = 4.0
 LEXICAL_FALLBACK_MAX_BINDINGS = 3
-SCORING_BODY_CHARS = 3_000
-CATALOG_EXCERPT_CHARS = 160
+SCORING_BODY_CHARS: int | None = None
+CATALOG_EXCERPT_CHARS = 500
 SECTIONS_PER_POINT_IN_BATCH = 2
 PROGRESS_CHAR_INTERVAL = 400
 
@@ -94,8 +94,11 @@ _STOP_TERMS = {
     "原理", "机制", "实现", "设计", "优化", "应用", "使用", "方案", "问题", "技术",
     "基础", "概念", "介绍", "理解", "系统", "项目", "开发", "工程", "策略",
 }
-_TERM_SPLIT_RE = re.compile(r"[\s/、，,;；|与和及()（）]+")
-_SHORT_ASCII_TERM_RE = re.compile(r"^[a-z0-9]{1,3}$")
+_TERM_SPLIT_RE = re.compile(r"[\s/、，,;；|与和及()（）:：]+")
+_SCRIPT_SEGMENT_RE = re.compile(r"[A-Za-z0-9+#._-]+|[\u4e00-\u9fff]+")
+_SHORT_ASCII_TERM_RE = re.compile(r"^[a-z0-9+#]{1,3}$")
+_SINGLE_CJK_RE = re.compile(r"^[\u4e00-\u9fff]$")
+_AUTO_DEPOSIT_FILE_RE = re.compile(r"^自动沉淀(?:_\d+)?\.md$")
 
 
 class ResumeIndexError(Exception):
@@ -201,7 +204,7 @@ def knowledge_signature(user_id: str) -> str:
         for path in sorted(topic_dir.rglob("*")):
             if (
                 path.is_file()
-                and path.name != "自动沉淀.md"
+                and not _AUTO_DEPOSIT_FILE_RE.match(path.name)
                 and path.suffix.lower() in KNOWLEDGE_EXTS
             ):
                 stat = path.stat()
@@ -228,7 +231,7 @@ def collect_all_sections(user_id: str, topics: list[str] | None = None) -> list[
     sections: list[KnowledgeSection] = []
     for key in keys:
         try:
-            sections.extend(collect_topic_sections(user_id, key, mode="high_freq"))
+            sections.extend(collect_topic_sections(user_id, key, mode="random"))
         except ValueError:
             continue  # topic deleted since the index was built
     return sections
@@ -547,46 +550,112 @@ def inherit_point_ids(analysis: dict[str, Any], previous_index: dict[str, Any] |
 # ── stage 2: lexical recall ────────────────────────────────────────────────
 
 
-def _point_terms(point: dict[str, Any]) -> list[str]:
-    candidates = [point.get("name", ""), *point.get("keywords", [])]
-    candidates += _TERM_SPLIT_RE.split(point.get("name", ""))
-    terms: list[str] = []
-    for term in candidates:
-        t = term.strip().lower()
-        if len(t) < 2 or t in _STOP_TERMS or t in terms:
+def _expand_phrase_tokens(raw_phrase: str) -> list[tuple[str, bool]]:
+    """Split a phrase on punctuation AND ASCII/symbol <-> CJK boundaries.
+
+    Returns ``[(token, is_compound_cjk_tail)]`` so single-CJK suffixes from
+    mixed compounds like ``B+树`` -> ``["b+", "树"]`` remain recallable without
+    letting isolated single-char noise reach candidate threshold on its own.
+    """
+    out: list[tuple[str, bool]] = []
+    text = (raw_phrase or "").strip()
+    if not text:
+        return out
+    out.append((text.lower(), False))
+    for chunk in _TERM_SPLIT_RE.split(text):
+        chunk = chunk.strip()
+        if not chunk:
             continue
-        terms.append(t)
+        out.append((chunk.lower(), False))
+        segs = [m.group(0) for m in _SCRIPT_SEGMENT_RE.finditer(chunk)]
+        if len(segs) > 1:
+            for seg in segs:
+                s = seg.strip().lower()
+                is_single_cjk = bool(_SINGLE_CJK_RE.match(s))
+                out.append((s, is_single_cjk))
+    return out
+
+
+def _point_terms(point: dict[str, Any]) -> list[str]:
+    sources = [point.get("name", ""), *(point.get("keywords") or [])]
+    terms: list[str] = []
+    for phrase in sources:
+        for t, allow_single_cjk in _expand_phrase_tokens(str(phrase or "")):
+            if t in _STOP_TERMS or t in terms:
+                continue
+            if len(t) < 2 and not allow_single_cjk:
+                continue
+            terms.append(t)
     return terms
 
 
 def _bigrams(text: str) -> set[str]:
-    compact = re.sub(r"[\s\W_]+", "", text.lower())
-    return {compact[i:i + 2] for i in range(len(compact) - 1)}
+    out: set[str] = set()
+    for seg in _SCRIPT_SEGMENT_RE.findall((text or "").lower()):
+        compact = re.sub(r"[\W_]+", "", seg)
+        for i in range(len(compact) - 1):
+            out.add(compact[i:i + 2])
+    return out
+
+
+def _cjk_bigrams(text: str) -> set[str]:
+    out: set[str] = set()
+    for seg in re.findall(r"[\u4e00-\u9fff]+", text or ""):
+        for i in range(len(seg) - 1):
+            bg = seg[i:i + 2]
+            if bg not in _STOP_TERMS:
+                out.add(bg)
+    return out
+
+
+def _short_ascii_pattern(term: str) -> re.Pattern[str] | None:
+    if not _SHORT_ASCII_TERM_RE.match(term):
+        return None
+    if term[-1] in "+#":
+        return re.compile(rf"(?<![a-z0-9]){re.escape(term)}(?![+#])")
+    return re.compile(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])")
 
 
 def score_section(point: dict[str, Any], section: KnowledgeSection, topic_name: str = "") -> float:
-    """Relevance of one section to one point. 0 means no term matched at all."""
+    """Relevance of one section to one point. 0 means no term or strong header bigram matched."""
     terms = _point_terms(point)
     header = f"{topic_name} {section.filename} {section.header_path}".lower()
-    body = section.content[:SCORING_BODY_CHARS].lower()
+    raw_body = (
+        section.content[:SCORING_BODY_CHARS]
+        if SCORING_BODY_CHARS is not None
+        else section.content
+    )
+    body = raw_body.lower()
     score = 0.0
     for term in terms:
-        pattern = (
-            re.compile(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])")
-            if _SHORT_ASCII_TERM_RE.match(term)
-            else None
-        )
+        is_single_cjk = bool(_SINGLE_CJK_RE.match(term))
+        header_weight = 1.5 if is_single_cjk else 3.0
+        body_base = 0.5 if is_single_cjk else 1.0
+        pattern = _short_ascii_pattern(term)
         if (pattern.search(header) if pattern is not None else term in header):
-            score += 3.0
+            score += header_weight
         else:
             hits = len(pattern.findall(body)) if pattern is not None else body.count(term)
             if hits > 0:
-                score += 1.0 + 0.5 * min(2, hits - 1)
-    if score == 0:
-        return 0.0
+                score += body_base + 0.5 * min(2, hits - 1)
+
+    header_target = f"{topic_name} {section.header_path}"
     name_bigrams = _bigrams(point.get("name", ""))
+    if score == 0:
+        # Rescue CJK compound phrasing drift when header bigrams strongly overlap.
+        point_cjk_bgs = _cjk_bigrams(
+            " ".join([str(point.get("name", "")), *(str(k) for k in (point.get("keywords") or []))])
+        )
+        header_cjk_bgs = _cjk_bigrams(header_target)
+        matched_cjk = point_cjk_bgs & header_cjk_bgs
+        if point_cjk_bgs and len(matched_cjk) >= 2:
+            cjk_overlap = len(matched_cjk) / len(point_cjk_bgs)
+            if cjk_overlap >= 0.5:
+                return round(3.0 * cjk_overlap + 0.5 * min(3, len(matched_cjk) - 1), 3)
+        return 0.0
+
     if name_bigrams:
-        overlap = len(name_bigrams & _bigrams(section.header_path)) / len(name_bigrams)
+        overlap = len(name_bigrams & _bigrams(header_target)) / len(name_bigrams)
         score += 2.0 * overlap
     return round(score, 3)
 
@@ -1128,6 +1197,26 @@ def _binding_has_live_source(
     return False
 
 
+def prune_inactive_bindings(user_id: str, index: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Prune bindings whose topic was deleted/disabled or whose source file vanished,
+    recomputing ``binding_method`` and ``stats`` so API consumers see accurate counts.
+    """
+    if not index:
+        return index
+    anchors = index.get("anchors")
+    if not anchors:
+        return index
+    live_keys = live_section_keys(user_id, index)
+    pruned = _prune_dead_bindings(index, live_keys)
+    pruned_anchors = pruned.get("anchors") or []
+    names = enabled_topic_names(user_id)
+    return {
+        **pruned,
+        "binding_method": overall_binding_method(pruned_anchors),
+        "stats": index_stats(pruned_anchors, names),
+    }
+
+
 def _prune_dead_bindings(
     index: dict[str, Any], live_keys: set[tuple[str, ...]],
 ) -> dict[str, Any]:
@@ -1210,21 +1299,33 @@ def parse_gap_notes(raw: str, allowed_ids: set[str]) -> dict[str, str]:
 
 def ensure_supplement_topic(user_id: str) -> Path:
     """Create the 简历补充知识 topic on first use; return its directory."""
+    from fastapi import HTTPException
     from backend.indexer import topics_transaction
+    from backend.routers.knowledge import _check_knowledge_quota
     from backend.utils.files import atomic_write_text
 
     topic_dir = settings.user_knowledge_path(user_id) / SUPPLEMENT_TOPIC_KEY
+    readme_text = (
+        f"# {SUPPLEMENT_TOPIC_NAME}\n\n"
+        "> 由「知识训练 · 简历聚合」为知识库缺口自动补写，每个文件对应一个简历追问知识点。"
+        "内容由 AI 生成，建议核对后再使用；可以直接修改或删除。\n"
+    )
     with topics_transaction(user_id) as topics:
         if SUPPLEMENT_TOPIC_KEY not in topics:
             topic_dir.mkdir(parents=True, exist_ok=True)
             readme = topic_dir / "README.md"
             if not readme.exists():
-                atomic_write_text(
-                    readme,
-                    f"# {SUPPLEMENT_TOPIC_NAME}\n\n"
-                    "> 由「知识训练 · 简历聚合」为知识库缺口自动补写，每个文件对应一个简历追问知识点。"
-                    "内容由 AI 生成，建议核对后再使用；可以直接修改或删除。\n",
-                )
+                try:
+                    _check_knowledge_quota(
+                        user_id,
+                        delta_bytes=len(readme_text.encode("utf-8")),
+                        delta_files=1,
+                    )
+                except HTTPException as exc:
+                    if exc.status_code == 413:
+                        raise ResumeIndexError(str(exc.detail)) from exc
+                    raise
+                atomic_write_text(readme, readme_text)
             topics[SUPPLEMENT_TOPIC_KEY] = {
                 "name": SUPPLEMENT_TOPIC_NAME,
                 "icon": SUPPLEMENT_TOPIC_ICON,
@@ -1238,12 +1339,29 @@ def ensure_supplement_topic(user_id: str) -> Path:
         return out_dir
 
 
-def write_gap_note(topic_dir: Path, anchor: dict[str, Any], point: dict[str, Any], body: str) -> str:
-    """Write one note atomically under a file lock; returns its filename.
+def _infer_user_id_from_topic_dir(topic_dir: Path) -> str | None:
+    parts = Path(topic_dir).parts
+    for idx in range(len(parts) - 2):
+        if parts[idx] == "users" and parts[idx + 2] == "knowledge":
+            return parts[idx + 1]
+    return None
+
+
+def write_gap_note(
+    topic_dir: Path,
+    anchor: dict[str, Any],
+    point: dict[str, Any],
+    body: str,
+    *,
+    user_id: str | None = None,
+) -> str:
+    """Write one note atomically under a file lock and user quota; returns its filename.
 
     The filename is the point id (a content hash), never model-chosen text, so
     it cannot escape the topic directory.
     """
+    from fastapi import HTTPException
+    from backend.routers.knowledge import _check_knowledge_quota
     from backend.utils.files import atomic_write_text, exclusive_file_lock, file_mutation_lock_path
 
     filename = f"{point['id']}.md"
@@ -1254,7 +1372,22 @@ def write_gap_note(topic_dir: Path, anchor: dict[str, Any], point: dict[str, Any
         "> 内容由 AI 生成，尚未经你核对，可直接修改或删除。\n\n"
         f"{body.strip()}\n"
     )
+    effective_uid = user_id if user_id is not None else _infer_user_id_from_topic_dir(topic_dir)
     with exclusive_file_lock(file_mutation_lock_path(path)):
+        if effective_uid:
+            exists = path.exists()
+            old_bytes = path.stat().st_size if exists else 0
+            new_bytes = len(content.encode("utf-8"))
+            try:
+                _check_knowledge_quota(
+                    effective_uid,
+                    delta_bytes=new_bytes - old_bytes,
+                    delta_files=0 if exists else 1,
+                )
+            except HTTPException as exc:
+                if exc.status_code == 413:
+                    raise ResumeIndexError(str(exc.detail)) from exc
+                raise
         atomic_write_text(path, content)
     return filename
 
@@ -1270,6 +1403,8 @@ async def supplement_gaps(
     Returns (updated index, report). One LLM call; points whose note is
     missing or too thin stay gaps and are listed in ``report["failed"]``.
     """
+    from backend.routers.knowledge import _get_user_knowledge_lock
+
     live_keys = await asyncio.to_thread(live_section_keys, user_id, index)
     gaps = select_gap_points(index, point_ids, live_keys=live_keys)
     if not gaps:
@@ -1281,13 +1416,20 @@ async def supplement_gaps(
     if not notes:
         raise ResumeIndexError("AI 补写的内容未通过质量检查，请稍后重试")
 
-    topic_dir = await asyncio.to_thread(ensure_supplement_topic, user_id)
+    user_lock = _get_user_knowledge_lock(user_id)
     written: dict[str, str] = {}
-    for anchor, point in gaps:
-        if point["id"] in notes:
-            written[point["id"]] = await asyncio.to_thread(
-                write_gap_note, topic_dir, anchor, point, notes[point["id"]],
-            )
+    async with user_lock:
+        topic_dir = await asyncio.to_thread(ensure_supplement_topic, user_id)
+        for anchor, point in gaps:
+            if point["id"] in notes:
+                written[point["id"]] = await asyncio.to_thread(
+                    write_gap_note,
+                    topic_dir,
+                    anchor,
+                    point,
+                    notes[point["id"]],
+                    user_id=user_id,
+                )
     await emit(f"已写入知识库「{SUPPLEMENT_TOPIC_NAME}」{len(written)} 篇笔记，正在绑定…")
 
     # Bind each point to the sections of ITS OWN note — the mapping is known,

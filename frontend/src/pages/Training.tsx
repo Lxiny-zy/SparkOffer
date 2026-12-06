@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { FileText, ArrowRight, Target, Zap, BriefcaseBusiness, CheckCircle2, Brain, AlertCircle } from "lucide-react";
+import { FileText, ArrowRight, ArrowUpRight, Target, Zap, BriefcaseBusiness, CheckCircle2, Brain, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 import TopicCard from "../components/TopicCard";
 import { getTopics, getProfile, getDueReviews, startInterview, startInterviewStream, getResumeStatus, uploadResume } from "../api/interview";
@@ -22,6 +22,7 @@ interface ModeCard {
   title: string;
   desc: string;
   tag: string;
+  href?: string;
 }
 
 const MODE_CARDS: ModeCard[] = [
@@ -45,6 +46,7 @@ const MODE_CARDS: ModeCard[] = [
     title: "岗位训练",
     desc: "贴入岗位 JD，AI 拆解岗位重点，结合简历生成高概率问题和岗位匹配复盘。",
     tag: "定向突破",
+    href: "/job-prep",
   },
   {
     mode: "knowledge_training",
@@ -52,6 +54,7 @@ const MODE_CARDS: ModeCard[] = [
     title: "知识复习",
     desc: "AI 把知识库拆成记忆卡片，正反翻面强化记忆，三档深度循序渐进，配合 SM-2 到期复习。",
     tag: "记忆强化",
+    href: "/knowledge-training",
   },
 ];
 
@@ -92,6 +95,7 @@ export default function Training() {
   const streamAbortRef = useRef<AbortController | null>(null);
   const startingRef = useRef(false);
   const resumeInputRef = useRef<HTMLInputElement>(null);
+  const warnedDeepLinkTopicRef = useRef<string | null>(null);
 
   const resetStreaming = () => {
     streamGenRef.current += 1;
@@ -117,14 +121,36 @@ export default function Training() {
   }, []);
 
   useEffect(() => {
+    const requestedMode = searchParams.get("mode");
+    if (requestedMode === "job_prep") {
+      navigate("/job-prep", { replace: true });
+    } else if (requestedMode === "knowledge_training") {
+      navigate("/knowledge-training", { replace: true });
+    }
+  }, [navigate, searchParams]);
+
+  useEffect(() => {
     let active = true;
+    const deepLinkedTopic = searchParams.get("topic");
     Promise.all([getTopics(), getResumeStatus()]).then(([t, s]) => {
       if (!active) return;
       setTopics(t);
+      const allKeys = Object.keys(t || {});
+      const firstEnabled = allKeys.find((k) => t[k]?.enabled !== false) ?? null;
+      if (deepLinkedTopic && warnedDeepLinkTopicRef.current !== deepLinkedTopic) {
+        const linkedInfo = t?.[deepLinkedTopic];
+        if (linkedInfo && linkedInfo.enabled === false) {
+          warnedDeepLinkTopicRef.current = deepLinkedTopic;
+          const fallbackLabel = (firstEnabled && t[firstEnabled]?.name) || firstEnabled || "可用领域";
+          toast.warning(`领域「${linkedInfo.name || deepLinkedTopic}」未启用参与训练，已切换至「${fallbackLabel}」`);
+        } else if (!linkedInfo && allKeys.length > 0) {
+          warnedDeepLinkTopicRef.current = deepLinkedTopic;
+          toast.warning(`未找到训练领域「${deepLinkedTopic}」，已自动切换可用领域`);
+        }
+      }
       setSelectedTopic((prev) => {
         if (prev && t[prev] && t[prev].enabled !== false) return prev;
-        const firstEnabled = Object.keys(t).find((k) => t[k]?.enabled !== false);
-        return firstEnabled ?? null;
+        return firstEnabled;
       });
       if (s.has_resume) setResumeFile({ filename: s.filename, size: s.size });
     }).catch((error: Error) => {
@@ -136,7 +162,7 @@ export default function Training() {
       if (dueResult.status === "fulfilled") setDueReviews(Array.isArray(dueResult.value) ? dueResult.value : []);
     });
     return () => { active = false; };
-  }, []);
+  }, [searchParams]);
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -315,14 +341,27 @@ export default function Training() {
         <div className="training-modes w-full" role="group" aria-label="训练模式">
           {MODE_CARDS.map((card) => {
             const Icon = card.icon;
-            return <button key={card.mode} type="button" aria-pressed={mode === card.mode}
-              onClick={() => {
-                if (mode !== card.mode) resetStreaming();
-                setMode(card.mode);
-                if (card.mode !== "topic_drill") setSelectedTopic(null);
-              }}>
-              <Icon size={17} /><span>{card.title}</span>
-            </button>;
+            return (
+              <button
+                key={card.mode}
+                type="button"
+                aria-pressed={card.href ? undefined : mode === card.mode}
+                onClick={() => {
+                  if (card.href) {
+                    resetStreaming();
+                    navigate(card.href);
+                    return;
+                  }
+                  if (mode !== card.mode) resetStreaming();
+                  setMode(card.mode);
+                  if (card.mode !== "topic_drill") setSelectedTopic(null);
+                }}
+              >
+                <Icon size={17} />
+                <span>{card.title}</span>
+                {card.href && <ArrowUpRight size={13} className="opacity-55" aria-hidden="true" />}
+              </button>
+            );
           })}
         </div>
         {activeModeCard && (
@@ -391,10 +430,10 @@ export default function Training() {
             </Card>
           ) : (
             <label className={cn(
-              "flex flex-col items-center gap-3 px-5 py-8 bg-card border-2 border-dashed border-[color:var(--sig-line-2)] rounded-xl cursor-pointer transition-all text-sm text-dim hover:border-primary/50 hover:bg-card/80",
+              "flex flex-col items-center gap-3 px-5 py-8 bg-card border-2 border-dashed border-[color:var(--sig-line-2)] rounded-[6px] cursor-pointer transition-all text-sm text-dim hover:border-primary/50 hover:bg-card/80",
               (uploading || loading) && "opacity-50 pointer-events-none"
             )}>
-              <div className="w-12 h-12 rounded-xl bg-secondary flex items-center justify-center">
+              <div className="w-12 h-12 rounded-[6px] bg-secondary flex items-center justify-center">
                 <FileText size={24} className="text-dim" />
               </div>
               <div className="text-center space-y-1">
@@ -449,20 +488,29 @@ export default function Training() {
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3 mb-8 stagger-children">
                 {enabledEntries.map(([key, info]) => (
-                  <TopicCard
-                    key={key}
-                    topicKey={key}
-                    name={info.name || key}
-                    icon={info.icon}
-                    selected={selectedTopic === key}
-                    mastery={profile?.topic_mastery?.[key]?.score}
-                    lastAssessed={profile?.topic_mastery?.[key]?.last_assessed}
-                    dueCount={dueReviews.filter(item => item.topic === key).length}
-                    onClick={() => {
-                      if (selectedTopic !== key) resetStreaming();
-                      setSelectedTopic(key);
-                    }}
-                  />
+                  <div key={key} className="relative">
+                    <TopicCard
+                      topicKey={key}
+                      name={info.name || (key === "resume_gaps" ? "简历补充知识" : key)}
+                      icon={info.icon}
+                      selected={selectedTopic === key}
+                      mastery={profile?.topic_mastery?.[key]?.score}
+                      lastAssessed={profile?.topic_mastery?.[key]?.last_assessed}
+                      dueCount={dueReviews.filter(item => item.topic === key).length}
+                      onClick={() => {
+                        if (selectedTopic !== key) resetStreaming();
+                        setSelectedTopic(key);
+                      }}
+                    />
+                    {key === "resume_gaps" && (
+                      <span
+                        title="由简历缺口 AI 补写的知识模块"
+                        className="pointer-events-none absolute right-3 bottom-3 z-10 sig-badge border border-orange/35 bg-orange/10 text-orange text-[10px]"
+                      >
+                        AI 补全
+                      </span>
+                    )}
+                  </div>
                 ))}
               </div>
             )}
@@ -580,10 +628,21 @@ export default function Training() {
             variant="cta"
             size="xl"
             className="w-full"
+            aria-label={mode === "topic_drill" && !isStreaming && !loading ? "开始面试" : undefined}
             disabled={!canStart || loading || uploading || pageLoading || !!loadError}
             onClick={handleStart}
           >
-            {isStreaming ? `出题中 (${streamingQuestions.length}/${questionCount})...` : loading ? (startProgress || "正在初始化面试...") : mode === "job_prep" ? "进入 JD 备面" : mode === "knowledge_training" ? "进入知识训练" : "开始面试"}
+            {isStreaming
+              ? `出题中 (${streamingQuestions.length}/${questionCount})...`
+              : loading
+                ? (startProgress || "正在初始化面试...")
+                : mode === "job_prep"
+                  ? "进入 JD 备面"
+                  : mode === "knowledge_training"
+                    ? "进入知识训练"
+                    : mode === "topic_drill"
+                      ? "开始专项训练"
+                      : "开始面试"}
           </Button>
         </div>
       )}

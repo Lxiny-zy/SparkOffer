@@ -1,4 +1,4 @@
-import { API_BASE, authHeaders, handleStreamUnauthorized, iterSSEFrames, readApiError } from "./client";
+import { API_BASE, authFetch, authHeaders, handleStreamUnauthorized, iterSSEFrames, readApiError } from "./client";
 import { SSETerminalError, withSSETimeoutGen } from "./sse";
 import type { ChatMessage } from "../types/api";
 
@@ -19,21 +19,19 @@ export type AssistantEvent =
   | { type: "done"; terminal: "success" | "error"; status: AssistantTurnStatus };
 
 export async function reportAssistantAction(actionId: string, succeeded: boolean, sessionId?: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/assistant/actions/${encodeURIComponent(actionId)}/result`, {
+  const res = await authFetch(`${API_BASE}/assistant/actions/${encodeURIComponent(actionId)}/result`, {
     method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ succeeded, session_id: sessionId }),
   });
-  if (!res.ok) throw new Error("执行结果回写失败，请在训练历史中确认。");
+  if (!res.ok) throw await readApiError(res, "执行结果回写失败，请在工作台中确认。");
 }
 
 /**
  * Load assistant chat history for the current user.
  */
 export async function fetchAssistantHistory(): Promise<ChatMessage[]> {
-  const res = await fetch(`${API_BASE}/assistant/history`, {
-    headers: authHeaders(),
-  });
+  const res = await authFetch(`${API_BASE}/assistant/history`);
   if (!res.ok) return [];
   const data = await res.json();
   return data.messages || [];
@@ -43,13 +41,9 @@ export async function fetchAssistantHistory(): Promise<ChatMessage[]> {
  * Clear all assistant chat history for the current user.
  */
 export async function clearAssistantHistory(): Promise<void> {
-  const res = await fetch(`${API_BASE}/assistant/history`, {
+  const res = await authFetch(`${API_BASE}/assistant/history`, {
     method: "DELETE",
-    headers: authHeaders(),
   });
-  if (handleStreamUnauthorized(res)) {
-    throw new Error("登录已过期，请重新登录");
-  }
   if (!res.ok) throw await readApiError(res);
 }
 
@@ -57,9 +51,7 @@ export async function clearAssistantHistory(): Promise<void> {
  * Fetch personalized welcome-back message (null if new user).
  */
 export async function fetchWelcomeMessage(): Promise<string | null> {
-  const res = await fetch(`${API_BASE}/assistant/welcome`, {
-    headers: authHeaders(),
-  });
+  const res = await authFetch(`${API_BASE}/assistant/welcome`);
   if (!res.ok) return null;
   const data = await res.json();
   return data.message || null;

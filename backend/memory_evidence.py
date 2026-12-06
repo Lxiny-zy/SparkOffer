@@ -93,14 +93,25 @@ def reviewed_memory_text(content, topic, profile):
     Exact disputed weak-point hits are excluded; larger historical summaries
     containing the observation are retained with its current review status.
     """
+    if not isinstance(content, str):
+        return content
+    folded_content = content.strip().casefold()
     disputed = [point for point in profile.get("weak_points", [])
-                if point.get("review_status") == "disputed" and point.get("point")
+                if isinstance(point, dict) and point.get("review_status") == "disputed"
                 and (not topic or point.get("topic") == topic)]
     for point in disputed:
-        if content.strip() == point["point"].strip():
-            return None
-        if point["point"] in content:
-            return "[历史记录中有用户已标记不准确的判断，不作为当前能力结论] " + content
+        aliases = []
+        if isinstance(point.get("point"), str) and point["point"].strip():
+            aliases.append(point["point"].strip())
+        for rev in point.get("user_reviews", []) or []:
+            if isinstance(rev, dict) and rev.get("disputed") is True and isinstance(rev.get("point"), str) and rev["point"].strip():
+                aliases.append(rev["point"].strip())
+        for alias in aliases:
+            folded_alias = alias.casefold()
+            if folded_content == folded_alias:
+                return None
+            if folded_alias in folded_content:
+                return "[历史记录中有用户已标记不准确的判断，不作为当前能力结论] " + content
     return content
 
 

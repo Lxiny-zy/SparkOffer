@@ -193,15 +193,21 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
           }
         } catch (err: any) {
           if (controller.signal.aborted || err?.name === "AbortError") return;
+          const errorMessage = err instanceof Error && err.message ? err.message : "训练创建失败，请稍后重试";
+          let reportedFailure = false;
           if (action.action_id && !createdSessionId) {
             try {
               await reportAssistantAction(action.action_id, false);
+              reportedFailure = true;
             } catch (receiptError) {
               console.warn("Assistant action receipt failed", receiptError);
             }
           }
           if (!mountedRef.current) return;
-          setActionState({ status: "unknown" });
+          setActionState({
+            status: reportedFailure || !action.action_id ? "failed" : "unknown",
+            error: errorMessage,
+          });
         } finally {
           if (actionAbortRef.current === controller) actionAbortRef.current = null;
           actionRunning.current = false;
@@ -323,7 +329,7 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
   return (
     <div
       className={cn(
-        "sig-root sig-card fixed z-50 flex flex-col overflow-hidden animate-fade-in shadow-[0_12px_48px_rgba(0,0,0,0.22)]",
+        "sig-root sig-card fixed z-[55] flex flex-col overflow-hidden animate-fade-in shadow-[0_12px_48px_rgba(0,0,0,0.22)]",
         chatPanelClass
       )}
     >
@@ -372,8 +378,8 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
             navigate(`/interview/${id}`);
             onClose();
           }}
-          onOpenHistory={() => {
-            navigate("/history");
+          onOpenWorkspace={() => {
+            navigate("/workspace");
             onClose();
           }}
         />

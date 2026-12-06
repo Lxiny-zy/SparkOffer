@@ -15,6 +15,8 @@ from datetime import date, timedelta
 from backend import memory
 from backend.routers import interview
 from backend.spaced_repetition import (
+    review_today_date,
+    review_today_iso,
     sm2_update,
     update_weak_point_sr,
     get_due_reviews,
@@ -79,7 +81,7 @@ def test_ease_factor_clamped_at_1_3():
 
 def test_next_review_is_today_plus_interval():
     out = sm2_update({"repetitions": 1, "ease_factor": 2.5, "interval_days": 1}, 8.0)
-    expected = (date.today() + timedelta(days=out["interval_days"])).isoformat()
+    expected = (review_today_date() + timedelta(days=out["interval_days"])).isoformat()
     assert out["next_review"] == expected
 
 
@@ -295,8 +297,8 @@ def test_no_graduation_when_score_below_7(monkeypatch):
 # ── get_due_reviews: filtering + hardest-first ordering ───────────────────────
 
 def test_due_reviews_filters_and_sorts_hardest_first(monkeypatch):
-    today = date.today().isoformat()
-    future = (date.today() + timedelta(days=10)).isoformat()
+    today = review_today_iso()
+    future = (review_today_date() + timedelta(days=10)).isoformat()
     prof = {"weak_points": [
         {"point": "due-easy", "topic": "python", "sr": {"next_review": today, "ease_factor": 2.8}},
         {"point": "due-hard", "topic": "python", "sr": {"next_review": today, "ease_factor": 1.4}},
@@ -312,7 +314,7 @@ def test_due_reviews_filters_and_sorts_hardest_first(monkeypatch):
 
 
 def test_due_reviews_topic_filter(monkeypatch):
-    today = date.today().isoformat()
+    today = review_today_iso()
     prof = {"weak_points": [
         {"point": "py", "topic": "python", "sr": {"next_review": today, "ease_factor": 2.0}},
         {"point": "jv", "topic": "java", "sr": {"next_review": today, "ease_factor": 2.0}},

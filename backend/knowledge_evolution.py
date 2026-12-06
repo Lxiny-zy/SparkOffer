@@ -1,10 +1,13 @@
 """Knowledge evolution — auto-writeback from interviews + high-freq collection."""
 import asyncio
+from datetime import datetime, timezone
 import hashlib
 import logging
 import re
 import weakref
 from pathlib import Path
+
+from fastapi import HTTPException
 
 from backend.config import settings
 from backend.llm_provider import get_langchain_llm
@@ -15,6 +18,10 @@ from backend.utils.files import (
 )
 
 logger = logging.getLogger("uvicorn")
+
+# Keep each auto-evolution / QA deposit shard well under the 768 KiB inline JSON
+# edit limit and 960 KiB single-file read cap so deposits stay editable in UI.
+MAX_DEPOSIT_SHARD_BYTES = 700 * 1024
 
 # Serializes read-modify-write append operations on knowledge / high-freq files
 # per user (with OS-level exclusive_file_lock per file underneath). Sharding by
@@ -74,6 +81,130 @@ def _operation_marker(operation_id: str | None) -> str:
     digest = hashlib.sha256(operation_id.encode("utf-8")).hexdigest()
     return f"<!-- session-sync-operation:{digest} -->"
 
+
+def _utc_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _list_deposit_shards(topic_dir: Path, base_stem: str) -> list[Path]:
+    """Return existing deposit shards in numeric order: stem.md, stem_2.md, ..."""
+    primary = topic_dir / f"{base_stem}.md"
+    if not topic_dir.exists():
+        return [primary] if primary.exists() else []
+    shard_re = re.compile(rf"^{re.escape(base_stem)}_(\d+)\.md$")
+    numbered: list[tuple[int, Path]] = []
+    if primary.exists():
+        numbered.append((1, primary))
+    for entry in topic_dir.iterdir():
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        m = shard_re.match(entry.name)
+        if m:
+            idx = int(m.group(1))
+            if idx >= 2:
+                numbered.append((idx, entry))
+    numbered.sort(key=lambda item: item[0])
+    return [p for _, p in numbered]
+
+
+def _marker_exists_in_shards_sync(topic_dir: Path, base_stem: str, marker: str) -> bool:
+    if not marker:
+        return False
+    for shard in _list_deposit_shards(topic_dir, base_stem):
+        if _marker_exists_sync(shard, marker):
+            return True
+    return False
+
+
+async def _marker_exists_in_shards(
+    topic_dir: Path, base_stem: str, marker: str, *, user_id: str = "",
+) -> bool:
+    if not marker:
+        return False
+    lock = _get_writeback_lock(user_id, topic_dir / f"{base_stem}.md")
+    async with lock:
+        return await asyncio.to_thread(
+            _marker_exists_in_shards_sync, topic_dir, base_stem, marker,
+        )
+
+
+def _append_sharded_deposit_sync(
+    topic_dir: Path,
+    base_stem: str,
+    block: str,
+    *,
+    user_id: str,
+    marker: str = "",
+    dedup_text: str = "",
+) -> tuple[bool, Path]:
+    """Append ``block`` into an active shard <= MAX_DEPOSIT_SHARD_BYTES under quota."""
+    from backend.routers.knowledge import _check_knowledge_quota
+
+    topic_dir.mkdir(parents=True, exist_ok=True)
+    shards = _list_deposit_shards(topic_dir, base_stem)
+    for shard in shards:
+        with exclusive_file_lock(file_mutation_lock_path(shard)):
+            existing = shard.read_text(encoding="utf-8") if shard.exists() else ""
+            if (marker and marker in existing) or (dedup_text and dedup_text in existing):
+                return False, shard
+
+    block_bytes = len(block.encode("utf-8"))
+    if shards:
+        candidate = shards[-1]
+        try:
+            existing_size = candidate.stat().st_size
+        except OSError:
+            existing_size = 0
+        if existing_size > 0 and existing_size + block_bytes > MAX_DEPOSIT_SHARD_BYTES:
+            shard_re = re.compile(rf"^{re.escape(base_stem)}_(\d+)\.md$")
+            max_idx = 1
+            for s in shards:
+                m = shard_re.match(s.name)
+                if m:
+                    max_idx = max(max_idx, int(m.group(1)))
+            candidate = topic_dir / f"{base_stem}_{max_idx + 1}.md"
+    else:
+        candidate = topic_dir / f"{base_stem}.md"
+
+    with exclusive_file_lock(file_mutation_lock_path(candidate)):
+        exists = candidate.exists()
+        existing = candidate.read_text(encoding="utf-8") if exists else ""
+        if (marker and marker in existing) or (dedup_text and dedup_text in existing):
+            return False, candidate
+        _check_knowledge_quota(
+            user_id,
+            delta_bytes=block_bytes,
+            delta_files=0 if exists else 1,
+        )
+        atomic_write_text(candidate, existing + block)
+        return True, candidate
+
+
+async def _append_sharded_deposit(
+    topic_dir: Path,
+    base_stem: str,
+    block: str,
+    *,
+    user_id: str,
+    marker: str = "",
+    dedup_text: str = "",
+) -> tuple[bool, Path]:
+    from backend.routers.knowledge import _get_user_knowledge_lock
+
+    user_lock = _get_user_knowledge_lock(user_id)
+    write_lock = _get_writeback_lock(user_id, topic_dir / f"{base_stem}.md")
+    async with user_lock:
+        async with write_lock:
+            return await asyncio.to_thread(
+                _append_sharded_deposit_sync,
+                topic_dir,
+                base_stem,
+                block,
+                user_id=user_id,
+                marker=marker,
+                dedup_text=dedup_text,
+            )
+
 from backend.prompts.knowledge_evolution import KNOWLEDGE_EXTRACT_PROMPT as _EXTRACT_PROMPT  # prompt 已集中到 prompts/
 
 
@@ -107,9 +238,8 @@ async def extract_and_writeback(
         if not topics:
             return False
 
-        target = topics / "自动沉淀.md"
         operation_marker = _operation_marker(operation_id)
-        if await _marker_exists(target, operation_marker, user_id=user_id):
+        if await _marker_exists_in_shards(topics, "自动沉淀", operation_marker, user_id=user_id):
             # The append may have committed before its incremental index task
             # was queued. Make the source file authoritative on recovery.
             from backend.indexer import mark_topic_index_dirty
@@ -124,13 +254,16 @@ async def extract_and_writeback(
         if not extracted or len(extracted) < 20:
             return True
 
-        from datetime import datetime
         header = (
-            f"\n\n---\n\n<!-- 自动沉淀 {datetime.now().strftime('%Y-%m-%d %H:%M')} -->"
+            f"\n\n---\n\n<!-- 自动沉淀 {_utc_stamp()} -->"
             f"{operation_marker}\n\n"
         )
-        appended = await _append_atomic(
-            target, header + extracted + "\n", operation_marker, user_id=user_id,
+        appended, target = await _append_sharded_deposit(
+            topics,
+            "自动沉淀",
+            header + extracted + "\n",
+            user_id=user_id,
+            marker=operation_marker,
         )
         if not appended:
             from backend.indexer import mark_topic_index_dirty
@@ -141,8 +274,11 @@ async def extract_and_writeback(
         # No full rebuild — the new .md content is the only thing that changed,
         # and incremental_insert_to_index handles it efficiently.
         from backend.embedding_tasks import schedule_incremental_insert
-        schedule_incremental_insert(topic, user_id, extracted)
-        logger.info(f"Knowledge writeback: {len(worthy)} items → {target}")
+        if target.name == "自动沉淀.md":
+            schedule_incremental_insert(topic, user_id, extracted)
+        else:
+            schedule_incremental_insert(topic, user_id, extracted, source=target.stem)
+        logger.info("Knowledge writeback: %d items -> %s", len(worthy), target)
         return True
     except Exception as e:
         logger.warning(f"Knowledge writeback failed for {topic}: {e}")
@@ -177,9 +313,8 @@ async def collect_high_freq(
         if await _marker_exists(filepath, operation_marker, user_id=user_id):
             return True
 
-        from datetime import datetime
         lines = [
-            f"\n\n<!-- {datetime.now().strftime('%Y-%m-%d %H:%M')} -->"
+            f"\n\n<!-- {_utc_stamp()} -->"
             f"{operation_marker}"
         ]
         for q, score, assessment in low_score_items:
@@ -190,7 +325,7 @@ async def collect_high_freq(
         )
         if not appended:
             return True
-        logger.info(f"High-freq collection: {len(low_score_items)} items → {filepath}")
+        logger.info("High-freq collection: %d items -> %s", len(low_score_items), filepath)
         return True
     except Exception as e:
         logger.warning(f"High-freq collection failed for {topic}: {e}")
@@ -350,30 +485,24 @@ async def ingest_qa_card_to_knowledge(
         ):
             raise RuntimeError("QA ingest lease changed before write plan persisted")
 
-    target = topic_dir / "用户沉淀_qa.md"
-    from datetime import datetime
     marker_comment = f"<!-- qa-ingest-id:{marker} -->" if marker else ""
     header = (
-        f"\n\n---\n\n<!-- 问答演练场收录 {datetime.now().strftime('%Y-%m-%d %H:%M')} -->"
+        f"\n\n---\n\n<!-- 问答演练场收录 {_utc_stamp()} -->"
         f"{marker_comment}\n\n"
     )
-
-    def _dedup_append() -> bool:
-        """Read-dedup-write under one critical section so a concurrent ingest
-        can't slip a duplicate past the check. Returns False if already present."""
-        with exclusive_file_lock(file_mutation_lock_path(target)):
-            existing = target.read_text(encoding="utf-8") if target.exists() else ""
-            if (
-                (marker_comment and marker_comment in existing)
-                or cleaned in existing
-            ):
-                return False
-            atomic_write_text(target, existing + header + cleaned + "\n")
-            return True
-
-    write_lock = _get_writeback_lock(user_id, target)
-    async with write_lock:
-        appended = await asyncio.to_thread(_dedup_append)
+    try:
+        appended, target = await _append_sharded_deposit(
+            topic_dir,
+            "用户沉淀_qa",
+            header + cleaned + "\n",
+            user_id=user_id,
+            marker=marker_comment,
+            dedup_text=cleaned,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 413:
+            return {"ok": False, "topic": None, "reason": str(exc.detail)}
+        raise
     if not appended:
         # A prior worker may have crashed after the durable append but before
         # enqueueing the incremental insert. Invalidating the fingerprint makes
@@ -385,6 +514,7 @@ async def ingest_qa_card_to_knowledge(
 
     # 4) incremental embed so RAG retrieval can use it without a full rebuild.
     from backend.embedding_tasks import schedule_incremental_insert
-    schedule_incremental_insert(key, user_id, cleaned, source="qa_ingest")
+    source_tag = "qa_ingest" if target.name == "用户沉淀_qa.md" else target.stem
+    schedule_incremental_insert(key, user_id, cleaned, source=source_tag)
     logger.info("QA card ingested into knowledge base: topic=%s user=%s (%d chars)", key, user_id, len(cleaned))
     return {"ok": True, "topic": topics[key].get("name", key), "reason": "已收录"}

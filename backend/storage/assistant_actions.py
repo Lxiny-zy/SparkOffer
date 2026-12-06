@@ -59,11 +59,13 @@ def record_result(action_id: str, user_id: str, succeeded: bool, session_id: str
         session_id = session_id if succeeded else None
         run = conn.execute("SELECT session_id,status FROM ai_runs WHERE user_id=? AND request_key=?", (user_id, f"action:{action_id}")).fetchone()
         if run is not None and not succeeded:
-            # Observer disconnection is not execution failure. Preserve the
-            # pending receipt so the detached worker can confirm success later.
+            # Observer disconnection is not execution failure while the worker is
+            # still queued or running. Once the run reaches a terminal failure or
+            # interruption state, record the failure receipt instead of leaving
+            # the action pending forever.
             if run["status"] == "succeeded":
                 succeeded, status, session_id = True, "succeeded", run["session_id"]
-            else:
+            elif run["status"] in {"queued", "running"}:
                 return {"status": "pending", "session_id": run["session_id"], "message": "训练结果尚未确认，请在工作台查看准备记录。", "reused": False}
         if row["status"] != "pending":
             if row["status"] != status or row["session_id"] != session_id:
@@ -89,8 +91,12 @@ def record_result(action_id: str, user_id: str, succeeded: bool, session_id: str
             "UPDATE assistant_actions SET status=?, session_id=?, completed_at=CURRENT_TIMESTAMP WHERE action_id=?",
             (status, session_id, action_id),
         )
-        message = (f"训练已创建，会话 ID：{session_id}。" if succeeded else
-                   "浏览器报告训练启动失败或连接中断，创建结果尚未确认，请先检查训练历史。")
+        if succeeded:
+            message = f"训练已创建，会话 ID：{session_id}。"
+        elif run is not None and run["status"] in {"failed", "interrupted"}:
+            message = "训练准备未能完成，可在工作台查看准备记录并重试。"
+        else:
+            message = "浏览器报告训练启动失败或连接中断，创建结果尚未确认，请先检查训练历史。"
         conn.execute(
             "INSERT INTO assistant_chats(user_id, role, content) VALUES (?, 'assistant', ?)",
             (user_id, message),

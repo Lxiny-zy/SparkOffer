@@ -141,69 +141,13 @@
   transform: translateX(125%);
 }
 
-/* 4. Public / Hero Aurora, Metallic Text Shimmer & Blueprint Telemetry Frame */
+/* 4. Public / Hero Blueprint Telemetry Frame (Flat, Sharp, Zero Blur) */
 .sig-aurora {
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-.sig-aurora::before,
-.sig-aurora::after {
-  content: "";
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(72px);
-  will-change: transform, opacity;
-}
-
-.sig-aurora::before {
-  width: 55vw;
-  height: 55vw;
-  left: -12vw;
-  top: -18vh;
-  background: radial-gradient(circle, color-mix(in srgb, var(--sig-accent) 34%, transparent), transparent 62%);
-  animation: sig-aurora-a 18s ease-in-out infinite alternate;
-}
-
-.sig-aurora::after {
-  width: 48vw;
-  height: 48vw;
-  right: -14vw;
-  top: 4vh;
-  background: radial-gradient(circle, color-mix(in srgb, var(--sig-accent) 26%, transparent), transparent 62%);
-  animation: sig-aurora-b 22s ease-in-out infinite alternate;
-}
-
-@keyframes sig-aurora-a {
-  from { transform: translate(0, 0) scale(1); opacity: 0.85; }
-  to   { transform: translate(7vw, 5vh) scale(1.18); opacity: 0.55; }
-}
-
-@keyframes sig-aurora-b {
-  from { transform: translate(0, 0) scale(1.1); opacity: 0.6; }
-  to   { transform: translate(-6vw, 7vh) scale(0.92); opacity: 0.9; }
+  display: none;
 }
 
 .sig-shine {
-  background: linear-gradient(
-    100deg,
-    var(--sig-accent) 20%,
-    color-mix(in srgb, var(--sig-fg) 88%, var(--sig-accent)) 42%,
-    var(--sig-accent) 64%
-  );
-  background-size: 220% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-  color: transparent;
-  animation: sig-shine-sweep 5.5s linear infinite;
-}
-
-@keyframes sig-shine-sweep {
-  from { background-position: 200% 0; }
-  to   { background-position: -20% 0; }
+  color: var(--sig-accent);
 }
 
 .sig-landing-field {
@@ -257,19 +201,6 @@
   position: relative;
 }
 
-.sig-final::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: radial-gradient(
-    ellipse 62% 46% at 50% 88%,
-    color-mix(in srgb, var(--sig-accent) 16%, transparent),
-    transparent 70%
-  );
-  filter: blur(8px);
-}
-
 /* Subtle top-right blueprint ambient glow inside workspace pages */
 .sig-page {
   background-image: radial-gradient(
@@ -286,16 +217,6 @@
   .spotlight::after,
   .btn-sheen::after {
     display: none !important;
-  }
-  .sig-aurora::before,
-  .sig-aurora::after {
-    animation: none !important;
-  }
-  .sig-shine {
-    animation: none !important;
-    background: none;
-    -webkit-text-fill-color: var(--sig-accent);
-    color: var(--sig-accent);
   }
 }
 

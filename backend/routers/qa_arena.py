@@ -97,8 +97,9 @@ def delete_session(session_id: str, user_id: str = Depends(get_current_user)):
         raise HTTPException(409, "知识卡片正在收录，请完成后再删除会话")
     if outcome == "missing":
         raise HTTPException(404, "会话不存在")
-    from backend.qa_arena import delete_session_images
+    from backend.qa_arena import delete_session_images, delete_session_notes
     delete_session_images(session_id, user_id)
+    delete_session_notes(session_id, user_id)
     return {"ok": True}
 
 
@@ -129,8 +130,9 @@ def get_messages(
 def clear_messages(session_id: str, user_id: str = Depends(get_current_user)):
     if not store.clear_messages(session_id, user_id):
         raise HTTPException(404, "会话不存在")
-    from backend.qa_arena import delete_session_images
+    from backend.qa_arena import delete_session_images, delete_session_notes
     delete_session_images(session_id, user_id)
+    delete_session_notes(session_id, user_id)
     return {"ok": True}
 
 

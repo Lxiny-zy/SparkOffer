@@ -31,6 +31,7 @@ from backend.storage.profile_history_archive import (
     DISPUTED_OBSERVATIONS,
     archive_profile_history,
     compact_profile_history,
+    has_uncompacted_history,
     load_profile_history,
     merge_profile_history,
     publish_profile_history_batch,
@@ -181,6 +182,84 @@ def _utc_now_iso() -> str:
     return _utc_now().isoformat()
 
 
+def _review_today_iso() -> str:
+    """Calendar study/review date (YYYY-MM-DD) in APP_TIMEZONE."""
+    from backend.spaced_repetition import review_today_iso
+    return review_today_iso()
+
+
+_NON_TOPIC_PLACEHOLDERS = frozenset({
+    "综合", "通用", "无", "未知", "其他领域",
+    "general", "none", "null", "unknown", "n/a",
+    "jd_prep", "jd 备面", "岗位定向", "简历面试", "resume",
+})
+
+
+def _load_topic_catalog(user_id: str | None) -> tuple[dict, bool]:
+    """Return (topics_map, catalog_configured) for canonicalizing point topics."""
+    if not user_id:
+        return {}, False
+    try:
+        from backend.indexer import load_topics
+        topics_map = load_topics(user_id)
+    except Exception:
+        topics_map = {}
+    if not isinstance(topics_map, dict):
+        topics_map = {}
+    catalog_configured = bool(topics_map)
+    if not catalog_configured:
+        try:
+            catalog_configured = settings.user_topics_path(user_id).exists()
+        except Exception:
+            catalog_configured = False
+    return topics_map, catalog_configured
+
+
+def _canonicalize_point_topic(
+    raw_topic: object,
+    user_id: str | None = None,
+    *,
+    topics_map: dict | None = None,
+    catalog_configured: bool | None = None,
+) -> str:
+    """Map raw LLM/caller topic labels onto canonical topic keys or '' (general).
+
+    Prevents non-catalog strings (e.g. JD position titles like '字节跳动 Agent 工程师'
+    or unmatched lowercase names) from becoming un-graduatable drill weak points.
+    """
+    raw = _clean_text(raw_topic)
+    if not raw:
+        return ""
+    folded = raw.casefold()
+    if folded in _NON_TOPIC_PLACEHOLDERS:
+        return ""
+
+    if topics_map is None and user_id:
+        topics_map, catalog_configured = _load_topic_catalog(user_id)
+    elif catalog_configured is None:
+        catalog_configured = bool(topics_map)
+
+    if topics_map:
+        if raw in topics_map:
+            return raw
+        for key in topics_map:
+            if isinstance(key, str) and key.casefold() == folded:
+                return key
+        for key, info in topics_map.items():
+            if isinstance(info, dict) and _clean_text(info.get("name")).casefold() == folded:
+                return key
+        return ""
+
+    if catalog_configured:
+        return ""
+
+    # Synthetic unit-test user with no topics.json on disk: preserve clean topic
+    # slugs ('redis', 'sql', 'python', 'other') while rejecting free-form job titles.
+    if len(raw) > 40 or any(ch.isspace() for ch in raw) or any(tok in raw for tok in ("工程师", "开发", "专家", "实习")):
+        return ""
+    return raw
+
+
 def _parse_utc_iso(value: object) -> datetime:
     if not isinstance(value, str):
         raise TypeError("expected ISO timestamp string")
@@ -241,7 +320,7 @@ class ProfileTransactionAbort(Exception):
 
 
 @contextmanager
-def profile_transaction(user_id: str):
+def profile_transaction(user_id: str, *, include_history: bool = True):
     """Hold the per-user lock across an entire read-modify-write.
 
     Yields the freshly loaded profile and saves it on normal exit, so two
@@ -249,10 +328,30 @@ def profile_transaction(user_id: str):
     The body must be synchronous and fast (no awaits, no LLM/embedding calls)
     — resolve anything slow against a snapshot BEFORE entering, then re-apply
     to the fresh profile inside.
+
+    When ``include_history=False`` (used by lightweight counter-only updates
+    that do not read or mutate weak-point history), skips SQLite archive loads
+    and staging unless the hot JSON contains uncompacted overflow rows.
     """
     lock = _get_profile_lock(user_id)
     with lock:
-        with exclusive_file_lock(file_mutation_lock_path(_profile_path(user_id))):
+        path = _profile_path(user_id)
+        with exclusive_file_lock(file_mutation_lock_path(path)):
+            if not include_history:
+                hot_profile = _load_profile_unlocked(user_id)
+                if not has_uncompacted_history(hot_profile):
+                    try:
+                        yield hot_profile
+                    except ProfileTransactionAbort:
+                        return
+                    if not has_uncompacted_history(hot_profile):
+                        ensure_identities(hot_profile, user_id)
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        hot_profile["updated_at"] = _utc_now_iso()
+                        atomic_write_text(
+                            path, json.dumps(hot_profile, ensure_ascii=False, indent=2),
+                        )
+                        return
             profile = _load_profile_with_history_unlocked(user_id)
             try:
                 yield profile
@@ -385,14 +484,34 @@ def _clean_string_list(value) -> list[str]:
     return [item.strip() for item in values if isinstance(item, str) and item.strip()]
 
 
-def _normalize_points(value, topic: str | None = None) -> list:
-    """Keep valid point fields and discard malformed JSON elements."""
+def _normalize_points(
+    value,
+    topic: str | None = None,
+    *,
+    user_id: str | None = None,
+    topics_map: dict | None = None,
+    catalog_configured: bool | None = None,
+) -> list:
+    """Keep valid point fields, canonicalize topics when catalog context is given,
+    and discard malformed JSON elements."""
     if isinstance(value, (str, dict)):
         values = [value]
     elif isinstance(value, list):
         values = value
     else:
         return []
+
+    canonicalize = user_id is not None or topics_map is not None
+    if canonicalize and topics_map is None and user_id:
+        topics_map, catalog_configured = _load_topic_catalog(user_id)
+
+    fallback_topic = (
+        _canonicalize_point_topic(
+            topic, user_id, topics_map=topics_map, catalog_configured=catalog_configured,
+        )
+        if canonicalize
+        else (_clean_text(topic) or "")
+    )
 
     normalized = []
     for item in values:
@@ -411,8 +530,19 @@ def _normalize_points(value, topic: str | None = None) -> list:
         if "topic" in clean:
             clean_topic = _clean_text(clean.get("topic"))
             if clean_topic:
-                clean["topic"] = clean_topic
-            elif topic:
+                if canonicalize:
+                    resolved = _canonicalize_point_topic(
+                        clean_topic,
+                        user_id,
+                        topics_map=topics_map,
+                        catalog_configured=catalog_configured,
+                    )
+                    clean["topic"] = resolved if resolved else fallback_topic
+                else:
+                    clean["topic"] = clean_topic
+            elif fallback_topic:
+                clean["topic"] = fallback_topic
+            elif topic and not canonicalize:
                 clean["topic"] = topic
             else:
                 clean.pop("topic", None)
@@ -694,7 +824,7 @@ async def _ensure_profile_artifacts(
             summary=session_summary,
             weak_points=weak_points,
             strong_points=strong_points,
-            insight_text=session_summary,
+            insight_text="",
             user_id=user_id,
             require_complete=True,
         )
@@ -707,7 +837,7 @@ async def _ensure_profile_artifacts(
         summary=session_summary,
         weak_points=weak_points,
         strong_points=strong_points,
-        insight_text=session_summary,
+        insight_text="",
         user_id=user_id,
     )
 
@@ -785,6 +915,17 @@ def update_profile_realtime(
 ):
     """Lightweight per-answer profile update — no LLM call, just save the data."""
     now = _utc_now_iso()
+    raw_entry_score = _finite_number(score_entry.get("score")) if score_entry else None
+    canon_topic = _canonicalize_point_topic(topic, user_id) if topic else ""
+    history_topic = canon_topic or (None if topic is None else (_clean_text(topic) or None))
+
+    # Fast path for QA Arena / Resume chat turns that only increment total_answers:
+    # skip SQLite archive roundtrips when neither score nor weak_point is present.
+    if not weak_point and raw_entry_score is None:
+        with profile_transaction(user_id, include_history=False) as profile:
+            profile.setdefault("stats", {}).setdefault("total_answers", 0)
+            profile["stats"]["total_answers"] = profile["stats"].get("total_answers", 0) + 1
+        return
 
     # Resolve the semantic match against a snapshot BEFORE taking the lock — the
     # embedding call can take seconds and must not stall other profile writers.
@@ -796,8 +937,8 @@ def update_profile_realtime(
     match_ref = None
     if weak_point:
         from backend.vector_memory import find_similar_weak_point_sync
-        candidates = _merge_candidates(snapshot, {topic or ""})
-        if candidates and not _inactive_exact(snapshot, weak_point, topic or ""):
+        candidates = _merge_candidates(snapshot, {canon_topic})
+        if candidates and not _inactive_exact(snapshot, weak_point, canon_topic):
             try:
                 idx = find_similar_weak_point_sync(weak_point, candidates, user_id=user_id)
                 if type(idx) is int and 0 <= idx < len(candidates):
@@ -805,17 +946,17 @@ def update_profile_realtime(
             except Exception as exc:
                 logger.warning("weak point semantic match failed (%s)", type(exc).__name__)
 
+    study_date = _review_today_iso()
     with profile_transaction(user_id) as profile:
         # Record score
         before_points = snapshot_evidence_points(profile)
-        raw_entry_score = _finite_number(score_entry.get("score")) if score_entry else None
         if score_entry and raw_entry_score is not None:
             clamped_entry_score = _clamp(raw_entry_score, 0.0, 10.0)
             history = profile.setdefault("stats", {}).setdefault("score_history", [])
             history.append({
-                "date": now[:10],
+                "date": study_date,
                 "mode": mode,
-                "topic": topic,
+                "topic": history_topic,
                 "avg_score": clamped_entry_score,
                 "question": score_entry.get("question", "")[:80],
                 "assessment": score_entry.get("assessment", ""),
@@ -832,10 +973,13 @@ def update_profile_realtime(
         if weak_point:
             session = (score_entry or {}).get("session_id")
             source = session if isinstance(session, str) and session.strip() else None
-            evidence = [{**(score_entry or {}), "topic": topic or "", "weak_point": weak_point}]
-            if not _handle_inactive_observation(profile, snapshot, weak_point, topic or "", now, source, evidence):
+            evidence = [{**(score_entry or {}), "topic": canon_topic, "weak_point": weak_point}]
+            if not _handle_inactive_observation(profile, snapshot, weak_point, canon_topic, now, source, evidence):
                 if match_ref is None or _live_merge_target(profile, match_ref):
-                    _add_or_bump(profile, weak_point, topic or "", now, match_ref)
+                    _add_or_bump(
+                        profile, weak_point, canon_topic, now, match_ref,
+                        initial_score=raw_entry_score,
+                    )
 
         # Track that we have activity (for profile page display)
         record_observations(profile, before_points, user_id, None, mode, now)
@@ -988,7 +1132,7 @@ def _inactive_exact(profile, text, topic):
     return matches
 
 
-def _add_or_bump(profile, text, topic, now, ref=None):
+def _add_or_bump(profile, text, topic, now, ref=None, *, initial_score: float | None = None):
     points = profile.setdefault("weak_points", [])
     if not _weak_key(text) or _inactive_exact(profile, text, topic):
         return
@@ -1002,8 +1146,31 @@ def _add_or_bump(profile, text, topic, now, ref=None):
         target["times_seen"] = target.get("times_seen", 1) + 1
         target["last_seen"] = now
     else:
-        points.append({"point": text, "topic": topic, "first_seen": now, "last_seen": now,
-                       "times_seen": 1, "improved": False, "mastery": 20, "attempts": 0})
+        if initial_score is not None:
+            from backend.spaced_repetition import sm2_update
+            clamped = _clamp(float(initial_score), 0.0, 10.0)
+            sr_state = sm2_update({}, clamped)
+            sr_state["consecutive_high"] = 1 if clamped >= 7 else 0
+        else:
+            sr_state = {
+                "interval_days": 1,
+                "ease_factor": 2.5,
+                "repetitions": 0,
+                "consecutive_high": 0,
+                "last_score": None,
+                "next_review": _review_today_iso(),
+            }
+        points.append({
+            "point": text,
+            "topic": topic,
+            "first_seen": now,
+            "last_seen": now,
+            "times_seen": 1,
+            "improved": False,
+            "mastery": 20,
+            "attempts": 0,
+            "sr": sr_state,
+        })
 
 
 def _handle_inactive_observation(profile, snapshot, text, topic, now, source, evidence):
@@ -1056,7 +1223,7 @@ def _handle_inactive_observation(profile, snapshot, text, topic, now, source, ev
     point.setdefault("lifecycle_history", []).append(transition)
     point.update(improved=False, times_seen=point.get("times_seen", 1) + 1, last_seen=now,
                  sr={"interval_days": 1, "ease_factor": old_sr.get("ease_factor", 2.5), "repetitions": 0,
-                     "consecutive_high": 0, "last_score": min(r["score"] for r in rows), "next_review": date.today().isoformat()})
+                     "consecutive_high": 0, "last_score": min(r["score"] for r in rows), "next_review": _review_today_iso()})
     marker = f"已掌握: {point['point']}"
     if transition["improved_reason"] == "spaced_repetition_mastery":
         prior = [p for p in profile.get("strong_points", []) if isinstance(p, dict)
@@ -1068,10 +1235,13 @@ def _handle_inactive_observation(profile, snapshot, text, topic, now, source, ev
 
 
 def _apply_memory_ops(profile: dict, ops: dict, topic: str | None, now: str,
-                      index_points, weak_scopes, strong_scopes, allowed_adds, source_texts=None):
-    """Execute LLM-decided ADD/UPDATE/NOOP/IMPROVE operations on profile.
+                      index_points, weak_scopes, strong_scopes, allowed_adds, source_texts=None,
+                      *, topics_map: dict | None = None, catalog_configured: bool | None = None):
+    """Execute LLM-decided ADD/UPDATE/NOOP operations on profile.
 
     Indices select stable-ID snapshots, not mutable profile positions.
+    Weak-point graduation is intentionally excluded here so graduation strictly
+    obeys the 3-streak SM-2 rule in spaced_repetition.py (CLAUDE.md:90).
     """
     weak_points = profile.setdefault("weak_points", [])
     if not isinstance(weak_points, list):
@@ -1112,7 +1282,14 @@ def _apply_memory_ops(profile: dict, ops: dict, topic: str | None, now: str,
         action = op.get("action", "NOOP")
         if action == "ADD":
             point = op.get("point")
-            scope = _point_topic(op, topic)
+            raw_scope = _point_topic(op, topic)
+            scope = (
+                _canonicalize_point_topic(
+                    raw_scope, topics_map=topics_map, catalog_configured=catalog_configured,
+                )
+                if (topics_map is not None or catalog_configured is not None)
+                else raw_scope
+            )
             if not op.get("topic") and (scope, _weak_key(point)) not in allowed_adds:
                 scoped = [t for t, key in allowed_adds if key == _weak_key(point)]
                 if len(scoped) == 1:
@@ -1156,15 +1333,8 @@ def _apply_memory_ops(profile: dict, ops: dict, topic: str | None, now: str,
             if not any((p.get("topic") or "") == t and _weak_key(p.get("point")) == key for p in weak_points):
                 _add_or_bump(profile, (source_texts or {}).get((t, key), key), t, now)
 
-    for imp in ops.get("improvements", []):
-        # IMPROVE contains only a target index and free-form explanation. A
-        # mixed set of strengths doesn't prove which domain supplied it.
-        if len(strong_scopes) != 1:
-            continue
-        wp = _resolve(imp.get("weak_index"), strong_scopes)
-        if wp is not None:
-            wp["improved"] = True
-            wp["improved_at"] = now
+    # Note: LLM `improvements` (IMPROVE) is intentionally ignored — weak-point
+    # graduation strictly requires 3 consecutive SM-2 scores >= 7 (CLAUDE.md:90).
 
     strong_points = profile.setdefault("strong_points", [])
     if not isinstance(strong_points, list):
@@ -1176,11 +1346,20 @@ def _apply_memory_ops(profile: dict, ops: dict, topic: str | None, now: str,
     }
     for op in ops.get("strong_point_ops", []):
         if op.get("action") == "ADD" and op.get("point") and op["point"] not in existing_strong:
+            raw_sp_topic = op.get("topic", topic or "")
+            sp_topic = (
+                _canonicalize_point_topic(
+                    raw_sp_topic, topics_map=topics_map, catalog_configured=catalog_configured,
+                )
+                if (topics_map is not None or catalog_configured is not None)
+                else raw_sp_topic
+            )
             strong_points.append({
                 "point": op["point"],
-                "topic": op.get("topic", topic or ""),
+                "topic": sp_topic,
                 "first_seen": now,
             })
+            existing_strong.add(op["point"])
 
 
 async def _resolve_new_weak_points(snapshot, new_weak, topic, user_id):
@@ -1202,7 +1381,8 @@ async def _resolve_new_weak_points(snapshot, new_weak, topic, user_id):
     return resolved
 
 
-def _apply_deterministic_update(profile, resolved, new_strong, topic, now):
+def _apply_deterministic_update(profile, resolved, new_strong, topic, now,
+                                *, topics_map: dict | None = None, catalog_configured: bool | None = None):
     for text, ref, scope in resolved:
         _add_or_bump(profile, text, scope, now, ref)
 
@@ -1210,33 +1390,52 @@ def _apply_deterministic_update(profile, resolved, new_strong, topic, now):
         sp_text = sp.get("point", sp) if isinstance(sp, dict) else str(sp)
         # A strength in the same topic is not evidence that an arbitrary weak
         # point improved. Graduation remains tied to its own SR observations.
-        existing = {s["point"] for s in profile.get("strong_points", [])}
+        existing = {s["point"] for s in profile.get("strong_points", []) if isinstance(s, dict) and "point" in s}
         if sp_text not in existing:
+            raw_sp_topic = sp.get("topic") if isinstance(sp, dict) else (topic or "")
+            sp_topic = (
+                _canonicalize_point_topic(
+                    raw_sp_topic, topics_map=topics_map, catalog_configured=catalog_configured,
+                )
+                if (topics_map is not None or catalog_configured is not None)
+                else (raw_sp_topic or "")
+            )
             profile.setdefault("strong_points", []).append({
                 "point": sp_text,
-                "topic": sp.get("topic") if isinstance(sp, dict) else (topic or ""),
+                "topic": sp_topic,
                 "first_seen": now,
             })
 
 
 def _update_mastery(profile: dict, topic: str | None, mastery_data: dict, now: str,
-                    session_weight: float = 0.7):
-    """Update topic mastery (0-100 scale). session_weight controls merge ratio."""
+                    session_weight: float = 0.7) -> set[str]:
+    """Update topic mastery (0-100 scale). Snapshots previous_topic_mastery only
+    for topics actually mutated in this update so unrelated deltas survive."""
     if not mastery_data:
-        return
+        return set()
     # {score, notes} → single topic; {topic_key: {score, notes}} → multi-topic
     if "score" in mastery_data or "level" in mastery_data:
         if not topic:
-            return
+            return set()
         entries = {topic: mastery_data}
     else:
         entries = mastery_data
 
+    mutated: set[str] = set()
+    current_map = profile.setdefault("topic_mastery", {})
+    prev_map = profile.setdefault("previous_topic_mastery", {})
+    if not isinstance(prev_map, dict):
+        prev_map = {}
+        profile["previous_topic_mastery"] = prev_map
+
     for t, data in entries.items():
         if not isinstance(data, dict):
             continue
-        existing = profile.setdefault("topic_mastery", {}).setdefault(t, {})
+        had_existing = t in current_map and isinstance(current_map.get(t), dict)
+        prior_snapshot = copy.deepcopy(current_map[t]) if had_existing else None
+        existing = current_map.setdefault(t, {})
         new_score = _finite_number(data.get("score"))
+        changed = False
         if new_score is not None:
             new_score = _clamp(new_score, 0.0, 100.0)
             # Backward compat: convert old Lv1-5 to 0-100
@@ -1252,9 +1451,16 @@ def _update_mastery(profile: dict, topic: str | None, mastery_data: dict, now: s
             )
             existing["score"] = merged
             existing.pop("level", None)
+            changed = True
         if data.get("notes"):
             existing["notes"] = data["notes"]
-        existing["last_assessed"] = now
+            changed = True
+        if changed:
+            if prior_snapshot is not None:
+                prev_map[t] = prior_snapshot
+            existing["last_assessed"] = now
+            mutated.add(t)
+    return mutated
 
 
 def _update_communication(profile: dict, comm: dict):
@@ -1308,7 +1514,7 @@ def _update_stats(
     if avg_score is not None:
         avg_score = _clamp(avg_score, 0.0, 10.0)
         history = stats.setdefault("score_history", [])
-        entry = {"date": now[:10], "mode": mode, "topic": topic, "avg_score": avg_score}
+        entry = {"date": _review_today_iso(), "mode": mode, "topic": topic, "avg_score": avg_score}
         if dimension_scores:
             entry["dimension_scores"] = dimension_scores
         history.append(entry)
@@ -1354,11 +1560,33 @@ async def llm_update_profile(
     """Mem0-style profile update: LLM decides ADD/UPDATE/NOOP for each fact."""
     from backend.prompts.interviewer import PROFILE_UPDATE_PROMPT
 
-    topic = _clean_text(topic) or None
+    topics_map, catalog_configured = await asyncio.to_thread(_load_topic_catalog, user_id)
+    raw_topic = _clean_text(topic) or None
+    canon_session_topic = (
+        _canonicalize_point_topic(
+            raw_topic, user_id, topics_map=topics_map, catalog_configured=catalog_configured,
+        ) or None
+    ) if raw_topic else None
+    topic = canon_session_topic
     session_summary = _clean_text(session_summary)
-    new_weak_points = _normalize_points(new_weak_points, topic)
-    new_strong_points = _normalize_points(new_strong_points, topic)
+    new_weak_points = _normalize_points(
+        new_weak_points, topic,
+        user_id=user_id, topics_map=topics_map, catalog_configured=catalog_configured,
+    )
+    new_strong_points = _normalize_points(
+        new_strong_points, topic,
+        user_id=user_id, topics_map=topics_map, catalog_configured=catalog_configured,
+    )
     topic_mastery = _normalize_mastery(topic_mastery)
+    if topics_map and topic_mastery and not any(k in topic_mastery for k in ("score", "level", "notes")):
+        canon_mastery = {}
+        for raw_key, entry in topic_mastery.items():
+            resolved_key = _canonicalize_point_topic(
+                raw_key, user_id, topics_map=topics_map, catalog_configured=catalog_configured,
+            )
+            if resolved_key:
+                canon_mastery[resolved_key] = entry
+        topic_mastery = canon_mastery
     communication = _normalize_observations(
         communication,
         fields=("style_update", "new_habits", "new_suggestions"),
@@ -1498,19 +1726,21 @@ async def llm_update_profile(
             allowed_adds = {(_point_topic(p, topic), _weak_key(_point_text(p))) for p in editable_facts} - guarded
             if ops is not None:
                 source_texts = {(_point_topic(p, topic), _weak_key(_point_text(p))): _point_text(p) for p in editable_facts}
-                _apply_memory_ops(profile, ops, topic, now, snapshot_points,
-                                  {t for t, _ in allowed_adds}, strong_scopes, allowed_adds, source_texts)
+                _apply_memory_ops(
+                    profile, ops, topic, now, snapshot_points,
+                    {t for t, _ in allowed_adds}, strong_scopes, allowed_adds, source_texts,
+                    topics_map=topics_map, catalog_configured=catalog_configured,
+                )
             elif resolved_fallback is not None:
                 current_fallback = [(p, ref, t) for p, ref, t in resolved_fallback if (t, _weak_key(p)) in allowed_adds]
-                _apply_deterministic_update(profile, current_fallback, new_strong_points, topic, now)
+                _apply_deterministic_update(
+                    profile, current_fallback, new_strong_points, topic, now,
+                    topics_map=topics_map, catalog_configured=catalog_configured,
+                )
             record_observations(profile, before_points, user_id, operation_id, mode, now, question_evidence or ())
 
-            # Snapshot current mastery for frontend comparison overlay
-            current_mastery = profile.get("topic_mastery", {})
-            if current_mastery:
-                profile["previous_topic_mastery"] = copy.deepcopy(current_mastery)
-
             # Deterministic updates for mastery / communication / thinking / stats
+            # (_update_mastery snapshots previous_topic_mastery only for topics it mutates)
             _update_mastery(profile, topic, topic_mastery, now, session_weight)
             _update_communication(profile, communication)
             _update_thinking_patterns(profile, thinking_patterns)

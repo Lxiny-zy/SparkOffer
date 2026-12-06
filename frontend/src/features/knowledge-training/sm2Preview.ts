@@ -94,24 +94,47 @@ export function previewSm2Update(
   };
 }
 
+function wasReviewedTodayOrSession(
+  card: Pick<KnowledgeTrainingCard, "last_reviewed_at" | "sr_state">,
+  now = new Date(),
+): boolean {
+  const raw = card.last_reviewed_at || card.sr_state?.last_reviewed_at;
+  if (!raw) return false;
+  const parsed = new Date(raw);
+  if (!Number.isNaN(parsed.getTime())) {
+    const elapsedMs = now.getTime() - parsed.getTime();
+    if (elapsedMs >= -3_600_000 && elapsedMs < 18 * 3_600_000) {
+      return true;
+    }
+    return getLocalTodayIso(parsed) === getLocalTodayIso(now);
+  }
+  return raw.slice(0, 10) === getLocalTodayIso(now);
+}
+
 export function previewCardRating(
-  card: Pick<KnowledgeTrainingCard, "familiarity" | "next_review" | "sr_state">,
+  card: Pick<KnowledgeTrainingCard, "familiarity" | "next_review" | "last_reviewed_at" | "sr_state">,
   targetFamiliarity: Familiarity,
   today = new Date(),
 ): Sm2PreviewResult {
   const todayIso = getLocalTodayIso(today);
+  const reviewedToday = wasReviewedTodayOrSession(card, today);
   if (
     card.familiarity === targetFamiliarity &&
-    card.next_review &&
-    card.next_review.slice(0, 10) > todayIso
+    ((card.next_review && card.next_review.slice(0, 10) > todayIso) || reviewedToday)
   ) {
-    const existingDays = diffDaysFromToday(card.next_review, todayIso);
-    if (existingDays !== null && existingDays > 0) {
+    const rawExistingDays = card.next_review ? diffDaysFromToday(card.next_review, todayIso) : null;
+    const effectiveDays = Math.max(1, card.sr_state?.interval_days ?? rawExistingDays ?? 1);
+    if ((rawExistingDays !== null && rawExistingDays > 0) || reviewedToday) {
+      const fallbackDate = new Date(today.getFullYear(), today.getMonth(), today.getDate() + effectiveDays);
+      const nextReviewIso =
+        rawExistingDays !== null && rawExistingDays > 0 && card.next_review
+          ? card.next_review.slice(0, 10)
+          : getLocalTodayIso(fallbackDate);
       return {
-        interval_days: card.sr_state?.interval_days ?? existingDays,
+        interval_days: effectiveDays,
         ease_factor: card.sr_state?.ease_factor ?? 2.5,
         repetitions: card.sr_state?.repetitions ?? 1,
-        next_review: card.next_review.slice(0, 10),
+        next_review: nextReviewIso,
         last_score: card.sr_state?.last_score ?? FAMILIARITY_SCORE[targetFamiliarity],
       };
     }
@@ -120,20 +143,24 @@ export function previewCardRating(
 }
 
 export function formatIntervalDays(days: number): string {
-  return `${days} 天后`;
+  return `${Math.max(1, days)} 天后`;
 }
 
 export function isCardDue(
-  card: Pick<KnowledgeTrainingCard, "next_review">,
+  card: Pick<KnowledgeTrainingCard, "next_review" | "last_reviewed_at" | "sr_state">,
   todayIso = getLocalTodayIso(),
 ): boolean {
   if (!card.next_review) return false;
   const diff = diffDaysFromToday(card.next_review, todayIso);
-  return diff !== null && diff <= 0;
+  if (diff === null) return false;
+  if (diff <= 0 && wasReviewedTodayOrSession(card) && (card.sr_state?.interval_days ?? 1) >= 1) {
+    return false;
+  }
+  return diff <= 0;
 }
 
 export function formatReviewStatus(
-  card: Pick<KnowledgeTrainingCard, "next_review" | "review_count" | "familiarity">,
+  card: Pick<KnowledgeTrainingCard, "next_review" | "review_count" | "familiarity" | "last_reviewed_at" | "sr_state">,
   todayIso = getLocalTodayIso(),
 ): ReviewStatusBadge {
   if (!card.next_review) {
@@ -145,6 +172,15 @@ export function formatReviewStatus(
     };
   }
   const diff = diffDaysFromToday(card.next_review, todayIso);
+  if (diff !== null && diff <= 0 && wasReviewedTodayOrSession(card) && (card.sr_state?.interval_days ?? 1) >= 1) {
+    const guardedDays = Math.max(1, card.sr_state?.interval_days ?? 1);
+    return {
+      label: `${guardedDays} 天后复习`,
+      isDue: false,
+      daysUntilDue: guardedDays,
+      tone: "info",
+    };
+  }
   if (diff === null || diff <= 0) {
     return {
       label: "今日到期",
@@ -168,11 +204,17 @@ export function formatReviewToast(
 ): string {
   const label =
     familiarity === "known" ? "已掌握" : familiarity === "uncertain" ? "模糊" : "不会";
-  const nextReview = updatedCard?.next_review?.slice(0, 10) || fallbackPreview.next_review;
-  const intervalDays =
+  const serverNext = updatedCard?.next_review?.slice(0, 10);
+  const serverDiff = serverNext ? diffDaysFromToday(serverNext) : null;
+  const rawDays =
     updatedCard?.sr_state?.interval_days ??
-    (diffDaysFromToday(nextReview) ?? fallbackPreview.interval_days);
-  const shortDate = nextReview.slice(5);
+    (serverDiff !== null && serverDiff > 0 ? serverDiff : fallbackPreview.interval_days);
+  const intervalDays = Math.max(1, rawDays);
+  const effectiveNext =
+    serverNext && serverDiff !== null && serverDiff > 0
+      ? serverNext
+      : fallbackPreview.next_review;
+  const shortDate = effectiveNext.slice(5);
   return `已标记「${label}」· 下次复习：${intervalDays} 天后（${shortDate}）`;
 }
 

@@ -9,6 +9,7 @@ import {
 import {
   getFavorites, deleteFavorite, updateFavorite,
   getFavoriteTags, exportFavorites,
+  getTopics, extractTopicNameMap, resolveTopicDisplayName,
 } from "../api/interview";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -29,6 +30,7 @@ export default function Favorites() {
   const [sortBy, setSortBy] = useState("created_at");
   const [allTags, setAllTags] = useState<string[]>([]);
   const [allTopics, setAllTopics] = useState<string[]>([]);
+  const [topicNames, setTopicNames] = useState<Record<string, string>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [openedOnce, setOpenedOnce] = useState<Record<string, boolean>>({});
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -73,6 +75,18 @@ export default function Favorites() {
     void loadData();
   }, [loadData]);
 
+  useEffect(() => {
+    let active = true;
+    getTopics()
+      .then((raw) => {
+        if (active) setTopicNames(extractTopicNameMap(raw));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleDelete = async (id: string) => {
     if (deletingRef.current.has(id) || bulkDeletingRef.current) return;
     if (!confirm("确定删除这条收藏？")) return;
@@ -105,14 +119,18 @@ export default function Favorites() {
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return items;
-    return items.filter((it) =>
-      it.question.toLowerCase().includes(q) ||
-      (it.user_answer ?? "").toLowerCase().includes(q) ||
-      (it.reference_answer ?? "").toLowerCase().includes(q) ||
-      (it.topic ?? "").toLowerCase().includes(q) ||
-      it.tags.some((t) => t.toLowerCase().includes(q))
-    );
-  }, [items, searchQuery]);
+    return items.filter((it) => {
+      const displayTopic = resolveTopicDisplayName(it.topic, (it as any).topic_name, topicNames).toLowerCase();
+      return (
+        it.question.toLowerCase().includes(q) ||
+        (it.user_answer ?? "").toLowerCase().includes(q) ||
+        (it.reference_answer ?? "").toLowerCase().includes(q) ||
+        (it.topic ?? "").toLowerCase().includes(q) ||
+        displayTopic.includes(q) ||
+        it.tags.some((t) => t.toLowerCase().includes(q))
+      );
+    });
+  }, [items, searchQuery, topicNames]);
 
   const visibleSelectedIds = useMemo(
     () => filteredItems.filter((it) => selected.has(it.id)).map((it) => it.id),
@@ -275,7 +293,11 @@ export default function Favorites() {
             onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setTopicFilter(e.target.value)}
           >
             <option value="">全部领域</option>
-            {topics.map((t) => <option key={t} value={t}>{t}</option>)}
+            {topics.map((t) => (
+              <option key={t} value={t}>
+                {resolveTopicDisplayName(t, undefined, topicNames)}
+              </option>
+            ))}
           </select>
           <select
             aria-label="按标签筛选"
@@ -368,7 +390,11 @@ export default function Favorites() {
                     />
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-2 mb-1.5 flex-wrap">
-                        {item.topic && <Badge variant="secondary">{item.topic}</Badge>}
+                        {item.topic && (
+                          <Badge variant="secondary">
+                            {resolveTopicDisplayName(item.topic, (item as any).topic_name, topicNames)}
+                          </Badge>
+                        )}
                         {item.difficulty && <Badge variant="outline">难度 {item.difficulty}</Badge>}
                         {item.score != null && <ScorePill score={item.score} />}
                         {item.user_answer && (

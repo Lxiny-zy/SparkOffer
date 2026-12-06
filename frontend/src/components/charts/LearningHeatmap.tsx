@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { ScoreHistoryEntry } from "../../types/api";
 
-const WEEKS = 26;
+const WEEKS = 52;
 const DAYS = 7;
 const DAY_LABELS = ["", "一", "", "三", "", "五", ""];
 
@@ -33,13 +33,16 @@ export default function LearningHeatmap({ history }: LearningHeatmapProps) {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    const dayMap = new Map<string, { count: number; totalScore: number }>();
+    const dayMap = new Map<string, { count: number; scoredCount: number; totalScore: number }>();
     (history || []).forEach((h) => {
       if (!h.date) return;
       const key = h.date.slice(0, 10);
-      const existing = dayMap.get(key) || { count: 0, totalScore: 0 };
+      const existing = dayMap.get(key) || { count: 0, scoredCount: 0, totalScore: 0 };
       existing.count++;
-      if (h.avg_score) existing.totalScore += h.avg_score;
+      if (h.avg_score != null && Number.isFinite(Number(h.avg_score))) {
+        existing.totalScore += Number(h.avg_score);
+        existing.scoredCount++;
+      }
       dayMap.set(key, existing);
     });
 
@@ -51,6 +54,7 @@ export default function LearningHeatmap({ history }: LearningHeatmapProps) {
     const cells: CellData[][] = [];
     const monthLabels: { label: string; col: number }[] = [];
     let lastMonth = -1;
+    let lastLabelCol = -99;
 
     for (let w = 0; w < WEEKS; w++) {
       const week: CellData[] = [];
@@ -63,14 +67,17 @@ export default function LearningHeatmap({ history }: LearningHeatmapProps) {
         week.push({
           date: key,
           count: isFuture ? -1 : (info?.count || 0),
-          avgScore: info && info.count > 0 ? Math.round(info.totalScore / info.count * 10) / 10 : null,
+          avgScore: info && info.scoredCount > 0 ? Math.round((info.totalScore / info.scoredCount) * 10) / 10 : null,
         });
         if (d === 0 && current.getMonth() !== lastMonth) {
           lastMonth = current.getMonth();
-          monthLabels.push({
-            label: `${current.getMonth() + 1}月`,
-            col: w,
-          });
+          if (w - lastLabelCol >= 3 && w <= WEEKS - 2) {
+            monthLabels.push({
+              label: `${current.getMonth() + 1}月`,
+              col: w,
+            });
+            lastLabelCol = w;
+          }
         }
       }
       cells.push(week);
@@ -82,54 +89,73 @@ export default function LearningHeatmap({ history }: LearningHeatmapProps) {
   if (!history || history.length === 0) return null;
 
   return (
-    <div className="overflow-x-auto">
-      <div className="inline-flex gap-0.5 min-w-fit">
-        <div className="flex flex-col gap-0.5 mr-1 pt-5">
-          {DAY_LABELS.map((label, i) => (
-            <div key={i} className="h-[13px] text-[10px] text-dim leading-[13px] text-right pr-0.5">
-              {label}
-            </div>
-          ))}
-        </div>
-        <div>
-          <div className="flex gap-0.5 mb-1 h-4">
-            {grid.map((_, w) => {
-              const m = months.find((m) => m.col === w);
-              return (
-                <div key={w} className="w-[13px] text-[10px] text-dim text-center">
-                  {m?.label || ""}
+    <div>
+      <div className="overflow-x-auto pb-1 sig-workspace-scroll">
+        <div className="flex items-stretch gap-1.5 min-w-[660px] w-full">
+          <div className="flex flex-col shrink-0 pt-6">
+            <div className="flex-1 grid grid-rows-7 gap-[3px]">
+              {DAY_LABELS.map((label, i) => (
+                <div key={i} className="flex items-center justify-end text-[10px] text-dim leading-none pr-0.5 select-none">
+                  {label}
                 </div>
-              );
-            })}
+              ))}
+            </div>
           </div>
-          <div className="flex gap-0.5">
-            {grid.map((week, w) => (
-              <div key={w} className="flex flex-col gap-0.5">
-                {week.map((cell, d) => (
-                  <div
-                    key={d}
-                    className="w-[13px] h-[13px] rounded-sm transition-colors group relative"
-                    style={{
-                      backgroundColor: cell.count < 0 ? "transparent" : getColor(cell.count),
-                      opacity: cell.count < 0 ? 0.2 : 1,
-                    }}
-                  >
-                    {cell.count >= 0 && (
-                      <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 hidden group-hover:block z-50">
-                        <div className="bg-card border border-border rounded-lg px-2.5 py-1.5 shadow-lg text-xs whitespace-nowrap">
-                          <div className="font-medium">{cell.date}</div>
-                          <div className="text-dim mt-0.5">
-                            {cell.count > 0
-                              ? `${cell.count} 次训练${cell.avgScore != null ? ` · 均分 ${cell.avgScore}` : ""}`
-                              : "无训练"}
-                          </div>
-                        </div>
-                      </div>
+          <div className="flex-1 min-w-0">
+            <div
+              className="grid gap-[3px] mb-2 h-4"
+              style={{ gridTemplateColumns: `repeat(${WEEKS}, minmax(10px, 1fr))` }}
+            >
+              {grid.map((_, w) => {
+                const m = months.find((item) => item.col === w);
+                return (
+                  <div key={w} className="relative h-4 overflow-visible">
+                    {m && (
+                      <span className="absolute left-0 top-0 text-[10px] leading-4 text-dim whitespace-nowrap select-none">
+                        {m.label}
+                      </span>
                     )}
                   </div>
-                ))}
-              </div>
-            ))}
+                );
+              })}
+            </div>
+            <div
+              className="grid gap-[3px]"
+              style={{ gridTemplateColumns: `repeat(${WEEKS}, minmax(10px, 1fr))` }}
+            >
+              {grid.map((week, w) => (
+                <div key={w} className="grid grid-rows-7 gap-[3px]">
+                  {week.map((cell, d) => {
+                    const alignClass =
+                      w < 4 ? "left-0" : w > WEEKS - 6 ? "right-0" : "left-1/2 -translate-x-1/2";
+                    const verticalClass = d < 2 ? "top-full mt-1.5" : "bottom-full mb-1.5";
+                    return (
+                      <div
+                        key={d}
+                        className="aspect-square w-full min-w-[10px] rounded-[2px] transition-colors group relative"
+                        style={{
+                          backgroundColor: cell.count < 0 ? "transparent" : getColor(cell.count),
+                          opacity: cell.count < 0 ? 0.2 : 1,
+                        }}
+                      >
+                        {cell.count >= 0 && (
+                          <div className={`pointer-events-none absolute ${verticalClass} ${alignClass} hidden group-hover:block z-50`}>
+                            <div className="bg-card border border-border rounded-[6px] px-2.5 py-1.5 shadow-lg text-xs whitespace-nowrap">
+                              <div className="font-medium font-mono">{cell.date}</div>
+                              <div className="text-dim mt-0.5">
+                                {cell.count > 0
+                                  ? `${cell.count} 次训练${cell.avgScore != null ? ` · 均分 ${cell.avgScore}` : ""}`
+                                  : "无训练"}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       </div>
@@ -138,7 +164,7 @@ export default function LearningHeatmap({ history }: LearningHeatmapProps) {
         {[0, 1, 2, 3].map((level) => (
           <div
             key={level}
-            className="w-[11px] h-[11px] rounded-sm"
+            className="w-[11px] h-[11px] rounded-[2px]"
             style={{ backgroundColor: getColor(level) }}
           />
         ))}
