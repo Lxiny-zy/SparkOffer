@@ -273,6 +273,9 @@ def main():
     parser.add_argument("--force", action="store_true", help="强制重建已有缓存")
     args = parser.parse_args()
 
+    from backend.ai_config import init_config
+    init_config()
+
     if args.shared_seed:
         warmup_shared_seed(target_topic=args.topic, force=args.force)
         return

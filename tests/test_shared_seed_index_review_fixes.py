@@ -337,3 +337,82 @@ def test_facade_aretrieve_and_rejects_unsupported_retriever_options(env):
         facade.as_retriever(similarity_top_k=3, filters=object())
     with pytest.raises(NotImplementedError):
         _ = facade.docstore
+
+
+# ── 11. concurrent request-path readers never spuriously raise IndexBusy ─────
+
+@pytest.mark.parametrize("env", ["qdrant", "local"], indirect=True)
+def test_concurrent_readonly_retrievals_share_without_spurious_index_busy(env, monkeypatch):
+    import time as _time
+    from concurrent.futures import ThreadPoolExecutor
+
+    _write(env.seed / "python" / "gc.md", "# GC\nreference counting and generational gc")
+    _shared_user(USER, ["python"])
+    indexer.build_topic_index("python", USER, force_rebuild=True)
+
+    legacy = "cc" * 16
+    _write(settings.user_knowledge_path(legacy) / "python" / "gc.md", "# GC\nlegacy generational gc")
+    indexer.save_topics({"python": {"name": "p", "icon": "", "dir": "python"}}, legacy)
+    indexer.build_topic_index("python", legacy, force_rebuild=True)
+
+    orig_rev = indexer._topic_sources_revision
+
+    def slow_rev(*args, **kwargs):
+        _time.sleep(0.03)
+        return orig_rev(*args, **kwargs)
+
+    monkeypatch.setattr(indexer, "_topic_sources_revision", slow_rev)
+
+    for uid in (USER, legacy):
+        # Cold _index_cache: 4 concurrent readers must wait briefly and all succeed.
+        with indexer._index_cache_lock:
+            indexer._index_cache.clear()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            cold_results = list(
+                pool.map(
+                    lambda _, target_uid=uid: indexer.retrieve_topic_context_with_scores(
+                        "python", "gc", target_uid, top_k=3, build_if_missing=False
+                    ),
+                    range(4),
+                )
+            )
+        assert all(len(r) > 0 for r in cold_results)
+
+        # Warm _index_cache: 4 concurrent readers also all succeed with zero IndexBusy.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            warm_results = list(
+                pool.map(
+                    lambda _, target_uid=uid: indexer.retrieve_topic_context_with_scores(
+                        "python", "gc", target_uid, top_k=3, build_if_missing=False
+                    ),
+                    range(4),
+                )
+            )
+        assert all(len(r) > 0 for r in warm_results)
+
+
+def test_writer_lock_still_raises_index_busy_immediately_for_readonly_caller(env):
+    import time as _time
+
+    _write(env.seed / "python" / "gc.md", "# GC\nseed body")
+    _shared_user(USER, ["python"])
+
+    held, release = threading.Event(), threading.Event()
+
+    def writer():
+        with indexer.index_mutation_lock("python", USER):
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=writer)
+    t.start()
+    assert held.wait(5)
+    t0 = _time.perf_counter()
+    try:
+        with pytest.raises(indexer.IndexBusy):
+            indexer.build_topic_index("python", USER, build_if_missing=False)
+        elapsed = _time.perf_counter() - t0
+        assert elapsed < 0.5, f"expected immediate IndexBusy, waited {elapsed:.2f}s"
+    finally:
+        release.set()
+        t.join(5)

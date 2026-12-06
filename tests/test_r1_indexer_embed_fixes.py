@@ -556,3 +556,21 @@ def test_effective_index_embed_workers_and_real_routed_parallel(monkeypatch):
 
     monkeypatch.setattr(settings, "embedding_background_concurrency", 1)
     assert indexer.effective_index_embed_workers(routed, batch_count=10) == 1
+
+
+def test_warmup_index_main_initializes_ai_config(monkeypatch):
+    import sys
+
+    from backend import ai_config
+
+    events: list[str] = []
+    monkeypatch.setattr(ai_config, "init_config", lambda: events.append("init_config"))
+    monkeypatch.setattr(
+        warmup_script,
+        "warmup_shared_seed",
+        lambda target_topic=None, force=False: events.append(f"warmup:{target_topic}:{force}") or (0, 0, []),
+    )
+    monkeypatch.setattr(sys, "argv", ["warmup_index", "--shared-seed", "--topic", "agent", "--force"])
+
+    warmup_script.main()
+    assert events == ["init_config", "warmup:agent:True"]

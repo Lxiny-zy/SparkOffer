@@ -200,6 +200,11 @@ def topics_transaction(user_id: str):
             save_topics(topics, user_id)
 
 
+_reader_lock_guard = threading.Lock()
+_reader_lock_holders: dict[int, int] = {}
+_reader_lock_waiters: dict[int, int] = {}
+
+
 def _get_build_lock(cache_key: tuple[str, str]) -> threading.RLock:
     with _build_locks_guard:
         lock = _build_locks.get(cache_key)
@@ -207,6 +212,52 @@ def _get_build_lock(cache_key: tuple[str, str]) -> threading.RLock:
             lock = threading.RLock()
             _build_locks[cache_key] = lock
         return lock
+
+
+@contextmanager
+def _acquire_index_lock(
+    lock: threading.RLock, *, blocking: bool, busy_msg: str,
+):
+    if blocking:
+        with lock:
+            yield
+        return
+
+    lock_id = id(lock)
+    acquired = False
+    with _reader_lock_guard:
+        if lock.acquire(blocking=False):
+            _reader_lock_holders[lock_id] = _reader_lock_holders.get(lock_id, 0) + 1
+            acquired = True
+        elif _reader_lock_holders.get(lock_id, 0) > 0 or _reader_lock_waiters.get(lock_id, 0) > 0:
+            _reader_lock_waiters[lock_id] = _reader_lock_waiters.get(lock_id, 0) + 1
+        else:
+            raise IndexBusy(busy_msg)
+
+    if not acquired:
+        try:
+            if not lock.acquire(timeout=1.5):
+                raise IndexBusy(busy_msg)
+            with _reader_lock_guard:
+                _reader_lock_holders[lock_id] = _reader_lock_holders.get(lock_id, 0) + 1
+        finally:
+            with _reader_lock_guard:
+                rem_w = _reader_lock_waiters.get(lock_id, 1) - 1
+                if rem_w <= 0:
+                    _reader_lock_waiters.pop(lock_id, None)
+                else:
+                    _reader_lock_waiters[lock_id] = rem_w
+
+    try:
+        yield
+    finally:
+        with _reader_lock_guard:
+            rem_h = _reader_lock_holders.get(lock_id, 1) - 1
+            if rem_h <= 0:
+                _reader_lock_holders.pop(lock_id, None)
+            else:
+                _reader_lock_holders[lock_id] = rem_h
+            lock.release()
 
 
 @contextmanager
@@ -920,9 +971,11 @@ def _load_or_build_shared_seed_index(
     # Request-path loads must not queue behind a long background seed build
     # (they hold this tenant's build lock and an asyncio.to_thread worker).
     seed_lock = _get_build_lock(("__shared_seed__", namespace))
-    if not seed_lock.acquire(blocking=build_if_missing or force_rebuild):
-        raise IndexBusy(f"shared seed index build in progress: {label_topic or dir_name}")
-    try:
+    with _acquire_index_lock(
+        seed_lock,
+        blocking=build_if_missing or force_rebuild,
+        busy_msg=f"shared seed index build in progress: {label_topic or dir_name}",
+    ):
         if force_rebuild:
             with _index_cache_lock:
                 for key, (_exp, cached, _fp) in list(_index_cache.items()):
@@ -959,8 +1012,6 @@ def _load_or_build_shared_seed_index(
         seed_queryable = _queryable_source(seed_collection)
         _retire_superseded_shared_seed(dir_name, seed_collection, seed_cache)
         return seed_index, seed_queryable, seed_needs_index, namespace, seed_collection
-    finally:
-        seed_lock.release()
 
 
 def build_shared_seed_topic_index(
@@ -3212,11 +3263,14 @@ def build_topic_index(topic: str, user_id: str, force_rebuild: bool = False,
     # keeps the WeakValueDictionary entry alive for the duration of the hold.
     build_lock = _get_build_lock(cache_key)
     # Request-path callers (build_if_missing=False) must not block behind a long
-    # in-progress rebuild — treat "lock held" as "not ready yet".
+    # in-progress rebuild — treat writer-held lock as "not ready yet", while
+    # allowing concurrent non-building readers to share fast load/cache reads.
     blocking = build_if_missing or force_rebuild
-    if not build_lock.acquire(blocking=blocking):
-        raise IndexBusy(f"index rebuild in progress: {topic}")
-    try:
+    with _acquire_index_lock(
+        build_lock,
+        blocking=blocking,
+        busy_msg=f"index rebuild in progress: {topic}",
+    ):
         _init_llama_settings()
 
         topic_map = get_topic_map(user_id)
@@ -3299,8 +3353,6 @@ def build_topic_index(topic: str, user_id: str, force_rebuild: bool = False,
                 f"Embedding configuration changed while loading topic index: {topic}"
             )
         return index
-    finally:
-        build_lock.release()
 
 
 def topic_index_exists(topic: str, user_id: str) -> bool:
