@@ -12,13 +12,29 @@ export default function LearningProgress() {
     return () => { active = false; };
   }, []);
   if (!data || typeof data.completed_sessions !== "number") return null;
-  return <section aria-label="学习闭环记录" className="sig-card p-4 mb-6 space-y-3">
-    <h2 className="font-semibold">学习闭环记录</h2>
-    <div className="grid grid-cols-3 gap-3 text-sm">
-      <p><strong>{data.completed_sessions}</strong><br />已完成评估</p>
-      <p><strong>{data.reflected_sessions}</strong><br />已确认复盘</p>
-      <p><strong>{data.repractice_sessions}</strong><br />同领域再次训练</p>
-    </div>
-    <p className="text-xs text-dim">活跃交互估计 {data.training_active_seconds == null ? "尚无采样" : `${(data.training_active_seconds / 60).toFixed(1)} 分钟`}，覆盖 {data.observed_sessions} 次训练。复练统计同领域后续完成的专项训练，不表示分数提升。</p>
-  </section>;
+  return (
+    <section aria-label="学习闭环记录" className="sig-card p-4 md:p-5 mb-6 space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="font-semibold text-sm md:text-base">学习闭环记录</h2>
+        <span className="sig-kicker text-[10px]">CLOSED-LOOP PROGRESS</span>
+      </div>
+      <div className="grid grid-cols-3 gap-px bg-border border border-border rounded-[4px] overflow-hidden">
+        <div className="bg-card px-3 py-2.5">
+          <div className="text-xl md:text-2xl sig-stat tabular-nums text-text">{data.completed_sessions}</div>
+          <div className="text-[11px] text-dim mt-1">已完成评估</div>
+        </div>
+        <div className="bg-card px-3 py-2.5">
+          <div className="text-xl md:text-2xl sig-stat tabular-nums text-text">{data.reflected_sessions}</div>
+          <div className="text-[11px] text-dim mt-1">已确认复盘</div>
+        </div>
+        <div className="bg-card px-3 py-2.5">
+          <div className="text-xl md:text-2xl sig-stat tabular-nums text-text">{data.repractice_sessions}</div>
+          <div className="text-[11px] text-dim mt-1">同领域再次训练</div>
+        </div>
+      </div>
+      <p className="text-xs text-dim leading-relaxed">
+        活跃交互估计 {data.training_active_seconds == null ? "尚无采样" : `${(data.training_active_seconds / 60).toFixed(1)} 分钟`}，覆盖 {data.observed_sessions} 次训练。复练统计同领域后续完成的专项训练，不表示分数提升。
+      </p>
+    </section>
+  );
 }

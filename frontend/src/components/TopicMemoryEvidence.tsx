@@ -51,7 +51,16 @@ export function TopicMemoryEvidence({
   }
 
   return (
-    <Card interactive={false} className="mb-2.5">
+    <Card
+      interactive={false}
+      className={
+        status === "disputed"
+          ? "mb-2.5 border-l-[3px] border-l-orange/70"
+          : status === "accepted"
+            ? "mb-2.5 border-l-[3px] border-l-green"
+            : "mb-2.5 border-l-[3px] border-l-primary/70"
+      }
+    >
       <CardContent className="p-4">
         <div className="flex flex-wrap items-center gap-2 mb-2">
           <Badge variant="default">{topicName}</Badge>
@@ -63,13 +72,13 @@ export function TopicMemoryEvidence({
         <p className="text-sm leading-relaxed">{item.claim}</p>
 
         <details className="mt-3 text-xs">
-          <summary className="cursor-pointer text-primary">查看作答依据 · {item.evidence.length} 条</summary>
+          <summary className="cursor-pointer text-primary font-medium hover:underline">查看作答依据 · {item.evidence.length} 条</summary>
           <ul className="space-y-3 mt-3">
             {item.evidence.map((evidence, index) => (
-              <li key={`${evidence.session_id}-${evidence.question_id}-${index}`} className="border-l-2 border-line pl-3">
+              <li key={`${evidence.session_id}-${evidence.question_id}-${index}`} className="border-l-2 border-border pl-3">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-dim">
                   <span>训练 {evidence.session_id.slice(0, 8)} · 题目 {evidence.question_id}</span>
-                  {typeof evidence.score === "number" && <span>{evidence.score}/10</span>}
+                  {typeof evidence.score === "number" && <span className="font-mono tabular-nums">{evidence.score}/10</span>}
                   <Link className="inline-flex items-center gap-1 text-primary underline" to={`/review/${encodeURIComponent(evidence.session_id)}`}>
                     打开训练 <ExternalLink size={12} />
                   </Link>
@@ -83,10 +92,16 @@ export function TopicMemoryEvidence({
         <label className="block mt-3 text-xs text-dim">
           审核备注
           <textarea
+            rows={1}
             aria-label={`审核备注：${item.claim}`}
-            className="sig-textarea w-full mt-1"
+            className="sig-textarea w-full mt-1 min-h-[34px] py-1.5 px-2.5 text-xs leading-normal"
             maxLength={2000}
             value={note}
+            onInput={event => {
+              const el = event.currentTarget;
+              el.style.height = "auto";
+              el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+            }}
             onChange={event => setNote(event.target.value)}
           />
         </label>

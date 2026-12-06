@@ -1,9 +1,20 @@
 import React, { lazy, Suspense, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+import "katex/dist/katex.min.css";
 import { Check, Copy } from "lucide-react";
+import { VectorEmoji, VectorEmojiText } from "./VectorEmoji";
+import {
+  isAsciiDiagram,
+  normalizeMathDelimiters,
+  remarkEmojiToVector,
+  remarkTableBreaks,
+} from "./markdown/markdownUtils";
 
 const CodeHighlighter = lazy(() => import("./markdown/CodeHighlighter"));
+const MermaidDiagram = lazy(() => import("./markdown/MermaidDiagram"));
 
 interface ChatBubbleProps {
   role: "user" | "assistant";
@@ -54,8 +65,49 @@ function FencedCodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-/** 统一传给 ReactMarkdown 的 remark 插件列表，启用 GFM（表格/删除线/任务列表等） */
-export const remarkPlugins: React.ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [remarkGfm];
+function DiagramBlock({ code }: { code: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = () => {
+    navigator.clipboard?.writeText(code).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    }).catch(() => {});
+  };
+
+  return (
+    <div className="md-diagram-wrapper">
+      <div className="md-code-toolbar">
+        <span className="md-code-lang">DIAGRAM</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="md-code-copy"
+          aria-label={copied ? "已复制图表" : "复制图表"}
+        >
+          {copied ? <Check size={11} /> : <Copy size={11} />}
+          <span>{copied ? "已复制" : "复制"}</span>
+        </button>
+      </div>
+      <pre className="md-diagram-pre">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+/** 统一传给 ReactMarkdown 的 remark 插件列表：GFM + LaTeX 数学 + 表格安全换行 */
+export const remarkPlugins: React.ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
+  remarkGfm,
+  remarkMath,
+  remarkTableBreaks,
+  remarkEmojiToVector,
+];
+
+/** 统一传给 ReactMarkdown 的 rehype 插件列表：本地 KaTeX 数学渲染 */
+const rehypePlugins: React.ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
+  [rehypeKatex, { strict: false, throwOnError: false }],
+];
 
 /** 统一的 ReactMarkdown components，供各处复用 */
 export const markdownComponents: React.ComponentProps<typeof ReactMarkdown>["components"] = {
@@ -72,6 +124,22 @@ export const markdownComponents: React.ComponentProps<typeof ReactMarkdown>["com
     const code = codeElement?.props?.children;
     const lang = getLang(className);
     const codeString = String(code ?? "").replace(/\n$/, "");
+    if (lang.toLowerCase() === "mermaid") {
+      return (
+        <Suspense
+          fallback={
+            <pre className="md-diagram-pre">
+              <code>{codeString}</code>
+            </pre>
+          }
+        >
+          <MermaidDiagram code={codeString} />
+        </Suspense>
+      );
+    }
+    if (isAsciiDiagram(lang, codeString)) {
+      return <DiagramBlock code={codeString} />;
+    }
     return <FencedCodeBlock lang={lang} code={codeString} />;
   },
   code({ className, children, ...props }) {
@@ -84,6 +152,13 @@ export const markdownComponents: React.ComponentProps<typeof ReactMarkdown>["com
       </code>
     );
   },
+  span({ children, ...props }) {
+    const glyph = (props as Record<string, unknown>)["data-emoji-glyph"];
+    if (typeof glyph === "string" && glyph.length > 0) {
+      return <VectorEmoji glyph={glyph} />;
+    }
+    return <span {...props}>{children}</span>;
+  },
 };
 
 /**
@@ -91,9 +166,14 @@ export const markdownComponents: React.ComponentProps<typeof ReactMarkdown>["com
  * 各处一律用 <Markdown> 代替裸 <ReactMarkdown>。
  */
 export function Markdown({ children }: { children?: string | null }) {
+  const normalized = normalizeMathDelimiters(children ?? "");
   return (
-    <ReactMarkdown remarkPlugins={remarkPlugins} components={markdownComponents}>
-      {children}
+    <ReactMarkdown
+      remarkPlugins={remarkPlugins}
+      rehypePlugins={rehypePlugins}
+      components={markdownComponents}
+    >
+      {normalized}
     </ReactMarkdown>
   );
 }
@@ -103,7 +183,7 @@ export default function ChatBubble({ role, content }: ChatBubbleProps) {
     return (
       <div className="flex justify-end animate-fade-in">
         <div className="max-w-[70%] px-4 py-2.5 rounded-md bg-primary text-primary-foreground text-[15px] leading-[1.7] whitespace-pre-wrap">
-          {content}
+          <VectorEmojiText text={content} />
         </div>
       </div>
     );

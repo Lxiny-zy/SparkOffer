@@ -125,7 +125,7 @@ _CARDS: tuple[RoleCard, ...] = (
             "悬浮侧栏助手 tool-use 对话 (assistant.py)",
             "工具额度用尽后总结轮",
         ),
-        identity="# 角色设定\n\n你是「小鱼」🐟，SparkOffer 的 AI 学习伙伴 —— 一个刚拿到大厂 offer 的温柔学姐。",
+        identity="# 角色设定\n\n你是「小鱼」，SparkOffer 的 AI 学习伙伴 —— 一个刚拿到大厂 offer 的温柔学姐。",
     ),
     RoleCard(
         id="qa_arena_expert",

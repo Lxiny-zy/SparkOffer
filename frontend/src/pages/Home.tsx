@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { ArrowRight, BookOpen, BriefcaseBusiness, CalendarDays, Check, Clock3, FileText, Loader2, MessageSquare, Play, Plus, RefreshCw, RotateCcw, SkipForward, Target, TrendingUp, AlertCircle, ChartNoAxesCombined, Flag, CheckCheck } from "lucide-react";
+import { ArrowRight, BookOpen, BriefcaseBusiness, CalendarDays, Check, ChevronDown, Clock3, FileText, Loader2, MessageSquare, Play, Plus, RefreshCw, RotateCcw, SkipForward, Target, TrendingUp, AlertCircle, ChartNoAxesCombined, Flag, CheckCheck } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -132,6 +132,18 @@ export default function Home() {
   const sessionTitle = (session: WorkspaceSession) => session.position || (session.topic ? data?.topics[session.topic]?.name || session.topic : "模拟面试");
   const nextTask = taskList.find((task) => task.status === "in_progress" || task.status === "generating")
     ?? taskList.find((task) => task.status === "planned");
+  const firstPendingId = taskList.find((task) => task.status === "planned")?.id;
+  const taskStatusClass = (task: TrainingTask) => {
+    if (task.status === "completed") return "workspace-task-completed";
+    if (task.status === "in_progress") return "workspace-task-in_progress";
+    if (task.status === "planned" && task.id === firstPendingId) return "workspace-task-planned workspace-task-next";
+    return `workspace-task-${task.status}`;
+  };
+  const statusBadgeClass = (status: TrainingTask["status"]) => {
+    if (status === "completed") return "sig-badge sig-badge-success";
+    if (status === "in_progress" || status === "generating") return "sig-badge sig-badge-accent";
+    return "sig-badge";
+  };
   const allDone = scheduled > 0 && completed === scheduled;
   const remainingMinutes = taskList.filter((task) => !["completed", "skipped"].includes(task.status))
     .reduce((sum, task) => sum + task.estimated_minutes, 0);
@@ -162,7 +174,75 @@ export default function Home() {
         </header>
 
         {error && <div className="workspace-error" role="alert"><AlertCircle size={17} /><span>{error}</span><Button variant="ghost" size="sm" onClick={() => void refresh()}>重试</Button></div>}
-        {!data && loading ? <div className="space-y-6 py-4"><Skeleton className="h-20 w-full" /><Skeleton className="h-64 w-full" /></div> : data && <>
+        {!data && loading ? (
+          <div role="status" className="space-y-2">
+            <span className="sr-only">正在加载工作台...</span>
+            <section className="workspace-command">
+              <div className="workspace-identity">
+                <Skeleton className="w-[44px] h-[44px] sm:w-[72px] sm:h-[72px] md:w-[112px] md:h-[112px] rounded-md shrink-0" />
+                <div className="workspace-brand-copy flex-1 space-y-2.5">
+                  <Skeleton className="h-8 w-44 max-w-full" />
+                  <Skeleton className="h-5 w-60 max-w-full" />
+                  <Skeleton className="h-4 w-48 max-w-full" />
+                </div>
+              </div>
+              <div className="workspace-daily">
+                <Skeleton className="w-[64px] h-[64px] sm:w-[88px] sm:h-[88px] md:w-[104px] md:h-[104px] rounded-full shrink-0" />
+                <div className="workspace-daily-action space-y-2.5">
+                  <Skeleton className="h-7 w-full" />
+                  <Skeleton className="h-10 w-full" />
+                </div>
+              </div>
+            </section>
+            <div className="workspace-target-bar">
+              <Skeleton className="h-5 w-5 rounded shrink-0" />
+              <div className="flex-1 space-y-1.5 min-w-0">
+                <Skeleton className="h-3 w-16" />
+                <Skeleton className="h-5 w-48 max-w-full" />
+              </div>
+              <Skeleton className="h-4 w-20 ml-auto" />
+            </div>
+            <div className="workspace-metric-strip">
+              {[0, 1, 2].map((col) => (
+                <div key={col} className="space-y-3">
+                  <Skeleton className="h-4 w-20" />
+                  <Skeleton className="h-7 w-16" />
+                </div>
+              ))}
+            </div>
+            <div className="workspace-layout">
+              <div className="workspace-tasks space-y-3">
+                <div className="workspace-section-heading">
+                  <Skeleton className="h-5 w-24" />
+                  <Skeleton className="h-4 w-16" />
+                </div>
+                {[0, 1, 2].map((row) => (
+                  <div key={row} className="workspace-task">
+                    <Skeleton className="h-4 w-5 shrink-0" />
+                    <div className="flex-1 space-y-2.5 min-w-0">
+                      <div className="flex gap-2">
+                        <Skeleton className="h-5 w-14" />
+                        <Skeleton className="h-4 w-20" />
+                      </div>
+                      <Skeleton className="h-5 w-3/4" />
+                      <Skeleton className="h-4 w-full" />
+                      <Skeleton className="h-8 w-24 mt-2" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="workspace-overview space-y-4">
+                <Skeleton className="h-5 w-24" />
+                {[0, 1, 2].map((item) => (
+                  <div key={item} className="space-y-2">
+                    <Skeleton className="h-4 w-2/3" />
+                    <Skeleton className="h-[5px] w-full" />
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : data && <>
           <section data-spotlight className="workspace-command spotlight" aria-labelledby="workspace-brand">
             <div className="workspace-identity">
               <div className="workspace-mascot"><CatCompanion size={112} mood={mascotMood} label="摸摸小鱼" /></div>
@@ -178,12 +258,12 @@ export default function Home() {
                 <div><strong>{data.plan ? completed : "--"}{scheduled > 0 && <small> / {scheduled}</small>}</strong><span>{allDone ? "全部完成" : data.plan ? "今日完成" : "待安排"}</span></div>
               </div>
               <div className="workspace-daily-action">
-                {!data.plan && canPlan ? <label className="workspace-budget"><Clock3 size={14} /><span>今日投入</span><select value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} disabled={!!busy || loading} aria-label="今日时间预算">{Array.from(new Set([15, 30, 45, 60, 90, 120, 180, minutes])).sort((a, b) => a - b).map((value) => <option key={value} value={value}>{value} 分钟</option>)}</select></label>
+                {!data.plan && canPlan ? <label className="workspace-budget"><Clock3 size={14} /><span>今日投入</span><span className="relative inline-flex items-center flex-1 sm:flex-initial"><select value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} disabled={!!busy || loading} aria-label="今日时间预算" className="appearance-none pr-7 cursor-pointer w-full">{Array.from(new Set([15, 30, 45, 60, 90, 120, 180, minutes])).sort((a, b) => a - b).map((value) => <option key={value} value={value}>{value} 分钟</option>)}</select><ChevronDown size={13} className="pointer-events-none absolute right-2 text-[color:var(--sig-dim)]" aria-hidden="true" /></span></label>
                   : <p className="workspace-daily-note">{allDone ? <CheckCheck size={15} /> : <Clock3 size={15} />}{allDone ? "本日备战已收尾" : nextTask ? `剩余预计 ${remainingMinutes} 分钟` : data.plan ? "按自己的节奏训练" : "尚未设置训练目标"}</p>}
-                {!data.plan ? canPlan ? <Button magnetic className="workspace-primary-action" disabled={!!busy || loading} onClick={() => void act("plan", () => createPlan(day, minutes, target ?? null))}>{busy === "plan" ? <Loader2 size={16} className="animate-spin" /> : <Plus size={16} />}{busy === "plan" ? "正在安排任务" : "安排今日任务"}</Button>
-                  : <Button magnetic className="workspace-primary-action" asChild><Link to="/job-prep?new=1"><Plus size={16} />添加目标岗位</Link></Button>
-                  : nextTask ? <Button magnetic className="workspace-primary-action" disabled={!!busy || loading || nextTask.status === "generating"} onClick={() => void openTask(nextTask)}>{busy === nextTask.id || nextTask.status === "generating" ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}{nextTask.status === "generating" ? "训练准备中" : nextTask.status === "in_progress" ? "继续当前训练" : "开始今日训练"}</Button>
-                  : <Button magnetic className="workspace-primary-action" asChild><Link to={allDone ? "/history" : "/training"}>{allDone ? <FileText size={16} /> : <Play size={16} />}{allDone ? "查看训练记录" : "自由训练"}</Link></Button>}
+                {!data.plan ? canPlan ? <Button className="workspace-primary-action" disabled={!!busy || loading} onClick={() => void act("plan", () => createPlan(day, minutes, target ?? null))}>{busy === "plan" ? <Loader2 size={16} className="animate-spin" /> : <Plus size={16} />}{busy === "plan" ? "正在安排任务" : "安排今日任务"}</Button>
+                  : <Button className="workspace-primary-action" asChild><Link to="/job-prep?new=1"><Plus size={16} />添加目标岗位</Link></Button>
+                  : nextTask ? <Button className="workspace-primary-action" disabled={!!busy || loading || nextTask.status === "generating"} onClick={() => void openTask(nextTask)}>{busy === nextTask.id || nextTask.status === "generating" ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}{nextTask.status === "generating" ? "训练准备中" : nextTask.status === "in_progress" ? "继续当前训练" : "开始今日训练"}</Button>
+                  : <Button className="workspace-primary-action" asChild><Link to={allDone ? "/history" : "/training"}>{allDone ? <FileText size={16} /> : <Play size={16} />}{allDone ? "查看训练记录" : "自由训练"}</Link></Button>}
                 {busy && progress && <p className="workspace-action-status" role="status">{progress}</p>}
               </div>
             </div>
@@ -192,11 +272,15 @@ export default function Home() {
           <div data-spotlight className="workspace-target-bar spotlight">
             <BriefcaseBusiness size={20} className="text-[color:var(--sig-accent)] shrink-0" />
             <label className="workspace-target-select"><span>当前目标</span>
-              <select aria-label="当前目标岗位" value={target?.id ?? ""} disabled={!!busy || loading}
-                onChange={(event) => void act("target", () => setCurrentTarget(event.target.value || null))}>
-                <option value="">通用能力训练</option>
-                {data.targets.filter((item) => item.status === "active").map((item) => <option key={item.id} value={item.id}>{item.company ? `${item.company} · ` : ""}{item.position}</option>)}
-              </select>
+              <span className="relative flex items-center min-w-0">
+                <select aria-label="当前目标岗位" value={target?.id ?? ""} disabled={!!busy || loading}
+                  className="appearance-none pr-7 cursor-pointer"
+                  onChange={(event) => void act("target", () => setCurrentTarget(event.target.value || null))}>
+                  <option value="">通用能力训练</option>
+                  {data.targets.filter((item) => item.status === "active").map((item) => <option key={item.id} value={item.id}>{item.company ? `${item.company} · ` : ""}{item.position}</option>)}
+                </select>
+                <ChevronDown size={14} className="pointer-events-none absolute right-1 text-[color:var(--sig-dim)]" aria-hidden="true" />
+              </span>
             </label>
             {target?.interview_date && <span className="workspace-deadline"><CalendarDays size={14} />{daysLeft !== null && daysLeft >= 0 ? `距面试 ${daysLeft} 天` : `面试日期 ${target.interview_date}`}</span>}
             <Link className="workspace-inline-link ml-auto" to={target ? `/job-prep?target=${target.id}` : "/job-prep"}>{target ? "查看岗位" : "添加岗位"}<ArrowRight size={15} /></Link>
@@ -214,10 +298,10 @@ export default function Home() {
               <div className="workspace-section-heading"><h2 id="today-tasks">今日任务</h2><span className="text-xs text-dim">{data.plan ? `${completed} / ${scheduled} 已完成` : "待安排"}</span></div>
               {data.plan ? <>
                 <div className="workspace-task-list">
-                  {taskList.map((task, index) => <article key={task.id} data-spotlight className={`workspace-task workspace-task-${task.status} spotlight`}>
+                  {taskList.map((task, index) => <article key={task.id} data-spotlight className={`workspace-task ${taskStatusClass(task)} spotlight`}>
                     <span className="workspace-task-index">{task.status === "completed" ? <Check size={18} /> : String(index + 1).padStart(2, "0")}</span>
                     <div className="min-w-0 flex-1">
-                      <div className="workspace-task-meta"><span>{statusLabels[task.status]}</span><span><Clock3 size={12} />预计 {task.estimated_minutes} 分钟</span>{task.question_count && <span>{task.question_count} 题</span>}{task.avg_score != null && <span>{task.avg_score}/10</span>}</div>
+                      <div className="workspace-task-meta"><span className={statusBadgeClass(task.status)}>{statusLabels[task.status]}</span><span><Clock3 size={12} />预计 {task.estimated_minutes} 分钟</span>{task.question_count && <span>{task.question_count} 题</span>}{task.avg_score != null && <span>{task.avg_score}/10</span>}</div>
                       <h3>{task.title}</h3><p>{task.reason}</p>
                       {busy === task.id && <p role="status" className="workspace-task-progress"><Loader2 size={13} className="animate-spin" />{progress || "正在更新..."}</p>}
                       {busy === task.id && Object.keys(stages).length > 0 && <details className="mt-3 text-xs text-dim"><summary className="cursor-pointer">查看准备进度</summary><div className="mt-2"><PipelineTimeline stages={stages} totalHighlight={false} /></div></details>}

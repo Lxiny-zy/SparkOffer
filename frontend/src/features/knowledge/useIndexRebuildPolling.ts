@@ -38,7 +38,8 @@ export function useIndexRebuildPolling({
   const refreshStatus = useCallback(async () => {
     const requestId = ++rebuildStatusRequestRef.current;
     try {
-      const { tasks } = await getRebuildStatus();
+      const res = await getRebuildStatus();
+      const tasks = Array.isArray(res?.tasks) ? res.tasks : [];
       if (requestId !== rebuildStatusRequestRef.current) return;
       setRebuildTasks(tasks);
       setNowSec(Math.floor(Date.now() / 1000));
@@ -89,7 +90,8 @@ export function useIndexRebuildPolling({
   useEffect(() => {
     (async () => {
       const requestId = ++rebuildStatusRequestRef.current;
-      const { tasks } = await getRebuildStatus().catch(() => ({ tasks: [] as RebuildTaskStatus[] }));
+      const res = await getRebuildStatus().catch(() => ({ tasks: [] as RebuildTaskStatus[] }));
+      const tasks = Array.isArray(res?.tasks) ? res.tasks : [];
       if (requestId !== rebuildStatusRequestRef.current) return;
       for (const t of tasks) lastNotifiedRef.current[t.task_id] = t.state;
       setRebuildTasks(tasks);
@@ -115,18 +117,17 @@ export function useIndexRebuildPolling({
     return () => window.clearInterval(timer);
   }, [hasActiveTask]);
 
-  const rebuildCurrent = async (topicKey: string, topicName: string) => {
+  const rebuildTopic = async (topicKey: string, topicName: string, force: boolean = false) => {
     if (submitting || hasActiveTask) return;
-    if (
-      !window.confirm(
-        `确定重新向量化「${topicName}」？\n\n增量模式：只重新嵌入上次构建后有变化的文件，未变文件的向量直接复用。\n后台异步执行，可关闭页面，回来时仍能看到进度。`
-      )
-    ) {
+    const msg = force
+      ? `确定全量重建「${topicName}」的向量索引？\n\n将清空该领域现有索引并重新嵌入全部文件。`
+      : `确定重新向量化「${topicName}」？\n\n增量模式：只重新嵌入上次构建后有变化的文件，未变文件的向量直接复用。\n后台异步执行，可关闭页面，回来时仍能看到进度。`;
+    if (!window.confirm(msg)) {
       return;
     }
     setSubmitting(true);
     try {
-      const result = await rebuildTopicIndex(topicKey);
+      const result = await rebuildTopicIndex(topicKey, force);
       toast.success(result.message);
       startPolling();
     } catch (e: unknown) {
@@ -135,6 +136,9 @@ export function useIndexRebuildPolling({
       setSubmitting(false);
     }
   };
+
+  const rebuildCurrent = async (topicKey: string, topicName: string) =>
+    rebuildTopic(topicKey, topicName, false);
 
   const rebuildAll = async (topicCount: number) => {
     if (submitting || hasActiveTask) return;
@@ -163,6 +167,7 @@ export function useIndexRebuildPolling({
     hasActiveTask,
     nowSec,
     refreshStatus,
+    rebuildTopic,
     rebuildCurrent,
     rebuildAll,
   };

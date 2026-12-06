@@ -3,6 +3,7 @@ import { useMemo } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
+import { VectorEmojiText } from "./VectorEmoji";
 
 import type { PipelineStageEvent, RAGRetrievalMetrics } from "@/api/interview";
 
@@ -135,7 +136,9 @@ function StageRow({ label, state, bottleneck, historical }: StageRowProps) {
       </span>
 
       {state.detail && (
-        <span className="truncate text-[11px] text-muted-fg flex-1 min-w-0">{state.detail}</span>
+        <span className="truncate text-[11px] text-muted-fg flex-1 min-w-0">
+          <VectorEmojiText text={state.detail} />
+        </span>
       )}
       {!state.detail && <span className="flex-1" />}
 

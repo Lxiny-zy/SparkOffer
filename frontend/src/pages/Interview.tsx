@@ -1,6 +1,5 @@
 import { useState, useEffect, useRef } from "react";
 import { useParams, useLocation, useNavigate } from "react-router-dom";
-import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import {
   sendMessage,
@@ -14,6 +13,7 @@ import {
 } from "../api/interview";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
 import { safeStorageGet, safeStorageRemove, safeStorageSet } from "@/lib/utils";
 import type { Question, ChatMessage } from "../types/api";
 import { useLearningActivity } from "../hooks/useLearningActivity";
@@ -374,6 +374,13 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
     persistNow(prevIdx, answers, hints);
   };
 
+  const handleSelectQuestion = (idx: number) => {
+    if (idx < 0 || idx >= totalQ || idx === currentIndex) return;
+    setDrillInput(answers[questions[idx]?.id] || "");
+    setCurrentIndex(idx);
+    persistNow(idx, answers, hints);
+  };
+
   const handleHint = async () => {
     if (!currentQ || !sessionId) return;
     const qid = currentQ.id;
@@ -683,8 +690,45 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
 
   if (restoring) {
     return (
-      <div className="flex-1 flex items-center justify-center">
-        <Loader2 className="w-6 h-6 animate-spin text-primary" />
+      <div role="status" className="sig-page sig-workspace flex-1 flex flex-col h-full">
+        <span className="sr-only">正在加载面试会话...</span>
+        <div className="sig-workspace-header flex items-center justify-between px-3 py-2.5 md:px-6 md:py-3">
+          <div className="flex items-center gap-3">
+            <Skeleton className="h-5 w-16" />
+            <Skeleton className="h-4 w-28" />
+          </div>
+          <Skeleton className="h-8 w-20" />
+        </div>
+        <div className="flex-1 overflow-y-auto px-3 py-4 md:px-6 md:py-8 flex flex-col items-center gap-5">
+          <div className="w-full max-w-[720px] flex items-center gap-3">
+            <Skeleton className="h-[6px] flex-1 rounded-none" />
+            <Skeleton className="h-4 w-10" />
+          </div>
+          <div className="w-full max-w-[720px] flex gap-3 md:gap-5">
+            <div className="hidden md:flex flex-col items-center gap-2 pt-1 shrink-0">
+              <Skeleton className="h-3 w-7" />
+              <Skeleton className="h-12 w-2" />
+            </div>
+            <Card className="flex-1 min-w-0">
+              <CardContent className="p-5 md:p-8 space-y-5">
+                <div className="flex gap-2">
+                  <Skeleton className="h-5 w-16" />
+                  <Skeleton className="h-5 w-24" />
+                </div>
+                <div className="space-y-3">
+                  <Skeleton className="h-6 w-5/6" />
+                  <Skeleton className="h-6 w-2/3" />
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+          <div className="w-full max-w-[720px] space-y-3">
+            <Skeleton className="h-24 w-full" />
+            <div className="flex justify-end">
+              <Skeleton className="h-10 w-28" />
+            </div>
+          </div>
+        </div>
       </div>
     );
   }
@@ -753,6 +797,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
           onSubmitAnswer={handleDrillSubmit}
           onSkip={handleSkip}
           onPrev={handlePrev}
+          onSelectQuestion={handleSelectQuestion}
           onHint={() => void handleHint()}
           onEndBatch={() => void handleEndBatch()}
           onRequestEndConfirm={() => setShowEndConfirm(true)}
@@ -793,6 +838,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
           }}
         >
           <Card
+            interactive={false}
             role="dialog"
             aria-modal="true"
             className="w-full max-w-sm mx-4 animate-fade-in"
@@ -804,7 +850,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
               </h3>
               <p className="text-sm text-dim">
                 {isBatchMode
-                  ? `已完成 ${Object.keys(answers).filter((k) => answers[k]).length}/${questions.length} 题，结束后将进入 AI 评估。`
+                  ? `已完成 ${questions.filter((q) => (answers[q.id] || "").trim().length > 0).length}/${questions.length} 题，结束后将进入 AI 评估。`
                   : "结束后将生成面试复盘报告。"}
               </p>
               <div className="flex justify-center gap-3 pt-2">

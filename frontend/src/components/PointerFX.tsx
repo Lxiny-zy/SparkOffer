@@ -93,7 +93,7 @@ export default function PointerFX() {
         const r = magnetEl.getBoundingClientRect();
         const dx = clamp((x - (r.left + r.width / 2)) * MAGNET_STRENGTH, MAGNET_MAX);
         const dy = clamp((y - (r.top + r.height / 2)) * MAGNET_STRENGTH, MAGNET_MAX);
-        magnetEl.style.transform = `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0)`;
+        magnetEl.style.translate = `${dx.toFixed(2)}px ${dy.toFixed(2)}px`;
       }
 
       if (Math.abs(x - rx) > 0.15 || Math.abs(y - ry) > 0.15) {
@@ -122,14 +122,16 @@ export default function PointerFX() {
 
       const mg = (target?.closest?.("[data-magnetic]") as HTMLElement) ?? null;
       if (mg !== magnetEl) {
-        if (magnetEl) magnetEl.style.transform = "";
+        if (magnetEl) magnetEl.style.translate = "";
         magnetEl = mg;
       }
 
       if (glow) {
         glow.classList.add("is-active");
         const isInteractive = Boolean(
-          target?.closest?.("button, a, [role='button'], [role='tab'], input, select, textarea, [data-magnetic]")
+          target?.closest?.(
+            "button, a, summary, [role='button'], [role='tab'], [role='switch'], [role='checkbox'], input, select, textarea, [data-magnetic]"
+          )
         );
         glow.classList.toggle("is-interactive", isInteractive);
       }
@@ -153,7 +155,7 @@ export default function PointerFX() {
         glow.classList.remove("is-active", "is-interactive", "is-pressed");
       }
       if (magnetEl) {
-        magnetEl.style.transform = "";
+        magnetEl.style.translate = "";
         magnetEl = null;
       }
       spotlightEl = null;

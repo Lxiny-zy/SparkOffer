@@ -18,16 +18,18 @@ import bash from "react-syntax-highlighter/dist/esm/languages/prism/bash";
 import json from "react-syntax-highlighter/dist/esm/languages/prism/json";
 import yaml from "react-syntax-highlighter/dist/esm/languages/prism/yaml";
 import markdown from "react-syntax-highlighter/dist/esm/languages/prism/markdown";
+import cmake from "react-syntax-highlighter/dist/esm/languages/prism/cmake";
 
 const SYNTAX: Record<string, unknown> = {
   python, javascript, typescript, jsx, tsx, java, go, rust,
-  cpp, c, csharp, sql, bash, json, yaml, markdown,
+  cpp, c, csharp, sql, bash, json, yaml, markdown, cmake,
 };
 
 const ALIASES: Record<string, string> = {
   py: "python", js: "javascript", ts: "typescript",
   sh: "bash", shell: "bash", zsh: "bash", console: "bash",
   yml: "yaml", golang: "go", cs: "csharp", md: "markdown",
+  cuda: "cpp", cu: "cpp", "c++": "cpp", cxx: "cpp", cc: "cpp", hpp: "cpp",
 };
 
 Object.entries(SYNTAX).forEach(([name, syntax]) => SyntaxHighlighter.registerLanguage(name, syntax));

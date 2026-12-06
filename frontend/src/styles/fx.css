@@ -3,6 +3,8 @@
    Magnetic Pull, Button Sheen, Aurora Atmosphere & Shimmer
    ═══════════════════════════════════════════════════════════ */
 
+@layer components {
+
 /* 1. Blueprint Telemetry Cursor Reticle (driven by PointerFX.tsx) */
 .cursor-glow {
   position: fixed;
@@ -21,16 +23,16 @@
   z-index: 60;
   opacity: 0;
   will-change: transform, opacity;
+  scale: 1;
   transform: translate3d(
     calc(var(--cursor-x, -9999px) - 14px),
     calc(var(--cursor-y, -9999px) - 14px),
     0
-  ) scale(1);
+  );
   transition:
     opacity 0.25s ease,
     border-color 0.2s ease,
-    width 0.2s var(--sig-ease-out),
-    height 0.2s var(--sig-ease-out);
+    scale 0.18s var(--sig-ease-out);
 }
 
 .cursor-glow::before,
@@ -51,11 +53,7 @@
 .cursor-glow.is-interactive {
   opacity: 0.78;
   border-color: var(--sig-accent);
-  transform: translate3d(
-    calc(var(--cursor-x, -9999px) - 14px),
-    calc(var(--cursor-y, -9999px) - 14px),
-    0
-  ) scale(0.78);
+  scale: 0.78;
 }
 
 .cursor-glow.is-interactive::before { width: 26px; background: var(--sig-accent); }
@@ -63,11 +61,7 @@
 
 .cursor-glow.is-pressed {
   opacity: 0.95;
-  transform: translate3d(
-    calc(var(--cursor-x, -9999px) - 14px),
-    calc(var(--cursor-y, -9999px) - 14px),
-    0
-  ) scale(0.62);
+  scale: 0.62;
 }
 
 /* 2. Dual-Layer Card Spotlight — surface radial glow + 1px cursor-lit border edge */
@@ -95,7 +89,7 @@
 .spotlight::before {
   content: "";
   position: absolute;
-  inset: -1px;
+  inset: 0;
   border-radius: inherit;
   padding: 1px;
   background: radial-gradient(
@@ -121,8 +115,10 @@
 
 /* 3. Magnetic button pull & specular sheen */
 .magnetic {
-  transition: transform 0.24s cubic-bezier(0.2, 0, 0, 1);
-  will-change: transform;
+  transition:
+    transform 0.24s cubic-bezier(0.2, 0, 0, 1),
+    translate 0.24s cubic-bezier(0.2, 0, 0, 1);
+  will-change: transform, translate;
 }
 
 .btn-sheen {
@@ -305,4 +301,6 @@
     -webkit-text-fill-color: var(--sig-accent);
     color: var(--sig-accent);
   }
+}
+
 }

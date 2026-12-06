@@ -1,12 +1,6 @@
 @layer components {
 
 .welcome-page { position: relative; background: var(--sig-bg); isolation: isolate; }
-.welcome-glow {
-  position: absolute; inset: 0 0 auto 0; height: 560px; z-index: -1; pointer-events: none; overflow: hidden;
-  background:
-    radial-gradient(60% 70% at 85% 10%, color-mix(in srgb, var(--sig-accent) 18%, transparent), transparent 70%),
-    radial-gradient(40% 50% at 10% 0%, color-mix(in srgb, var(--sig-info) 10%, transparent), transparent 70%);
-}
 .welcome-inner { max-width: 1120px; margin: 0 auto; padding: 52px 40px 64px; display: flex; flex-direction: column; gap: 38px; }
 
 .welcome-hero { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 40px; }
@@ -21,7 +15,7 @@
   margin: 20px 0 0; font-size: clamp(34px, 5vw, 56px); line-height: 1.08; font-weight: 700;
   letter-spacing: -0.03em; overflow-wrap: anywhere;
 }
-.welcome-hero h1 span { color: var(--sig-accent); }
+.welcome-hero h1 .sig-shine { color: var(--sig-accent); }
 .welcome-lede { margin-top: 18px; max-width: 520px; font-size: 15px; line-height: 1.85; color: var(--sig-dim); }
 .welcome-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 28px; }
 .welcome-actions .sig-cta { display: inline-flex; align-items: center; gap: 9px; }

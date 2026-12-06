@@ -14,6 +14,7 @@ import {
 import { startInterview } from "../../api/interview";
 import { cn } from "@/lib/utils";
 import CatAvatar from "../CatAvatar";
+import { VectorEmojiText } from "../VectorEmoji";
 import { AssistantExecutionCard, type AssistantActionState } from "../AssistantExecutionCard";
 import AssistantRunHistory from "../AssistantRunHistory";
 
@@ -280,7 +281,7 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
         );
         if (!assistantContent.includes(message)) {
           assistantContent = assistantContent
-            ? `${assistantContent}\n\n> ⚠️ 本轮未完成：${message}`
+            ? `${assistantContent}\n\n> **注意 · 本轮未完成**：${message}`
             : `出错了: ${message}`;
         }
       }
@@ -414,12 +415,12 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
               >
                 {msg.role === "assistant" ? (
                   <div className="md-content">
-                    <Suspense fallback={<span className="whitespace-pre-wrap">{msg.content || "..."}</span>}>
+                    <Suspense fallback={<span className="whitespace-pre-wrap"><VectorEmojiText text={msg.content || "..."} /></span>}>
                       <Markdown>{msg.content || "..."}</Markdown>
                     </Suspense>
                   </div>
                 ) : (
-                  msg.content
+                  <VectorEmojiText text={msg.content} />
                 )}
               </div>
             </div>
@@ -450,7 +451,7 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
                 <span className="w-1 h-1 rounded-full bg-primary animate-pulse-dot [animation-delay:0.2s]" />
                 <span className="w-1 h-1 rounded-full bg-primary animate-pulse-dot [animation-delay:0.4s]" />
               </span>
-              {actionProgress}
+              <VectorEmojiText text={actionProgress} />
             </div>
           </div>
         )}

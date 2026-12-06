@@ -70,6 +70,7 @@ export interface BatchInterviewStageProps {
   onSubmitAnswer: () => void;
   onSkip: () => void;
   onPrev: () => void;
+  onSelectQuestion?: (index: number) => void;
   onHint: () => void;
   onEndBatch: () => void;
   onRequestEndConfirm: () => void;
@@ -99,6 +100,7 @@ export function BatchInterviewStage({
   onSubmitAnswer,
   onSkip,
   onPrev,
+  onSelectQuestion,
   onHint,
   onEndBatch,
   onRequestEndConfirm,
@@ -106,8 +108,8 @@ export function BatchInterviewStage({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const currentQ = questions[currentIndex];
   const totalQ = questions.length;
-  const answeredCount = Object.keys(answers).length;
-  const allAnswered = questions.length > 0 && questions.every((q) => (answers[q.id] || "").trim().length > 0);
+  const answeredCount = questions.filter((q) => (answers[q.id] || "").trim().length > 0).length;
+  const allAnswered = questions.length > 0 && answeredCount === questions.length;
 
   useEffect(() => {
     textareaRef.current?.focus();
@@ -146,10 +148,7 @@ export function BatchInterviewStage({
 
   return (
     <div className="sig-page sig-workspace flex-1 flex flex-col h-full">
-      <div
-        className="sig-workspace-header flex items-center justify-between px-3 py-2.5 md:px-6 md:py-3 border-b border-border/50 flex-wrap gap-2"
-        style={{ background: "var(--sig-bg)" }}
-      >
+      <div className="sig-workspace-header flex items-center justify-between px-3 py-2.5 md:px-6 md:py-3 border-b border-border/50 flex-wrap gap-2">
         <div className="flex items-center gap-2 md:gap-3 flex-wrap min-w-0">
           <Badge variant={modeBadge.variant as any}>{modeBadge.text}</Badge>
           {isJobPrep ? (
@@ -233,7 +232,7 @@ export function BatchInterviewStage({
             <div className="flex flex-col gap-1.5">
               {questions.map((q) => (
                 <div key={q.id} className="flex items-center gap-2 px-3 py-2 bg-secondary rounded-md text-[13px] text-dim">
-                  {answers[q.id] ? (
+                  {(answers[q.id] || "").trim().length > 0 ? (
                     <Check size={14} className="text-green shrink-0" />
                   ) : (
                     <Minus size={14} className="text-dim opacity-50 shrink-0" />
@@ -247,16 +246,44 @@ export function BatchInterviewStage({
           </div>
         ) : currentQ ? (
           <>
-            <div className="w-full max-w-[720px] flex items-center gap-3">
-              <div className="sig-progress flex-1">
-                <div className="sig-progress-fill" style={{ width: `${(currentIndex / totalQ) * 100}%` }} />
+            <div className="w-full max-w-[720px] space-y-2.5">
+              <div className="flex items-center gap-3">
+                <div className="sig-progress flex-1">
+                  <div className="sig-progress-fill" style={{ width: `${((currentIndex + 1) / totalQ) * 100}%` }} />
+                </div>
+                <span className="text-[12px] text-dim whitespace-nowrap sig-num">
+                  {currentIndex + 1} / {totalQ}
+                </span>
               </div>
-              <span className="text-[12px] text-dim whitespace-nowrap sig-num">
-                {currentIndex + 1} / {totalQ}
-              </span>
+              {totalQ > 1 && (
+                <nav aria-label="题目导航" className="flex flex-wrap items-center gap-1.5">
+                  {questions.map((q, idx) => {
+                    const isCurrent = idx === currentIndex;
+                    const isAnswered = (answers[q.id] || "").trim().length > 0;
+                    return (
+                      <button
+                        key={q.id}
+                        type="button"
+                        aria-current={isCurrent ? "step" : undefined}
+                        aria-label={`第 ${idx + 1} 题（${isCurrent ? "当前" : isAnswered ? "已作答" : "未作答"}）`}
+                        onClick={() => onSelectQuestion?.(idx)}
+                        className={`sig-num px-2 py-0.5 text-[11px] rounded border transition-colors cursor-pointer ${
+                          isCurrent
+                            ? "border-primary bg-primary text-primary-foreground font-semibold"
+                            : isAnswered
+                              ? "border-[color:var(--sig-success)]/45 bg-[color:var(--sig-success)]/10 text-[color:var(--sig-success)] hover:border-[color:var(--sig-success)]"
+                              : "border-[color:var(--sig-line)] text-dim hover:border-[color:var(--sig-line-2)] hover:text-text"
+                        }`}
+                      >
+                        Q{idx + 1}
+                      </button>
+                    );
+                  })}
+                </nav>
+              )}
             </div>
 
-            <div className="w-full max-w-[720px] flex gap-3 md:gap-5 animate-fade-in">
+            <div key={currentQ.id} className="w-full max-w-[720px] flex gap-3 md:gap-5 animate-fade-in">
               <div className="hidden md:flex flex-col items-center gap-2 pt-1 shrink-0">
                 <span className="text-[10px] font-mono uppercase tracking-widest text-dim/70">
                   {formatQuestionLabel(currentQ.id, 2)}
@@ -274,7 +301,7 @@ export function BatchInterviewStage({
                 )}
               </div>
 
-              <Card hoverLift className="flex-1 min-w-0 question-hero">
+              <Card className="flex-1 min-w-0 question-hero">
                 <CardContent className="p-5 md:p-8">
                   <div className="flex items-center gap-2 flex-wrap mb-5 md:mb-6">
                     {currentQ.category && (

@@ -11,6 +11,14 @@ export interface KnowledgeTrainingSourceRef {
 
 export type Familiarity = "known" | "uncertain" | "unknown";
 
+export interface KnowledgeCardSrState {
+  interval_days?: number;
+  ease_factor?: number;
+  repetitions?: number;
+  next_review?: string;
+  last_score?: number;
+}
+
 export interface KnowledgeTrainingCard {
   id: string;
   topic: string;
@@ -27,6 +35,8 @@ export interface KnowledgeTrainingCard {
   familiarity?: Familiarity | "";
   next_review?: string | null;
   review_count?: number;
+  sr_state?: KnowledgeCardSrState | null;
+  depth?: KnowledgeTrainingDepth;
   // Set on cards generated in aggregated (resume) mode.
   resume_link?: ResumeLink | null;
 }
@@ -126,6 +136,7 @@ export interface ResumeCardsPayload {
 export interface KnowledgeTrainingAvailabilityItem {
   name: string;
   icon?: string;
+  enabled?: boolean;
   file_count: number;
   chunk_count: number;
   available: boolean;

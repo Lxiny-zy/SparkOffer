@@ -47,13 +47,8 @@ export function HeroOverview({
   const accentVar = accent === "tertiary" ? "var(--tertiary)" : "var(--primary)";
 
   return (
-    <Card className="mb-6 relative overflow-hidden animate-fade-in-up" hoverLift>
+    <Card className="mb-6 relative overflow-hidden animate-fade-in-up">
       <div className="h-[2px] w-full" style={{ background: numScore != null ? sc.color : accentVar }} />
-      <div
-        className="pointer-events-none absolute -right-12 -top-12 w-56 h-56 rounded-full opacity-55 blur-2xl"
-        style={{ background: `radial-gradient(circle, color-mix(in srgb, ${numScore != null ? sc.color : accentVar} 22%, transparent), transparent 70%)` }}
-        aria-hidden="true"
-      />
       <CardContent className="p-6 md:p-8 relative">
         <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-6 items-start">
           <div className="min-w-0">
@@ -146,7 +141,7 @@ export function TimelineNode({ index, score, isSkipped, isLast, children }: Time
       >
         {isSkipped ? "—" : score ?? "—"}
       </div>
-      <div className="absolute left-0 -bottom-1 w-10 md:w-12 text-center">
+      <div className="absolute left-0 top-[52px] md:top-[58px] w-10 md:w-12 text-center bg-[var(--sig-bg)] py-0.5 z-[1]">
         <span className="text-[9px] font-mono text-dim/70 tracking-wider">{formatQuestionLabel(index, 2)}</span>
       </div>
       <div className={cn("rounded-md transition-colors", isSkipped ? "opacity-60" : "")}>{children}</div>
@@ -184,7 +179,7 @@ export function DimensionScores({ dimensionScores, avgScore, labels }: Dimension
   if (!entries.length) return null;
 
   return (
-    <Card className="mb-6" hoverLift>
+    <Card className="mb-6">
       <CardContent className="p-5 md:p-7">
         <div className="flex items-center justify-between gap-2 mb-4 pb-2.5 border-b" style={{ borderColor: "var(--sig-line)" }}>
           <span className="text-base font-semibold">维度评分</span>

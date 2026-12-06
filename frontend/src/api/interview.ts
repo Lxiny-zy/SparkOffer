@@ -15,11 +15,41 @@ export async function getTopics(): Promise<any> {
   return res.json();
 }
 
-export async function createTopic(name: string, icon: string = "FileText"): Promise<any> {
+export async function createTopic(
+  name: string,
+  icon: string = "FileText",
+  enabled: boolean = true,
+): Promise<any> {
   const res = await authFetch(`${API_BASE}/topics`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, icon }),
+    body: JSON.stringify({ name, icon, enabled }),
+  });
+  if (!res.ok) throw await readApiError(res);
+  return res.json();
+}
+
+export async function updateTopic(
+  key: string,
+  patch: { enabled?: boolean; name?: string; icon?: string },
+): Promise<{ ok: boolean; key: string; topic: { name: string; icon?: string; dir?: string; enabled: boolean } }> {
+  const res = await authFetch(`${API_BASE}/topics/${encodeURIComponent(key)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw await readApiError(res);
+  return res.json();
+}
+
+export async function batchUpdateTopicsEnabled(
+  enabled: boolean,
+  keys?: string[],
+): Promise<{ ok: boolean; topics: Record<string, { name: string; icon?: string; dir?: string; enabled: boolean }> }> {
+  const res = await authFetch(`${API_BASE}/topics/enabled`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled, ...(keys ? { keys } : {}) }),
   });
   if (!res.ok) throw await readApiError(res);
   return res.json();
@@ -579,6 +609,32 @@ export interface ChunkCounts {
 
 export async function getChunkCounts(): Promise<ChunkCounts> {
   const res = await authFetch(`${API_BASE}/knowledge/chunk-counts`);
+  if (!res.ok) throw await readApiError(res);
+  return res.json();
+}
+
+export interface KnowledgeTopicOverview extends KnowledgeStats {
+  name: string;
+  icon?: string;
+  enabled: boolean;
+}
+
+export interface KnowledgeOverviewSummary {
+  total_topics: number;
+  enabled_topics: number;
+  total_files: number;
+  total_chars: number;
+  total_chunks: number;
+  total_evolutions: number;
+}
+
+export interface KnowledgeOverviewResponse {
+  topics: Record<string, KnowledgeTopicOverview>;
+  summary: KnowledgeOverviewSummary;
+}
+
+export async function getKnowledgeOverview(): Promise<KnowledgeOverviewResponse> {
+  const res = await authFetch(`${API_BASE}/knowledge/overview`);
   if (!res.ok) throw await readApiError(res);
   return res.json();
 }

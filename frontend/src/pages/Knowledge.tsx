@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
-import { AlertCircle, ChevronDown, ChevronRight, Loader2, RefreshCw, Sparkles, Upload, X } from "lucide-react";
+import { useState, useEffect, useCallback, useRef } from "react";
+import { useSearchParams } from "react-router-dom";
+import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import {
   getTopics,
@@ -12,54 +13,63 @@ import {
   updateHighFreq,
   createTopic,
   deleteTopic,
+  updateTopic,
+  batchUpdateTopicsEnabled,
   generateKnowledge,
   getKnowledgeStats,
+  getKnowledgeOverview,
   uploadCoreKnowledgeFiles,
   getChunkCounts,
   type KnowledgeStats,
+  type KnowledgeOverviewResponse,
   type ChunkCounts,
 } from "../api/interview";
-import { cn } from "@/lib/utils";
-import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
-import { Input } from "@/components/ui/input";
-import { Card } from "@/components/ui/card";
 import useDraftPersist, { readDraft } from "../hooks/useDraftPersist";
 import { userDraftKey } from "../lib/userDrafts";
+import { safeStorageRemove } from "../lib/utils";
 import { useAuth } from "../contexts/AuthContext";
 import type { TopicInfo } from "../types/api";
+import type { CoreFile } from "../features/knowledge/knowledgeUtils";
+import { CreateTopicModal, type EditingTopicInfo } from "../features/knowledge/CreateTopicModal";
+import { KnowledgeOverviewGrid } from "../features/knowledge/KnowledgeOverviewGrid";
 import {
-  formatAbsoluteTime,
-  formatFileSize,
-  formatRelativeTime,
-  type CoreFile,
-} from "../features/knowledge/knowledgeUtils";
-import { CoreFileEditor } from "../features/knowledge/CoreFileEditor";
-import { KnowledgeTopicRail } from "../features/knowledge/KnowledgeTopicRail";
-import {
-  KnowledgeEvolutionCard,
-  RebuildTasksCard,
-  RebuildToolbarMenu,
-} from "../features/knowledge/IndexRebuildBar";
+  KnowledgeTopicWorkspace,
+  type KnowledgeDraft,
+} from "../features/knowledge/KnowledgeTopicWorkspace";
 import { useIndexRebuildPolling } from "../features/knowledge/useIndexRebuildPolling";
 
-type KnowledgeDraft = { content: string; baseVersion: string | null };
-const conflictNotice = "服务器内容已更新，不能用旧草稿覆盖。请先复制需要保留的修改，再撤销草稿、以最新内容为基础合并。";
+const conflictNotice =
+  "服务器内容已更新，不能用旧草稿覆盖。请先复制需要保留的修改，再撤销草稿、以最新内容为基础合并。";
 
 export default function Knowledge() {
   const { user } = useAuth();
   const userId = user?.id;
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedParam = searchParams.get("topic");
+
   const [topics, setTopics] = useState<Record<string, TopicInfo>>({});
-  const [selected, setSelected] = useState<string | null>(null);
+  const [topicsLoaded, setTopicsLoaded] = useState(false);
+  const [topicsLoadError, setTopicsLoadError] = useState<string | null>(null);
+  const [overview, setOverview] = useState<KnowledgeOverviewResponse | null>(null);
+  const [overviewLoading, setOverviewLoading] = useState(false);
+  const [chunkCounts, setChunkCounts] = useState<ChunkCounts | null>(null);
+
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [editingTopic, setEditingTopic] = useState<EditingTopicInfo | null>(null);
+  const [togglingTopics, setTogglingTopics] = useState<Record<string, boolean>>({});
+  const [batchToggling, setBatchToggling] = useState(false);
+  const [deletingTopic, setDeletingTopic] = useState<string | null>(null);
+
+  const selected =
+    selectedParam && topicsLoaded && selectedParam in topics ? selectedParam : null;
+
   const [tab, setTab] = useState<"core" | "high_freq">("core");
-  const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const [coreFiles, setCoreFiles] = useState<CoreFile[]>([]);
   const [coreLoading, setCoreLoading] = useState(false);
   const [coreLoadError, setCoreLoadError] = useState<string | null>(null);
-  const [topicsLoadError, setTopicsLoadError] = useState<string | null>(null);
   const [coreLoadedTopic, setCoreLoadedTopic] = useState<string | null>(null);
-  const [expandedFile, setExpandedFile] = useState<string | null>(null);
+  const [activeFilename, setActiveFilename] = useState<string | null>(null);
   const [coreDrafts, setCoreDrafts] = useState<Record<string, KnowledgeDraft>>({});
   const [coreSaving, setCoreSaving] = useState<string | null>(null);
   const [coreLoadingFile, setCoreLoadingFile] = useState<string | null>(null);
@@ -75,13 +85,11 @@ export default function Knowledge() {
   const [hfSaving, setHfSaving] = useState(false);
 
   const [stats, setStats] = useState<KnowledgeStats | null>(null);
-  const [chunkCounts, setChunkCounts] = useState<ChunkCounts | null>(null);
 
   const [newFileName, setNewFileName] = useState("");
   const [showNewFile, setShowNewFile] = useState(false);
   const [creatingFile, setCreatingFile] = useState(false);
   const [deletingFile, setDeletingFile] = useState<string | null>(null);
-  const [deletingTopic, setDeletingTopic] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [genProgress, setGenProgress] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -109,19 +117,21 @@ export default function Knowledge() {
   const refreshTopics = useCallback(async () => {
     const t = await getTopics();
     setTopics(t);
+    setTopicsLoaded(true);
     return t;
   }, []);
 
-  const loadTopics = useCallback(async () => {
+  const loadOverview = useCallback(async () => {
+    setOverviewLoading(true);
     try {
-      const t = await refreshTopics();
-      setTopicsLoadError(null);
-      const keys = Object.keys(t);
-      setSelected((current) => (current && current in t ? current : keys[0] ?? null));
-    } catch (error: unknown) {
-      setTopicsLoadError(error instanceof Error ? error.message : "无法加载训练领域");
+      const data = await getKnowledgeOverview();
+      setOverview(data);
+    } catch {
+      /* best-effort fallback when overview endpoint is absent in mocked tests */
+    } finally {
+      setOverviewLoading(false);
     }
-  }, [refreshTopics]);
+  }, []);
 
   const loadChunkCounts = useCallback(async () => {
     try {
@@ -131,57 +141,132 @@ export default function Knowledge() {
     }
   }, []);
 
-  useEffect(() => {
-    void loadTopics();
-    void loadChunkCounts();
-  }, [loadTopics, loadChunkCounts]);
-
-  const loadCore = useCallback(async (topic: string, generation = topicGenerationRef.current) => {
-    if (generation !== topicGenerationRef.current || selectedRef.current !== topic) return;
-    const requestId = ++coreListRequestRef.current;
-    setCoreLoading(true);
-    setCoreLoadError(null);
+  const loadTopicsAndOverview = useCallback(async () => {
     try {
-      const payload: any = await getCoreKnowledge(topic);
-      const rawFiles: CoreFile[] = Array.isArray(payload) ? payload : payload?.files || [];
-      const files = rawFiles.map((file) => {
-        const contentLoaded = file.content_loaded ?? file.content !== undefined;
-        return {
-          ...file,
-          content: contentLoaded ? file.content ?? "" : undefined,
-          content_loaded: contentLoaded,
-        };
-      });
+      await refreshTopics();
+      setTopicsLoadError(null);
+    } catch (error: unknown) {
+      setTopicsLoaded(true);
+      setTopicsLoadError(error instanceof Error ? error.message : "无法加载训练领域");
+    }
+  }, [refreshTopics]);
+
+  useEffect(() => {
+    void loadTopicsAndOverview();
+    void loadOverview();
+    void loadChunkCounts();
+  }, [loadTopicsAndOverview, loadOverview, loadChunkCounts]);
+
+  // If URL points to an unknown topic after topics finish loading, return to overview.
+  useEffect(() => {
+    if (!topicsLoaded || !selectedParam || topicsLoadError) return;
+    if (!(selectedParam in topics)) {
+      setSearchParams({}, { replace: true });
+    }
+  }, [topicsLoaded, selectedParam, topics, topicsLoadError, setSearchParams]);
+
+  const loadCoreFile = useCallback(async (topic: string, filename: string, generation: number) => {
+    if (generation !== topicGenerationRef.current || selectedRef.current !== topic) return false;
+    const requestId = ++coreFileRequestRef.current;
+    setCoreLoadingFile(filename);
+    try {
+      const data = await getCoreKnowledgeFile(topic, filename);
       if (
-        requestId !== coreListRequestRef.current ||
+        requestId !== coreFileRequestRef.current ||
         generation !== topicGenerationRef.current ||
         selectedRef.current !== topic
       ) {
-        return;
+        return false;
       }
-      setCoreFiles(files);
-      setExpandedFile(null);
-      // Keep entries for lazily opened files as well. Listing their metadata
-      // is not an acknowledgement of a local editor's version or contents.
-      if (hydratedCoreTopic.current !== topic) {
-        const stored = readDraft<Record<string, KnowledgeDraft>>(userDraftKey(userId, `knowledge:core:${topic}`));
-        setCoreDrafts(stored || {});
-        hydratedCoreTopic.current = topic;
-      }
-      setCoreLoadedTopic(topic);
-      setCoreLoadError(null);
+
+      const content = typeof data?.content === "string" ? data.content : "";
+      setCoreFiles((prev) =>
+        prev.map((file) =>
+          file.filename === filename
+            ? {
+                ...file,
+                content,
+                content_loaded: true,
+                mtime: data?.mtime ?? file.mtime,
+                size: data?.size ?? file.size,
+                version: data?.version ?? file.version,
+              }
+            : file,
+        ),
+      );
+      return true;
     } catch (error: unknown) {
-      if (
-        requestId === coreListRequestRef.current &&
-        generation === topicGenerationRef.current &&
-        selectedRef.current === topic
-      ) {
-        setCoreLoadError(error instanceof Error ? error.message : "无法加载知识文件");
+      if (generation === topicGenerationRef.current && selectedRef.current === topic) {
+        toast.error(`加载 ${filename} 失败: ${error instanceof Error ? error.message : String(error)}`);
       }
+      return false;
     } finally {
-      if (requestId === coreListRequestRef.current) setCoreLoading(false);
+      if (requestId === coreFileRequestRef.current) setCoreLoadingFile(null);
     }
-  }, [userId]);
+  }, []);
+
+  const loadCore = useCallback(
+    async (topic: string, generation = topicGenerationRef.current, preferredFile?: string | null) => {
+      if (generation !== topicGenerationRef.current || selectedRef.current !== topic) return;
+      const requestId = ++coreListRequestRef.current;
+      setCoreLoading(true);
+      setCoreLoadError(null);
+      try {
+        const payload: any = await getCoreKnowledge(topic);
+        const rawFiles: CoreFile[] = Array.isArray(payload) ? payload : payload?.files || [];
+        const files = rawFiles.map((file) => {
+          const contentLoaded = file.content_loaded ?? file.content !== undefined;
+          return {
+            ...file,
+            content: contentLoaded ? file.content ?? "" : undefined,
+            content_loaded: contentLoaded,
+          };
+        });
+        if (
+          requestId !== coreListRequestRef.current ||
+          generation !== topicGenerationRef.current ||
+          selectedRef.current !== topic
+        ) {
+          return;
+        }
+        setCoreFiles(files);
+        if (hydratedCoreTopic.current !== topic) {
+          const stored = readDraft<Record<string, KnowledgeDraft>>(
+            userDraftKey(userId, `knowledge:core:${topic}`),
+          );
+          setCoreDrafts(stored || {});
+          hydratedCoreTopic.current = topic;
+        }
+        setCoreLoadedTopic(topic);
+        setCoreLoadError(null);
+
+        setActiveFilename((prev) => {
+          if (preferredFile && files.some((f) => f.filename === preferredFile)) return preferredFile;
+          if (prev && files.some((f) => f.filename === prev)) return prev;
+          return files[0]?.filename ?? null;
+        });
+
+        const firstToOpen =
+          (preferredFile && files.find((f) => f.filename === preferredFile)) ||
+          files[0] ||
+          null;
+        if (firstToOpen && firstToOpen.content === undefined) {
+          void loadCoreFile(topic, firstToOpen.filename, generation);
+        }
+      } catch (error: unknown) {
+        if (
+          requestId === coreListRequestRef.current &&
+          generation === topicGenerationRef.current &&
+          selectedRef.current === topic
+        ) {
+          setCoreLoadError(error instanceof Error ? error.message : "无法加载知识文件");
+        }
+      } finally {
+        if (requestId === coreListRequestRef.current) setCoreLoading(false);
+      }
+    },
+    [userId, loadCoreFile],
+  );
 
   const loadHighFreq = useCallback(async (topic: string, generation = topicGenerationRef.current) => {
     if (generation !== topicGenerationRef.current || selectedRef.current !== topic) return;
@@ -239,52 +324,8 @@ export default function Knowledge() {
     void loadStats(selected, generation);
   }, [selected, loadCore, loadHighFreq, loadStats]);
 
-  const loadCoreFile = useCallback(async (topic: string, filename: string, generation: number) => {
-    if (generation !== topicGenerationRef.current || selectedRef.current !== topic) return false;
-    const requestId = ++coreFileRequestRef.current;
-    setCoreLoadingFile(filename);
-    try {
-      const data = await getCoreKnowledgeFile(topic, filename);
-      if (
-        requestId !== coreFileRequestRef.current ||
-        generation !== topicGenerationRef.current ||
-        selectedRef.current !== topic
-      ) {
-        return false;
-      }
-
-      const content = typeof data?.content === "string" ? data.content : "";
-      setCoreFiles((prev) =>
-        prev.map((file) =>
-          file.filename === filename
-            ? {
-                ...file,
-                content,
-                content_loaded: true,
-                mtime: data?.mtime ?? file.mtime,
-                size: data?.size ?? file.size,
-                version: data?.version ?? file.version,
-              }
-            : file
-        )
-      );
-      return true;
-    } catch (error: unknown) {
-      if (generation === topicGenerationRef.current && selectedRef.current === topic) {
-        toast.error(`加载 ${filename} 失败: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      return false;
-    } finally {
-      if (requestId === coreFileRequestRef.current) setCoreLoadingFile(null);
-    }
-  }, []);
-
-  const handleToggleCoreFile = (file: CoreFile) => {
-    if (expandedFile === file.filename) {
-      setExpandedFile(null);
-      return;
-    }
-    setExpandedFile(file.filename);
+  const handleSelectCoreFile = (file: CoreFile) => {
+    setActiveFilename(file.filename);
     if (file.content === undefined && selected) {
       void loadCoreFile(selected, file.filename, topicGenerationRef.current);
     }
@@ -306,17 +347,25 @@ export default function Knowledge() {
     isEmpty: (draft) => !draft,
   });
 
-  const handleSyncDraft = useCallback((filename: string, value: string) => {
-    if (selected !== selectedRef.current) return;
-    const file = coreFiles.find(f => f.filename === filename);
-    if (!file || file.content === undefined) return;
-    setCoreDrafts(prev => {
-      const next = { ...prev };
-      if (value === file.content) delete next[filename];
-      else next[filename] = { content: value, baseVersion: prev[filename] ? prev[filename].baseVersion : file.version ?? null };
-      return next;
-    });
-  }, [coreFiles, selected]);
+  const handleSyncDraft = useCallback(
+    (filename: string, value: string) => {
+      if (selected !== selectedRef.current) return;
+      const file = coreFiles.find((f) => f.filename === filename);
+      if (!file || file.content === undefined) return;
+      setCoreDrafts((prev) => {
+        const next = { ...prev };
+        if (value === file.content) delete next[filename];
+        else {
+          next[filename] = {
+            content: value,
+            baseVersion: prev[filename] ? prev[filename].baseVersion : file.version ?? null,
+          };
+        }
+        return next;
+      });
+    },
+    [coreFiles, selected],
+  );
 
   const handleSaveCore = async (filename: string, content: string) => {
     const topic = selected;
@@ -326,7 +375,10 @@ export default function Knowledge() {
     try {
       const currentFile = coreFiles.find((file) => file.filename === filename);
       const baseVersion = coreDrafts[filename] ? coreDrafts[filename].baseVersion : currentFile?.version;
-      if (!baseVersion || baseVersion !== currentFile?.version) { toast.error(conflictNotice); return; }
+      if (!baseVersion || baseVersion !== currentFile?.version) {
+        toast.error(conflictNotice);
+        return;
+      }
       const result = await updateCoreKnowledge(topic, filename, content, baseVersion);
       if (selectedRef.current !== topic || generation !== topicGenerationRef.current) return;
       setCoreFiles((prev) =>
@@ -340,16 +392,17 @@ export default function Knowledge() {
                 mtime: result.mtime,
                 size: result.size,
               }
-            : f
-        )
+            : f,
+        ),
       );
-      setCoreDrafts(prev => {
+      setCoreDrafts((prev) => {
         const next = { ...prev };
         if (next[filename]?.content === content) delete next[filename];
         else if (next[filename]) next[filename] = { ...next[filename], baseVersion: result.version };
         return next;
       });
       void loadStats(topic, generation);
+      void loadOverview();
       toast.success(`${filename} 已保存`);
     } catch (e: unknown) {
       toast.error("保存失败: " + (e instanceof Error ? e.message : String(e)));
@@ -362,7 +415,10 @@ export default function Knowledge() {
     const topic = selected;
     const generation = topicGenerationRef.current;
     if (!topic || highFreqLoading || highFreqLoadError || !hfEdit) return;
-    if (hfConflict || !hfEdit.baseVersion) { toast.error(conflictNotice); return; }
+    if (hfConflict || !hfEdit.baseVersion) {
+      toast.error(conflictNotice);
+      return;
+    }
     setHfSaving(true);
     try {
       const content = highFreqDraft;
@@ -371,8 +427,9 @@ export default function Knowledge() {
       setHighFreq(content);
       setHighFreqMtime(result.mtime);
       setHighFreqVersion(result.version);
-      setHfEdit(prev => prev && prev.content !== content ? { ...prev, baseVersion: result.version } : null);
+      setHfEdit((prev) => (prev && prev.content !== content ? { ...prev, baseVersion: result.version } : null));
       void loadStats(topic, generation);
+      void loadOverview();
       toast.success("高频题库已保存");
     } catch (e: unknown) {
       toast.error("保存失败: " + (e instanceof Error ? e.message : String(e)));
@@ -396,7 +453,9 @@ export default function Knowledge() {
       await createCoreKnowledge(topic, fname, "");
       setNewFileName("");
       setShowNewFile(false);
-      void loadCore(topic, generation);
+      await loadCore(topic, generation, fname);
+      void loadStats(topic, generation);
+      void loadOverview();
       toast.success(`已创建 ${fname}`);
     } catch (e: unknown) {
       toast.error("创建失败: " + (e instanceof Error ? e.message : String(e)));
@@ -411,23 +470,40 @@ export default function Knowledge() {
     const topic = selected;
     const generation = topicGenerationRef.current;
     const all = Array.from(fileList);
-    const validFiles = all
-      .filter((f) => {
-        const isMd = f.name.toLowerCase().endsWith(".md");
-        if (!isMd) toast.error(`${f.name} 不是 .md 文件，已跳过`);
-        return isMd;
-      })
-      .filter((f) => {
-        const tooLarge = f.size > 32 * 1024 * 1024;
-        if (tooLarge) toast.error(`${f.name} 超过 32MB，已跳过`);
-        return !tooLarge;
-      });
+    const nonMdNames: string[] = [];
+    const oversizedNames: string[] = [];
+    const validFiles: File[] = [];
+    for (const f of all) {
+      if (!f.name.toLowerCase().endsWith(".md")) {
+        nonMdNames.push(f.name);
+        continue;
+      }
+      if (f.size > 32 * 1024 * 1024) {
+        oversizedNames.push(f.name);
+        continue;
+      }
+      validFiles.push(f);
+    }
+    if (nonMdNames.length > 0) {
+      toast.error(
+        nonMdNames.length === 1
+          ? `${nonMdNames[0]} 不是 .md 文件，已跳过`
+          : `已跳过 ${nonMdNames.length} 个非 .md 文件`,
+      );
+    }
+    if (oversizedNames.length > 0) {
+      toast.error(
+        oversizedNames.length === 1
+          ? `${oversizedNames[0]} 超过 32MB，已跳过`
+          : `已跳过 ${oversizedNames.length} 个超过 32MB 的文件`,
+      );
+    }
     if (validFiles.length === 0) {
       if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
-    if (validFiles.length > 20) {
-      toast.error("单次最多上传 20 个文件");
+    if (validFiles.length > 50) {
+      toast.error("单次最多上传 50 个文件");
       if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
@@ -439,9 +515,13 @@ export default function Knowledge() {
     setUploading(true);
     try {
       const result = await uploadCoreKnowledgeFiles(topic, validFiles);
-      await loadCore(topic, generation);
-      void loadStats(topic, generation);
-      toast.success(`已上传 ${result.saved.length} 个文件`);
+      const savedCount = result.saved?.length ?? 0;
+      if (savedCount > 0) {
+        await loadCore(topic, generation, result.saved[0] ?? null);
+        void loadStats(topic, generation);
+        void loadOverview();
+        toast.success(`已上传 ${savedCount} 个文件`);
+      }
       const extras: string[] = [];
       if (result.skipped?.length) extras.push(`${result.skipped.length} 个已跳过`);
       if (result.rejected?.length) extras.push(`${result.rejected.length} 个被拒绝`);
@@ -465,14 +545,25 @@ export default function Knowledge() {
     try {
       await deleteCoreKnowledge(topic, file.filename, file.version);
       if (selectedRef.current !== topic) return;
-      setCoreFiles((prev) => prev.filter((f) => f.filename !== file.filename));
+      setCoreFiles((prev) => {
+        const remaining = prev.filter((f) => f.filename !== file.filename);
+        setActiveFilename((current) => {
+          if (current !== file.filename) return current;
+          const next = remaining[0]?.filename ?? null;
+          if (next && remaining[0]?.content === undefined) {
+            void loadCoreFile(topic, next, topicGenerationRef.current);
+          }
+          return next;
+        });
+        return remaining;
+      });
       setCoreDrafts((prev) => {
         const next = { ...prev };
         delete next[file.filename];
         return next;
       });
-      setExpandedFile((current) => (current === file.filename ? null : current));
       void loadStats(topic);
+      void loadOverview();
       toast.success("文件已删除");
     } catch (e: unknown) {
       toast.error("删除失败: " + (e instanceof Error ? e.message : String(e)));
@@ -491,18 +582,27 @@ export default function Knowledge() {
     setGenerating(true);
     setGenProgress("");
     try {
-      await generateKnowledge(topic, {
-        onProgress: (msg) => {
-          if (!controller.signal.aborted && selectedRef.current === topic && generation === topicGenerationRef.current) {
-            setGenProgress(msg);
-          }
+      await generateKnowledge(
+        topic,
+        {
+          onProgress: (msg) => {
+            if (!controller.signal.aborted && selectedRef.current === topic && generation === topicGenerationRef.current) {
+              setGenProgress(msg);
+            }
+          },
         },
-      }, controller.signal);
-      if (controller.signal.aborted || selectedRef.current !== topic || generation !== topicGenerationRef.current) return;
-      await loadCore(topic, generation);
-      if (controller.signal.aborted || selectedRef.current !== topic || generation !== topicGenerationRef.current) return;
-      setExpandedFile("README.md");
+        controller.signal,
+      );
+      if (controller.signal.aborted || selectedRef.current !== topic || generation !== topicGenerationRef.current) {
+        return;
+      }
+      await loadCore(topic, generation, "README.md");
+      if (controller.signal.aborted || selectedRef.current !== topic || generation !== topicGenerationRef.current) {
+        return;
+      }
       await loadCoreFile(topic, "README.md", generation);
+      void loadStats(topic, generation);
+      void loadOverview();
       toast.success("AI 已生成基础内容");
     } catch (e: unknown) {
       if (controller.signal.aborted || (e as { name?: string })?.name === "AbortError") return;
@@ -518,18 +618,16 @@ export default function Knowledge() {
     }
   };
 
-  const handleSelectTopic = (key: string) => {
-    if (key === selected) return;
-    if (anyDirty && !window.confirm("当前领域有未保存的修改，切换会丢失。是否继续？")) return;
+  const clearWorkspaceState = (nextSelected: string | null) => {
     generateAbortRef.current?.abort();
     generateAbortRef.current = null;
     setGenerating(false);
     setGenProgress("");
-    setCoreFiles([]);
-    selectedRef.current = key;
+    selectedRef.current = nextSelected;
     hydratedCoreTopic.current = null;
+    setCoreFiles([]);
     setCoreDrafts({});
-    setExpandedFile(null);
+    setActiveFilename(null);
     setCoreLoadingFile(null);
     setCoreLoadError(null);
     setCoreLoadedTopic(null);
@@ -540,14 +638,32 @@ export default function Knowledge() {
     setHighFreqLoadError(null);
     setHighFreqLoadedTopic(null);
     setStats(null);
-    setSelected(key);
-    setSidebarOpen(false);
+    setShowNewFile(false);
+    setNewFileName("");
   };
 
-  const handleCreateTopic = async (name: string, icon: string) => {
+  const handleSelectTopic = (key: string) => {
+    if (key === selected) return;
+    if (selected && anyDirty && !window.confirm("当前领域有未保存的修改，切换会丢失。是否继续？")) {
+      return;
+    }
+    clearWorkspaceState(key);
+    setTab("core");
+    setSearchParams({ topic: key });
+  };
+
+  const handleBackToOverview = () => {
+    if (selected && anyDirty && !window.confirm("当前领域有未保存的修改，返回会丢失。是否继续？")) {
+      return;
+    }
+    clearWorkspaceState(null);
+    setSearchParams({});
+  };
+
+  const handleCreateTopic = async (name: string, icon: string, enabled: boolean) => {
     try {
-      const result = await createTopic(name, icon);
-      await refreshTopics();
+      const result = await createTopic(name, icon, enabled);
+      await Promise.all([refreshTopics(), loadOverview(), loadChunkCounts()]);
       handleSelectTopic(result.key);
       toast.success(`已添加领域：${name}`);
       return true;
@@ -557,22 +673,46 @@ export default function Knowledge() {
     }
   };
 
+  const handleUpdateTopic = async (key: string, name: string, icon: string) => {
+    try {
+      const res = await updateTopic(key, { name, icon });
+      setTopics((prev) => ({ ...prev, [key]: res.topic }));
+      setOverview((prev) => {
+        if (!prev || !prev.topics[key]) return prev;
+        return {
+          ...prev,
+          topics: {
+            ...prev.topics,
+            [key]: { ...prev.topics[key], name: res.topic.name, icon: res.topic.icon },
+          },
+        };
+      });
+      toast.success(`已更新领域「${res.topic.name}」`);
+      return true;
+    } catch (e: unknown) {
+      toast.error("更新失败: " + (e instanceof Error ? e.message : String(e)));
+      return false;
+    }
+  };
+
   const handleDeleteTopic = async (key: string) => {
     if (deletingTopicRef.current.has(key)) return;
-    if (!window.confirm(`确定删除「${topics[key]?.name || key}」？`)) return;
+    if (!window.confirm(`确定删除「${topics[key]?.name || key}」？该领域的全部文档与向量索引将被移除。`)) {
+      return;
+    }
     deletingTopicRef.current.add(key);
     setDeletingTopic(key);
     try {
       await deleteTopic(key);
-      const t = await refreshTopics();
-      const keys = Object.keys(t);
       if (selectedRef.current === key) {
-        generateAbortRef.current?.abort();
-        generateAbortRef.current = null;
-        setGenerating(false);
-        setGenProgress("");
-        setSelected(keys.length > 0 ? keys[0] : null);
+        clearWorkspaceState(null);
+        setSearchParams({}, { replace: true });
       }
+      const coreDraftKey = userDraftKey(userId, "knowledge:core:" + key);
+      const hfDraftKey = userDraftKey(userId, "knowledge:hf:" + key);
+      if (coreDraftKey) safeStorageRemove(coreDraftKey);
+      if (hfDraftKey) safeStorageRemove(hfDraftKey);
+      await Promise.all([refreshTopics(), loadOverview(), loadChunkCounts()]);
       toast.success("领域已删除");
     } catch (e: unknown) {
       toast.error("删除失败: " + (e instanceof Error ? e.message : String(e)));
@@ -582,11 +722,98 @@ export default function Knowledge() {
     }
   };
 
-  const { rebuildTasks, submitting, hasActiveTask, nowSec, refreshStatus, rebuildCurrent, rebuildAll } =
+  const handleToggleTopic = async (key: string, enabled: boolean) => {
+    if (togglingTopics[key]) return;
+    const prevEnabled = topics[key]?.enabled !== false;
+    setTogglingTopics((prev) => ({ ...prev, [key]: true }));
+    setTopics((prev) =>
+      prev[key] ? { ...prev, [key]: { ...prev[key], enabled } } : prev,
+    );
+    setOverview((prev) => {
+      if (!prev || !prev.topics[key]) return prev;
+      const nextTopics = { ...prev.topics, [key]: { ...prev.topics[key], enabled } };
+      return {
+        topics: nextTopics,
+        summary: {
+          ...prev.summary,
+          enabled_topics: Object.values(nextTopics).filter((t) => t.enabled).length,
+        },
+      };
+    });
+    try {
+      const res = await updateTopic(key, { enabled });
+      setTopics((prev) => ({ ...prev, [key]: res.topic }));
+      toast.success(
+        enabled
+          ? `已启用「${res.topic.name}」参与训练`
+          : `已停用「${res.topic.name}」，暂不参与训练`,
+      );
+    } catch (e: unknown) {
+      // Roll back optimistic state on error
+      setTopics((prev) =>
+        prev[key] ? { ...prev, [key]: { ...prev[key], enabled: prevEnabled } } : prev,
+      );
+      setOverview((prev) => {
+        if (!prev || !prev.topics[key]) return prev;
+        const nextTopics = { ...prev.topics, [key]: { ...prev.topics[key], enabled: prevEnabled } };
+        return {
+          topics: nextTopics,
+          summary: {
+            ...prev.summary,
+            enabled_topics: Object.values(nextTopics).filter((t) => t.enabled).length,
+          },
+        };
+      });
+      toast.error("切换失败: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setTogglingTopics((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
+
+  const handleBatchToggle = async (enabled: boolean) => {
+    if (batchToggling) return;
+    setBatchToggling(true);
+    try {
+      const res = await batchUpdateTopicsEnabled(enabled);
+      setTopics(res.topics);
+      setOverview((prev) => {
+        if (!prev) return prev;
+        const nextTopics = { ...prev.topics };
+        for (const k of Object.keys(nextTopics)) {
+          if (k in res.topics) {
+            nextTopics[k] = { ...nextTopics[k], enabled: res.topics[k].enabled };
+          }
+        }
+        return {
+          topics: nextTopics,
+          summary: {
+            ...prev.summary,
+            enabled_topics: Object.values(nextTopics).filter((t) => t.enabled).length,
+          },
+        };
+      });
+      toast.success(enabled ? "已开启全部领域参与训练" : "已暂停全部领域参与训练");
+    } catch (e: unknown) {
+      toast.error("批量操作失败: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setBatchToggling(false);
+    }
+  };
+
+  const { rebuildTasks, submitting, hasActiveTask, nowSec, refreshStatus, rebuildTopic, rebuildAll } =
     useIndexRebuildPolling({
       selected,
-      onTopicCompleted: (t) => void loadStats(t),
-      onAnyCompleted: () => void loadChunkCounts(),
+      onTopicCompleted: (t) => {
+        void loadStats(t);
+      },
+      onAnyCompleted: () => {
+        void loadChunkCounts();
+        void loadOverview();
+      },
     });
 
   const visibleCoreFiles = coreLoadedTopic === selected ? coreFiles : [];
@@ -600,352 +827,133 @@ export default function Knowledge() {
         visibleCoreFiles[0].content !== undefined &&
         visibleCoreFiles[0].content.length <= 20));
 
-  return (
-    <div className="sig-page sig-workspace flex flex-1 overflow-hidden h-full">
-      <KnowledgeTopicRail
-        topics={topics}
-        selected={selected}
-        anyDirty={anyDirty}
-        deletingTopic={deletingTopic}
-        sidebarOpen={sidebarOpen}
-        onToggleSidebar={() => setSidebarOpen((v) => !v)}
-        onCloseSidebar={() => setSidebarOpen(false)}
-        onSelectTopic={handleSelectTopic}
-        onCreateTopic={handleCreateTopic}
-        onDeleteTopic={(k) => void handleDeleteTopic(k)}
-      />
-
-      <div className="sig-workspace-main flex-1 flex flex-col overflow-hidden">
-        <div className="sig-workspace-header flex border-b border-border px-4 md:px-6 bg-card items-center">
-          {(["core", "high_freq"] as const).map((t) => (
-            <button
-              key={t}
-              data-active={tab === t}
-              className={cn(
-                "sig-workspace-tab px-4 py-3 md:px-5 text-sm border-b-2 transition-all cursor-pointer",
-                tab === t ? "text-text border-b-primary font-medium" : "text-dim border-b-transparent hover:text-text"
-              )}
-              onClick={() => setTab(t)}
-            >
-              {t === "core" ? "核心知识库" : "高频题库"}
-            </button>
-          ))}
-          <RebuildToolbarMenu
-            topics={topics}
-            selected={selected}
-            rebuildTasks={rebuildTasks}
-            submitting={submitting}
-            hasActiveTask={hasActiveTask}
-            onRebuildCurrent={() => selected && void rebuildCurrent(selected, topics[selected]?.name || selected)}
-            onRebuildAll={() => void rebuildAll(Object.keys(topics).length)}
-          />
-        </div>
-
-        <div className="sig-workspace-scroll flex-1 overflow-y-auto p-4 md:p-6">
-          {topicsLoadError && (
-            <div className="mb-4 flex items-center gap-2 border border-red/30 bg-red/10 px-3 py-2 text-sm text-red rounded-md">
-              <AlertCircle size={15} className="shrink-0" />
-              <span className="min-w-0 flex-1">知识领域加载失败：{topicsLoadError}</span>
-              <Button variant="outline" size="sm" className="shrink-0" onClick={() => void loadTopics()}>
-                <RefreshCw size={13} /> 重试
-              </Button>
-            </div>
-          )}
-
-          {!selected ? (
-            <div className="text-center py-15 text-dim text-sm">选择一个领域</div>
-          ) : (
-            <>
-              <RebuildTasksCard
-                topics={topics}
-                rebuildTasks={rebuildTasks}
-                hasActiveTask={hasActiveTask}
-                nowSec={nowSec}
-                onRefresh={() => void refreshStatus()}
-              />
-              <KnowledgeEvolutionCard
-                stats={stats}
-                chunkCounts={chunkCounts}
-                onRefresh={() => void loadStats(selected)}
-              />
-
-              {tab === "core" ? (
-                <div>
-                  <div className="text-[13px] text-dim mb-3">
-                    AI 出题和评分的参考依据，编辑后影响该领域的题目质量。支持 .md / .txt / .py 格式。也可直接上传 .md 文件（单文件最大 32MB，单次总计最大 45MB，最多 20 个文件）。
-                  </div>
-                  <div className="flex gap-2 mb-4">
-                    {showNewFile ? (
-                      <div className="flex gap-2 flex-1">
-                        <Input
-                          className="flex-1"
-                          placeholder="文件名 (例: 装饰器.md, notes.txt)"
-                          value={newFileName}
-                          disabled={creatingFile}
-                          onChange={(e: React.ChangeEvent<HTMLInputElement>) => setNewFileName(e.target.value)}
-                          onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
-                            if (e.key === "Enter" && !e.nativeEvent.isComposing) void handleCreateFile();
-                          }}
-                        />
-                        <Button
-                          variant="default"
-                          size="sm"
-                          disabled={creatingFile || !newFileName.trim()}
-                          onClick={() => void handleCreateFile()}
-                        >
-                          {creatingFile ? "创建中..." : "创建"}
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={creatingFile}
-                          onClick={() => {
-                            setShowNewFile(false);
-                            setNewFileName("");
-                          }}
-                        >
-                          取消
-                        </Button>
-                      </div>
-                    ) : (
-                      <div className="flex gap-2 flex-wrap">
-                        <Button variant="outline" size="sm" onClick={() => setShowNewFile(true)}>
-                          + 新增文件
-                        </Button>
-                        <input
-                          ref={fileInputRef}
-                          type="file"
-                          accept=".md,text/markdown"
-                          multiple
-                          className="hidden"
-                          onChange={(e) => void handleUploadFiles(e.target.files)}
-                        />
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => fileInputRef.current?.click()}
-                          disabled={uploading}
-                        >
-                          {uploading ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />} 上传 .md
-                        </Button>
-                        {coreIsEmpty && (
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            className="border-primary/40 text-primary"
-                            onClick={() => void handleGenerate()}
-                            disabled={generating}
-                          >
-                            {generating ? (
-                              genProgress || "正在生成..."
-                            ) : (
-                              <>
-                                <Sparkles size={14} /> AI 生成基础内容
-                              </>
-                            )}
-                          </Button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  {(coreLoading || coreLoadedTopic !== selected) && !coreLoadError && visibleCoreFiles.length === 0 ? (
-                    <div className="text-center py-15 text-dim text-sm flex items-center justify-center gap-2">
-                      <Loader2 size={16} className="animate-spin text-primary" /> 正在加载知识文件...
-                    </div>
-                  ) : coreLoadError && visibleCoreFiles.length === 0 ? (
-                    <div className="text-center py-15 text-dim text-sm flex flex-col items-center justify-center gap-3">
-                      <span>知识文件加载失败：{coreLoadError}</span>
-                      <Button variant="outline" size="sm" onClick={() => void loadCore(selected)}>
-                        <RefreshCw size={14} /> 重试
-                      </Button>
-                    </div>
-                  ) : visibleCoreFiles.length === 0 ? (
-                    <div className="text-center py-15 text-dim text-sm">该领域暂无知识文件</div>
-                  ) : (
-                    <div className="flex flex-col gap-3 stagger-children">
-                      {visibleCoreFiles.map((f) => {
-                        const draft = coreDrafts[f.filename];
-                        const fileDirty = Boolean(draft && draft.content !== f.content);
-                        const conflict = fileDirty && (!draft.baseVersion || draft.baseVersion !== f.version);
-                        const isAutoDeposit = f.filename === "自动沉淀.md";
-                        const isLoading = coreLoadingFile === f.filename;
-                        return (
-                          <Card
-                            key={f.filename}
-                            className={cn(
-                              "overflow-hidden transition-all duration-200",
-                              fileDirty && "ring-1 ring-orange/40",
-                              isAutoDeposit && "border-primary/30"
-                            )}
-                          >
-                            <div
-                              className="flex justify-between items-center px-4 py-3 cursor-pointer text-sm font-medium hover:bg-secondary/50 transition-colors"
-                              onClick={() => handleToggleCoreFile(f)}
-                            >
-                              <div className="flex items-center gap-2 min-w-0 flex-1">
-                                <span className="truncate">{f.filename}</span>
-                                {isAutoDeposit && (
-                                  <Badge
-                                    variant="outline"
-                                    className="text-[10px] bg-primary/10 border-primary/30 text-primary shrink-0"
-                                  >
-                                    <Sparkles size={10} className="mr-0.5" /> 自动沉淀
-                                  </Badge>
-                                )}
-                                {fileDirty && (
-                                  <Badge
-                                    variant="outline"
-                                    className="text-[10px] bg-orange/10 border-orange/30 text-orange shrink-0"
-                                  >
-                                    未保存
-                                  </Badge>
-                                )}
-                              </div>
-                              <div className="flex items-center gap-2 shrink-0">
-                                {f.mtime ? (
-                                  <span
-                                    className="text-[11px] text-dim/70 hidden sm:inline"
-                                    title={formatAbsoluteTime(f.mtime)}
-                                  >
-                                    {formatRelativeTime(f.mtime)}
-                                  </span>
-                                ) : null}
-                                <span className="text-xs text-dim flex items-center gap-1">
-                                  {isLoading ? (
-                                    <Loader2 size={14} className="animate-spin" />
-                                  ) : expandedFile === f.filename ? (
-                                    <ChevronDown size={14} />
-                                  ) : (
-                                    <ChevronRight size={14} />
-                                  )}
-                                  {f.content === undefined ? formatFileSize(f.size) : `${f.content.length} 字`}
-                                </span>
-                                <button
-                                  type="button"
-                                  disabled={deletingFile === f.filename || coreSaving === f.filename}
-                                  className="text-dim cursor-pointer p-1 rounded opacity-50 hover:text-red hover:opacity-100 transition-all disabled:opacity-30 disabled:pointer-events-none"
-                                  title="删除文件"
-                                  onClick={(e: React.MouseEvent) => {
-                                    e.stopPropagation();
-                                    void handleDeleteFile(f);
-                                  }}
-                                >
-                                  <X size={14} />
-                                </button>
-                              </div>
-                            </div>
-                            {expandedFile === f.filename && (
-                              <div className="border-t border-border p-4 animate-fade-in">
-                                {f.content === undefined ? (
-                                  <div className="min-h-[180px] flex flex-col items-center justify-center gap-3 text-sm text-dim">
-                                    {isLoading ? (
-                                      <>
-                                        <Loader2 size={20} className="animate-spin text-primary" />
-                                        <span>正在加载正文...</span>
-                                      </>
-                                    ) : (
-                                      <>
-                                        <span>正文未加载</span>
-                                        <Button
-                                          variant="outline"
-                                          size="sm"
-                                          onClick={() =>
-                                            void loadCoreFile(selected, f.filename, topicGenerationRef.current)
-                                          }
-                                        >
-                                          <RefreshCw size={14} /> 重试
-                                        </Button>
-                                      </>
-                                    )}
-                                  </div>
-                                ) : (
-                                  <>
-                                    {conflict && <p role="alert" className="text-sm text-dim mb-2">{conflictNotice}</p>}
-                                    <CoreFileEditor
-                                      filename={f.filename}
-                                      savedContent={f.content}
-                                      initialDraft={draft?.content}
-                                      conflict={conflict}
-                                      saving={coreSaving}
-                                      onSync={handleSyncDraft}
-                                      onSave={(fn, c) => void handleSaveCore(fn, c)}
-                                    />
-                                  </>
-                                )}
-                              </div>
-                            )}
-                          </Card>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div>
-                  <div className="text-[13px] text-dim mb-3 flex items-center gap-2 flex-wrap">
-                    <span>标记的高频面试考点，出题时会优先覆盖。支持 Markdown 格式。</span>
-                    {highFreqMtime > 0 && (
-                      <span className="text-[11px] text-dim/70" title={formatAbsoluteTime(highFreqMtime)}>
-                        · 最后更新 {formatRelativeTime(highFreqMtime)}
-                      </span>
-                    )}
-                  </div>
-                  {(highFreqLoading || highFreqLoadedTopic !== selected) && !highFreqLoadError ? (
-                    <div className="min-h-[300px] flex items-center justify-center gap-2 text-sm text-dim">
-                      <Loader2 size={16} className="animate-spin text-primary" /> 正在加载高频题库...
-                    </div>
-                  ) : highFreqLoadError ? (
-                    <div className="min-h-[300px] flex flex-col items-center justify-center gap-3 text-sm text-dim">
-                      <span>高频题库加载失败：{highFreqLoadError}</span>
-                      <Button variant="outline" size="sm" onClick={() => void loadHighFreq(selected)}>
-                        <RefreshCw size={14} /> 重试
-                      </Button>
-                    </div>
-                  ) : (
-                    <>
-                      {hfConflict && <p role="alert" className="text-sm text-dim mb-2">{conflictNotice}</p>}
-                      <textarea
-                        className="w-full min-h-[300px] md:min-h-[500px] p-3 rounded-md border border-border bg-bg text-text text-[13px] font-mono leading-relaxed resize-y focus:outline-none focus:border-primary"
-                        value={highFreqDraft}
-                        onChange={e => {
-                          const content = e.target.value;
-                          setHfEdit(prev => content === highFreq ? null : { content, baseVersion: prev ? prev.baseVersion : highFreqVersion ?? null });
-                        }}
-                        placeholder={
-                          "# 高频题\n\n## 1. xxx原理是什么？为什么这样设计？\n\n## 2. 实际项目中遇到xxx问题怎么解决？"
-                        }
-                      />
-                      <div className="flex gap-2 mt-3 justify-end">
-                        {hfSaving && <span className="text-xs text-dim self-center mr-3">保存中...</span>}
-                        {highFreqDraft !== highFreq && (
-                          <Button variant="outline" size="sm" onClick={() => setHfEdit(null)}>
-                            撤销修改
-                          </Button>
-                        )}
-                        <Button
-                          variant="default"
-                          size="sm"
-                          onClick={() => void handleSaveHighFreq()}
-                          disabled={highFreqDraft === highFreq || hfSaving || hfConflict}
-                        >
-                          {hfSaving ? (
-                            <>
-                              <Loader2 size={14} className="animate-spin" /> 保存中
-                            </>
-                          ) : (
-                            "保存"
-                          )}
-                        </Button>
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
-            </>
-          )}
+  if (!topicsLoaded && selectedParam) {
+    return (
+      <div className="sig-page flex flex-1 items-center justify-center">
+        <div className="flex items-center gap-2 text-sm text-dim">
+          <Loader2 size={16} className="animate-spin text-primary" /> 正在加载知识领域...
         </div>
       </div>
-    </div>
+    );
+  }
+
+  return (
+    <>
+      {selected ? (
+        <KnowledgeTopicWorkspace
+          topics={topics}
+          selected={selected}
+          tab={tab}
+          onTabChange={setTab}
+          onBackToOverview={handleBackToOverview}
+          onSelectTopic={handleSelectTopic}
+          onEditTopic={(t) => setEditingTopic(t)}
+          onToggleTopic={(k, next) => void handleToggleTopic(k, next)}
+          togglingTopic={Boolean(togglingTopics[selected])}
+          anyDirty={anyDirty}
+          stats={stats}
+          chunkCounts={chunkCounts}
+          onRefreshStats={() => void loadStats(selected)}
+          rebuildTasks={rebuildTasks}
+          submitting={submitting}
+          hasActiveTask={hasActiveTask}
+          nowSec={nowSec}
+          onRebuildCurrent={(force = false) =>
+            void rebuildTopic(selected, topics[selected]?.name || selected, force)
+          }
+          onRebuildAll={() => void rebuildAll(Object.keys(topics).length)}
+          onRefreshRebuildStatus={() => void refreshStatus()}
+          coreFiles={coreFiles}
+          coreLoading={coreLoading}
+          coreLoadError={coreLoadError}
+          coreLoadedTopic={coreLoadedTopic}
+          activeFilename={activeFilename}
+          coreDrafts={coreDrafts}
+          coreSaving={coreSaving}
+          coreLoadingFile={coreLoadingFile}
+          coreIsEmpty={coreIsEmpty}
+          conflictNotice={conflictNotice}
+          onSelectCoreFile={handleSelectCoreFile}
+          onRetryLoadCore={() => void loadCore(selected)}
+          onRetryLoadCoreFile={(fn) => void loadCoreFile(selected, fn, topicGenerationRef.current)}
+          onSyncCoreDraft={handleSyncDraft}
+          onSaveCoreFile={(fn, c) => void handleSaveCore(fn, c)}
+          onDeleteCoreFile={(f) => void handleDeleteFile(f)}
+          deletingFile={deletingFile}
+          showNewFile={showNewFile}
+          newFileName={newFileName}
+          creatingFile={creatingFile}
+          onToggleNewFile={setShowNewFile}
+          onNewFileNameChange={setNewFileName}
+          onCreateFile={() => void handleCreateFile()}
+          fileInputRef={fileInputRef}
+          uploading={uploading}
+          onUploadFiles={(fl) => void handleUploadFiles(fl)}
+          generating={generating}
+          genProgress={genProgress}
+          onGenerateCore={() => void handleGenerate()}
+          highFreq={highFreq}
+          highFreqDraft={highFreqDraft}
+          highFreqMtime={highFreqMtime}
+          highFreqLoading={highFreqLoading}
+          highFreqLoadError={highFreqLoadError}
+          highFreqLoadedTopic={highFreqLoadedTopic}
+          hfConflict={hfConflict}
+          hfSaving={hfSaving}
+          onRetryLoadHighFreq={() => void loadHighFreq(selected)}
+          onHighFreqChange={(content) =>
+            setHfEdit((prev) =>
+              content === highFreq
+                ? null
+                : { content, baseVersion: prev ? prev.baseVersion : highFreqVersion ?? null },
+            )
+          }
+          onResetHighFreq={() => setHfEdit(null)}
+          onSaveHighFreq={() => void handleSaveHighFreq()}
+        />
+      ) : (
+        <KnowledgeOverviewGrid
+          topics={topics}
+          overview={overview}
+          overviewLoading={overviewLoading}
+          chunkCounts={chunkCounts}
+          topicsLoadError={topicsLoadError}
+          rebuildTasks={rebuildTasks}
+          submitting={submitting}
+          hasActiveTask={hasActiveTask}
+          nowSec={nowSec}
+          togglingTopics={togglingTopics}
+          batchToggling={batchToggling}
+          deletingTopic={deletingTopic}
+          onRetryLoad={() => {
+            void loadTopicsAndOverview();
+            void loadOverview();
+          }}
+          onSelectTopic={handleSelectTopic}
+          onOpenCreateModal={() => {
+            setEditingTopic(null);
+            setShowCreateModal(true);
+          }}
+          onEditTopic={(t) => setEditingTopic(t)}
+          onToggleTopic={(k, next) => void handleToggleTopic(k, next)}
+          onBatchToggle={(next) => void handleBatchToggle(next)}
+          onDeleteTopic={(k) => void handleDeleteTopic(k)}
+          onRebuildTopic={(k, name) => void rebuildTopic(k, name, false)}
+          onRebuildAll={() => void rebuildAll(Object.keys(topics).length)}
+          onRefreshRebuildStatus={() => void refreshStatus()}
+        />
+      )}
+
+      <CreateTopicModal
+        open={showCreateModal || editingTopic !== null}
+        editingTopic={editingTopic}
+        onClose={() => {
+          setShowCreateModal(false);
+          setEditingTopic(null);
+        }}
+        onCreateTopic={handleCreateTopic}
+        onUpdateTopic={handleUpdateTopic}
+      />
+    </>
   );
 }

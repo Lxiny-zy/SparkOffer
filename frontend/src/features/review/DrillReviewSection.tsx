@@ -140,7 +140,7 @@ export function DrillReviewSection({
                   </CardContent>
                 </Card>
               ) : (
-                <Card className="animate-fade-in" hoverLift>
+                <Card className="animate-fade-in">
                   <CardContent className="p-4 md:p-5">
                     <QMetaRow parts={[q.focus_area, q.difficulty ? `难度 ${q.difficulty}/5` : null]} />
                     <div className="md-content question-md text-[15px] md:text-base leading-relaxed mb-3">

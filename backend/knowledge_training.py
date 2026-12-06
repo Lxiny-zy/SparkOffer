@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.config import settings
-from backend.indexer import load_topics, topic_chunk_count
+from backend.indexer import load_topics, topic_chunk_count, is_topic_enabled
 from backend.prompts.knowledge_training import (
     KNOWLEDGE_TRAINING_SYSTEM,
     build_knowledge_training_prompt,
@@ -40,7 +40,9 @@ KNOWLEDGE_SIGNAL_RE = re.compile(
     r"("
     r"定义|原理|机制|区别|适用|边界|优缺点|场景|流程|步骤|模式|策略|注意|陷阱|复杂度|"
     r"命令|参数|示例|代码|实现|源码|协议|事务|索引|缓存|锁|并发|线程|进程|内存|网络|"
-    r"Docker|Linux|Python|Java|Redis|SQL|Kubernetes|Service|Ingress|Volume|tmpfs|grep|sed|awk"
+    r"公式|推导|矩阵|证明|收敛|雅可比|奇异值|变换|滤波|标定|算子|量化|对齐|缓存行|寄存器|内存模型|"
+    r"Docker|Linux|Python|Java|Redis|SQL|Kubernetes|Service|Ingress|Volume|tmpfs|grep|sed|awk|"
+    r"C\+\+|CUDA|SIMD|TensorRT|ONNX|Eigen|OpenCV|SLAM|PnP|ADMM|RANSAC|FFT|MTF|OTF|CMake"
     r")",
     re.IGNORECASE,
 )
@@ -147,7 +149,7 @@ def _section_quality_score(section: KnowledgeSection) -> int:
 
     signals = KNOWLEDGE_SIGNAL_RE.findall(text)
     score += min(6, len(signals))
-    if re.search(r"```|\|.+\|", section.content):
+    if re.search(r"```|\|.+\||\$\$", section.content):
         score += 2
     if re.search(r"(是什么|为什么|如何|怎么|用于|表示|意味着|区别|对比)", section.content):
         score += 2
@@ -735,11 +737,13 @@ def topic_availability(user_id: str) -> dict[str, Any]:
         topic_dir = settings.user_knowledge_path(user_id) / info["dir"]
         file_count = len(_knowledge_files(topic_dir))
         chunk_count = topic_chunk_count(key, user_id)
+        enabled = is_topic_enabled(info)
         result[key] = {
             "name": info.get("name", key),
             "icon": info.get("icon", ""),
+            "enabled": enabled,
             "file_count": file_count,
             "chunk_count": chunk_count,
-            "available": file_count > 0,
+            "available": enabled and file_count > 0,
         }
     return {"topics": result}

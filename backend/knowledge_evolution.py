@@ -255,7 +255,7 @@ async def ingest_qa_card_to_knowledge(
     embedded so future RAG retrieval can use it. Returns {ok, topic, reason}.
     """
     from langchain_core.messages import HumanMessage
-    from backend.indexer import load_topics
+    from backend.indexer import load_topics, filter_enabled_topics
     from backend.prompts.knowledge import QA_TOPIC_CLASSIFY_PROMPT, QA_KNOWLEDGE_CLEAN_PROMPT
 
     card_content = (card_content or "").strip()
@@ -286,11 +286,14 @@ async def ingest_qa_card_to_knowledge(
                 "reason": "原收录主题已不存在，未继续写入",
             }
     else:
-        # 1) Classify into one existing topic. Persist the resulting write plan
+        # 1) Classify into one existing enabled topic. Persist the resulting write plan
         # before touching disk so a crash/retry cannot drift into another topic.
+        enabled_topics = filter_enabled_topics(topics)
+        if not enabled_topics:
+            return {"ok": False, "topic": None, "reason": "暂无已启用的知识库领域，请先在知识库中启用"}
         classify_llm = get_langchain_llm()
         topic_list = "\n".join(
-            f"- {k}: {v.get('name', k)}" for k, v in topics.items()
+            f"- {k}: {v.get('name', k)}" for k, v in enabled_topics.items()
         )
         try:
             resp = await classify_llm.ainvoke([HumanMessage(
@@ -304,7 +307,7 @@ async def ingest_qa_card_to_knowledge(
             logger.warning("QA card topic classify failed: %s", e)
             return {"ok": False, "topic": None, "reason": "主题分类失败，请重试"}
 
-        key = _resolve_topic_key(raw_key, topics)
+        key = _resolve_topic_key(raw_key, enabled_topics)
         if not key:
             return {
                 "ok": False,

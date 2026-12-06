@@ -17,7 +17,7 @@ from backend.models import (
     InterviewMode, InterviewPhase, ReferenceAnswerRequest,
     RetryInterviewReplyRequest,
 )
-from backend.indexer import load_topics
+from backend.indexer import load_topics, is_topic_enabled, filter_enabled_topics
 from backend.memory import update_profile_after_interview, llm_update_profile
 from backend.storage.sessions import (
     create_session, append_message, save_review, save_drill_answers, get_session,
@@ -1293,8 +1293,12 @@ async def start_interview(req: StartInterviewRequest, user_id: str = Depends(get
     if current_claim() is None:
         if req.mode not in {InterviewMode.TOPIC_DRILL, InterviewMode.RESUME}:
             raise HTTPException(400, "Unsupported training mode")
-        if req.mode == InterviewMode.TOPIC_DRILL and req.topic not in await asyncio.to_thread(load_topics, user_id):
-            raise HTTPException(400, "训练领域不存在")
+        if req.mode == InterviewMode.TOPIC_DRILL:
+            topics = await asyncio.to_thread(load_topics, user_id)
+            if req.topic not in topics:
+                raise HTTPException(400, "训练领域不存在")
+            if not is_topic_enabled(topics[req.topic]):
+                raise HTTPException(400, "该知识领域当前未启用训练，请先在知识库中开启")
         from backend.routers.training_runs import durable_response
         return await durable_response(user_id, "interview", req.model_dump(mode="json"), req.request_key, req.action_id)
     session_id = new_session_id()
@@ -1305,6 +1309,8 @@ async def start_interview(req: StartInterviewRequest, user_id: str = Depends(get
         topics = await asyncio.to_thread(load_topics, user_id)
         if not req.topic or req.topic not in topics:
             raise HTTPException(400, f"Invalid topic. Available: {list(topics.keys())}")
+        if not is_topic_enabled(topics[req.topic]):
+            raise HTTPException(400, "该知识领域当前未启用训练，请先在知识库中开启")
         # Assistant and free training share validation, quality, and persistence.
         # fetchSSE accepts this streaming response while JSON history restores
         # still use the persisted session endpoint.
@@ -1379,6 +1385,8 @@ async def start_interview_stream(req: StartInterviewRequest, user_id: str = Depe
     topics = await asyncio.to_thread(load_topics, user_id)
     if not req.topic or req.topic not in topics:
         raise HTTPException(400, f"Invalid topic. Available: {list(topics.keys())}")
+    if not is_topic_enabled(topics[req.topic]):
+        raise HTTPException(400, "该知识领域当前未启用训练，请先在知识库中开启")
     from backend.routers.training_runs import durable_response
     if req.weak_point_id:
         from backend.practice import resolve_target
@@ -2570,7 +2578,7 @@ async def generate_reference_answer(
 
 def _match_resume_to_topics(messages: list, user_id: str) -> list[str]:
     """Infer relevant knowledge topics from resume interview messages."""
-    topics = load_topics(user_id)
+    topics = filter_enabled_topics(load_topics(user_id))
     if not topics:
         return []
     text = " ".join(
@@ -2601,7 +2609,7 @@ def _match_jd_to_topics(meta: dict, user_id: str) -> list[str]:
     """
     from backend.graphs.job_prep import _match_topics_in_text
 
-    topics = load_topics(user_id)
+    topics = filter_enabled_topics(load_topics(user_id))
     if not topics:
         return []
     jd_text = (

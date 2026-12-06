@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { ArrowRight, ArrowUpRight, BookOpen, BriefcaseBusiness, CalendarDays, FileText, LayoutDashboard, Play, Target } from "lucide-react";
 import { CatCompanion } from "@/components/CatAvatar";
-import ParticleField from "@/components/ParticleField";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useAuth } from "../contexts/AuthContext";
 import { getWorkspace, localDay, type WorkspaceData } from "../api/workspace";
 import "./welcome.css";
@@ -24,12 +24,18 @@ function greeting(hour: number) {
 export default function Welcome() {
   const { user } = useAuth();
   const [data, setData] = useState<WorkspaceData | null>(null);
+  const [loading, setLoading] = useState(true);
 
   // The welcome page stays fully usable without workspace data; the fetch only
   // personalises the spotlight, so a failure falls back to the static copy.
   useEffect(() => {
     const controller = new AbortController();
-    getWorkspace(localDay(), controller.signal).then(setData).catch(() => {});
+    getWorkspace(localDay(), controller.signal)
+      .then(setData)
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
     return () => controller.abort();
   }, []);
 
@@ -55,14 +61,15 @@ export default function Welcome() {
 
   return (
     <div className="sig-page welcome-page flex-1 min-h-0 overflow-y-auto">
-      <div className="welcome-glow" aria-hidden="true">
-        <ParticleField density={32000} max={44} parallax={12} />
-      </div>
       <div className="welcome-inner">
         <section className="welcome-hero" aria-labelledby="welcome-title">
           <div className="welcome-hero-copy">
             <p className="welcome-kicker"><CalendarDays size={13} aria-hidden="true" />{dateLabel}</p>
-            <h1 id="welcome-title">{greeting(now.getHours())}{name && <>，<span className="sig-shine">{name}</span></>}</h1>
+            <h1 id="welcome-title">
+              <span className="sig-linemask">
+                <span>{greeting(now.getHours())}{name && <>，<span className="sig-shine">{name}</span></>}</span>
+              </span>
+            </h1>
             <p className="welcome-lede">每一次训练都会被记住。评估、画像、复习调度，一起把你推向下一场面试。</p>
             <div className="welcome-actions">
               <Link to="/workspace" data-magnetic className="sig-cta btn-sheen magnetic"><LayoutDashboard size={16} aria-hidden="true" />进入备战工作台</Link>
@@ -74,17 +81,30 @@ export default function Welcome() {
           <div data-spotlight className="welcome-mascot spotlight"><CatCompanion size={168} mood={allDone ? "happy" : "curious"} label="摸摸小鱼" /></div>
         </section>
 
-        <Link to="/workspace" data-spotlight className="welcome-spotlight spotlight">
-          <span className="welcome-spotlight-kicker">{spotlight.kicker}</span>
-          <div className="welcome-spotlight-body">
-            <h2>{spotlight.title}</h2>
-            <p>{spotlight.detail}</p>
-          </div>
-          {target && <div className="welcome-spotlight-target">
-            <span>{target.company ? `${target.company} · ` : ""}{target.position}</span>
-            {daysLeft !== null && daysLeft >= 0 && <strong>距面试 {daysLeft} 天</strong>}
-          </div>}
-          <ArrowUpRight className="welcome-spotlight-arrow" size={22} aria-hidden="true" />
+        <Link to="/workspace" data-spotlight className="welcome-spotlight spotlight" aria-busy={loading && !data}>
+          {loading && !data ? (
+            <>
+              <Skeleton className="h-[26px] w-20" />
+              <div className="welcome-spotlight-body space-y-2">
+                <Skeleton className="h-[25px] w-60 max-w-full" />
+                <Skeleton className="h-[20px] w-80 max-w-full" />
+              </div>
+              <ArrowUpRight className="welcome-spotlight-arrow" size={22} aria-hidden="true" />
+            </>
+          ) : (
+            <>
+              <span className="welcome-spotlight-kicker">{spotlight.kicker}</span>
+              <div className="welcome-spotlight-body">
+                <h2>{spotlight.title}</h2>
+                <p>{spotlight.detail}</p>
+              </div>
+              {target && <div className="welcome-spotlight-target">
+                <span>{target.company ? `${target.company} · ` : ""}{target.position}</span>
+                {daysLeft !== null && daysLeft >= 0 && <strong>距面试 {daysLeft} 天</strong>}
+              </div>}
+              <ArrowUpRight className="welcome-spotlight-arrow" size={22} aria-hidden="true" />
+            </>
+          )}
         </Link>
 
         <section aria-labelledby="welcome-modes">

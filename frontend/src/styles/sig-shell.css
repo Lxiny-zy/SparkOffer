@@ -29,6 +29,10 @@
   animation: sig-page-enter 0.48s var(--sig-ease-out) backwards;
 }
 
+.sig-page-enter .sig-page {
+  animation: none;
+}
+
 .sig-page::before {
   content: "";
   position: absolute;

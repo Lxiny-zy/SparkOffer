@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 from langchain_core.messages import AIMessage, SystemMessage
 
@@ -139,6 +140,24 @@ def test_welcome_back_uses_session_items_and_keeps_zero_score(monkeypatch):
 
     assert "python" in message
     assert "0 分" in message
+    assert not re.search(r"[\U0001F000-\U0001FAFF\u2600-\u27BF]", message)
+
+    monkeypatch.setattr(
+        assistant, "_load_profile",
+        lambda user_id: {
+            "stats": {
+                "total_sessions": 3,
+                "score_history": [
+                    {"avg_score": 5.0},
+                    {"avg_score": 6.5},
+                    {"avg_score": 8.0},
+                ],
+            },
+        },
+    )
+    trend_message = assistant.generate_welcome_back("user-1")
+    assert "最近的分数一直在进步呢，继续保持！" in trend_message
+    assert not re.search(r"[\U0001F000-\U0001FAFF\u2600-\u27BF]", trend_message)
 
 
 def test_qa_chat_and_regenerate_share_one_turn_lock(monkeypatch):

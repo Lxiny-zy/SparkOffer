@@ -48,6 +48,7 @@ async function mock(page: Page, handler: (route: Route, path: string) => Promise
     if (!url.pathname.startsWith("/api/")) return route.continue();
     if (await handler(route, url.pathname)) return;
     if (url.pathname === "/api/auth/me") return json(route, user);
+    if (url.pathname === "/api/knowledge/rebuild-status") return json(route, { tasks: [] });
     if (url.pathname === "/api/knowledge-training/availability") return json(route, { topics: { redis: { name: "Redis", available: true, file_count: 1, chunk_count: 1 } } });
     if (url.pathname === "/api/assistant/welcome") return json(route, { message: null });
     if (url.pathname === "/api/assistant/history") return json(route, { messages: [] });
@@ -190,7 +191,7 @@ test("知识草稿保留编辑时版本：服务端追加后核心文件和高�
   let version = "v1";
   const writes: {path: string; body: any}[] = [];
   await mock(page, async (route, path) => {
-    if (path === "/api/topics") { await json(route, { redis: { name: "Redis", icon: "Brain" } }); return true; }
+    if (path === "/api/topics") { await json(route, { redis: { name: "Redis", icon: "Brain", enabled: true } }); return true; }
     if (path.endsWith("/core")) { await json(route, { files: [{ filename: "notes.md", content_loaded: false, version }] }); return true; }
     if (path.endsWith("/core/notes.md") || path.endsWith("/high_freq")) {
       if (route.request().method() === "PUT") writes.push({ path, body: route.request().postDataJSON() });
@@ -200,7 +201,9 @@ test("知识草稿保留编辑时版本：服务端追加后核心文件和高�
     return false;
   });
   await page.goto("/knowledge");
-  await page.getByText("notes.md", { exact: true }).click();
+  await page.getByRole("heading", { name: "Redis", exact: true }).click();
+  await expect(page).toHaveURL(/\/knowledge\?topic=redis/);
+  await page.getByText("notes.md", { exact: true }).first().click();
   await page.locator("textarea").fill("未同步的核心笔记");
   await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("draft:v2:contract-user:knowledge:core:redis") || "{}").value?.["notes.md"])).toEqual({ content: "未同步的核心笔记", baseVersion: "v1" });
   await page.getByRole("button", { name: "高频题库", exact: true }).click();
@@ -208,7 +211,7 @@ test("知识草稿保留编辑时版本：服务端追加后核心文件和高�
   await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("draft:v2:contract-user:knowledge:hf:redis") || "{}").value)).toEqual({ content: "未同步的错题", baseVersion: "v1" });
   version = "v2"; // e.g. a drill's automatic writeback while the editor was closed
   await page.reload();
-  await page.getByText("notes.md", { exact: true }).click();
+  await page.getByText("notes.md", { exact: true }).first().click();
   await expect(page.locator("textarea")).toHaveValue("未同步的核心笔记");
   await expect(page.getByRole("alert")).toContainText("服务器内容已更新");
   await expect(page.getByRole("button", { name: "保存", exact: true })).toBeDisabled();
@@ -229,7 +232,7 @@ test("另一标签切换账户后不恢复前一用户或无主草稿，保存�
   await mock(page, async (route, path) => {
     const owner = route.request().headers().authorization === "Bearer b-token" ? b : user;
     if (path === "/api/auth/me") { await json(route, owner); return true; }
-    if (path === "/api/topics") { await json(route, { redis: { name: "Redis", icon: "Brain" } }); return true; }
+    if (path === "/api/topics") { await json(route, { redis: { name: "Redis", icon: "Brain", enabled: true } }); return true; }
     if (path.endsWith("/high_freq")) {
       if (route.request().method() === "PUT") puts.push({ owner: owner.id, body: route.request().postDataJSON() });
       await json(route, { content: `服务器：${owner.id}`, version: "v1" }); return true;
@@ -237,6 +240,7 @@ test("另一标签切换账户后不恢复前一用户或无主草稿，保存�
     return false;
   });
   await page.goto("/knowledge");
+  await page.getByRole("heading", { name: "Redis", exact: true }).click();
   await page.getByRole("button", { name: "高频题库", exact: true }).click();
   await expect(page.locator("textarea")).toHaveValue("服务器：contract-user");
   await page.locator("textarea").fill("A 的私有草稿");
@@ -256,4 +260,125 @@ test("另一标签切换账户后不恢复前一用户或无主草稿，保存�
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await expect.poll(() => puts).toEqual([{ owner: b.id, body: {content: "B 的新内容", expected_version: "v1"} }]);
   expect(await page.evaluate(() => localStorage.getItem("knowledge:hf:redis"))).toContain("未归属");
+});
+
+test("知识库大卡片总览支持开关参与训练、筛选、批量操作及工作区往返", async ({ page }) => {
+  const topicsState: Record<string, { name: string; icon: string; dir: string; enabled: boolean }> = {
+    python: { name: "Python 核心", icon: "Terminal", dir: "python", enabled: true },
+    java: { name: "Java 后端", icon: "Coffee", dir: "java", enabled: false },
+  };
+  const patchCalls: Array<{ key: string; body: any }> = [];
+  const batchCalls: any[] = [];
+
+  const buildOverview = () => ({
+    topics: {
+      python: {
+        topic: "python", name: topicsState.python.name, icon: "Terminal", enabled: topicsState.python.enabled,
+        file_count: 3, total_chars: 12500, chunk_count: 18, last_any_update_at: Date.now() - 60_000,
+        last_evolved_at: Date.now() - 120_000, last_evolved_file: "自动沉淀.md", evolution_count: 2,
+        last_high_freq_at: 0, high_freq_size: 120,
+      },
+      java: {
+        topic: "java", name: topicsState.java.name, icon: "Coffee", enabled: topicsState.java.enabled,
+        file_count: 1, total_chars: 2400, chunk_count: 4, last_any_update_at: Date.now() - 3600_000,
+        last_evolved_at: 0, last_evolved_file: "", evolution_count: 0,
+        last_high_freq_at: 0, high_freq_size: 0,
+      },
+    },
+    summary: {
+      total_topics: 2,
+      enabled_topics: Object.values(topicsState).filter((t) => t.enabled).length,
+      total_files: 4,
+      total_chars: 14900,
+      total_chunks: 22,
+      total_evolutions: 2,
+    },
+  });
+
+  const errors = await mock(page, async (route, path) => {
+    const method = route.request().method();
+    if (path === "/api/topics" && method === "GET") { await json(route, topicsState); return true; }
+    if (path === "/api/knowledge/overview") { await json(route, buildOverview()); return true; }
+    if (path === "/api/knowledge/chunk-counts") { await json(route, { counts: { python: 18, java: 4 }, total: 22 }); return true; }
+    if (path === "/api/topics/enabled" && method === "PUT") {
+      const body = route.request().postDataJSON();
+      batchCalls.push(body);
+      for (const k of Object.keys(topicsState)) topicsState[k].enabled = body.enabled;
+      await json(route, { ok: true, topics: topicsState });
+      return true;
+    }
+    if (path.startsWith("/api/topics/") && method === "PATCH") {
+      const key = path.split("/").pop()!;
+      const body = route.request().postDataJSON();
+      patchCalls.push({ key, body });
+      topicsState[key].enabled = body.enabled;
+      await json(route, { ok: true, key, topic: topicsState[key] });
+      return true;
+    }
+    if (path === "/api/knowledge/python/core") {
+      await json(route, { files: [{ filename: "README.md", content: "# Python 协程", content_loaded: true, version: "v1" }] });
+      return true;
+    }
+    if (path === "/api/knowledge/python/high_freq") {
+      await json(route, { content: "## 1. GIL 全局解释器锁", mtime: Date.now(), version: "hf1" });
+      return true;
+    }
+    if (path === "/api/knowledge/python/stats") {
+      await json(route, buildOverview().topics.python);
+      return true;
+    }
+    return false;
+  });
+
+  await page.goto("/knowledge");
+  await expect(page.getByRole("heading", { name: "Python 核心" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Java 后端" })).toBeVisible();
+
+  // Switch off Python via card switch -> PATCH called, filter updates
+  const pySwitch = page.getByRole("switch", { name: "切换「Python 核心」参与训练状态" });
+  await expect(pySwitch).toHaveAttribute("aria-checked", "true");
+  await pySwitch.click();
+  await expect.poll(() => patchCalls).toEqual([{ key: "python", body: { enabled: false } }]);
+  await expect(page.getByRole("status")).toContainText("当前所有知识领域均已停用训练");
+
+  // Filter to disabled vs enabled
+  await page.getByRole("button", { name: "已启用 (0)" }).click();
+  await expect(page.getByText("没有匹配当前筛选条件的知识领域")).toBeVisible();
+  await page.getByRole("button", { name: "全部 (2)" }).click();
+
+  // Batch enable all -> PUT /api/topics/enabled
+  await page.getByRole("button", { name: "全部启用", exact: true }).click();
+  await expect.poll(() => batchCalls).toEqual([{ enabled: true }]);
+  await expect(page.getByRole("button", { name: "已启用 (2)" })).toBeVisible();
+
+  // Enter workspace from card, preview high-freq Markdown, and return to overview
+  await page.getByRole("heading", { name: "Python 核心" }).click();
+  await expect(page).toHaveURL(/\/knowledge\?topic=python/);
+  await page.getByRole("button", { name: "高频题库", exact: true }).click();
+  await page.getByRole("button", { name: "预览排版" }).click();
+  await expect(page.getByText("1. GIL 全局解释器锁")).toBeVisible();
+  await page.getByRole("button", { name: /全部知识库/ }).click();
+  await expect(page).toHaveURL(/\/knowledge$/);
+  expect(errors).toEqual([]);
+});
+
+test("专项训练页面仅展示已启用训练的知识领域", async ({ page }) => {
+  await mock(page, async (route, path) => {
+    if (path === "/api/topics") {
+      await json(route, {
+        python: { name: "Python 核心", icon: "Terminal", enabled: true },
+        java: { name: "Java 后端", icon: "Coffee", enabled: false },
+      });
+      return true;
+    }
+    if (path === "/api/resume/status") { await json(route, { has_resume: false }); return true; }
+    if (path === "/api/profile") { await json(route, { topic_mastery: {}, weak_points: [] }); return true; }
+    if (path === "/api/reviews/due") { await json(route, []); return true; }
+    return false;
+  });
+
+  await page.goto("/training?mode=topic_drill");
+  await expect(page.getByText("Python 核心", { exact: true })).toBeVisible();
+  await expect(page.getByText("Java 后端", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("已隐藏 1 个未启用训练的领域")).toBeVisible();
 });

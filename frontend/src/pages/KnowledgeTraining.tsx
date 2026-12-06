@@ -1,38 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
   Brain,
-  CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
-  Eye,
-  EyeOff,
   FileText,
-  HelpCircle,
   Layers,
-  Lightbulb,
   Loader2,
   Play,
-  RefreshCw,
   RotateCcw,
   Target,
-  XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
-import { Markdown } from "@/components/ChatBubble";
 import { getTopicIcon } from "../utils/topicIcons";
+import { VectorEmojiText } from "../components/VectorEmoji";
 import useDraftPersist, { readDraft } from "../hooks/useDraftPersist";
 import { userDraftKey } from "../lib/userDrafts";
 import { useAuth } from "../contexts/AuthContext";
 import ResumeCardIndexPanel, { type ResumeScope } from "../components/ResumeCardIndexPanel";
 import { uploadResume } from "../api/interview";
+import KnowledgeCardStage from "../features/knowledge-training/KnowledgeCardStage";
 import {
-  RESUME_SUPPLEMENT_TOPIC,
+  familiarityLabel,
+  formatReviewToast,
+  isCardDue,
+  previewCardRating,
+} from "../features/knowledge-training/sm2Preview";
+import {
   buildResumeIndex,
   generateKnowledgeTrainingCards,
   generateResumeCards,
@@ -53,6 +50,7 @@ import {
 const MAX_RESUME_SIZE_BYTES = 30 * 1024 * 1024;
 
 type StudyMode = "new" | "review" | "saved";
+type SavedFilter = "all" | Familiarity | "unmarked";
 /** 散落 = one user-picked topic; 聚合 = resume-anchored index across all topics. */
 type CardSource = "scatter" | "resume";
 type ResumeIndexJob = { kind: "build" } | { kind: "supplement"; pointIds?: string[] };
@@ -68,6 +66,25 @@ function readStoredSource(): CardSource {
   }
 }
 
+function resolveInitialSource(searchParams: URLSearchParams): CardSource {
+  const urlSource = searchParams.get("source");
+  if (urlSource === "resume") return "resume";
+  if (urlSource === "scatter") return "scatter";
+  const urlTopic = searchParams.get("topic");
+  if (urlTopic && urlTopic.trim().length > 0) return "scatter";
+  return readStoredSource();
+}
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+  "range",
+  "file",
+]);
+
 const COUNT_OPTIONS = [3, 5, 10];
 const MODE_OPTIONS: { value: KnowledgeTrainingMode; label: string }[] = [
   { value: "random", label: "随机知识点" },
@@ -79,51 +96,11 @@ const DEPTH_OPTIONS: { value: KnowledgeTrainingDepth; label: string }[] = [
   { value: "interview_expression", label: "面试表达" },
 ];
 
-function hasBlockMarkdown(text: string): boolean {
-  return /```|^\s{0,3}(?:[-*+]\s+|\d+[.)、]\s+|#{1,6}\s+|>\s+|\|.+\|)/m.test(text);
-}
-
-function normalizeKnowledgeMarkdown(text: string): string {
-  const trimmed = text.trim();
-  if (!trimmed) return trimmed;
-
-  // 新数据后端已格式化为 Markdown，含块级结构时直接渲染
-  if (hasBlockMarkdown(trimmed)) return trimmed;
-
-  // 旧数据兜底：多行无标记纯文本转成列表，单行原样作为段落
-  const lines = trimmed
-    .split(/\n+/)
-    .map((line) => line.replace(/^\s*(?:[-*+]\s+|\d+[.)、]\s+)/, "").trim())
-    .filter(Boolean);
-  return lines.length > 1 ? lines.map((line) => `- ${line}`).join("\n") : trimmed;
-}
-
-function CardMarkdown({ children, className }: { children: string; className?: string }) {
-  return (
-    <div className={cn("md-content text-sm leading-7 text-text/90", className)}>
-      <Markdown>{children}</Markdown>
-    </div>
-  );
-}
-
-function sourceLabel(card: KnowledgeTrainingCard): string {
-  const ref = card.source_refs?.[0];
-  if (!ref) return "无来源";
-  return ref.header_path ? `${ref.filename} / ${ref.header_path}` : ref.filename;
-}
-
-function familiarityLabel(value?: Familiarity) {
-  if (value === "known") return "已掌握";
-  if (value === "uncertain") return "模糊";
-  if (value === "unknown") return "不会";
-  return "未标记";
-}
-
-function familiarityClass(value?: Familiarity) {
-  if (value === "known") return "border-green/40 bg-green/10 text-green";
-  if (value === "uncertain") return "border-orange/40 bg-orange/10 text-orange";
-  if (value === "unknown") return "border-red/40 bg-red/10 text-red";
-  return "border-border bg-secondary/40 text-dim";
+function familiarityDotClass(value?: Familiarity) {
+  if (value === "known") return "bg-green";
+  if (value === "uncertain") return "bg-orange";
+  if (value === "unknown") return "bg-red";
+  return "bg-border";
 }
 
 export default function KnowledgeTraining() {
@@ -138,6 +115,9 @@ export default function KnowledgeTraining() {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [revealedAnswers, setRevealedAnswers] = useState<Record<string, boolean>>({});
   const [familiarity, setFamiliarity] = useState<Record<string, Familiarity>>({});
+  const [sessionRatedIds, setSessionRatedIds] = useState<Record<string, boolean>>({});
+  const [retryWeakIds, setRetryWeakIds] = useState<string[] | null>(null);
+  const currentIndexRef = useRef(0);
   const reviewRequests = useRef(new Set<string>());
   const [reviewingCardId, setReviewingCardId] = useState<string | null>(null);
   const [loadingTopics, setLoadingTopics] = useState(true);
@@ -148,8 +128,11 @@ export default function KnowledgeTraining() {
   const [studyMode, setStudyMode] = useState<StudyMode>("new");
   const [presentation, setPresentation] = useState<"learn" | "test">("test");
   const [revealedHints, setRevealedHints] = useState<Record<string, boolean>>({});
+  const [navDir, setNavDir] = useState<"next" | "prev">("next");
+  const [autoAdvance, setAutoAdvance] = useState(false);
+  const [savedFilter, setSavedFilter] = useState<SavedFilter>("all");
   // Aggregated (resume) mode state.
-  const [source, setSource] = useState<CardSource>(readStoredSource);
+  const [source, setSource] = useState<CardSource>(() => resolveInitialSource(searchParams));
   const [resumeState, setResumeState] = useState<ResumeIndexState | null>(null);
   const [resumeLoading, setResumeLoading] = useState(false);
   const [building, setBuilding] = useState(false);
@@ -161,6 +144,7 @@ export default function KnowledgeTraining() {
   const cardAbortRef = useRef<AbortController | null>(null);
   const cardGenRef = useRef(0);
   const generatingRef = useRef(false);
+  const scrollContainerRef = useRef<HTMLElement | null>(null);
 
   const cancelCardStream = useCallback(() => {
     cardGenRef.current += 1;
@@ -173,11 +157,44 @@ export default function KnowledgeTraining() {
 
   const isResume = source === "resume";
   const resumeIndex = resumeState?.index ?? null;
-  const topicKeys = Object.keys(availability);
+  const topicKeys = useMemo(
+    () =>
+      Object.keys(availability).sort((a, b) => {
+        const ae = availability[a]?.enabled !== false ? 0 : 1;
+        const be = availability[b]?.enabled !== false ? 0 : 1;
+        return ae - be;
+      }),
+    [availability],
+  );
   const selectedInfo = selected ? availability[selected] : null;
-  const currentCard = cards[currentIndex] || null;
+  const stageCards = useMemo(() => {
+    if (retryWeakIds !== null) {
+      const weakSet = new Set(retryWeakIds);
+      return cards.filter((card) => weakSet.has(card.id));
+    }
+    if (studyMode === "saved" && savedFilter !== "all") {
+      if (savedFilter === "unmarked") {
+        return cards.filter((card) => !familiarity[card.id]);
+      }
+      return cards.filter((card) => familiarity[card.id] === savedFilter);
+    }
+    return cards;
+  }, [cards, familiarity, retryWeakIds, savedFilter, studyMode]);
+  const effectiveIndex = stageCards.length > 0 ? Math.min(currentIndex, stageCards.length - 1) : 0;
+  currentIndexRef.current = effectiveIndex;
+  const currentCard = stageCards[effectiveIndex] || null;
   const dueCount = isResume ? resumeIndex?.card_totals.due ?? 0 : selectedInfo?.due_count ?? 0;
   const savedCount = isResume ? resumeIndex?.card_totals.cards ?? 0 : selectedInfo?.saved_count ?? 0;
+
+  useEffect(() => {
+    const urlSource = searchParams.get("source");
+    const urlTopic = searchParams.get("topic");
+    if (urlSource === "resume") {
+      setSource("resume");
+    } else if (urlSource === "scatter" || (urlTopic && urlTopic.trim().length > 0)) {
+      setSource("scatter");
+    }
+  }, [searchParams]);
 
   const loadAvailability = useCallback(async () => {
     setLoadingTopics(true);
@@ -185,11 +202,15 @@ export default function KnowledgeTraining() {
       const data = await getKnowledgeTrainingAvailability();
       setAvailability(data.topics);
       const keys = Object.keys(data.topics);
+      const firstEnabled = keys.find((k) => data.topics[k]?.enabled !== false) ?? keys[0] ?? "";
       // Prefer ?topic= URL param (e.g. from Profile weak-point links), then
-      // existing state, then first available topic.
+      // existing state, then first enabled topic.
       const urlTopic = searchParams.get("topic");
       const preferredTopic = urlTopic && data.topics[urlTopic] ? urlTopic : null;
-      setSelected((prev) => preferredTopic || (prev && data.topics[prev] ? prev : keys[0] || ""));
+      setSelected((prev) =>
+        preferredTopic ||
+        (prev && data.topics[prev] && data.topics[prev].enabled !== false ? prev : firstEnabled)
+      );
     } catch (e: any) {
       setError(e.message || "加载知识库模块失败");
     } finally {
@@ -340,13 +361,20 @@ export default function KnowledgeTraining() {
     cancelCardStream();
     setRevealedAnswers({});
     setRevealedHints({});
+    setSessionRatedIds({});
+    setRetryWeakIds(null);
     setError("");
+    currentIndexRef.current = 0;
     setCurrentIndex(0);
+    setNavDir("next");
+    setSavedFilter("all");
     if (studyMode === "new") {
       const saved = readDraft<{ cards: KnowledgeTrainingCard[]; currentIndex: number }>(sessionKey);
       if (saved?.cards?.length) {
+        const restoredIdx = Math.min(saved.currentIndex || 0, saved.cards.length - 1);
         setCards(saved.cards);
-        setCurrentIndex(Math.min(saved.currentIndex || 0, saved.cards.length - 1));
+        currentIndexRef.current = restoredIdx;
+        setCurrentIndex(restoredIdx);
         hydrateFamiliarity(saved.cards);
         return;
       }
@@ -358,21 +386,59 @@ export default function KnowledgeTraining() {
   // Persist the generated card session per topic (new mode only).
   useDraftPersist({
     key: studyMode === "new" && cards.length > 0 ? sessionKey : null,
-    value: { cards, currentIndex },
+    value: { cards, currentIndex: retryWeakIds !== null ? 0 : effectiveIndex },
     isEmpty: (s) => !s.cards.length,
   });
 
   const markedStats = useMemo(() => {
-    const visibleIds = new Set(cards.map((card) => card.id));
-    return Object.entries(familiarity).reduce(
-      (acc, [id, value]) => {
-        if (!visibleIds.has(id)) return acc;
-        acc[value] += 1;
+    return stageCards.reduce(
+      (acc, card) => {
+        const f = familiarity[card.id];
+        if (f === "known" || f === "uncertain" || f === "unknown") {
+          acc[f] += 1;
+        }
         return acc;
       },
       { known: 0, uncertain: 0, unknown: 0 } as Record<Familiarity, number>,
     );
-  }, [cards, familiarity]);
+  }, [stageCards, familiarity]);
+
+  const sessionRatedCount = useMemo(
+    () => stageCards.reduce((acc, card) => (sessionRatedIds[card.id] ? acc + 1 : acc), 0),
+    [stageCards, sessionRatedIds],
+  );
+  const roundComplete = stageCards.length > 0 && sessionRatedCount === stageCards.length;
+  const ratedPct = stageCards.length > 0 ? Math.round((sessionRatedCount / stageCards.length) * 100) : 0;
+
+  const selectCardIndex = useCallback(
+    (nextIndex: number) => {
+      if (stageCards.length === 0) return;
+      const clamped = Math.max(0, Math.min(stageCards.length - 1, nextIndex));
+      const prev = currentIndexRef.current;
+      if (clamped !== prev) {
+        setNavDir(clamped > prev ? "next" : "prev");
+      }
+      currentIndexRef.current = clamped;
+      setCurrentIndex(clamped);
+    },
+    [stageCards.length],
+  );
+
+  useEffect(() => {
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  }, [effectiveIndex, currentCard?.id]);
+
+  useEffect(() => {
+    if (!currentCard?.id) return;
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      active.tagName === "BUTTON" &&
+      active.closest("[data-card-footer-actions]")
+    ) {
+      active.blur();
+    }
+  }, [currentCard?.id]);
 
   const startTraining = useCallback(async () => {
     if ((!isResume && !selected) || generating || generatingRef.current || uploading) return;
@@ -382,8 +448,12 @@ export default function KnowledgeTraining() {
     setProgress("正在准备训练卡片...");
     setError("");
     setCards([]);
+    currentIndexRef.current = 0;
     setCurrentIndex(0);
     setRevealedAnswers({});
+    setRevealedHints({});
+    setSessionRatedIds({});
+    setRetryWeakIds(null);
     setFamiliarity({});
     const gen = ++cardGenRef.current;
     cardAbortRef.current?.abort();
@@ -413,6 +483,7 @@ export default function KnowledgeTraining() {
         );
       if (!isCurrent()) return;
       setCards(result.cards);
+      currentIndexRef.current = 0;
       setCurrentIndex(0);
       hydrateFamiliarity(result.cards);
       setProgress("");
@@ -439,8 +510,12 @@ export default function KnowledgeTraining() {
     setProgress("正在加载到期卡片...");
     setError("");
     setCards([]);
+    currentIndexRef.current = 0;
     setCurrentIndex(0);
     setRevealedAnswers({});
+    setRevealedHints({});
+    setSessionRatedIds({});
+    setRetryWeakIds(null);
     setFamiliarity({});
     const gen = ++cardGenRef.current;
     cardAbortRef.current?.abort();
@@ -453,6 +528,7 @@ export default function KnowledgeTraining() {
         : await getDueKnowledgeCards(selected, undefined, controller.signal);
       if (!isCurrent()) return;
       setCards(due);
+      currentIndexRef.current = 0;
       setCurrentIndex(0);
       hydrateFamiliarity(due);
       setProgress("");
@@ -482,8 +558,12 @@ export default function KnowledgeTraining() {
     setProgress("正在加载已保存卡片...");
     setError("");
     setCards([]);
+    currentIndexRef.current = 0;
     setCurrentIndex(0);
     setRevealedAnswers({});
+    setRevealedHints({});
+    setSessionRatedIds({});
+    setRetryWeakIds(null);
     setFamiliarity({});
     const gen = ++cardGenRef.current;
     cardAbortRef.current?.abort();
@@ -496,6 +576,7 @@ export default function KnowledgeTraining() {
         : await getSavedKnowledgeCards(selected, undefined, undefined, controller.signal);
       if (!isCurrent()) return;
       setCards(items);
+      currentIndexRef.current = 0;
       setCurrentIndex(0);
       hydrateFamiliarity(items);
       setProgress("");
@@ -523,26 +604,65 @@ export default function KnowledgeTraining() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [studyMode, selected, isResume]);
 
-  const startSession =
-    studyMode === "review" ? startReview : studyMode === "saved" ? startSaved : startTraining;
+  const startSession = useMemo(
+    () => (studyMode === "review" ? startReview : studyMode === "saved" ? startSaved : startTraining),
+    [studyMode, startReview, startSaved, startTraining],
+  );
 
-  const setCardFamiliarity = async (value: Familiarity) => {
+  const setCardFamiliarity = useCallback(async (value: Familiarity) => {
     if (!currentCard) return;
     const cardId = currentCard.id;
     if (reviewRequests.current.has(cardId)) return;
     reviewRequests.current.add(cardId);
     setReviewingCardId(cardId);
     const prevValue = familiarity[cardId];
+    const wasSessionRated = !!sessionRatedIds[cardId];
+    const idxAtClick = effectiveIndex;
+    const stageLenAtClick = stageCards.length;
+    const willLeaveStage =
+      retryWeakIds === null &&
+      studyMode === "saved" &&
+      savedFilter !== "all" &&
+      value !== savedFilter;
+    const preview = previewCardRating(currentCard, value);
     // Optimistic mark; the server applies the SM-2 schedule update.
     // Mirror the mark onto the card object too, so it survives the
     // localStorage round-trip and hydrateFamiliarity() on page/mode switch
     // (which rebuilds the lookup from each card's own `familiarity` field).
     setFamiliarity((prev) => ({ ...prev, [cardId]: value }));
+    setSessionRatedIds((prev) => ({ ...prev, [cardId]: true }));
     setCards((prev) => prev.map((c) => (c.id === cardId ? { ...c, familiarity: value } : c)));
+    if (willLeaveStage) {
+      const nextStageLen = Math.max(0, stageLenAtClick - 1);
+      const clampedIdx = Math.min(idxAtClick, Math.max(0, nextStageLen - 1));
+      setNavDir(clampedIdx < idxAtClick ? "prev" : "next");
+      currentIndexRef.current = clampedIdx;
+      setCurrentIndex(clampedIdx);
+    }
     try {
-      await reviewKnowledgeCard(cardId, value);
+      const res = await reviewKnowledgeCard(cardId, value);
+      const updated = res?.card;
+      if (updated && updated.id) {
+        setCards((prev) => prev.map((c) => (c.id === cardId ? { ...c, ...updated } : c)));
+        if (
+          updated.familiarity === "known" ||
+          updated.familiarity === "uncertain" ||
+          updated.familiarity === "unknown"
+        ) {
+          setFamiliarity((prev) => ({ ...prev, [cardId]: updated.familiarity as Familiarity }));
+        }
+      }
+      toast.success(formatReviewToast(value, updated, preview));
       loadAvailability(); // due/saved counts shifted
       if (isResume) loadResumeIndex();
+      if (!willLeaveStage && autoAdvance && idxAtClick < stageLenAtClick - 1) {
+        if (currentIndexRef.current === idxAtClick) {
+          const nextIdx = Math.min(stageLenAtClick - 1, idxAtClick + 1);
+          setNavDir("next");
+          currentIndexRef.current = nextIdx;
+          setCurrentIndex(nextIdx);
+        }
+      }
     } catch (e: any) {
       setFamiliarity((prev) => {
         const next = { ...prev };
@@ -550,20 +670,175 @@ export default function KnowledgeTraining() {
         else delete next[cardId];
         return next;
       });
+      if (!wasSessionRated) {
+        setSessionRatedIds((prev) => {
+          const next = { ...prev };
+          delete next[cardId];
+          return next;
+        });
+      }
       setCards((prev) =>
         prev.map((c) => (c.id === cardId ? { ...c, familiarity: prevValue ?? "" } : c)),
       );
+      if (willLeaveStage) {
+        currentIndexRef.current = idxAtClick;
+        setCurrentIndex(idxAtClick);
+      }
       toast.error(e?.message || "保存熟悉度失败");
     } finally {
       reviewRequests.current.delete(cardId);
       setReviewingCardId((current) => current === cardId ? null : current);
     }
-  };
+  }, [
+    autoAdvance,
+    currentCard,
+    effectiveIndex,
+    familiarity,
+    isResume,
+    loadAvailability,
+    loadResumeIndex,
+    retryWeakIds,
+    savedFilter,
+    sessionRatedIds,
+    stageCards.length,
+    studyMode,
+  ]);
 
-  const revealCurrent = () => {
+  const revealCurrent = useCallback(() => {
     if (!currentCard) return;
     setRevealedAnswers((prev) => ({ ...prev, [currentCard.id]: !prev[currentCard.id] }));
-  };
+  }, [currentCard]);
+
+  const toggleHintCurrent = useCallback(() => {
+    if (!currentCard) return;
+    setRevealedHints((prev) => ({ ...prev, [currentCard.id]: !prev[currentCard.id] }));
+  }, [currentCard]);
+
+  const handleRetryWeak = useCallback(() => {
+    const sourceDeck = stageCards.length > 0 ? stageCards : cards;
+    const weakIds = sourceDeck
+      .filter((c) => {
+        const f = familiarity[c.id];
+        return f === "uncertain" || f === "unknown";
+      })
+      .map((c) => c.id);
+    if (weakIds.length === 0) return;
+    const weakIdSet = new Set(weakIds);
+    setRevealedAnswers((prev) => {
+      const next = { ...prev };
+      for (const id of weakIdSet) delete next[id];
+      return next;
+    });
+    setRevealedHints((prev) => {
+      const next = { ...prev };
+      for (const id of weakIdSet) delete next[id];
+      return next;
+    });
+    setSessionRatedIds((prev) => {
+      const next = { ...prev };
+      for (const id of weakIdSet) delete next[id];
+      return next;
+    });
+    setRetryWeakIds(weakIds);
+    setNavDir("prev");
+    currentIndexRef.current = 0;
+    setCurrentIndex(0);
+  }, [cards, familiarity, stageCards]);
+
+  const handleExitRetryWeak = useCallback(() => {
+    setRetryWeakIds(null);
+    setNavDir("prev");
+    currentIndexRef.current = 0;
+    setCurrentIndex(0);
+  }, []);
+
+  const handleSavedFilterChange = useCallback((nextFilter: SavedFilter) => {
+    setRetryWeakIds(null);
+    setSavedFilter(nextFilter);
+    setNavDir("next");
+    currentIndexRef.current = 0;
+    setCurrentIndex(0);
+  }, []);
+
+  useEffect(() => {
+    const isCardStageActive = !!currentCard && !(isResume && studyMode === "new" && showResumeIndex);
+    if (!isCardStageActive) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+      const target = e.target as HTMLElement | null;
+      const active = document.activeElement as HTMLElement | null;
+      if (active?.tagName === "SUMMARY" || target?.tagName === "SUMMARY") return;
+      const assistantRoot = document.querySelector('button[aria-label="Close assistant"]')?.closest(".fixed");
+      if (
+        assistantRoot &&
+        ((target && assistantRoot.contains(target)) || (active && assistantRoot.contains(active)))
+      ) {
+        return;
+      }
+      const isTextField = (el: HTMLElement | null) => {
+        if (!el) return false;
+        if (el.tagName === "INPUT") {
+          const type = (el as HTMLInputElement).type?.toLowerCase() || "text";
+          return !NON_TEXT_INPUT_TYPES.has(type);
+        }
+        return (
+          el.tagName === "TEXTAREA" ||
+          el.tagName === "SELECT" ||
+          el.isContentEditable
+        );
+      };
+      if (isTextField(target) || isTextField(active)) return;
+
+      if (e.key === "ArrowLeft") {
+        if (effectiveIndex > 0) {
+          e.preventDefault();
+          selectCardIndex(effectiveIndex - 1);
+        }
+      } else if (e.key === "ArrowRight") {
+        if (effectiveIndex < stageCards.length - 1) {
+          e.preventDefault();
+          selectCardIndex(effectiveIndex + 1);
+        }
+      } else if (e.key === " ") {
+        const tag = active?.tagName;
+        const role = active?.getAttribute("role");
+        if (tag === "BUTTON" || tag === "A" || role === "button" || role === "switch") return;
+        e.preventDefault();
+        revealCurrent();
+      } else if (e.key === "h" || e.key === "H") {
+        if (presentation === "test") {
+          e.preventDefault();
+          toggleHintCurrent();
+        }
+      } else if (e.key === "1") {
+        e.preventDefault();
+        void setCardFamiliarity("known");
+      } else if (e.key === "2") {
+        e.preventDefault();
+        void setCardFamiliarity("uncertain");
+      } else if (e.key === "3") {
+        e.preventDefault();
+        void setCardFamiliarity("unknown");
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    currentCard,
+    effectiveIndex,
+    isResume,
+    presentation,
+    revealCurrent,
+    selectCardIndex,
+    setCardFamiliarity,
+    showResumeIndex,
+    stageCards.length,
+    studyMode,
+    toggleHintCurrent,
+  ]);
 
   const resumeReady = !!resumeIndex && resumeIndex.stats.bound_points > 0;
   const canStart = !generating && !uploading && (
@@ -596,7 +871,7 @@ export default function KnowledgeTraining() {
   return (
     <div className="sig-page sig-workspace flex flex-1 min-h-0 flex-col overflow-hidden">
       <header className="sig-workspace-header border-b border-border px-4 py-3 md:px-6" style={{ background: "var(--sig-bg)" }}>
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex w-full flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="sig-workspace-heading min-w-0">
             <div className="sig-kicker mb-1">// KNOWLEDGE TRAINING</div>
             <h1 className="sig-workspace-title sig-display">知识训练场</h1>
@@ -683,7 +958,7 @@ export default function KnowledgeTraining() {
             {!isResume && (
               <select
                 aria-label="Knowledge topic"
-                className="h-9 min-w-[150px] rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
+                className="h-9 min-w-[150px] max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
                 value={selected}
                 onChange={(e) => setSelected(e.target.value)}
                 disabled={loadingTopics || generating}
@@ -691,6 +966,7 @@ export default function KnowledgeTraining() {
                 {topicKeys.map((key) => (
                   <option key={key} value={key}>
                     {availability[key]?.name || key}
+                    {availability[key]?.enabled === false ? "（未启用训练）" : ""}
                     {availability[key]?.due_count ? ` · ${availability[key]?.due_count} 到期` : ""}
                   </option>
                 ))}
@@ -700,7 +976,7 @@ export default function KnowledgeTraining() {
               <>
                 <select
                   aria-label="Number of training cards"
-                  className="h-9 rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
+                  className="h-9 max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
                   value={count}
                   onChange={(e) => setCount(Number(e.target.value))}
                   disabled={generating}
@@ -710,7 +986,7 @@ export default function KnowledgeTraining() {
                 {!isResume && (
                   <select
                     aria-label="Training mode"
-                    className="h-9 rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
+                    className="h-9 max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
                     value={mode}
                     onChange={(e) => setMode(e.target.value as KnowledgeTrainingMode)}
                     disabled={generating}
@@ -720,7 +996,7 @@ export default function KnowledgeTraining() {
                 )}
                 <select
                   aria-label="Training depth"
-                  className="h-9 rounded-md border border-[color:var(--sig-line-2)] bg-transparent px-3 text-sm focus:outline-none focus:border-[color:var(--sig-accent)]"
+                  className="h-9 max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
                   value={depth}
                   onChange={(e) => setDepth(e.target.value as KnowledgeTrainingDepth)}
                   disabled={generating}
@@ -779,7 +1055,12 @@ export default function KnowledgeTraining() {
               </span>
               <span className="flex items-center gap-1"><FileText size={13} /> {selectedInfo.file_count} 文件</span>
               <span className="flex items-center gap-1"><Layers size={13} /> {selectedInfo.chunk_count} chunks</span>
-              {selectedInfo.chunk_count === 0 && selectedInfo.file_count > 0 && (
+              {selectedInfo.enabled === false && (
+                <Badge variant="outline" className="text-[10px]">
+                  未启用训练 · 仅可复习已保存卡片
+                </Badge>
+              )}
+              {selectedInfo.enabled !== false && selectedInfo.chunk_count === 0 && selectedInfo.file_count > 0 && (
                 <Badge variant="outline" className="text-[10px]">索引未完成，仍可从原文抽样</Badge>
               )}
             </>
@@ -790,7 +1071,10 @@ export default function KnowledgeTraining() {
         </div>
       </div>
 
-      <main className="sig-workspace-scroll grid flex-1 min-h-0 gap-4 overflow-y-auto p-4 md:p-6 xl:grid-cols-[minmax(0,1fr)_320px]">
+      <main
+        ref={scrollContainerRef}
+        className="sig-workspace-scroll grid flex-1 min-h-0 gap-4 overflow-y-auto p-4 md:p-6 xl:grid-cols-[minmax(0,1fr)_320px]"
+      >
         <section className="min-w-0">
           {error && (
             <div className="mb-4 flex items-start gap-2 rounded-md border border-red/30 bg-red/10 px-3 py-2 text-sm text-red">
@@ -799,7 +1083,7 @@ export default function KnowledgeTraining() {
             </div>
           )}
 
-          {isResume && studyMode === "new" && (!currentCard || showResumeIndex) ? (
+          {isResume && studyMode === "new" && ((!currentCard && !generating) || showResumeIndex) ? (
             <div className="space-y-4">
               {resumePanel}
               {resumeIndex && (
@@ -823,6 +1107,59 @@ export default function KnowledgeTraining() {
                 </div>
               )}
             </div>
+          ) : !currentCard && generating ? (
+            <Card interactive={false} className="overflow-hidden" aria-busy="true" aria-label="正在生成训练卡片">
+              <div className="sig-progress">
+                <div className="sig-progress-fill w-1/3 animate-pulse" />
+              </div>
+              <CardContent className="space-y-5 p-4 md:p-6">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex gap-2">
+                    <div className="sig-skeleton h-8 w-20" />
+                    <div className="sig-skeleton h-8 w-20" />
+                  </div>
+                  <div className="sig-skeleton h-8 w-20" />
+                </div>
+                <div className="space-y-3 border-b border-border pb-4">
+                  <div className="flex gap-2">
+                    <div className="sig-skeleton h-5 w-14" />
+                    <div className="sig-skeleton h-5 w-16" />
+                    <div className="sig-skeleton h-5 w-24" />
+                  </div>
+                  <div className="sig-skeleton h-7 w-2/3" />
+                </div>
+                <div className="sig-skeleton h-28 w-full" />
+                <div className="sig-skeleton h-24 w-full" />
+                <div className="flex items-center justify-between border-t border-border pt-4">
+                  <div className="flex gap-2">
+                    <div className="sig-skeleton h-8 w-20" />
+                    <div className="sig-skeleton h-8 w-20" />
+                  </div>
+                  <div className="flex gap-2">
+                    <div className="sig-skeleton h-8 w-20" />
+                    <div className="sig-skeleton h-8 w-20" />
+                    <div className="sig-skeleton h-8 w-20" />
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+          ) : cards.length > 0 && stageCards.length === 0 ? (
+            <Card interactive={false} className="min-h-[320px]">
+              <CardContent className="flex min-h-[320px] flex-col items-center justify-center p-6 text-center">
+                <Layers className="mb-3 h-9 w-9 text-dim" />
+                <h2 className="mb-2 text-base font-semibold">当前筛选条件下暂无卡片</h2>
+                <p className="max-w-md text-sm leading-6 text-dim">
+                  当前共有 {cards.length} 张卡片，但没有匹配所选熟悉度筛选的卡片。
+                </p>
+                <Button
+                  variant="outline"
+                  className="mt-5"
+                  onClick={() => handleSavedFilterChange("all")}
+                >
+                  显示全部卡片
+                </Button>
+              </CardContent>
+            </Card>
           ) : !currentCard ? (
             <Card interactive={false} className="min-h-[420px]">
               <CardContent className="flex min-h-[420px] flex-col items-center justify-center p-6 text-center">
@@ -871,6 +1208,17 @@ export default function KnowledgeTraining() {
                       开始训练
                     </Button>
                   </>
+                ) : selectedInfo?.enabled === false ? (
+                  <>
+                    <FileText className="mb-3 h-9 w-9 text-dim" />
+                    <h2 className="mb-2 text-base font-semibold">该知识领域当前已停用训练</h2>
+                    <p className="max-w-md text-sm leading-6 text-dim">
+                      停用后不会从此领域抽取新卡片；如需恢复参与训练，请在自有知识库中开启开关。已保存或到期的卡片仍可切换上方「到期复习 / 已保存」继续查看。
+                    </p>
+                    <Button asChild size="sm" variant="outline" className="mt-4">
+                      <Link to={`/knowledge?topic=${encodeURIComponent(selected)}`}>前往自有知识库开启</Link>
+                    </Button>
+                  </>
                 ) : (
                   <>
                     <FileText className="mb-3 h-9 w-9 text-dim" />
@@ -883,161 +1231,87 @@ export default function KnowledgeTraining() {
               </CardContent>
             </Card>
           ) : (
-            <Card interactive={false}>
-              <CardContent className="p-4 md:p-6">
-                <div role="group" aria-label="卡片学习方式" className="mb-4 flex gap-2">
-                  <Button size="sm" variant={presentation === "test" ? "default" : "outline"} aria-pressed={presentation === "test"}
-                    onClick={() => { setPresentation("test"); setRevealedAnswers({}); setRevealedHints({}); }}>先自测</Button>
-                  <Button size="sm" variant={presentation === "learn" ? "default" : "outline"} aria-pressed={presentation === "learn"}
-                    onClick={() => setPresentation("learn")}>先学习</Button>
-                </div>
-                <div className="mb-5 flex flex-col gap-3 border-b border-border pb-4 md:flex-row md:items-start md:justify-between">
-                  <div className="min-w-0">
-                    <div className="mb-2 flex flex-wrap items-center gap-2">
-                      <Badge variant="outline" className="font-mono text-[10px]">
-                        {currentIndex + 1}/{cards.length}
-                      </Badge>
-                      <Badge variant="outline" className={cn("text-[10px]", familiarityClass(familiarity[currentCard.id]))}>
-                        {familiarityLabel(familiarity[currentCard.id])}
-                      </Badge>
-                      {currentCard.tags.map((tag) => (
-                        <Badge key={tag} variant="blue" className="text-[10px]">{tag}</Badge>
-                      ))}
-                    </div>
-                    <h2 className="text-xl font-semibold leading-tight tracking-normal">{currentCard.title}</h2>
-                    {currentCard.resume_link && (
-                      <div className="mt-2 flex items-center gap-1.5 text-xs text-primary">
-                        <Target size={13} />
-                        <span className="truncate">
-                          简历 · {currentCard.resume_link.anchor_title} → {currentCard.resume_link.point_name}
-                        </span>
-                        {(currentCard.resume_link.ai_supplement || currentCard.topic === RESUME_SUPPLEMENT_TOPIC) && (
-                          <Badge variant="outline" className="shrink-0 border-orange/40 text-[10px] text-orange">
-                            AI 补写知识 · 建议核对
-                          </Badge>
-                        )}
-                      </div>
-                    )}
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-dim">
-                      <FileText size={13} />
-                      <span className="truncate">
-                        {isResume && availability[currentCard.topic]
-                          ? `${availability[currentCard.topic].name} / `
-                          : ""}
-                        {sourceLabel(currentCard)}
-                      </span>
-                      {!currentCard.resume_link && currentCard.topic === RESUME_SUPPLEMENT_TOPIC && (
-                        <Badge variant="outline" className="shrink-0 border-orange/40 text-[10px] text-orange">
-                          AI 补写知识 · 建议核对
-                        </Badge>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 gap-2">
-                    {isResume && studyMode === "new" && (
-                      <Button variant="outline" size="sm" onClick={() => setShowResumeIndex(true)} disabled={generating}>
-                        <Target />
-                        简历索引
-                      </Button>
-                    )}
-                    <Button variant="outline" size="sm" onClick={startSession} disabled={generating || !canStart}>
-                      <RefreshCw />
-                      {studyMode === "review" ? "刷新到期" : studyMode === "saved" ? "刷新" : "换一组"}
-                    </Button>
-                  </div>
-                </div>
-
-                <div className="space-y-5">
-                  <section className="rounded-md border border-primary/35 bg-primary/5 p-3">
-                    <div className="mb-1.5 flex items-center gap-2 text-sm font-semibold"><HelpCircle size={15} className="text-primary" />自测问题</div>
-                    <CardMarkdown className="text-text">{currentCard.question}</CardMarkdown>
-                    {presentation === "test" && <Button variant="outline" size="sm" className="mt-3" aria-expanded={!!revealedHints[currentCard.id]}
-                      onClick={() => setRevealedHints(previous => ({ ...previous, [currentCard.id]: !previous[currentCard.id] }))}>
-                      {revealedHints[currentCard.id] ? "收起知识提示" : "展开知识提示"}</Button>}
-                  </section>
-                  {(presentation === "learn" || revealedHints[currentCard.id] || revealedAnswers[currentCard.id]) && <>
-                  {currentCard.mnemonic && (
-                    <section className="flex items-start gap-2 rounded-md border border-primary/35 bg-primary/10 px-3 py-2.5">
-                      <Lightbulb size={15} className="mt-0.5 shrink-0 text-primary" />
-                      <div className="text-sm leading-6">
-                        <span className="mr-2 font-semibold">记忆口诀</span>
-                        <span className="text-text">{currentCard.mnemonic}</span>
-                      </div>
-                    </section>
-                  )}
-                  <section>
-                    <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
-                      <Brain size={15} className="text-primary" />
-                      核心知识
-                    </div>
-                    <div className="rounded-md border border-border/60 bg-secondary/30 px-3 py-3">
-                      <CardMarkdown>{normalizeKnowledgeMarkdown(currentCard.knowledge)}</CardMarkdown>
-                    </div>
-                  </section>
-
-                  <section className="rounded-md border border-border/70 bg-secondary/20 p-3">
-                    <div className="mb-1.5 text-sm font-semibold">例子</div>
-                    <CardMarkdown>{currentCard.example}</CardMarkdown>
-                  </section>
-
-                  </>}
-
-                  <section className="rounded-md border border-border/70 p-3">
-                    <div className="mb-3 flex items-center justify-between gap-2">
-                      <div className="text-sm font-semibold">参考答案</div>
-                      <Button variant="outline" size="sm" onClick={revealCurrent} aria-expanded={!!revealedAnswers[currentCard.id]}>
-                        {revealedAnswers[currentCard.id] ? <EyeOff /> : <Eye />}
-                        {revealedAnswers[currentCard.id] ? "隐藏答案" : "查看答案"}
-                      </Button>
-                    </div>
-                    {revealedAnswers[currentCard.id] ? (
-                      <CardMarkdown>{currentCard.answer}</CardMarkdown>
-                    ) : (
-                      <div className="rounded-md bg-secondary/40 px-3 py-5 text-center text-sm text-dim">
-                        答案已隐藏，先在脑中复述后再查看。
-                      </div>
-                    )}
-                  </section>
-                </div>
-
-                <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
-                  <div className="flex gap-2">
-                    <Button variant="outline" size="sm" onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))} disabled={currentIndex === 0}>
-                      <ChevronLeft /> 上一张
-                    </Button>
-                    <Button variant="outline" size="sm" onClick={() => setCurrentIndex((i) => Math.min(cards.length - 1, i + 1))} disabled={currentIndex >= cards.length - 1}>
-                      下一张 <ChevronRight />
-                    </Button>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <span className="text-xs text-dim w-full">本次熟悉度为自评，用于安排知识卡复习</span>
-                    <Button variant={familiarity[currentCard.id] === "known" ? "default" : "outline"} size="sm" onClick={() => setCardFamiliarity("known")} disabled={reviewingCardId === currentCard.id}>
-                      <CheckCircle2 /> 已掌握
-                    </Button>
-                    <Button variant={familiarity[currentCard.id] === "uncertain" ? "default" : "outline"} size="sm" onClick={() => setCardFamiliarity("uncertain")} disabled={reviewingCardId === currentCard.id}>
-                      <HelpCircle /> 模糊
-                    </Button>
-                    <Button variant={familiarity[currentCard.id] === "unknown" ? "default" : "outline"} size="sm" onClick={() => setCardFamiliarity("unknown")} disabled={reviewingCardId === currentCard.id}>
-                      <XCircle /> 不会
-                    </Button>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
+            <KnowledgeCardStage
+              card={currentCard}
+              cardsCount={stageCards.length}
+              currentIndex={effectiveIndex}
+              navDir={navDir}
+              presentation={presentation}
+              onPresentationChange={(next) => {
+                if (next === "test") {
+                  setPresentation("test");
+                  setRevealedAnswers({});
+                  setRevealedHints({});
+                } else {
+                  setPresentation("learn");
+                }
+              }}
+              showHints={presentation === "learn" || !!revealedHints[currentCard.id]}
+              hintsRevealed={!!revealedHints[currentCard.id]}
+              onToggleHints={toggleHintCurrent}
+              showAnswer={!!revealedAnswers[currentCard.id]}
+              onToggleAnswer={revealCurrent}
+              currentFamiliarity={familiarity[currentCard.id]}
+              reviewing={reviewingCardId === currentCard.id}
+              onRate={setCardFamiliarity}
+              autoAdvance={autoAdvance}
+              onAutoAdvanceChange={setAutoAdvance}
+              onPrev={() => selectCardIndex(Math.max(0, effectiveIndex - 1))}
+              onNext={() => selectCardIndex(Math.min(stageCards.length - 1, effectiveIndex + 1))}
+              canPrev={effectiveIndex > 0}
+              canNext={effectiveIndex < stageCards.length - 1}
+              isResume={isResume}
+              studyMode={studyMode}
+              topicName={availability[currentCard.topic]?.name}
+              generating={generating}
+              canStart={canStart}
+              onShowResumeIndex={() => setShowResumeIndex(true)}
+              onRefreshSession={startSession}
+              roundComplete={roundComplete}
+              markedStats={markedStats}
+              onRetryWeak={handleRetryWeak}
+              isRetryWeak={retryWeakIds !== null}
+              onExitRetryWeak={handleExitRetryWeak}
+            />
           )}
         </section>
 
         <aside className="sig-workspace-rail min-w-0 xl:sticky xl:top-0 xl:self-start">
           <Card interactive={false}>
             <CardContent className="p-4">
-              <div className="mb-3 flex items-center justify-between gap-2">
+              <div className="mb-2 flex items-center justify-between gap-2">
                 <div className="text-sm font-semibold">
-                  {studyMode === "review" ? "到期卡片" : studyMode === "saved" ? "已保存卡片" : "本轮卡片"}
+                  {retryWeakIds !== null
+                    ? "重练未掌握"
+                    : studyMode === "review"
+                      ? "到期卡片"
+                      : studyMode === "saved"
+                        ? "已保存卡片"
+                        : "本轮卡片"}
                 </div>
-                <Badge variant="outline" className="font-mono text-[10px]">
-                  {studyMode === "new" ? `${cards.length}/${count}` : cards.length}
+                <Badge variant="outline" className="sig-num text-[10px]">
+                  {retryWeakIds !== null
+                    ? `${stageCards.length}/${cards.length}`
+                    : studyMode === "new"
+                      ? `${cards.length}/${count}`
+                      : studyMode === "saved" && savedFilter !== "all"
+                        ? `${stageCards.length}/${cards.length}`
+                        : cards.length}
                 </Badge>
               </div>
+              {stageCards.length > 0 && (
+                <div className="mb-3 space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-dim">
+                    <span>已标记进度</span>
+                    <span className="sig-num">
+                      {sessionRatedCount}/{stageCards.length}
+                    </span>
+                  </div>
+                  <div className="sig-progress">
+                    <div className="sig-progress-fill" style={{ width: `${ratedPct}%` }} />
+                  </div>
+                </div>
+              )}
               <div className="mb-4 grid grid-cols-3 gap-2 text-center text-xs">
                 <div className="rounded-md border border-green/30 bg-green/10 px-2 py-2 text-green">
                   <div className="font-mono text-base">{markedStats.known}</div>
@@ -1053,28 +1327,79 @@ export default function KnowledgeTraining() {
                 </div>
               </div>
 
+              {studyMode === "saved" && cards.length > 0 && (
+                <div role="group" aria-label="熟悉度筛选" className="mb-3 flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      { value: "all", label: "全部" },
+                      { value: "known", label: "已掌握" },
+                      { value: "uncertain", label: "模糊" },
+                      { value: "unknown", label: "不会" },
+                      { value: "unmarked", label: "未标记" },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.value}
+                      type="button"
+                      onClick={() => handleSavedFilterChange(item.value)}
+                      aria-pressed={savedFilter === item.value && retryWeakIds === null}
+                      className={cn(
+                        "rounded border px-2 py-0.5 text-[11px] transition-colors",
+                        savedFilter === item.value && retryWeakIds === null
+                          ? "border-primary bg-primary/15 text-primary font-medium"
+                          : "border-border text-dim hover:text-text",
+                      )}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {cards.length === 0 ? (
                 <div className="rounded-md border border-dashed border-border px-3 py-8 text-center text-sm text-dim">
                   生成后会显示卡片目录。
                 </div>
+              ) : stageCards.length === 0 ? (
+                <div className="rounded-md border border-dashed border-border px-3 py-6 text-center text-xs text-dim">
+                  当前筛选下暂无卡片。
+                </div>
               ) : (
                 <div className="max-h-[52vh] space-y-1.5 overflow-y-auto pr-1">
-                  {cards.map((card, idx) => (
-                    <button
-                      key={card.id}
-                      className={cn(
-                        "w-full rounded-md border px-3 py-2 text-left text-sm transition-colors",
-                        idx === currentIndex ? "border-primary bg-primary/10" : "border-border bg-secondary/20 hover:bg-secondary/50",
-                      )}
-                      onClick={() => setCurrentIndex(idx)}
-                    >
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-[11px] text-dim">{idx + 1}</span>
-                        <span className="min-w-0 flex-1 truncate">{card.title}</span>
-                      </div>
-                      <div className="mt-1 text-[11px] text-dim">{familiarityLabel(familiarity[card.id])}</div>
-                    </button>
-                  ))}
+                  {stageCards.map((card, stageIdx) => {
+                    const cardFam = familiarity[card.id];
+                    const due = isCardDue(card);
+                    return (
+                      <button
+                        key={card.id}
+                        type="button"
+                        className={cn(
+                          "w-full rounded-md border px-3 py-2 text-left text-sm transition-colors",
+                          stageIdx === effectiveIndex
+                            ? "border-primary bg-primary/10"
+                            : "border-border bg-secondary/20 hover:bg-secondary/50",
+                        )}
+                        onClick={() => selectCardIndex(stageIdx)}
+                      >
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={cn("h-2 w-2 shrink-0 rounded-full", familiarityDotClass(cardFam))}
+                            aria-hidden="true"
+                          />
+                          <span className="font-mono text-[11px] text-dim">{stageIdx + 1}</span>
+                          <span className="min-w-0 flex-1 truncate">
+                            <VectorEmojiText text={card.title || card.question} />
+                          </span>
+                          {due && (
+                            <span className="shrink-0 rounded border border-red/40 bg-red/10 px-1 py-0.5 text-[10px] leading-none text-red">
+                              到期
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 pl-4 text-[11px] text-dim">{familiarityLabel(cardFam)}</div>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </CardContent>

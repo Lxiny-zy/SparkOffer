@@ -196,8 +196,8 @@ class DrillPipeline:
             stats = self.ctx.get("retrieval_stats")
             if stats is not None:
                 rerank_seg = {
-                    "applied": " · 重排 ✓ 生效",
-                    "degraded": " · 重排 ⚠ 降级",
+                    "applied": " · 重排已生效",
+                    "degraded": " · 重排已降级",
                     "off": " · 重排 未启用",
                 }.get(stats.reranker_status, "")
                 return (
@@ -458,17 +458,17 @@ class DrillPipeline:
         chunks = self.ctx.get("knowledge_chunks", 0)
         if not self.ctx.get("knowledge_ctx") or chunks == 0:
             return (
-                "⚠️ 本次知识库未召回任何相关内容。"
+                "注意：本次知识库未召回任何相关内容。"
                 "请凭你的领域常识自主出题，**不要**在题目里引用知识库、"
                 "也不要使用「参考资料中提到」这类措辞。"
             )
         if chunks < 3:
             return (
-                f"ℹ️ 知识库召回稀疏（仅 {chunks} 段），仅供辅助判断深度。"
+                f"提示：知识库召回稀疏（仅 {chunks} 段），仅供辅助判断深度。"
                 "可适当超出召回内容出题，但不要把这几段当作题面来源。"
             )
         return (
-            f"✓ 知识库召回 {chunks} 段相关内容，可用于把握技术深度边界。"
+            f"知识库已召回 {chunks} 段相关内容，可用于把握技术深度边界。"
             "出题角度仍需独立设计，禁止照搬原文。"
         )
 

@@ -23,7 +23,7 @@ from backend.storage.algorithm import list_algorithm_cards
 from backend.storage.assistant_chats import save_message
 from backend.spaced_repetition import get_due_reviews
 from backend.vector_memory import search_memory
-from backend.indexer import load_topics, retrieve_topic_context
+from backend.indexer import filter_enabled_topics, load_topics, retrieve_topic_context, is_topic_enabled
 from backend.utils.sse_helpers import (
     chunk_text,
     chunk_reasoning,
@@ -306,8 +306,12 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         if mode == "job_prep":
             return {"action": "navigate", "path": "/job-prep"}
         topic = args.get("topic") if mode == "topic_drill" else None
-        if mode == "topic_drill" and topic not in load_topics(user_id):
-            return tool_error("invalid_topic", "该训练领域不存在，请先查询可用领域。")
+        if mode == "topic_drill":
+            topics = load_topics(user_id)
+            if topic not in topics:
+                return tool_error("invalid_topic", "该训练领域不存在，请先查询可用领域。")
+            if not is_topic_enabled(topics[topic]):
+                return tool_error("topic_disabled", "该知识领域当前未启用训练，请先在知识库页面开启。")
         from backend.storage.assistant_actions import create_action
         action_id = await asyncio.to_thread(create_action, user_id, mode, topic)
         return {
@@ -351,8 +355,24 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         topics = load_topics(user_id)
         if not topics:
             return {"data": "还没有训练领域，可以在题库页面添加。"}
-        names = [f"{v.get('name', k)} ({k})" for k, v in topics.items()]
-        return {"data": "可用训练领域: " + ", ".join(names)}
+        enabled_names = [
+            f"{v.get('name', k)} ({k})"
+            for k, v in topics.items()
+            if is_topic_enabled(v)
+        ]
+        disabled_names = [
+            f"{v.get('name', k)} ({k})"
+            for k, v in topics.items()
+            if not is_topic_enabled(v)
+        ]
+        parts = []
+        if enabled_names:
+            parts.append("已启用训练领域: " + ", ".join(enabled_names))
+        else:
+            parts.append("当前没有已启用训练的领域（可在知识库页面开启）")
+        if disabled_names:
+            parts.append("已停用（未参与训练）: " + ", ".join(disabled_names))
+        return {"data": "；".join(parts)}
 
     elif name == "list_favorites":
         result = list_favorites(user_id=user_id, topic=args.get("topic"), limit=5)
@@ -479,10 +499,17 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
 
     elif name == "get_due_reviews":
         topic = args.get("topic")
+        topics = load_topics(user_id)
         due = get_due_reviews(user_id, topic=topic)
+        disabled_note = ""
+        if not topic:
+            enabled_keys = set(filter_enabled_topics(topics))
+            due = [wp for wp in due if wp.get("topic") in enabled_keys]
+        elif topic in topics and not is_topic_enabled(topics[topic]):
+            disabled_note = "（该领域当前已停用训练）"
         if not due:
-            return {"data": f"{'该领域' if topic else ''}没有到期需要复习的薄弱点，继续保持！"}
-        lines = [f"到期需要复习的薄弱点 (共 {len(due)} 个):"]
+            return {"data": f"{'该领域' if topic else ''}没有到期需要复习的薄弱点{disabled_note}，继续保持！"}
+        lines = [f"到期需要复习的薄弱点{disabled_note} (共 {len(due)} 个):"]
         for wp in due:
             sr = wp.get("sr", {})
             line = f"- {wp.get('point', '?')}"
@@ -570,14 +597,14 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         if improved:
             lines.append(f"\n已改善的薄弱点 ({len(improved)} 个):")
             for w in improved[:8]:
-                lines.append(f"  ✓ {w.get('point', '?')}" + (f" [{w.get('topic', '')}]" if w.get("topic") else ""))
+                lines.append(f"  [已掌握] {w.get('point', '?')}" + (f" [{w.get('topic', '')}]" if w.get("topic") else ""))
 
         # Strong points
         strong = profile.get("strong_points", [])
         if strong:
             lines.append(f"\n强项 ({len(strong)} 个):")
             for s in strong[:8]:
-                lines.append(f"  ★ {s.get('point', '?')}" + (f" [{s.get('topic', '')}]" if s.get("topic") else ""))
+                lines.append(f"  [强项] {s.get('point', '?')}" + (f" [{s.get('topic', '')}]" if s.get("topic") else ""))
 
         # Stats summary
         stats = profile.get("stats", {})
@@ -665,7 +692,7 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         for i, wp in enumerate(weak_points, 1):
             line = f"\n{i}. {wp.get('point', '?')}"
             if wp.get("improved"):
-                line += " ✓已改善"
+                line += "（已改善）"
             lines.append(line)
             details = []
             if wp.get("topic"):
@@ -696,6 +723,9 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         query = args.get("query", "")
         if not topic or not query:
             return {"data": "请提供领域和查询内容。"}
+        topics = load_topics(user_id)
+        if (topics or settings.user_topics_path(user_id).exists()) and topic not in topics:
+            return tool_error("invalid_topic", "该知识领域不存在，请先查询可用领域。", retryable=False)
         try:
             results = await asyncio.wait_for(
                 asyncio.to_thread(
@@ -703,6 +733,8 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
                 ),
                 timeout=60.0,
             )
+        except ValueError:
+            return tool_error("invalid_topic", "该知识领域不存在，请先查询可用领域。", retryable=False)
         except asyncio.TimeoutError:
             logger.warning(f"Knowledge base query timed out (60s) for topic={topic}")
             return tool_error("retrieval_timeout", "知识库查询超时，请稍后重试。", retryable=True)
@@ -1036,6 +1068,9 @@ def generate_welcome_back(user_id: str) -> str | None:
     try:
         due = get_due_reviews(user_id)
         if due:
+            enabled_keys = set(filter_enabled_topics(load_topics(user_id)))
+            due = [wp for wp in due if wp.get("topic") in enabled_keys]
+        if due:
             parts.append(f"对了，你有 **{len(due)} 个知识点**到期需要复习了，要不要现在看看？")
     except Exception:
         pass
@@ -1048,9 +1083,9 @@ def generate_welcome_back(user_id: str) -> str | None:
             if h.get("avg_score") is not None
         ]
         if len(recent) >= 2 and recent[-1] > recent[0]:
-            parts.append("最近的分数一直在进步呢，继续保持！💪")
+            parts.append("最近的分数一直在进步呢，继续保持！")
 
     if not parts:
         return None
 
-    return "欢迎回来呀～ 🐟\n" + "\n".join(parts)
+    return "欢迎回来呀～\n" + "\n".join(parts)

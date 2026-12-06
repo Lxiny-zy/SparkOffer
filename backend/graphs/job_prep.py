@@ -12,7 +12,7 @@ from collections.abc import AsyncGenerator
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from backend.config import settings
-from backend.indexer import retrieve_resume_chunks, load_topics
+from backend.indexer import retrieve_resume_chunks, load_topics, filter_enabled_topics
 from backend.graphs.rag_retrieval import retrieve_for_job_prep
 from backend.llm_provider import get_langchain_llm
 from backend.memory import get_profile_summary
@@ -68,7 +68,7 @@ def _match_jd_topics(jd_text: str, user_id: str) -> list[str]:
     """Knowledge topics to retrieve from for a JD. Falls back to the first few
     topics on a miss so retrieval still has material to work with — safe here
     because this context is read-only (writeback uses a stricter matcher)."""
-    topics = load_topics(user_id)
+    topics = filter_enabled_topics(load_topics(user_id))
     if not topics:
         return []
     return _match_topics_in_text(jd_text, topics) or list(topics.keys())[:3]

@@ -8,7 +8,7 @@ const badgeVariants = cva(
     variants: {
       variant: {
         default: "sig-badge-accent",
-        secondary: "",
+        secondary: "bg-secondary border-[color:var(--sig-line)] text-dim",
         destructive: "sig-badge-danger",
         success: "sig-badge-success",
         warning: "sig-badge-warning",

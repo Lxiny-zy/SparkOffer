@@ -1,28 +1,20 @@
 import { useEffect, useState } from "react";
 import {
-  Activity,
   CheckCircle2,
   ChevronDown,
   CircleDashed,
-  Clock,
-  FileText,
   Layers,
   Loader2,
   RefreshCw,
   Sparkles,
   XCircle,
 } from "lucide-react";
-import type {
-  ChunkCounts,
-  KnowledgeStats,
-  RebuildTaskStatus,
-} from "../../api/interview";
+import type { RebuildTaskStatus } from "../../api/interview";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import type { TopicInfo } from "../../types/api";
-import { formatAbsoluteTime, formatRelativeTime } from "./knowledgeUtils";
 
 export function RebuildToolbarMenu({
   topics,
@@ -31,6 +23,7 @@ export function RebuildToolbarMenu({
   submitting,
   hasActiveTask,
   onRebuildCurrent,
+  onForceRebuildCurrent,
   onRebuildAll,
 }: {
   topics: Record<string, TopicInfo>;
@@ -38,7 +31,8 @@ export function RebuildToolbarMenu({
   rebuildTasks: RebuildTaskStatus[];
   submitting: boolean;
   hasActiveTask: boolean;
-  onRebuildCurrent: () => void;
+  onRebuildCurrent?: () => void;
+  onForceRebuildCurrent?: () => void;
   onRebuildAll: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -54,9 +48,9 @@ export function RebuildToolbarMenu({
   }, [open]);
 
   return (
-    <div className="sig-workspace-toolbar ml-auto pr-1 relative flex items-center gap-2">
+    <div className="relative flex items-center gap-2">
       {hasActiveTask && (
-        <div className="hidden lg:flex items-center gap-2 text-xs text-dim px-3 py-1.5 rounded-md bg-primary/8 border border-primary/20 max-w-[280px]">
+        <div className="hidden lg:flex items-center gap-2 text-xs text-dim px-3 py-1.5 rounded-md bg-primary/8 border border-primary/20 max-w-[260px]">
           <Loader2 size={14} className="animate-spin text-primary shrink-0" />
           <span className="truncate">
             {(() => {
@@ -77,44 +71,72 @@ export function RebuildToolbarMenu({
         aria-haspopup="menu"
         onClick={() => setOpen((v) => !v)}
         disabled={topicKeys.length === 0 || submitting || hasActiveTask}
-        title={hasActiveTask ? "已有构建任务在跑" : "重新向量化知识库"}
+        title={hasActiveTask ? "已有构建任务在跑" : "管理向量索引"}
       >
         {submitting ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
-        <span className="hidden sm:inline">{hasActiveTask ? "构建中..." : "初始化向量库"}</span>
+        <span className="hidden sm:inline">{hasActiveTask ? "构建中..." : "向量索引"}</span>
         <ChevronDown size={12} />
       </Button>
       {open && (
         <>
           <div className="fixed inset-0 z-30" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-full mt-1 z-40 w-64 bg-card border border-border rounded-md shadow-lg overflow-hidden animate-fade-in">
+          <div className="absolute right-0 top-full mt-1 z-40 w-68 bg-card border border-border rounded-md shadow-lg overflow-hidden animate-fade-in">
+            {selected && onRebuildCurrent && (
+              <>
+                <button
+                  type="button"
+                  className="w-full px-4 py-2.5 text-sm text-left hover:bg-secondary/60 flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  onClick={() => {
+                    setOpen(false);
+                    onRebuildCurrent();
+                  }}
+                  disabled={hasActiveTask}
+                >
+                  <RefreshCw size={14} className="text-primary shrink-0" />
+                  <div className="flex-1 min-w-0">
+                    <div>重建当前领域（增量）</div>
+                    <div className="text-[11px] text-dim truncate">
+                      {topics[selected]?.name || selected}，只嵌入变更文件
+                    </div>
+                  </div>
+                </button>
+                {onForceRebuildCurrent && (
+                  <>
+                    <div className="h-px bg-border" />
+                    <button
+                      type="button"
+                      className="w-full px-4 py-2.5 text-sm text-left hover:bg-secondary/60 flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                      onClick={() => {
+                        setOpen(false);
+                        onForceRebuildCurrent();
+                      }}
+                      disabled={hasActiveTask}
+                    >
+                      <Layers size={14} className="text-primary shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <div>强制全量重建当前领域</div>
+                        <div className="text-[11px] text-dim truncate">
+                          清空该领域向量并全部重嵌入
+                        </div>
+                      </div>
+                    </button>
+                  </>
+                )}
+                <div className="h-px bg-border" />
+              </>
+            )}
             <button
-              className="w-full px-4 py-2.5 text-sm text-left hover:bg-secondary/60 flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-              onClick={() => {
-                setOpen(false);
-                onRebuildCurrent();
-              }}
-              disabled={!selected || hasActiveTask}
-            >
-              <RefreshCw size={14} className="text-primary" />
-              <div className="flex-1">
-                <div>重建当前模块（增量）</div>
-                <div className="text-[11px] text-dim">
-                  {selected ? `${topics[selected]?.name}，只嵌入变更文件` : "未选择"}
-                </div>
-              </div>
-            </button>
-            <div className="h-px bg-border" />
-            <button
-              className="w-full px-4 py-2.5 text-sm text-left hover:bg-secondary/60 flex items-center gap-2 disabled:opacity-50"
+              type="button"
+              className="w-full px-4 py-2.5 text-sm text-left hover:bg-secondary/60 flex items-center gap-2 disabled:opacity-50 cursor-pointer"
               onClick={() => {
                 setOpen(false);
                 onRebuildAll();
               }}
               disabled={hasActiveTask}
             >
-              <Sparkles size={14} className="text-primary" />
-              <div className="flex-1">
-                <div>全量重建（所有模块）</div>
+              <Sparkles size={14} className="text-primary shrink-0" />
+              <div className="flex-1 min-w-0">
+                <div>全量重建（所有领域）</div>
                 <div className="text-[11px] text-dim">{topicKeys.length} 个领域，清空后全部重嵌入</div>
               </div>
             </button>
@@ -217,104 +239,6 @@ export function RebuildTasksCard({
               </div>
             );
           })}
-        </div>
-      </CardContent>
-    </Card>
-  );
-}
-
-export function KnowledgeEvolutionCard({
-  stats,
-  chunkCounts,
-  onRefresh,
-}: {
-  stats: KnowledgeStats | null;
-  chunkCounts: ChunkCounts | null;
-  onRefresh: () => void;
-}) {
-  if (!stats) return null;
-  return (
-    <Card
-      className="mb-4"
-      style={{
-        borderColor: "color-mix(in srgb, var(--sig-accent) 25%, transparent)",
-        background: "color-mix(in srgb, var(--sig-accent) 4%, transparent)",
-      }}
-    >
-      <CardContent className="p-3.5 md:p-4">
-        <div className="flex items-start gap-3 flex-wrap">
-          <div className="w-9 h-9 rounded-md bg-primary/10 text-primary flex items-center justify-center shrink-0">
-            <Activity size={16} />
-          </div>
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2 flex-wrap mb-1.5">
-              <span className="text-[13px] font-semibold text-text">知识进化状态</span>
-              {stats.evolution_count > 0 ? (
-                <Badge variant="outline" className="text-[10px] bg-green/10 border-green/30 text-green">
-                  已沉淀 {stats.evolution_count} 次
-                </Badge>
-              ) : (
-                <Badge variant="outline" className="text-[10px] text-dim">
-                  暂无自动沉淀
-                </Badge>
-              )}
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1 text-[12px] text-dim">
-              <div className="flex items-center gap-1.5" title={formatAbsoluteTime(stats.last_evolved_at)}>
-                <Sparkles size={12} className="text-primary/70" />
-                <span>最近自我进化：</span>
-                <span className={cn("font-mono", stats.last_evolved_at ? "text-text" : "text-dim/60")}>
-                  {stats.last_evolved_at ? formatRelativeTime(stats.last_evolved_at) : "—"}
-                </span>
-                {stats.last_evolved_file && (
-                  <span className="text-dim/70 truncate">· {stats.last_evolved_file}</span>
-                )}
-              </div>
-              <div className="flex items-center gap-1.5" title={formatAbsoluteTime(stats.last_any_update_at)}>
-                <Clock size={12} className="text-tertiary/70" />
-                <span>任意更新：</span>
-                <span className={cn("font-mono", stats.last_any_update_at ? "text-text" : "text-dim/60")}>
-                  {stats.last_any_update_at ? formatRelativeTime(stats.last_any_update_at) : "—"}
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5" title={formatAbsoluteTime(stats.last_high_freq_at)}>
-                <FileText size={12} className="text-orange/80" />
-                <span>高频题库更新：</span>
-                <span className={cn("font-mono", stats.last_high_freq_at ? "text-text" : "text-dim/60")}>
-                  {stats.last_high_freq_at ? formatRelativeTime(stats.last_high_freq_at) : "—"}
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <FileText size={12} className="text-info/80" />
-                <span>文件总数：</span>
-                <span className="font-mono text-text">{stats.file_count}</span>
-              </div>
-              <div className="flex items-center gap-1.5" title="知识库所有文件的总字数">
-                <FileText size={12} className="text-green/80" />
-                <span>总字数：</span>
-                <span className="font-mono text-text">
-                  {stats.total_chars >= 10000
-                    ? `${(stats.total_chars / 10000).toFixed(1)} 万字`
-                    : `${stats.total_chars ?? 0} 字`}
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5" title="该模块向量化后的 chunk 数；括号内为全库总数">
-                <Layers size={12} className="text-primary/70" />
-                <span>向量块：</span>
-                <span className="font-mono text-text">{stats.chunk_count ?? 0}</span>
-                {chunkCounts && <span className="text-dim/70">（全库 {chunkCounts.total}）</span>}
-              </div>
-            </div>
-          </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-7 text-[11px] text-dim shrink-0"
-            onClick={onRefresh}
-            title="刷新统计"
-          >
-            刷新
-          </Button>
         </div>
       </CardContent>
     </Card>

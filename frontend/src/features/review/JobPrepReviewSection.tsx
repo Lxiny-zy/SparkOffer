@@ -1,15 +1,16 @@
 import { BookOpen, BriefcaseBusiness, RefreshCw, Star } from "lucide-react";
 import { Markdown } from "../../components/ChatBubble";
-import { formatQuestionLabel } from "@/lib/question";
-import { getScoreBand } from "@/lib/badge-presets";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import type { Overall, Question, Score } from "../../types/api";
 import {
   DimensionScores,
+  HeroOverview,
   PointList,
-  ScorePill,
+  QMetaRow,
+  SectionHeading,
+  StatStrip,
+  TimelineNode,
 } from "./ReviewLayoutPrimitives";
 import { JOB_PREP_DIMENSION_LABELS } from "./reviewUtils";
 import { useReviewQuestionActions } from "./useReviewQuestionActions";
@@ -38,6 +39,9 @@ export function JobPrepReviewSection({
   const scoreMap: Record<string | number, Score> = {};
   for (const s of scores || []) scoreMap[s.question_id] = s;
   const avgScore = overall?.avg_score ?? "-";
+  const totalQ = questions?.length || 0;
+  const answered = answers?.filter((a) => a.answer).length || 0;
+  const skipped = totalQ - answered;
 
   const { refAnswers, refLoading, handleRefAnswer, favorited, favLoading, handleFavorite } =
     useReviewQuestionActions({
@@ -50,49 +54,32 @@ export function JobPrepReviewSection({
 
   return (
     <>
-      <Card className="mb-6">
-        <CardContent className="p-5 md:p-8">
-          <div className="flex items-start justify-between gap-4 flex-wrap mb-4">
-            <div>
-              <div className="flex items-center gap-2 mb-2">
-                <BriefcaseBusiness size={18} className="text-tertiary" />
-                <span className="text-lg font-semibold">
-                  {meta?.company ? `${meta.company} · ` : ""}
-                  {meta?.position || "目标岗位"}
-                </span>
-              </div>
-              {meta?.preview?.role_summary && (
-                <div className="text-sm text-dim leading-relaxed">{meta.preview.role_summary}</div>
-              )}
-            </div>
-            <div className="text-right">
-              <div
-                className="sig-num text-[32px] font-bold"
-                style={{ color: typeof avgScore === "number" ? getScoreBand(avgScore).color : "var(--text)" }}
-              >
-                {avgScore}
-              </div>
-              <div className="sig-mono text-xs text-dim">/10</div>
-            </div>
-          </div>
-
-          {overall?.summary && <div className="text-[15px] leading-[1.8] text-text mb-4">{overall.summary}</div>}
-          {overall?.role_fit_summary && (
+      <HeroOverview
+        eyebrow="JOB PREP REVIEW"
+        title={`${meta?.company ? `${meta.company} · ` : ""}${meta?.position || "目标岗位"}`}
+        subtitle={meta?.preview?.role_summary}
+        summary={overall?.summary}
+        avgScore={avgScore}
+        icon={<BriefcaseBusiness size={14} className="text-tertiary" />}
+        accent="tertiary"
+        rightExtra={
+          overall?.role_fit_summary ? (
             <div className="rounded-md bg-tertiary/8 border border-tertiary/20 px-4 py-3 text-sm leading-relaxed">
-              <div className="text-[13px] font-semibold text-tertiary mb-1.5">岗位匹配判断</div>
-              {overall.role_fit_summary}
+              <div className="sig-kicker text-tertiary mb-1.5">ROLE FIT</div>
+              <div>{overall.role_fit_summary}</div>
             </div>
-          )}
+          ) : undefined
+        }
+      />
 
-          <div className="flex flex-wrap gap-3 mt-4">
-            <Badge variant="secondary">共 {questions?.length || 0} 题</Badge>
-            <Badge variant="secondary">已答 {answers?.filter((a) => a.answer).length || 0} 题</Badge>
-            <Badge variant={meta?.use_resume ? "blue" : "secondary"}>
-              {meta?.use_resume ? "JD + 简历联动" : "仅 JD"}
-            </Badge>
-          </div>
-        </CardContent>
-      </Card>
+      <StatStrip
+        items={[
+          { label: "题目", value: totalQ, unit: "题" },
+          { label: "已答", value: answered, unit: "题", accent: "var(--green)" },
+          { label: "跳过", value: skipped, unit: "题", accent: skipped > 0 ? "var(--warning)" : undefined },
+          { label: "模式", value: meta?.use_resume ? "JD+简历" : "仅 JD", accent: meta?.use_resume ? "var(--tertiary)" : undefined },
+        ]}
+      />
 
       <DimensionScores
         dimensionScores={overall?.dimension_scores}
@@ -105,125 +92,139 @@ export function JobPrepReviewSection({
       <PointList title="薄弱点" items={overall?.new_weak_points} />
       <PointList title="亮点" items={overall?.new_strong_points} tone="green" />
 
-      <div className="text-base font-semibold mb-3 text-text">逐题复盘</div>
-      <div className="flex flex-col gap-4">
-        {(questions || []).map((q) => {
+      <SectionHeading eyebrow="QUESTION TIMELINE" title="逐题复盘" count={totalQ} accent="var(--tertiary)" />
+
+      <div className="relative">
+        {(questions || []).map((q, idx) => {
           const s: Record<string, any> = scoreMap[q.id] || {};
           const hasScore = s.score != null || (s.assessment && s.assessment !== "未作答");
           const answer = answerMap[q.id] || (hasScore ? "（答案未能恢复）" : "");
           const isSkipped = !answer;
+          const isLast = idx === totalQ - 1;
 
           return (
-            <Card key={q.id} className={isSkipped ? "opacity-60" : "animate-fade-in"}>
-              <CardContent className="p-4 md:p-6">
-                <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <Badge variant="outline" className="text-primary border-primary/30">
-                      {formatQuestionLabel(q.id)}
-                    </Badge>
-                    {q.category && <Badge variant="blue">{q.category}</Badge>}
-                    {q.focus_area && <Badge variant="secondary">{q.focus_area}</Badge>}
-                  </div>
-                  <ScorePill score={isSkipped ? null : s.score} />
-                </div>
+            <TimelineNode key={q.id} index={q.id} score={s.score} isSkipped={isSkipped} isLast={isLast}>
+              {isSkipped ? (
+                <Card className="animate-fade-in">
+                  <CardContent className="p-4 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <QMetaRow parts={["跳过", q.category, q.focus_area]} />
+                      <p className="text-sm text-dim truncate">{q.question}</p>
+                    </div>
+                    <span className="sig-kicker shrink-0">未作答</span>
+                  </CardContent>
+                </Card>
+              ) : (
+                <Card className="animate-fade-in">
+                  <CardContent className="p-4 md:p-5">
+                    <QMetaRow parts={[q.category, q.focus_area, q.difficulty ? `难度 ${q.difficulty}/5` : null]} />
+                    <div className="md-content question-md text-[15px] md:text-base leading-relaxed mb-3">
+                      <Markdown>{q.question}</Markdown>
+                    </div>
 
-                <div className="text-[15px] font-medium leading-relaxed mb-3 md-content question-md">
-                  <Markdown>{q.question}</Markdown>
-                </div>
+                    {q.intent && (
+                      <div className="mb-3 rounded-md bg-secondary/60 px-3.5 py-2.5 text-sm text-dim leading-relaxed">
+                        <span className="font-medium text-text">面试官在看什么：</span>
+                        {q.intent}
+                      </div>
+                    )}
 
-                {q.intent && (
-                  <div className="mb-3 rounded-md bg-secondary px-3.5 py-3 text-sm text-dim leading-relaxed">
-                    <span className="font-medium text-text">面试官在看什么：</span> {q.intent}
-                  </div>
-                )}
-
-                {isSkipped ? (
-                  <div className="text-[13px] text-dim">未作答</div>
-                ) : (
-                  <>
-                    <div className="bg-secondary rounded-md px-3 py-3 md:px-4 mb-3">
-                      <div className="text-xs font-semibold text-dim mb-1.5 opacity-70">你的回答</div>
-                      <div className="md-content text-sm leading-relaxed">
+                    <div className="bg-secondary/60 rounded-md px-3.5 py-3 mb-3 border-l-2 border-primary/40">
+                      <div className="sig-kicker mb-1.5">YOUR ANSWER</div>
+                      <div className="md-content text-sm leading-relaxed text-text/90">
                         <Markdown>{answer}</Markdown>
                       </div>
                     </div>
 
                     {s.role_expectation && (
-                      <div className="text-sm leading-[1.7] text-dim mb-2">
-                        <strong className="text-xs opacity-60">岗位在看什么: </strong>
-                        {s.role_expectation}
+                      <div className="mb-2.5">
+                        <div className="sig-kicker mb-1">ROLE EXPECTATION</div>
+                        <p className="text-sm leading-[1.7] text-dim">{s.role_expectation}</p>
                       </div>
                     )}
-                    {s.assessment && (
-                      <div className="text-sm leading-[1.7] text-text mb-2">
-                        <strong className="text-xs opacity-60">点评: </strong>
-                        {s.assessment}
+
+                    {s.assessment && s.assessment !== "未作答" && (
+                      <div className="mb-2.5">
+                        <div className="sig-kicker mb-1">AI ASSESSMENT</div>
+                        <p className="text-sm leading-[1.7] text-text/90">{s.assessment}</p>
                       </div>
                     )}
+
                     {s.improvement && (
-                      <div className="text-sm leading-[1.7] text-primary bg-primary/8 rounded-md px-3 py-2.5 mb-2">
-                        <strong className="text-xs opacity-70">改进建议: </strong>
-                        {s.improvement}
+                      <div className="rounded-md px-3.5 py-2.5 mb-2 border border-primary/25 bg-primary/6">
+                        <div className="sig-kicker text-primary mb-1">SUGGESTION</div>
+                        <p className="text-sm leading-[1.7] text-primary">{s.improvement}</p>
                       </div>
                     )}
-                    {s.understanding && (
-                      <div className="text-[13px] text-dim italic mb-1">理解程度: {s.understanding}</div>
-                    )}
-                    {s.key_missing?.length > 0 && (
-                      <div className="text-[13px] text-red leading-normal">遗漏关键点: {s.key_missing.join("、")}</div>
-                    )}
-                  </>
-                )}
 
-                <div className="mt-3 pt-3 border-t border-border/50 flex items-center gap-1 flex-wrap">
-                  {!refAnswers[q.id] && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="text-primary"
-                      onClick={() => void handleRefAnswer(q.id, q.question)}
-                      disabled={refLoading[q.id]}
-                    >
-                      <BookOpen size={13} />
-                      {refLoading[q.id] ? "正在生成参考答案..." : "查看参考答案"}
-                    </Button>
-                  )}
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className={favorited[q.id] ? "text-orange" : "text-dim"}
-                    onClick={() => void handleFavorite(q, s)}
-                    disabled={favLoading[q.id] || favorited[q.id]}
-                  >
-                    <Star size={13} className={favorited[q.id] ? "fill-orange" : ""} />
-                    {favorited[q.id] ? "已收藏" : "收藏"}
-                  </Button>
-                </div>
+                    {(s.understanding || (s.key_missing && s.key_missing.length > 0)) && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-2">
+                        {s.understanding && s.understanding !== "未作答" && (
+                          <div className="text-[12px] text-dim leading-relaxed">
+                            <span className="font-semibold opacity-70">理解程度：</span>
+                            {s.understanding}
+                          </div>
+                        )}
+                        {s.key_missing && s.key_missing.length > 0 && (
+                          <div className="text-[12px] text-red/90 leading-relaxed">
+                            <span className="font-semibold opacity-70">遗漏关键点：</span>
+                            {s.key_missing.join("、")}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
-                {refAnswers[q.id] && (
-                  <div className="text-sm leading-[1.8] mt-2">
-                    <div className="text-xs font-semibold text-dim mb-2 flex items-center justify-between">
-                      <span className="flex items-center gap-1.5">
-                        <BookOpen size={13} /> 参考答案
-                      </span>
+                    <div className="mt-3 pt-3 border-t border-border/50 flex items-center gap-1 flex-wrap">
+                      {!refAnswers[q.id] && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="text-primary"
+                          onClick={() => void handleRefAnswer(q.id, q.question)}
+                          disabled={refLoading[q.id]}
+                        >
+                          <BookOpen size={13} />
+                          {refLoading[q.id] ? "正在生成参考答案..." : "查看参考答案"}
+                        </Button>
+                      )}
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="text-dim h-6 px-2 text-xs"
-                        onClick={() => void handleRefAnswer(q.id, q.question, true)}
-                        disabled={refLoading[q.id]}
+                        className={favorited[q.id] ? "text-orange" : "text-dim"}
+                        onClick={() => void handleFavorite(q, s)}
+                        disabled={favLoading[q.id] || favorited[q.id]}
                       >
-                        <RefreshCw size={11} className={refLoading[q.id] ? "animate-spin" : ""} />
-                        重新生成
+                        <Star size={13} className={favorited[q.id] ? "fill-orange" : ""} />
+                        {favorited[q.id] ? "已收藏" : "收藏"}
                       </Button>
                     </div>
-                    <div className="md-content bg-secondary/60 rounded-md px-3.5 py-3">
-                      <Markdown>{refAnswers[q.id]}</Markdown>
-                    </div>
-                  </div>
-                )}
-              </CardContent>
-            </Card>
+
+                    {refAnswers[q.id] && (
+                      <div className="text-sm leading-[1.8] mt-2">
+                        <div className="text-xs font-semibold text-dim mb-2 flex items-center justify-between">
+                          <span className="flex items-center gap-1.5">
+                            <BookOpen size={13} /> 参考答案
+                          </span>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="text-dim h-6 px-2 text-xs"
+                            onClick={() => void handleRefAnswer(q.id, q.question, true)}
+                            disabled={refLoading[q.id]}
+                          >
+                            <RefreshCw size={11} className={refLoading[q.id] ? "animate-spin" : ""} />
+                            重新生成
+                          </Button>
+                        </div>
+                        <div className="md-content bg-secondary/60 rounded-md px-3.5 py-3">
+                          <Markdown>{refAnswers[q.id]}</Markdown>
+                        </div>
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              )}
+            </TimelineNode>
           );
         })}
       </div>

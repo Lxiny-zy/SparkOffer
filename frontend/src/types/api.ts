@@ -153,6 +153,7 @@ export interface TopicInfo {
   name: string;
   icon?: string;
   dir?: string;
+  enabled?: boolean;
 }
 
 export interface AlgorithmCard {

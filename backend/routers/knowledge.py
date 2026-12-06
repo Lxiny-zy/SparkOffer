@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Header
 from pydantic import BaseModel, Field
 
 from backend.config import settings
-from backend.indexer import load_topics, evict_topic_cache, topic_chunk_count
+from backend.indexer import load_topics, evict_topic_cache, topic_chunk_count, is_topic_enabled
 from backend.embedding_tasks import schedule_index_rebuild, try_schedule_index_rebuild, get_task_queue
 from backend.auth import get_current_user
 from backend.utils.durable_task import finish_durable
@@ -52,7 +52,7 @@ _WINDOWS_RESERVED_NAMES = {
     *(f"LPT{i}" for i in range(1, 10)),
 }
 MAX_UPLOAD_BYTES = 32 * 1024 * 1024  # 32 MiB per file
-MAX_UPLOAD_FILES = 20
+MAX_UPLOAD_FILES = 50
 # The public ingress currently caps request bodies at 50 MiB. Keep the file
 # payload below that ceiling with room for multipart framing instead of letting
 # clients select the larger internal ASGI route allowance.
@@ -411,6 +411,97 @@ def _status_to_dict(st) -> dict:
         "progress_done": st.progress_done,
         "progress_total": st.progress_total,
     }
+
+
+_AUTO_DEPOSIT_MARKER_RE = re.compile(r"<!--\s*自动沉淀\s+[\d\-:\s]+-->")
+
+
+def _compute_topic_stats(topic: str, topic_info: dict, user_id: str) -> dict:
+    """Compute file, char, chunk, auto-evolution and high-freq stats for one topic."""
+    topic_dir = settings.user_knowledge_path(user_id) / topic_info["dir"]
+    hf_path = settings.user_high_freq_path(user_id) / f"{topic}.md"
+
+    last_evolved_at = 0
+    evolution_count = 0
+    last_evolved_file = ""
+    last_any_update_at = 0
+    file_count = 0
+    total_chars = 0
+
+    if topic_dir.exists():
+        for f in _glob_knowledge_files(topic_dir):
+            file_count += 1
+            try:
+                mtime = int(f.stat().st_mtime * 1000)
+            except OSError:
+                mtime = 0
+            if mtime > last_any_update_at:
+                last_any_update_at = mtime
+
+            try:
+                content = f.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+            total_chars += len(content)
+            hits = _AUTO_DEPOSIT_MARKER_RE.findall(content)
+            if hits:
+                evolution_count += len(hits)
+                if mtime > last_evolved_at:
+                    last_evolved_at = mtime
+                    last_evolved_file = f.name
+
+    last_high_freq_at = 0
+    high_freq_size = 0
+    if hf_path.exists():
+        try:
+            hf_stat = hf_path.stat()
+            last_high_freq_at = int(hf_stat.st_mtime * 1000)
+            high_freq_size = hf_stat.st_size
+        except OSError:
+            pass
+
+    last_any_update_at = max(last_any_update_at, last_high_freq_at)
+
+    return {
+        "topic": topic,
+        "name": topic_info.get("name", topic),
+        "icon": topic_info.get("icon", ""),
+        "enabled": is_topic_enabled(topic_info),
+        "file_count": file_count,
+        "total_chars": total_chars,
+        "chunk_count": topic_chunk_count(topic, user_id),
+        "last_any_update_at": last_any_update_at,
+        "last_evolved_at": last_evolved_at,
+        "last_evolved_file": last_evolved_file,
+        "evolution_count": evolution_count,
+        "last_high_freq_at": last_high_freq_at,
+        "high_freq_size": high_freq_size,
+    }
+
+
+@router.get("/knowledge/overview")
+async def get_knowledge_overview(user_id: str = Depends(get_current_user)):
+    """Return aggregated per-topic stats and summary counts for the Knowledge Base overview."""
+    def _compute() -> dict:
+        topics = load_topics(user_id)
+        per_topic = {
+            key: _compute_topic_stats(key, info, user_id)
+            for key, info in topics.items()
+            if isinstance(info, dict) and "dir" in info
+        }
+        return {
+            "topics": per_topic,
+            "summary": {
+                "total_topics": len(per_topic),
+                "enabled_topics": sum(1 for item in per_topic.values() if item["enabled"]),
+                "total_files": sum(item["file_count"] for item in per_topic.values()),
+                "total_chars": sum(item["total_chars"] for item in per_topic.values()),
+                "total_chunks": sum(item["chunk_count"] for item in per_topic.values()),
+                "total_evolutions": sum(item["evolution_count"] for item in per_topic.values()),
+            },
+        }
+
+    return await asyncio.to_thread(_compute)
 
 
 @router.get("/knowledge/{topic}/core")
@@ -886,66 +977,7 @@ async def get_knowledge_stats(topic: str, user_id: str = Depends(get_current_use
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
 
-    topic_dir = settings.user_knowledge_path(user_id) / topics[topic]["dir"]
-    hf_path = settings.user_high_freq_path(user_id) / f"{topic}.md"
-
-    def _compute() -> dict:
-        # This endpoint is POLLED by the UI and reads every file's full text to
-        # count auto-deposit markers. Run the whole scan in a worker thread so a
-        # topic with many 30万字 files never blocks the event loop on each poll.
-        last_evolved_at = 0
-        evolution_count = 0
-        last_evolved_file = ""
-        last_any_update_at = 0
-        file_count = 0
-        total_chars = 0
-
-        if topic_dir.exists():
-            marker_re = re.compile(r"<!--\s*自动沉淀\s+[\d\-:\s]+-->")
-            for f in _glob_knowledge_files(topic_dir):
-                file_count += 1
-                try:
-                    mtime = int(f.stat().st_mtime * 1000)
-                except OSError:
-                    mtime = 0
-                if mtime > last_any_update_at:
-                    last_any_update_at = mtime
-
-                try:
-                    content = f.read_text(encoding="utf-8")
-                except OSError:
-                    continue
-                total_chars += len(content)
-                hits = marker_re.findall(content)
-                if hits:
-                    evolution_count += len(hits)
-                    if mtime > last_evolved_at:
-                        last_evolved_at = mtime
-                        last_evolved_file = f.name
-
-        last_high_freq_at = 0
-        high_freq_size = 0
-        if hf_path.exists():
-            try:
-                last_high_freq_at = int(hf_path.stat().st_mtime * 1000)
-                high_freq_size = hf_path.stat().st_size
-            except OSError:
-                pass
-
-        return {
-            "topic": topic,
-            "file_count": file_count,
-            "total_chars": total_chars,
-            "chunk_count": topic_chunk_count(topic, user_id),
-            "last_any_update_at": last_any_update_at,
-            "last_evolved_at": last_evolved_at,
-            "last_evolved_file": last_evolved_file,
-            "evolution_count": evolution_count,
-            "last_high_freq_at": last_high_freq_at,
-            "high_freq_size": high_freq_size,
-        }
-
-    return await asyncio.to_thread(_compute)
+    return await asyncio.to_thread(_compute_topic_stats, topic, topics[topic], user_id)
 
 
 @router.get("/knowledge/chunk-counts")

@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from backend.auth import get_current_user
-from backend.indexer import load_topics
+from backend.indexer import load_topics, is_topic_enabled
 from backend.knowledge_training import (
     SUPPORTED_DEPTHS,
     SUPPORTED_MODES,
@@ -136,6 +136,9 @@ async def generate_cards(
         topics = load_topics(user_id)
         if body.topic not in topics:
             yield sse_event({"type": "error", "message": "模块不存在"})
+            return
+        if not is_topic_enabled(topics[body.topic]):
+            yield sse_event({"type": "error", "message": "该知识领域当前未启用训练，请先在知识库中开启"})
             return
 
         yield sse_event({"type": "progress", "message": "正在抽取知识片段..."})
@@ -289,7 +292,8 @@ async def supplement_resume_gaps(
         row = await asyncio.to_thread(resume_index_jobs.reconcile_status, user_id, row)
         if not row or not row["index"]:
             raise HTTPException(400, "还没有简历知识索引，请先构建索引")
-        if not rci.select_gap_points(row["index"], point_ids):
+        live_keys = await asyncio.to_thread(rci.live_section_keys, user_id, row["index"])
+        if not rci.select_gap_points(row["index"], point_ids, live_keys=live_keys):
             raise HTTPException(400, "没有需要补写的知识库缺口")
     try:
         job = await resume_index_jobs.start_supplement(user_id, point_ids)

@@ -10,7 +10,9 @@ from backend.models import ResumeInterviewState, InterviewPhase
 from backend.config import settings
 from backend.llm_provider import get_langchain_llm
 from backend.graphs.checkpointer import get_checkpointer
-from backend.indexer import retrieve_resume_chunks, gather_topic_contexts, load_topics
+from backend.indexer import (
+    retrieve_resume_chunks, gather_topic_contexts, load_topics, filter_enabled_topics,
+)
 from backend.memory import get_profile_summary
 from backend.prompts.interviewer import RESUME_INTERVIEWER_SYSTEM, RESUME_TURN_CONTEXT
 from backend.utils.sse_helpers import chunk_text
@@ -27,7 +29,7 @@ def _retrieve_all_topic_knowledge(user_id: str, query: str = "") -> str:
     for up to 6×60s.
     """
     try:
-        topics = load_topics(user_id)
+        topics = filter_enabled_topics(load_topics(user_id))
         if not topics:
             return ""
         q = query or "核心知识点 面试常见问题"

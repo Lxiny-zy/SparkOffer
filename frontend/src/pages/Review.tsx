@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { useParams, useLocation, useNavigate } from "react-router-dom";
+import * as Dialog from "@radix-ui/react-dialog";
 import { BookOpen, BriefcaseBusiness, Sparkles, RefreshCw, Check } from "lucide-react";
 import { toast } from "sonner";
 import PracticeComparison from "../components/PracticeComparison";
@@ -61,6 +62,7 @@ export default function Review() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retryAttempt, setRetryAttempt] = useState(0);
   const [syncing, setSyncing] = useState(false);
+  const [showSyncConfirm, setShowSyncConfirm] = useState(false);
 
   useLearningActivity(sessionId, "review", !loading && !loadError);
 
@@ -98,6 +100,7 @@ export default function Review() {
     setLoading(!nextState.review && !nextState.scores);
     setLoadError(null);
     setSyncing(false);
+    setShowSyncConfirm(false);
   }, [sessionId, location.key, location.state]);
 
   useEffect(() => {
@@ -245,13 +248,7 @@ export default function Review() {
       reviewRouteRef.current.sessionId === requestSessionId &&
       reviewRouteRef.current.locationKey === requestLocationKey;
 
-    if (
-      !window.confirm(
-        "将本次评估结果同步到用户画像与知识库沉淀。\n\n仅在该会话的画像/知识库此前未更新时使用；已正常计入的会话请勿重复同步，以免重复计数。"
-      )
-    ) {
-      return;
-    }
+    setShowSyncConfirm(false);
     setSyncing(true);
     try {
       const res = await syncSession(requestSessionId);
@@ -309,7 +306,7 @@ export default function Review() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => void handleSync()}
+              onClick={() => setShowSyncConfirm(true)}
               disabled={syncing}
               className="gap-1 shrink-0"
               title="将本次评估结果同步到用户画像与知识库（用于此前未计入的会话）"
@@ -387,6 +384,30 @@ export default function Review() {
       <Button variant="outline" className="mt-6" onClick={() => navigate("/")}>
         返回首页
       </Button>
+
+      <Dialog.Root open={showSyncConfirm} onOpenChange={(open) => { if (!syncing) setShowSyncConfirm(open); }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-[100]" style={{ background: "var(--sig-overlay)" }} />
+          <Dialog.Content asChild>
+            <Card interactive={false} className="sig-root fixed left-1/2 top-1/2 z-[101] w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 p-6 animate-fade-in focus:outline-none">
+              <div className="space-y-4">
+                <Dialog.Title className="text-base font-semibold">同步评估结果到画像</Dialog.Title>
+                <Dialog.Description className="text-sm text-[color:var(--sig-dim)] leading-relaxed">
+                  将本次评估结果同步到用户画像与知识库沉淀。仅在该会话的画像/知识库此前未更新时使用；已正常计入的会话请勿重复同步，以免重复计数。
+                </Dialog.Description>
+                <div className="flex justify-end gap-2 pt-2">
+                  <Button variant="outline" size="sm" onClick={() => setShowSyncConfirm(false)} disabled={syncing}>
+                    取消
+                  </Button>
+                  <Button variant="default" size="sm" onClick={() => void handleSync()} disabled={syncing}>
+                    确认同步
+                  </Button>
+                </div>
+              </div>
+            </Card>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   );
 }

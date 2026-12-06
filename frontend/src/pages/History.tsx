@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import { X, Clock, MessageSquare, RotateCcw } from "lucide-react";
+import { X, Clock, MessageSquare, RotateCcw, ChevronRight, History as HistoryIcon, ArrowRight } from "lucide-react";
 import { toast } from "sonner";
 import { getHistory, deleteSession, getInterviewTopics } from "../api/interview";
 import { cn } from "@/lib/utils";
@@ -8,7 +8,9 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { getModeBadge, getScoreBand } from "@/lib/badge-presets";
+import { ScorePill } from "@/components/ScorePill";
+import { VectorEmojiText } from "@/components/VectorEmoji";
+import { getModeBadge } from "@/lib/badge-presets";
 
 const PAGE_SIZE = 15;
 
@@ -19,6 +21,14 @@ const FILTER_OPTIONS = [
   { key: "jd_prep", label: "JD 备面" },
   { key: "recording", label: "录音复盘" },
 ];
+
+const MODE_BORDER_CLASS: Record<string, string> = {
+  resume: "border-l-primary",
+  topic_drill: "border-l-green",
+  jd_prep: "border-l-info",
+  job_prep: "border-l-info",
+  recording: "border-l-orange",
+};
 
 export default function History() {
   const navigate = useNavigate();
@@ -91,17 +101,13 @@ export default function History() {
     }
   };
 
-  if (loading) {
-    return (
-      <div className="flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-3xl mx-auto w-full space-y-4">
-        <Skeleton className="h-8 w-40" />
-        <Skeleton className="h-10 w-full" />
-        {[...Array(5)].map((_, i) => <Skeleton key={i} className="h-14 w-full" />)}
-      </div>
-    );
-  }
-
   const hasFilters = modeFilter !== "all" || topicFilter !== "all";
+
+  const resetFilters = () => {
+    setModeFilter("all");
+    setTopicFilter("all");
+    setStatusFilter("completed");
+  };
 
   return (
     <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-3xl mx-auto w-full">
@@ -113,7 +119,7 @@ export default function History() {
         </div>
       </div>
 
-      <div className="flex items-center gap-1 mb-4 p-1 rounded-md w-fit border" style={{ borderColor: "var(--sig-line)" }}>
+      <div className="flex items-center gap-1 mb-4 p-1 rounded-[6px] w-fit border border-border bg-card">
         {([
           { key: "completed", label: "已完成" },
           { key: "in_progress", label: "进行中" },
@@ -122,11 +128,13 @@ export default function History() {
           return (
             <button
               key={opt.key}
+              type="button"
               onClick={() => setStatusFilter(opt.key)}
-              style={active ? { background: "var(--sig-accent)", color: "var(--sig-accent-fg)" } : undefined}
               className={cn(
-                "px-4 py-1.5 rounded text-[12px] font-medium transition-all duration-200 cursor-pointer",
-                !active && "text-dim hover:text-text"
+                "px-4 py-1.5 rounded-[4px] text-[12px] font-medium transition-all duration-200 cursor-pointer",
+                active
+                  ? "bg-primary text-primary-foreground"
+                  : "text-dim hover:text-text"
               )}
             >
               {opt.label}
@@ -141,11 +149,13 @@ export default function History() {
           return (
             <button
               key={m.key}
+              type="button"
               onClick={() => handleModeChange(m.key)}
-              style={active ? { background: "color-mix(in srgb, var(--sig-accent) 10%, transparent)", borderColor: "var(--sig-accent)", color: "var(--sig-accent)" } : undefined}
               className={cn(
-                "px-3.5 py-1.5 rounded-md text-[12px] font-medium transition-all duration-200 border cursor-pointer",
-                !active && "text-dim border-[color:var(--sig-line)] hover:text-text hover:border-[color:var(--sig-line-2)] hover:-translate-y-px"
+                "px-3.5 py-1.5 rounded-[6px] text-[12px] font-medium transition-all duration-200 border cursor-pointer",
+                active
+                  ? "bg-primary/10 border-primary text-primary"
+                  : "text-dim border-border hover:text-text hover:border-border/80 hover:-translate-y-px"
               )}
             >
               {m.label}
@@ -155,8 +165,9 @@ export default function History() {
 
         {modeFilter !== "resume" && modeFilter !== "jd_prep" && topics.length > 0 && (
           <>
-            <div className="w-px h-5 mx-1" style={{ background: "var(--sig-line)" }} />
+            <div className="w-px h-5 mx-1 bg-border" />
             <select
+              aria-label="按知识领域筛选"
               className="sig-field w-auto py-1.5 text-[12px] cursor-pointer"
               value={topicFilter}
               onChange={(e) => setTopicFilter(e.target.value)}
@@ -168,10 +179,42 @@ export default function History() {
         )}
       </div>
 
-      {sessions.length === 0 ? (
-        <div className="text-center py-15 text-dim animate-fade-in">
-          <p>{hasFilters ? "没有匹配的记录，试试调整筛选条件" : "还没有面试记录，去首页开始一场面试吧"}</p>
+      {loading ? (
+        <div className="flex flex-col gap-2.5" aria-busy="true" aria-label="正在加载训练历史">
+          {[...Array(5)].map((_, i) => <Skeleton key={i} className="h-[74px] w-full rounded-[6px]" />)}
         </div>
+      ) : sessions.length === 0 ? (
+        <Card interactive={false} className="border-dashed animate-fade-in">
+          <CardContent className="py-12 px-6 text-center flex flex-col items-center gap-3">
+            <div className="w-10 h-10 rounded-[6px] bg-secondary text-dim flex items-center justify-center">
+              <HistoryIcon size={18} />
+            </div>
+            <div>
+              <div className="text-sm font-medium text-text">
+                {hasFilters
+                  ? "没有匹配当前筛选条件的训练记录"
+                  : statusFilter === "in_progress"
+                    ? "当前没有进行中的训练"
+                    : "还没有已完成的训练记录"}
+              </div>
+              <p className="text-xs text-dim mt-1">
+                {hasFilters
+                  ? "可以重置筛选条件查看全部记录，或直接开启一轮新训练"
+                  : "开始一次简历面试、专项训练或 JD 备面，系统会自动记录你的每次作答与评估"}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2 mt-1">
+              {hasFilters && (
+                <Button variant="outline" size="sm" onClick={resetFilters}>
+                  重置筛选
+                </Button>
+              )}
+              <Button variant="cta" size="sm" onClick={() => navigate("/")}>
+                开始训练 <ArrowRight size={13} />
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
       ) : (
         <>
           <div className="flex flex-col gap-2.5 stagger-children">
@@ -182,24 +225,26 @@ export default function History() {
               const timeRaw = s.created_at?.slice(0, 16)?.replace("T", " ") || "";
               const qCount = s.question_count ?? s.questions?.length;
               const shortId = s.session_id?.slice(-6);
+              const leftBorderClass =
+                statusFilter === "in_progress" && s.awaiting_eval
+                  ? "border-l-orange"
+                  : (MODE_BORDER_CLASS[s.mode] ?? "border-l-border");
+
+              const targetPath =
+                statusFilter === "in_progress" ? `/interview/${s.session_id}` : `/review/${s.session_id}`;
+              const openLabel = `打开${statusFilter === "in_progress" ? "面试" : "回顾"}记录：${title}`;
 
               return (
                 <Card
                   key={s.session_id}
                   hoverLift
-                  role="button"
-                  tabIndex={0}
-                  aria-label={`打开${statusFilter === "in_progress" ? "面试" : "回顾"}记录：${title}`}
-                  className="group cursor-pointer overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                  onClick={() => navigate(
-                    statusFilter === "in_progress" ? `/interview/${s.session_id}` : `/review/${s.session_id}`
+                  className={cn(
+                    "group cursor-pointer overflow-hidden border-l-[3px]",
+                    leftBorderClass,
                   )}
-                  onKeyDown={(e) => {
+                  onClick={(e) => {
                     if ((e.target as HTMLElement).closest("button,a,input,textarea,select")) return;
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      navigate(statusFilter === "in_progress" ? `/interview/${s.session_id}` : `/review/${s.session_id}`);
-                    }
+                    navigate(targetPath);
                   }}
                 >
                   <CardContent className="p-3.5 md:p-4">
@@ -211,30 +256,32 @@ export default function History() {
                           {statusFilter === "in_progress" && s.awaiting_eval && (
                             <Badge
                               variant="outline"
-                              className="shrink-0 text-[10px]"
-                              style={{
-                                background: "color-mix(in srgb, var(--sig-warning) 10%, transparent)",
-                                borderColor: "color-mix(in srgb, var(--sig-warning) 42%, transparent)",
-                                color: "var(--sig-warning)",
-                              }}
+                              className="shrink-0 text-[10px] bg-orange/10 border-orange/40 text-orange"
                             >
                               评估未完成
                             </Badge>
                           )}
-                          <span className="text-sm text-text font-medium truncate">{title}</span>
+                          <button
+                            type="button"
+                            aria-label={openLabel}
+                            onClick={() => navigate(targetPath)}
+                            className="text-sm text-text font-medium truncate text-left hover:text-primary transition-colors cursor-pointer"
+                          >
+                            <VectorEmojiText text={title} />
+                          </button>
                           {subtitle && <span className="text-xs text-dim truncate">· {subtitle}</span>}
                         </div>
                         {/* L2 — Meta */}
                         <div className="flex items-center gap-2 text-[11px] text-dim">
                           {timeRaw && (
-                            <span className="flex items-center gap-1 font-mono">
+                            <span className="flex items-center gap-1 font-mono tabular-nums">
                               <Clock size={11} className="opacity-60" /> {timeRaw}
                             </span>
                           )}
                           {qCount != null && (
                             <>
                               <span className="opacity-40">·</span>
-                              <span className="flex items-center gap-1">
+                              <span className="flex items-center gap-1 font-mono tabular-nums">
                                 <MessageSquare size={11} className="opacity-60" /> {qCount} 轮
                               </span>
                             </>
@@ -252,11 +299,7 @@ export default function History() {
                             variant="outline"
                             size="sm"
                             disabled={deletingIds.has(s.session_id)}
-                            className="h-8 sm:h-7 px-2.5 sm:px-2 text-[11px] gap-1"
-                            style={{
-                              borderColor: "color-mix(in srgb, var(--sig-warning) 42%, transparent)",
-                              color: "var(--sig-warning)",
-                            }}
+                            className="h-8 sm:h-7 px-2.5 sm:px-2 text-[11px] gap-1 border-orange/40 text-orange hover:bg-orange/10"
                             title="重新生成评估报告"
                             onClick={(e) => {
                               e.stopPropagation();
@@ -269,13 +312,18 @@ export default function History() {
                         <button
                           type="button"
                           disabled={deletingIds.has(s.session_id)}
-                          className="p-1.5 rounded-md text-dim sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all cursor-pointer disabled:opacity-30 disabled:pointer-events-none"
+                          className="p-1.5 rounded-[4px] text-dim sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all cursor-pointer disabled:opacity-30 disabled:pointer-events-none"
                           title="删除"
                           aria-label={`删除记录 ${title}`}
                           onClick={(e) => void handleDelete(e, s.session_id)}
                         >
                           <X size={14} />
                         </button>
+                        <ChevronRight
+                          size={15}
+                          className="text-dim/60 group-hover:text-primary group-hover:translate-x-0.5 transition-all"
+                          aria-hidden="true"
+                        />
                       </div>
                     </div>
                   </CardContent>
@@ -297,17 +345,5 @@ export default function History() {
         </>
       )}
     </div>
-  );
-}
-
-function ScorePill({ score }: { score: number | null | undefined }) {
-  if (score == null) {
-    return <Badge variant="secondary" className="min-w-[52px] justify-center text-[13px]">--</Badge>;
-  }
-  const band = getScoreBand(score);
-  return (
-    <Badge variant="outline" className="min-w-[52px] justify-center font-semibold text-[13px] transition-transform group-hover:scale-105" style={{ background: band.bg, borderColor: "transparent", color: band.color }}>
-      {score}/10
-    </Badge>
   );
 }

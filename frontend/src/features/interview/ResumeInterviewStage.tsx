@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from "react";
-import { Loader2, RefreshCw } from "lucide-react";
+import { Loader2, RefreshCw, Send } from "lucide-react";
 import ChatBubble from "../../components/ChatBubble";
 import { scrollToElement } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -74,10 +74,7 @@ export function ResumeInterviewStage({
 
   return (
     <div className="sig-page sig-workspace flex-1 flex flex-col h-full">
-      <div
-        className="sig-workspace-header flex items-center justify-between px-4 py-3 md:px-6 border-b border-border/50"
-        style={{ background: "var(--sig-bg)" }}
-      >
+      <div className="sig-workspace-header flex items-center justify-between px-4 py-3 md:px-6 border-b border-border/50">
         <div className="flex items-center gap-2 md:gap-3 flex-wrap">
           <Badge variant={modeBadge.variant as any}>{modeBadge.text}</Badge>
           {topic && <span className="text-sm text-dim">{topic}</span>}
@@ -219,14 +216,11 @@ export function ResumeInterviewStage({
         <div ref={chatEndRef} />
       </div>
 
-      <div
-        className="sig-workspace-composer px-3 pt-3 pb-4 md:px-6 md:pt-4 md:pb-6 flex justify-center safe-area-bottom border-t border-border/50"
-        style={{ background: "var(--sig-bg)" }}
-      >
-        <div className="relative w-full max-w-3xl">
+      <div className="sig-workspace-composer px-3 pt-3 pb-4 md:px-6 md:pt-4 md:pb-6 flex justify-center safe-area-bottom border-t border-border/50">
+        <div className="relative w-full max-w-3xl flex items-end gap-2">
           <textarea
             ref={textareaRef}
-            className="sig-textarea w-full min-h-[72px] md:min-h-[80px] max-h-[200px] md:max-h-[240px] text-[15px]"
+            className="sig-textarea flex-1 min-w-0 min-h-[72px] md:min-h-[80px] max-h-[200px] md:max-h-[240px] text-[15px]"
             value={input}
             onChange={(e) => onInputChange(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -246,6 +240,17 @@ export function ResumeInterviewStage({
             disabled={composerDisabled}
             rows={3}
           />
+          <Button
+            type="button"
+            variant="default"
+            size="sm"
+            className="shrink-0 h-10 px-4"
+            disabled={composerDisabled || !input.trim()}
+            onClick={onSend}
+          >
+            <Send size={14} />
+            发送
+          </Button>
         </div>
       </div>
     </div>

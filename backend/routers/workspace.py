@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import json
+import time
 from datetime import date
 from typing import Literal
 
@@ -9,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 from backend.auth import get_current_user
-from backend.indexer import load_topics
+from backend.indexer import load_topics, filter_enabled_topics, is_topic_enabled
 from backend.memory import get_profile
 from backend.storage import workspace as store
 from backend.utils.durable_task import finish_durable
@@ -145,11 +146,34 @@ def plan(body: PlanInput, user_id: str = Depends(get_current_user)):
         raise HTTPException(409, "岗位已更新，请刷新后重新安排。")
     scope = store.plan_scope(target)
     existing = store.get_plan(user_id, body.day.isoformat(), scope)
-    if existing:
+    existing_tasks = (existing or {}).get("tasks") or []
+    all_skipped = bool(existing_tasks) and all(
+        task.get("status") == "skipped" for task in existing_tasks
+    )
+    if existing and not all_skipped:
         return existing
-    candidates = recommend_tasks(load_topics(user_id), get_profile(user_id), target, body.day, body.minutes)
+    candidates = recommend_tasks(
+        filter_enabled_topics(load_topics(user_id)),
+        get_profile(user_id),
+        target,
+        body.day,
+        body.minutes,
+    )
     if not candidates:
-        raise HTTPException(400, "请先添加目标岗位或训练领域。")
+        raise HTTPException(400, "请先添加目标岗位或在知识库中启用至少一个训练领域。")
+    if existing and all_skipped and existing.get("id"):
+        conn = store.get_db()
+        with conn:
+            conn.execute(
+                "DELETE FROM training_plans WHERE id = ? AND user_id = ? "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM training_tasks "
+                "  WHERE plan_id = training_plans.id "
+                "    AND (skipped = 0 OR session_id IS NOT NULL "
+                "         OR (claim_token IS NOT NULL AND COALESCE(claim_until, 0) > ?))"
+                ")",
+                (existing["id"], user_id, time.time()),
+            )
     return store.create_plan(user_id, body.day.isoformat(), scope, body.minutes, candidates)
 
 
@@ -170,8 +194,12 @@ async def start_task(task_id: str, user_id: str = Depends(get_current_user)):
         raise HTTPException(404, "训练任务不存在。")
     if task["session_id"]:
         return {"session_id": task["session_id"], "status": task["status"]}
-    if task["kind"] == "topic_drill" and task["topic"] not in await asyncio.to_thread(load_topics, user_id):
-        raise HTTPException(409, "训练领域已移除，请跳过此任务。")
+    if task["kind"] == "topic_drill":
+        topics = await asyncio.to_thread(load_topics, user_id)
+        if task["topic"] not in topics:
+            raise HTTPException(409, "训练领域已移除，请跳过此任务。")
+        if not is_topic_enabled(topics[task["topic"]]):
+            raise HTTPException(409, "该训练领域已在知识库中停用，请先启用或跳过此任务。")
     from backend.training_runs import current_claim
     if current_claim() is None:
         from backend.routers.training_runs import durable_response

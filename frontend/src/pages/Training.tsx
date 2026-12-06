@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { FileText, ArrowRight, Target, Zap, BriefcaseBusiness, CheckCircle2, Brain, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 import TopicCard from "../components/TopicCard";
@@ -9,6 +9,7 @@ import { formatQuestionLabel } from "@/lib/question";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { Skeleton } from "@/components/ui/skeleton";
 import { PipelineTimeline, applyStageEvent, type PipelineStages } from "@/components/PipelineTimeline";
 import { RAGMetricsPanel } from "@/components/RAGMetricsPanel";
 import type { Question, TopicInfo, Profile, DueReview } from "../types/api";
@@ -120,6 +121,11 @@ export default function Training() {
     Promise.all([getTopics(), getResumeStatus()]).then(([t, s]) => {
       if (!active) return;
       setTopics(t);
+      setSelectedTopic((prev) => {
+        if (prev && t[prev] && t[prev].enabled !== false) return prev;
+        const firstEnabled = Object.keys(t).find((k) => t[k]?.enabled !== false);
+        return firstEnabled ?? null;
+      });
       if (s.has_resume) setResumeFile({ filename: s.filename, size: s.size });
     }).catch((error: Error) => {
       if (active) setLoadError(error.message);
@@ -297,15 +303,16 @@ export default function Training() {
   };
 
   const canStart = (mode === "resume" && resumeFile) || (mode === "topic_drill" && selectedTopic) || mode === "job_prep" || mode === "knowledge_training";
+  const activeModeCard = MODE_CARDS.find((card) => card.mode === mode);
 
   return (
     <div className="sig-page training-page flex-1 overflow-y-auto min-h-0 px-4 py-6 md:px-8">
-      <div className="mx-auto w-full max-w-[960px] flex flex-col items-center">
+      <div className="mx-auto w-full max-w-[820px] flex flex-col items-center">
         <header className="w-full mb-6 flex items-center justify-between gap-4">
           <h1 className="text-2xl font-semibold">训练</h1>
           <Button variant="ghost" onClick={() => navigate("/workspace")}>返回今日任务</Button>
         </header>
-        <div className="training-modes w-full mb-6" role="group" aria-label="训练模式">
+        <div className="training-modes w-full" role="group" aria-label="训练模式">
           {MODE_CARDS.map((card) => {
             const Icon = card.icon;
             return <button key={card.mode} type="button" aria-pressed={mode === card.mode}
@@ -318,15 +325,40 @@ export default function Training() {
             </button>;
           })}
         </div>
+        {activeModeCard && (
+          <div className="w-full mb-6 px-3.5 py-2.5 border-b border-[color:var(--sig-line)] bg-[color:var(--sig-surface)]/60 flex items-baseline gap-3">
+            <span className="sig-badge sig-badge-accent shrink-0">{activeModeCard.tag}</span>
+            <p className="text-xs md:text-[13px] text-dim leading-relaxed">{activeModeCard.desc}</p>
+          </div>
+        )}
         {selectedTopic === searchParams.get("topic") && searchParams.get("weak_point_id") && <p className="w-full text-sm text-primary mb-4">定向复练：围绕所选重点练习，完成后可查看两次回答。</p>}
-        {pageLoading && <p role="status" className="text-sm text-dim py-6">正在加载训练资料...</p>}
+        {pageLoading && (
+          <div role="status" className="w-full mb-6">
+            <span className="sr-only">正在加载训练资料...</span>
+            <div className="grid grid-cols-1 md:grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3">
+              {Array.from({ length: 6 }).map((_, idx) => (
+                <div key={idx} className="sig-card p-4 space-y-3">
+                  <div className="flex items-start justify-between">
+                    <Skeleton className="w-9 h-9" />
+                    <Skeleton className="w-12 h-5" />
+                  </div>
+                  <div className="space-y-2">
+                    <Skeleton className="h-4 w-28" />
+                    <Skeleton className="h-[3px] w-full" />
+                  </div>
+                  <Skeleton className="h-3 w-20" />
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         {loadError && <div role="alert" className="workspace-error w-full mb-4"><AlertCircle size={16} />{loadError}</div>}
-        {runId && !readyToStart && <div className="w-full max-w-[700px] mb-4 text-xs text-dim flex items-center justify-between gap-3"><span>训练已登记，离开页面后仍会继续准备。</span><Button size="sm" variant="outline" onClick={() => navigate("/workspace")}>去工作台查看结果</Button></div>}
+        {runId && !readyToStart && <div className="w-full mb-4 text-xs text-dim flex items-center justify-between gap-3"><span>训练已登记，离开页面后仍会继续准备。</span><Button size="sm" variant="outline" onClick={() => navigate("/workspace")}>去工作台查看结果</Button></div>}
       {/* Resume upload */}
-      {mode === "resume" && (
-        <div className="w-full max-w-[700px] mb-8 animate-fade-in">
+      {!pageLoading && mode === "resume" && (
+        <div className="w-full mb-8 animate-fade-in">
           {resumeFile ? (
-            <Card hoverLift>
+            <Card>
               <CardContent className="p-4 md:p-5 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 text-sm text-text min-w-0">
                   <div className="w-9 h-9 rounded-lg bg-primary/10 flex items-center justify-center shrink-0">
@@ -376,40 +408,71 @@ export default function Training() {
       )}
 
       {/* Topic selection */}
-      {mode === "topic_drill" && (
-        <div className="w-full max-w-[700px] animate-fade-in">
-          <div className="flex items-center gap-2 mb-4">
-            <Zap size={18} className="text-green" />
-            <span className="text-lg font-semibold">选择训练领域</span>
+      {!pageLoading && mode === "topic_drill" && (() => {
+        const allEntries = Object.entries(topics);
+        const enabledEntries = allEntries.filter(([, info]) => info?.enabled !== false);
+        const disabledCount = allEntries.length - enabledEntries.length;
+        return (
+          <div className="w-full animate-fade-in">
+            <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
+              <div className="flex items-center gap-2">
+                <Zap size={18} className="text-green" />
+                <span className="text-lg font-semibold">选择训练领域</span>
+              </div>
+              {disabledCount > 0 && (
+                <div className="text-xs text-dim flex items-center gap-1.5">
+                  <span>已隐藏 {disabledCount} 个未启用训练的领域</span>
+                  <Link to="/knowledge" className="text-primary hover:underline">
+                    去知识库管理
+                  </Link>
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2 mb-4" role="group" aria-label="训练时长">
+              {[5, 10, 15].map(count => <Button key={count} size="sm" variant={questionCount === count ? "default" : "outline"} aria-pressed={questionCount === count} disabled={isStreaming}
+                onClick={() => { resetStreaming(); setQuestionCount(count); }}>{count === 5 ? "短自测" : count === 10 ? "标准训练" : "深入练习"} · {count} 题 / 约 {count * 3} 分钟</Button>)}
+            </div>
+            {enabledEntries.length === 0 ? (
+              <Card interactive={false} className="mb-8 border-dashed">
+                <CardContent className="p-6 text-center space-y-2">
+                  <p className="text-sm font-medium text-text">暂无已启用参与训练的知识领域</p>
+                  <p className="text-xs text-dim">
+                    你可以在自有知识库中开启需要训练的领域开关，已停用领域的文档与历史记录均会保留。
+                  </p>
+                  <div className="pt-2">
+                    <Button asChild size="sm" variant="outline">
+                      <Link to="/knowledge">前往自有知识库开启</Link>
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3 mb-8 stagger-children">
+                {enabledEntries.map(([key, info]) => (
+                  <TopicCard
+                    key={key}
+                    topicKey={key}
+                    name={info.name || key}
+                    icon={info.icon}
+                    selected={selectedTopic === key}
+                    mastery={profile?.topic_mastery?.[key]?.score}
+                    lastAssessed={profile?.topic_mastery?.[key]?.last_assessed}
+                    dueCount={dueReviews.filter(item => item.topic === key).length}
+                    onClick={() => {
+                      if (selectedTopic !== key) resetStreaming();
+                      setSelectedTopic(key);
+                    }}
+                  />
+                ))}
+              </div>
+            )}
           </div>
-          <div className="flex flex-wrap gap-2 mb-4" role="group" aria-label="训练时长">
-            {[5, 10, 15].map(count => <Button key={count} size="sm" variant={questionCount === count ? "default" : "outline"} aria-pressed={questionCount === count} disabled={isStreaming}
-              onClick={() => { resetStreaming(); setQuestionCount(count); }}>{count === 5 ? "短自测" : count === 10 ? "标准训练" : "深入练习"} · {count} 题 / 约 {count * 3} 分钟</Button>)}
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-3 mb-8 stagger-children">
-            {Object.entries(topics).map(([key, info]) => (
-              <TopicCard
-                key={key}
-                topicKey={key}
-                name={info.name || key}
-                icon={info.icon}
-                selected={selectedTopic === key}
-                mastery={profile?.topic_mastery?.[key]?.score}
-                lastAssessed={profile?.topic_mastery?.[key]?.last_assessed}
-                dueCount={dueReviews.filter(item => item.topic === key).length}
-                onClick={() => {
-                  if (selectedTopic !== key) resetStreaming();
-                  setSelectedTopic(key);
-                }}
-              />
-            ))}
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Streaming progress */}
       {isStreaming && (
-        <Card className="w-full max-w-[700px] mb-6 animate-fade-in">
+        <Card className="w-full mb-6 animate-fade-in">
           <CardContent className="p-4 md:p-5 space-y-3">
             <div className="flex items-center gap-2">
               <div className="flex gap-1.5">
@@ -448,7 +511,7 @@ export default function Training() {
 
       {/* Ready to start — 出题完成后等用户确认 */}
       {readyToStart && (
-        <Card className="w-full max-w-[700px] mb-6 animate-fade-in">
+        <Card className="w-full mb-6 animate-fade-in">
           <CardContent className="p-4 md:p-5 space-y-3">
             <QuestionQualityNotice quality={readyToStart.quality} />
             <div className="flex items-center gap-2">
@@ -512,7 +575,7 @@ export default function Training() {
 
       {/* Start button */}
       {mode && !readyToStart && (
-        <div className="w-full max-w-[700px] animate-fade-in-up">
+        <div className="w-full animate-fade-in-up">
           <Button
             variant="cta"
             size="xl"

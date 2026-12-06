@@ -40,13 +40,21 @@ export const ICON_OPTIONS = Object.entries(ICON_MAP).map(([name, Icon]) => ({
   Icon,
 }));
 
+export function normalizeTopicIconName(rawIcon: string | undefined | null): string {
+  if (!rawIcon) return "FileText";
+  const mapped = LEGACY_ICON_ALIASES[rawIcon] || rawIcon;
+  return Object.prototype.hasOwnProperty.call(ICON_MAP, mapped) ? mapped : "FileText";
+}
+
 export function getTopicIcon(iconName: string | undefined | null, size: number = 18): React.ReactElement {
   if (!iconName) {
     const Default = ICON_MAP.FileText;
     return <Default size={size} />;
   }
   const normalizedName = LEGACY_ICON_ALIASES[iconName] || iconName;
-  const Comp = ICON_MAP[normalizedName];
+  const Comp = Object.prototype.hasOwnProperty.call(ICON_MAP, normalizedName)
+    ? ICON_MAP[normalizedName]
+    : undefined;
   if (Comp) return <Comp size={size} />;
   // Unknown/legacy values still resolve to a Lucide glyph: the interface never
   // falls back to raw emoji or arbitrary text masquerading as an icon.

@@ -12,8 +12,8 @@ from pydantic import BaseModel, Field
 
 from backend.config import settings
 from backend.indexer import (
-    index_mutation_lock, invalidate_topic_index, load_topics,
-    topics_transaction,
+    _touch_context_revision, filter_enabled_topics, index_mutation_lock,
+    invalidate_topic_index, is_topic_enabled, load_topics, topics_transaction,
 )
 from backend.utils.files import atomic_write_text
 from backend.memory import get_profile, _load_profile, profile_transaction
@@ -33,6 +33,18 @@ class TopicCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     icon: str = Field(default="", max_length=100)
     key: str = Field(default="", max_length=100)
+    enabled: bool = Field(default=True, strict=True)
+
+
+class TopicUpdateRequest(BaseModel):
+    enabled: bool | None = Field(default=None, strict=True)
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    icon: str | None = Field(default=None, max_length=100)
+
+
+class TopicBatchEnabledRequest(BaseModel):
+    enabled: bool = Field(strict=True)
+    keys: list[str] | None = Field(default=None, max_length=500)
 
 
 # ── Topics ──
@@ -46,12 +58,17 @@ def get_topics(user_id: str = Depends(get_current_user)):
 def create_topic(body: TopicCreateRequest, user_id: str = Depends(get_current_user)):
     if isinstance(body, BaseModel):
         raw_name, raw_icon, raw_key = body.name, body.icon, body.key
+        enabled = body.enabled
     elif isinstance(body, dict):
         # Preserve direct unit-call compatibility; FastAPI always supplies the
         # validated model above.
         raw_name = body.get("name", "")
         raw_icon = body.get("icon", "")
         raw_key = body.get("key", "")
+        raw_enabled = body.get("enabled", True)
+        if not isinstance(raw_enabled, bool):
+            raise HTTPException(422, "enabled must be a boolean")
+        enabled = raw_enabled
     else:
         raise HTTPException(422, "request body must be an object")
     if not isinstance(raw_name, str) or not isinstance(raw_icon, str) or not isinstance(raw_key, str):
@@ -83,13 +100,67 @@ def create_topic(body: TopicCreateRequest, user_id: str = Depends(get_current_us
             readme = topic_dir / "README.md"
             if not readme.exists():
                 atomic_write_text(readme, f"# {name}\n")
-            topics[key] = {"name": name, "icon": icon, "dir": dir_name}
+            topics[key] = {"name": name, "icon": icon, "dir": dir_name, "enabled": enabled}
     except Exception:
         if created_dir and topic_dir.exists():
             shutil.rmtree(topic_dir, ignore_errors=True)
         raise
 
-    return {"ok": True, "key": key}
+    return {"ok": True, "key": key, "enabled": enabled}
+
+
+@router.put("/topics/enabled")
+def batch_update_topics_enabled(
+    body: TopicBatchEnabledRequest,
+    user_id: str = Depends(get_current_user),
+):
+    """Enable or disable training participation for all or selected topics."""
+    if body.keys is not None and not body.keys:
+        return {"ok": True, "topics": load_topics(user_id)}
+    target_keys = set(body.keys) if body.keys is not None else None
+    with topics_transaction(user_id) as topics:
+        for key, info in topics.items():
+            if target_keys is not None and key not in target_keys:
+                continue
+            if isinstance(info, dict):
+                info["enabled"] = body.enabled
+        snapshot = {
+            k: ({**v, "enabled": is_topic_enabled(v)} if isinstance(v, dict) else v)
+            for k, v in topics.items()
+        }
+    return {"ok": True, "topics": snapshot}
+
+
+@router.patch("/topics/{key}")
+def update_topic(
+    key: str,
+    body: TopicUpdateRequest,
+    user_id: str = Depends(get_current_user),
+):
+    """Update a topic's training participation flag or display metadata."""
+    name_changed = False
+    with topics_transaction(user_id) as topics:
+        if key not in topics or not isinstance(topics[key], dict):
+            raise HTTPException(404, f"Topic '{key}' not found")
+        info = topics[key]
+        if body.name is not None:
+            name = body.name.strip()
+            if not name:
+                raise HTTPException(400, "name cannot be empty")
+            if info.get("name") != name:
+                info["name"] = name
+                name_changed = True
+        if body.icon is not None:
+            icon = body.icon.strip()
+            if info.get("icon") != icon:
+                info["icon"] = icon
+        if body.enabled is not None:
+            if is_topic_enabled(info) != body.enabled:
+                info["enabled"] = body.enabled
+        updated = {**info, "enabled": is_topic_enabled(info)}
+    if name_changed:
+        _touch_context_revision(key, user_id)
+    return {"ok": True, "key": key, "topic": updated}
 
 
 @router.delete("/topics/{key}")
@@ -359,7 +430,11 @@ def export_user_profile(user_id: str = Depends(get_current_user)):
 @router.get("/profile/due-reviews")
 def get_due_reviews_endpoint(topic: str = None, user_id: str = Depends(get_current_user)):
     from backend.spaced_repetition import get_due_reviews as _get_due
-    return _get_due(user_id, topic)
+    due = _get_due(user_id, topic)
+    if topic is None:
+        enabled_keys = set(filter_enabled_topics(load_topics(user_id)))
+        due = [wp for wp in due if wp.get("topic") in enabled_keys]
+    return due
 
 
 @router.get("/interview/session/{session_id}/comparison")

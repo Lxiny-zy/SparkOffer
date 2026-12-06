@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.config import settings
-from backend.indexer import load_topics
+from backend.indexer import load_topics, filter_enabled_topics
 from backend.knowledge_training import (
     KNOWLEDGE_EXTS,
     KnowledgeSection,
@@ -193,7 +193,7 @@ def knowledge_signature(user_id: str) -> str:
     """
     digest = hashlib.sha256()
     root = settings.user_knowledge_path(user_id)
-    for key, info in sorted(load_topics(user_id).items()):
+    for key, info in sorted(filter_enabled_topics(load_topics(user_id)).items()):
         digest.update(f"topic:{key}\n".encode("utf-8"))
         topic_dir = root / info.get("dir", key)
         if not topic_dir.is_dir():
@@ -214,9 +214,17 @@ def topic_names(user_id: str) -> dict[str, str]:
     return {key: info.get("name", key) for key, info in load_topics(user_id).items()}
 
 
+def enabled_topic_names(user_id: str) -> dict[str, str]:
+    return {
+        key: info.get("name", key)
+        for key, info in filter_enabled_topics(load_topics(user_id)).items()
+    }
+
+
 def collect_all_sections(user_id: str, topics: list[str] | None = None) -> list[KnowledgeSection]:
-    """Trainable sections of the given topics (default: all), each tagged with its topic."""
-    keys = topics if topics is not None else list(load_topics(user_id))
+    """Trainable sections of the given topics (default: enabled topics), each tagged with its topic."""
+    enabled = filter_enabled_topics(load_topics(user_id))
+    keys = [t for t in topics if t in enabled] if topics is not None else list(enabled)
     sections: list[KnowledgeSection] = []
     for key in keys:
         try:
@@ -809,9 +817,10 @@ async def build_index(
     await emit("正在读取简历全文…")
     resume = await asyncio.to_thread(extract_resume_text, user_id)
     names = await asyncio.to_thread(topic_names, user_id)
+    active_names = await asyncio.to_thread(enabled_topic_names, user_id)
 
     analysis_raw = await _llm_text(
-        build_analysis_messages(resume.text, list(names.values())), emit, "正在深度分析简历",
+        build_analysis_messages(resume.text, list(active_names.values())), emit, "正在深度分析简历",
     )
     analysis = inherit_point_ids(normalize_analysis(analysis_raw), previous_index)
     point_count = sum(len(a["points"]) for a in analysis["anchors"])
@@ -1105,11 +1114,18 @@ def _binding_has_live_source(
     """Match either full section keys or (topic, filename) source-file pairs."""
     if _binding_key(binding) in live_keys:
         return True
-    file_key = (
-        str(binding.get("topic", "")),
-        str(binding.get("filename", "")).strip(),
-    )
-    return file_key in live_keys
+    topic = str(binding.get("topic", ""))
+    filename = str(binding.get("filename", "")).strip()
+    if (topic, filename) in live_keys:
+        return True
+    if (
+        filename
+        and Path(filename).suffix.lower() not in KNOWLEDGE_EXTS
+        and not str(binding.get("section_id", "")).strip()
+        and any(k and k[0] == topic for k in live_keys)
+    ):
+        return True
+    return False
 
 
 def _prune_dead_bindings(
@@ -1210,9 +1226,16 @@ def ensure_supplement_topic(user_id: str) -> Path:
                     "内容由 AI 生成，建议核对后再使用；可以直接修改或删除。\n",
                 )
             topics[SUPPLEMENT_TOPIC_KEY] = {
-                "name": SUPPLEMENT_TOPIC_NAME, "icon": SUPPLEMENT_TOPIC_ICON, "dir": SUPPLEMENT_TOPIC_KEY,
+                "name": SUPPLEMENT_TOPIC_NAME,
+                "icon": SUPPLEMENT_TOPIC_ICON,
+                "dir": SUPPLEMENT_TOPIC_KEY,
+                "enabled": True,
             }
-        return settings.user_knowledge_path(user_id) / topics[SUPPLEMENT_TOPIC_KEY]["dir"]
+        elif isinstance(topics[SUPPLEMENT_TOPIC_KEY], dict):
+            topics[SUPPLEMENT_TOPIC_KEY]["enabled"] = True
+        out_dir = settings.user_knowledge_path(user_id) / topics[SUPPLEMENT_TOPIC_KEY]["dir"]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return out_dir
 
 
 def write_gap_note(topic_dir: Path, anchor: dict[str, Any], point: dict[str, Any], body: str) -> str:

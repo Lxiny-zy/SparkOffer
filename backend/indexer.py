@@ -1,6 +1,7 @@
 """LlamaIndex indexing for resume and interview knowledge base."""
 import asyncio
 import contextvars
+import copy
 import hashlib
 import json
 import logging
@@ -11,6 +12,7 @@ import threading
 import time
 import weakref
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +26,12 @@ from llama_index.core import (
     Document,
 )
 from llama_index.core.node_parser import MarkdownNodeParser, SentenceSplitter
-from llama_index.core.schema import MetadataMode
+from llama_index.core.schema import (
+    MetadataMode,
+    NodeRelationship,
+    RelatedNodeInfo,
+    TextNode,
+)
 
 from backend.config import settings
 from backend.ai_config import get_effective
@@ -144,12 +151,14 @@ def _get_topics_lock(user_id: str) -> threading.RLock:
 
 @contextmanager
 def topics_transaction(user_id: str):
-    """Yield a topic mapping and atomically persist it on successful exit."""
+    """Yield a topic mapping and atomically persist it on successful exit if modified."""
     lock = _get_topics_lock(user_id)
     with lock:
         topics = load_topics(user_id)
+        before = copy.deepcopy(topics)
         yield topics
-        save_topics(topics, user_id)
+        if topics != before:
+            save_topics(topics, user_id)
 
 
 def _get_build_lock(cache_key: tuple[str, str]) -> threading.RLock:
@@ -477,12 +486,31 @@ def _diff_with_collateral(
     return added, modified, deleted, files_to_remove, collateral, sources_to_purge
 
 
+def is_topic_enabled(info: dict | None) -> bool:
+    """Return True unless the topic entry explicitly sets enabled=False."""
+    return isinstance(info, dict) and info.get("enabled", True) is not False
+
+
+def filter_enabled_topics(topics: dict) -> dict:
+    """Return only topics enabled to participate in user training."""
+    return {k: v for k, v in topics.items() if is_topic_enabled(v)}
+
+
 def load_topics(user_id: str) -> dict:
-    """Load topics from user's topics.json. Returns {key: {name, icon, dir}}."""
+    """Load topics from user's topics.json. Returns {key: {name, icon, dir, enabled}}."""
     path = settings.user_topics_path(user_id)
     with _get_topics_lock(user_id):
         if path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {
+                    k: (
+                        {**v, "enabled": is_topic_enabled(v)}
+                        if isinstance(v, dict)
+                        else v
+                    )
+                    for k, v in raw.items()
+                }
     return {}
 
 
@@ -518,6 +546,512 @@ _MAX_RESUME_PDF_PAGES = 30
 _MAX_RESUME_NODES = 64
 
 
+_BQ_SINGLE_RE = re.compile(r"^[ \t]*>[ \t]?")
+_BQ_PREFIX_RE = re.compile(r"^(?:[ \t]*>[ \t]?)*")
+_FENCE_OPEN_RE = re.compile(r"^((?:[ \t]*>[ \t]?)*)[ \t]*(`{3,}|~{3,})(.*)$")
+_UNESCAPED_DOLLAR_PAIR_RE = re.compile(r"(?<!\\)(?:\\\\)*\$\$")
+
+
+def _strip_bq_markers(line: str, depth: int) -> str | None:
+    """Strip exactly ``depth`` leading blockquote ``>`` markers, or return None if fewer."""
+    rem = line
+    for _ in range(depth):
+        m = _BQ_SINGLE_RE.match(rem)
+        if m is None:
+            return None
+        rem = rem[m.end():]
+    return rem
+
+
+def _strip_inline_code_spans(line: str) -> str:
+    """Replace CommonMark inline backtick code spans on a single line with spaces."""
+    if "`" not in line:
+        return line
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(line[i:i + 2])
+            i += 2
+            continue
+        if ch == "`":
+            run_end = i
+            while run_end < n and line[run_end] == "`":
+                run_end += 1
+            tick_len = run_end - i
+            j = run_end
+            closed_at = -1
+            while j < n:
+                if line[j] == "`":
+                    close_end = j
+                    while close_end < n and line[close_end] == "`":
+                        close_end += 1
+                    if close_end - j == tick_len:
+                        closed_at = close_end
+                        break
+                    j = close_end
+                else:
+                    j += 1
+            if closed_at != -1:
+                out.append(" ")
+                i = closed_at
+                continue
+            out.append(line[i:run_end])
+            i = run_end
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _try_consume_inline_math(clean: str, start: int) -> int | None:
+    """If ``clean[start]`` opens a valid closed inline-math span (including
+    adjacent ``$a$$b$`` chains), return the index immediately after the closing
+    ``$``; otherwise return ``None``.
+    """
+    n = len(clean)
+    if start + 1 >= n or clean[start + 1] == "$" or clean[start + 1].isspace():
+        return None
+    k = start + 1
+    while k < n:
+        ch = clean[k]
+        if ch == "\\" and k + 1 < n:
+            k += 2
+            continue
+        if ch == "$":
+            run_end = k
+            while run_end < n and clean[run_end] == "$":
+                run_end += 1
+            run_len = run_end - k
+            if run_len == 1:
+                if not clean[k - 1].isspace():
+                    return k + 1
+                k += 1
+                continue
+            if run_len == 2:
+                if not clean[k - 1].isspace():
+                    chained = _try_consume_inline_math(clean, k + 1)
+                    if chained is not None:
+                        return chained
+                return None
+            return None
+        k += 1
+    return None
+
+
+def _count_display_math_delimiters(line: str) -> int:
+    """Count genuine ``$$`` display-math tokens on a single line, ignoring
+    CommonMark inline code spans (e.g. `` `$$` ``) and adjacent inline math
+    spans (e.g. ``$a$$b$``).
+    """
+    clean = _strip_inline_code_spans(line)
+    if "$$" not in clean:
+        return 0
+    dd_count = 0
+    i = 0
+    n = len(clean)
+    while i < n:
+        ch = clean[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$":
+            if i + 1 < n and clean[i + 1] == "$":
+                dd_count += 1
+                i += 2
+                continue
+            end = _try_consume_inline_math(clean, i)
+            if end is not None:
+                i = end
+                continue
+        i += 1
+    return dd_count
+
+
+def _split_markdown_atomic_blocks(text: str) -> list[str]:
+    """Split a Markdown section into atomic blocks that keep fenced code (with
+    optional blockquote prefixes) and display-math (``$$...$$``) intact while
+    splitting plain prose on blank lines.
+    """
+    blocks: list[str] = []
+    para_lines: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    fence_bq_depth = 0
+    fence_lines: list[str] = []
+    in_math = False
+    math_lines: list[str] = []
+
+    def flush_para() -> None:
+        if para_lines:
+            block = "\n".join(para_lines)
+            if block.strip():
+                blocks.append(block)
+            para_lines.clear()
+
+    def flush_fence() -> None:
+        nonlocal fence_char, fence_len, fence_bq_depth
+        if fence_lines:
+            blocks.append("\n".join(fence_lines))
+            fence_lines.clear()
+        fence_char = None
+        fence_len = 0
+        fence_bq_depth = 0
+
+    for line in text.splitlines():
+        if fence_char is not None:
+            inner = _strip_bq_markers(line, fence_bq_depth) if fence_bq_depth > 0 else line
+            if inner is None:
+                # Leaving a blockquote implicitly closes an unclosed blockquoted fence.
+                flush_fence()
+            else:
+                fence_lines.append(line)
+                inner_stripped = inner.strip()
+                if len(inner_stripped) >= fence_len and set(inner_stripped) == {fence_char}:
+                    flush_fence()
+                continue
+
+        if in_math:
+            math_lines.append(line)
+            if _count_display_math_delimiters(line) % 2 == 1:
+                blocks.append("\n".join(math_lines))
+                math_lines.clear()
+                in_math = False
+            continue
+
+        stripped = line.strip()
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            bq_prefix, marker, rest = fence_match.group(1), fence_match.group(2), fence_match.group(3)
+            # Backtick info strings cannot contain backticks; otherwise it is an
+            # inline code span (e.g. ```` ```foo``` ````) on a single line.
+            if marker[0] == "~" or "`" not in rest:
+                flush_para()
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_bq_depth = bq_prefix.count(">")
+                fence_lines = [line]
+                continue
+
+        dd_count = _count_display_math_delimiters(line)
+        if dd_count % 2 == 1:
+            flush_para()
+            in_math = True
+            math_lines = [line]
+            continue
+
+        unquoted_stripped = _BQ_PREFIX_RE.sub("", line, count=1).strip()
+        if (
+            dd_count == 2
+            and unquoted_stripped.startswith("$$")
+            and unquoted_stripped.endswith("$$")
+            and len(unquoted_stripped) > 2
+        ):
+            flush_para()
+            blocks.append(line)
+            continue
+
+        if not stripped:
+            flush_para()
+            continue
+
+        para_lines.append(line)
+
+    flush_para()
+    if fence_lines:
+        blocks.append("\n".join(fence_lines))
+    if math_lines:
+        blocks.append("\n".join(math_lines))
+    return [b for b in blocks if b.strip()]
+
+
+def _count_tokens(text: str, splitter: SentenceSplitter) -> int:
+    """Count tokens using ``splitter._tokenizer`` when callable, else fallback."""
+    if not text:
+        return 0
+    tokenizer = getattr(splitter, "_tokenizer", None)
+    if callable(tokenizer):
+        try:
+            tokens = tokenizer(text)
+            return tokens if isinstance(tokens, int) else len(tokens)
+        except Exception:
+            pass
+    return max(1, len(text) // 3)
+
+
+def _parse_fenced_block(block: str) -> tuple[str, str, str, str] | None:
+    """If ``block`` is a single fenced code block (optionally blockquoted),
+    return ``(open_line, inner_body, close_line, bq_prefix)``; else ``None``.
+    """
+    lines = block.splitlines()
+    if len(lines) < 2:
+        return None
+    m = _FENCE_OPEN_RE.match(lines[0])
+    if not m:
+        return None
+    bq_prefix, marker, rest = m.group(1), m.group(2), m.group(3)
+    if marker[0] == "`" and "`" in rest:
+        return None
+    fence_char = marker[0]
+    fence_len = len(marker)
+    bq_depth = bq_prefix.count(">")
+
+    def _is_close(ln: str) -> bool:
+        inner = _strip_bq_markers(ln, bq_depth) if bq_depth > 0 else ln
+        if inner is None:
+            return False
+        s = inner.strip()
+        return len(s) >= fence_len and set(s) == {fence_char}
+
+    for interior in lines[1:-1]:
+        if _is_close(interior):
+            return None
+
+    if _is_close(lines[-1]):
+        return lines[0], "\n".join(lines[1:-1]), lines[-1], bq_prefix
+    return lines[0], "\n".join(lines[1:]), f"{bq_prefix}{fence_char * fence_len}", bq_prefix
+
+
+def _parse_display_math_block(block: str) -> tuple[str, str, str, str] | None:
+    """If ``block`` is a single ``$$...$$`` display-math block (optionally
+    blockquoted), return ``(open_line, inner_body, close_line, bq_prefix)``;
+    else ``None``.
+    """
+    lines = block.splitlines()
+    if not lines:
+        return None
+    m0 = _BQ_PREFIX_RE.match(lines[0])
+    bq_prefix = m0.group(0) if m0 else ""
+    bq_depth = bq_prefix.count(">")
+    unquoted_lines: list[str] = []
+    for ln in lines:
+        inner = _strip_bq_markers(ln, bq_depth) if bq_depth > 0 else ln
+        if inner is None:
+            return None
+        unquoted_lines.append(inner)
+    unquoted = "\n".join(unquoted_lines).strip()
+    if not (unquoted.startswith("$$") and unquoted.endswith("$$") and len(unquoted) > 4):
+        return None
+    if sum(_count_display_math_delimiters(ln) for ln in lines) != 2:
+        return None
+    core = unquoted[2:-2].strip("\r\n")
+    if bq_depth > 0 and bq_prefix:
+        core = "\n".join(f"{bq_prefix}{ln}" for ln in core.splitlines())
+    return f"{bq_prefix}$$", core, f"{bq_prefix}$$", bq_prefix
+
+
+def _split_line_by_chars(
+    line: str,
+    fits: Callable[[str], bool],
+    line_prefix: str = "",
+) -> list[str]:
+    """Slice a single oversized line into pieces that each satisfy ``fits``."""
+    pieces: list[str] = []
+    has_prefix = bool(line_prefix) and line.startswith(line_prefix)
+    body = line[len(line_prefix):] if has_prefix else line
+    prefix = line_prefix if has_prefix else ""
+    pos = 0
+    n = len(body)
+    while pos < n:
+        rem = prefix + body[pos:]
+        if fits(rem):
+            if rem.strip():
+                pieces.append(rem)
+            break
+        lo, hi = 1, n - pos
+        best = 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if fits(prefix + body[pos:pos + mid]):
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        chunk = prefix + body[pos:pos + best]
+        if chunk.strip():
+            pieces.append(chunk)
+        pos += best
+    return pieces
+
+
+def _split_text_within_budget(
+    text: str,
+    splitter: SentenceSplitter,
+    budget: int,
+    overlap: int,
+    *,
+    wrap_fn: Callable[[str], str] | None = None,
+    max_wrapped_tokens: int | None = None,
+    line_prefix: str = "",
+) -> list[str]:
+    """Split ``text`` via ``SentenceSplitter`` with line/char fallback so every
+    returned chunk (after optional ``wrap_fn``) fits within the token cap.
+    """
+    eff_budget = max(1, budget)
+    eff_overlap = max(0, min(overlap, eff_budget // 4, eff_budget - 1)) if eff_budget > 1 else 0
+    tokenizer = getattr(splitter, "_tokenizer", None)
+    try:
+        if (
+            isinstance(splitter, SentenceSplitter)
+            and splitter.chunk_size == eff_budget
+            and splitter.chunk_overlap == eff_overlap
+        ):
+            sub_splitter = splitter
+        else:
+            sub_splitter = SentenceSplitter(
+                chunk_size=eff_budget,
+                chunk_overlap=eff_overlap,
+                tokenizer=tokenizer if callable(tokenizer) else None,
+            )
+        initial = [p for p in sub_splitter.split_text(text) if p and p.strip()]
+    except Exception:
+        initial = [text] if text.strip() else []
+
+    cap = max_wrapped_tokens if (wrap_fn is not None and max_wrapped_tokens is not None) else eff_budget
+
+    def _fits(candidate: str) -> bool:
+        if not candidate or not candidate.strip():
+            return True
+        measured = wrap_fn(candidate) if wrap_fn is not None else candidate
+        return _count_tokens(measured, splitter) <= cap
+
+    bounded_pieces: list[str] = []
+    for piece in initial:
+        if _fits(piece):
+            bounded_pieces.append(piece)
+            continue
+        cur_lines: list[str] = []
+        for ln in piece.splitlines():
+            if cur_lines:
+                trial = "\n".join([*cur_lines, ln])
+                if _fits(trial):
+                    cur_lines.append(ln)
+                    continue
+                flushed = "\n".join(cur_lines)
+                if flushed.strip():
+                    bounded_pieces.append(flushed)
+                cur_lines = []
+            if _fits(ln):
+                cur_lines = [ln]
+            else:
+                bounded_pieces.extend(_split_line_by_chars(ln, _fits, line_prefix=line_prefix))
+        if cur_lines:
+            flushed = "\n".join(cur_lines)
+            if flushed.strip():
+                bounded_pieces.append(flushed)
+
+    if wrap_fn is not None:
+        return [wrap_fn(p) for p in bounded_pieces if p.strip()]
+    return [p for p in bounded_pieces if p.strip()]
+
+
+def _split_oversized_atomic_block(
+    block: str,
+    splitter: SentenceSplitter,
+    max_tokens: int,
+    overlap_tokens: int,
+) -> list[str]:
+    """Split a single atomic block exceeding ``max_tokens`` while preserving
+    balanced code fences and ``$$...$$`` display-math delimiters in every chunk.
+    """
+    fenced = _parse_fenced_block(block)
+    if fenced is not None:
+        open_line, inner_body, close_line, bq_prefix = fenced
+        wrapper_cost = _count_tokens(f"{open_line}\n\n{close_line}", splitter)
+        raw_budget = max_tokens - wrapper_cost - 8
+        inner_budget = max(64, raw_budget)
+        if inner_budget + wrapper_cost > max_tokens:
+            inner_budget = max(1, max_tokens - wrapper_cost - 2)
+        return _split_text_within_budget(
+            inner_body,
+            splitter,
+            inner_budget,
+            min(overlap_tokens, inner_budget // 4),
+            wrap_fn=lambda p: f"{open_line}\n{p.strip()}\n{close_line}",
+            max_wrapped_tokens=max_tokens,
+            line_prefix=bq_prefix,
+        )
+
+    math_block = _parse_display_math_block(block)
+    if math_block is not None:
+        open_line, inner_body, close_line, bq_prefix = math_block
+        wrapper_cost = _count_tokens(f"{open_line}\n\n{close_line}", splitter)
+        raw_budget = max_tokens - wrapper_cost - 8
+        inner_budget = max(64, raw_budget)
+        if inner_budget + wrapper_cost > max_tokens:
+            inner_budget = max(1, max_tokens - wrapper_cost - 2)
+        return _split_text_within_budget(
+            inner_body,
+            splitter,
+            inner_budget,
+            min(overlap_tokens, inner_budget // 4),
+            wrap_fn=lambda p: f"{open_line}\n{p.strip()}\n{close_line}",
+            max_wrapped_tokens=max_tokens,
+            line_prefix=bq_prefix,
+        )
+
+    return _split_text_within_budget(
+        block,
+        splitter,
+        max_tokens,
+        min(overlap_tokens, max_tokens // 4),
+    )
+
+
+def _pack_atomic_blocks(
+    blocks: list[str],
+    splitter: SentenceSplitter,
+    max_tokens: int = _MAX_CHUNK_TOKENS,
+    overlap_tokens: int = _CHUNK_OVERLAP,
+) -> list[str]:
+    """Pack atomic blocks greedily up to ``max_tokens``, carrying trailing atomic
+    blocks as overlap when budget permits and splitting oversized blocks while
+    keeping fences and display math balanced.
+    """
+    clean_blocks = [b for b in blocks if b.strip()]
+    if not clean_blocks:
+        return []
+
+    chunks: list[str] = []
+    current: list[str] = []
+
+    for block in clean_blocks:
+        if _count_tokens(block, splitter) > max_tokens:
+            if current:
+                chunks.append("\n\n".join(current))
+                current = []
+            chunks.extend(
+                _split_oversized_atomic_block(block, splitter, max_tokens, overlap_tokens)
+            )
+            continue
+
+        if not current:
+            current = [block]
+            continue
+
+        candidate = "\n\n".join([*current, block])
+        if _count_tokens(candidate, splitter) <= max_tokens:
+            current.append(block)
+            continue
+
+        chunks.append("\n\n".join(current))
+        overlap_blocks: list[str] = []
+        for prev in reversed(current):
+            trial_overlap = [prev, *overlap_blocks]
+            if _count_tokens("\n\n".join(trial_overlap), splitter) > overlap_tokens:
+                break
+            if _count_tokens("\n\n".join([*trial_overlap, block]), splitter) > max_tokens:
+                break
+            overlap_blocks = trial_overlap
+        current = [*overlap_blocks, block]
+
+    if current:
+        chunks.append("\n\n".join(current))
+    return chunks
+
+
 def _build_nodes(docs: list) -> list:
     """Route documents to the right node parser by extension, then enforce a
     uniform per-chunk token cap so no single node can blow past the embedding
@@ -526,9 +1060,9 @@ def _build_nodes(docs: list) -> list:
     .md  → MarkdownNodeParser (preserves the section heading path under the
            "header_path" metadata key so retrieved chunks carry their heading
            breadcrumb — better signal for embeddings and downstream LLM prompts),
-           THEN SentenceSplitter to break any oversized section. The splitter
-           propagates the source node's metadata (header_path survives) and
-           leaves already-small sections untouched as single nodes.
+           THEN atomic-block packing for any oversized section so ``$$...$$``
+           display math and fenced code blocks are never split mid-block unless
+           a single atomic block alone exceeds ``_MAX_CHUNK_TOKENS``.
     other → SentenceSplitter (LlamaIndex default 1024-token chunking).
     """
     md_docs, other_docs = [], []
@@ -542,10 +1076,55 @@ def _build_nodes(docs: list) -> list:
     splitter = SentenceSplitter(chunk_size=_MAX_CHUNK_TOKENS, chunk_overlap=_CHUNK_OVERLAP)
     nodes = []
     if md_docs:
-        md_nodes = MarkdownNodeParser().get_nodes_from_documents(md_docs)
-        # Second pass: re-split only the oversized heading-sections. Small sections
-        # pass through as-is, keeping their header_path metadata intact.
-        nodes.extend(splitter.get_nodes_from_documents(md_nodes))
+        raw_md_nodes = MarkdownNodeParser().get_nodes_from_documents(md_docs)
+        md_nodes: list[TextNode] = []
+        for node in raw_md_nodes:
+            if _count_tokens(node.text, splitter) <= _MAX_CHUNK_TOKENS:
+                md_nodes.append(node)
+                continue
+            base_rels = {
+                rel: info
+                for rel, info in (getattr(node, "relationships", None) or {}).items()
+                if rel not in (NodeRelationship.PREVIOUS, NodeRelationship.NEXT)
+            }
+            atomic_blocks = _split_markdown_atomic_blocks(node.text)
+            for chunk_text in _pack_atomic_blocks(atomic_blocks, splitter):
+                if not chunk_text.strip():
+                    continue
+                md_nodes.append(
+                    TextNode(
+                        text=chunk_text,
+                        metadata=dict(node.metadata or {}),
+                        excluded_embed_metadata_keys=list(
+                            getattr(node, "excluded_embed_metadata_keys", []) or []
+                        ),
+                        excluded_llm_metadata_keys=list(
+                            getattr(node, "excluded_llm_metadata_keys", []) or []
+                        ),
+                        relationships=dict(base_rels),
+                    )
+                )
+
+        by_source: dict[str, list[TextNode]] = {}
+        for idx, md_node in enumerate(md_nodes):
+            md_node.relationships.pop(NodeRelationship.PREVIOUS, None)
+            md_node.relationships.pop(NodeRelationship.NEXT, None)
+            src_info = md_node.relationships.get(NodeRelationship.SOURCE)
+            src_key = src_info.node_id if src_info is not None else f"__orphan_{idx}"
+            by_source.setdefault(src_key, []).append(md_node)
+
+        for doc_nodes in by_source.values():
+            for idx, md_node in enumerate(doc_nodes):
+                if idx > 0:
+                    md_node.relationships[NodeRelationship.PREVIOUS] = RelatedNodeInfo(
+                        node_id=doc_nodes[idx - 1].node_id,
+                    )
+                if idx + 1 < len(doc_nodes):
+                    md_node.relationships[NodeRelationship.NEXT] = RelatedNodeInfo(
+                        node_id=doc_nodes[idx + 1].node_id,
+                    )
+
+        nodes.extend(md_nodes)
     if other_docs:
         nodes.extend(splitter.get_nodes_from_documents(other_docs))
     return nodes
@@ -1738,7 +2317,8 @@ def incremental_insert_to_index(topic: str, user_id: str, new_text: str, source:
             # includes this text; building it here and then appending duplicates it.
             index = build_topic_index(topic, user_id, build_if_missing=False)
             doc = Document(
-                text=new_text, metadata={"source": source, "topic": topic},
+                text=new_text,
+                metadata={"source": source, "topic": topic, "file_name": f"{source}.md"},
             )
             # Use the index-specific model explicitly. ``index.insert`` reads
             # LlamaIndex's query Settings model, which may be a different
@@ -2108,12 +2688,16 @@ async def warmup_user_indices(user_id: str | None = None) -> None:
         return
 
     try:
-        topics = load_topics(user_id)
+        all_topics = load_topics(user_id)
     except Exception as e:
         logger.warning("Index warmup skipped: cannot load topics for %s: %s", user_id, e)
         return
-    if not topics:
+    if not all_topics:
         logger.info("Index warmup skipped: user %s has no topics.", user_id)
+        return
+    topics = filter_enabled_topics(all_topics)
+    if not topics:
+        logger.info("Index warmup skipped: user %s has no enabled topics.", user_id)
         return
 
     def _source_weight(key: str) -> int:

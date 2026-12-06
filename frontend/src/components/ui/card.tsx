@@ -15,7 +15,7 @@ const Card = React.forwardRef<HTMLDivElement, CardProps>(
         ref={ref}
         data-spotlight={interactive ? "" : undefined}
         className={cn(
-          "sig-card text-text transition-all duration-200 ease-[cubic-bezier(0.2,0,0,1)]",
+          "sig-card text-text transition-[transform,border-color,box-shadow,background-color] duration-200 ease-[cubic-bezier(0.2,0,0,1)]",
           interactive && "spotlight",
           hoverLift && "sig-card-hover",
           className
