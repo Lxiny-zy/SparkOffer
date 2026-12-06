@@ -416,3 +416,45 @@ def test_writer_lock_still_raises_index_busy_immediately_for_readonly_caller(env
     finally:
         release.set()
         t.join(5)
+
+
+@pytest.mark.parametrize("env", ["qdrant"], indirect=True)
+def test_concurrent_cold_readers_survive_slow_embed_dim_probe_without_index_busy(env, monkeypatch):
+    import time as _time
+    from concurrent.futures import ThreadPoolExecutor
+
+    _write(env.seed / "python" / "gc.md", "# GC\ncold dim probe concurrency test")
+    _shared_user(USER, ["python"])
+    indexer.build_topic_index("python", USER, force_rebuild=True)
+    with indexer._index_cache_lock:
+        indexer._index_cache.clear()
+
+    probe_calls = 0
+
+    def slow_dim():
+        nonlocal probe_calls
+        probe_calls += 1
+        _time.sleep(1.7)
+        return 8
+
+    monkeypatch.setattr(indexer, "_embed_dim_cache", None)
+    monkeypatch.setattr(indexer, "_current_embed_dim", slow_dim)
+    orig_shared = indexer._build_shared_topic_index
+
+    def slow_shared(*args, **kwargs):
+        _time.sleep(1.7)
+        return orig_shared(*args, **kwargs)
+
+    monkeypatch.setattr(indexer, "_build_shared_topic_index", slow_shared)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(
+            pool.map(
+                lambda _: indexer.retrieve_topic_context_with_scores(
+                    "python", "gc", USER, top_k=3, build_if_missing=False
+                ),
+                range(4),
+            )
+        )
+    assert all(len(r) > 0 for r in results)
+    assert probe_calls >= 1

@@ -236,7 +236,7 @@ def _acquire_index_lock(
 
     if not acquired:
         try:
-            if not lock.acquire(timeout=1.5):
+            if not lock.acquire(timeout=15.0):
                 raise IndexBusy(busy_msg)
             with _reader_lock_guard:
                 _reader_lock_holders[lock_id] = _reader_lock_holders.get(lock_id, 0) + 1
@@ -970,6 +970,7 @@ def _load_or_build_shared_seed_index(
     # superseded snapshots without serializing unrelated tenant overlays.
     # Request-path loads must not queue behind a long background seed build
     # (they hold this tenant's build lock and an asyncio.to_thread worker).
+    _ensure_embed_dim_warm()
     seed_lock = _get_build_lock(("__shared_seed__", namespace))
     with _acquire_index_lock(
         seed_lock,
@@ -2108,12 +2109,29 @@ def _qdrant_kb_available() -> bool:
         return bool(_kb_qdrant_healthy)
 
 
+_embed_dim_probe_lock = threading.Lock()
+
+
 def _current_embed_dim() -> int:
     """当前 embedding 模型的维度（探测一次后缓存）。用于校验 Qdrant collection 维度。"""
     global _embed_dim_cache
     if _embed_dim_cache is None:
-        _embed_dim_cache = len(get_embedding().get_text_embedding("dimension probe"))
+        with _embed_dim_probe_lock:
+            if _embed_dim_cache is None:
+                _embed_dim_cache = len(get_embedding().get_text_embedding("dimension probe"))
     return _embed_dim_cache
+
+
+def _ensure_embed_dim_warm() -> None:
+    """Pre-warm embedding dim outside per-topic/seed locks on Qdrant cold start."""
+    if _embed_dim_cache is not None or not _use_qdrant_kb():
+        return
+    try:
+        _init_llama_settings()
+        _current_embed_dim()
+    except (OSError, RuntimeError, ValueError, TimeoutError):
+        # Let the downstream Qdrant load path surface/handle real provider errors.
+        pass
 
 
 def remember_embedding_dimension(dimension: int) -> None:
@@ -3199,6 +3217,7 @@ def _build_or_load_local_index(
 def build_resume_index(user_id: str, force_rebuild: bool = False) -> VectorStoreIndex:
     """Build or load the resume index."""
     cache_key = (user_id, _RESUME_INDEX_ID)
+    _ensure_embed_dim_warm()
     build_lock = _get_build_lock(cache_key)
     with build_lock:
         if force_rebuild:
@@ -3261,6 +3280,7 @@ def build_topic_index(topic: str, user_id: str, force_rebuild: bool = False,
     # Serialize the actual build per (user, topic) so concurrent rebuild paths
     # don't corrupt the persisted index / Qdrant collection. A local strong ref
     # keeps the WeakValueDictionary entry alive for the duration of the hold.
+    _ensure_embed_dim_warm()
     build_lock = _get_build_lock(cache_key)
     # Request-path callers (build_if_missing=False) must not block behind a long
     # in-progress rebuild — treat writer-held lock as "not ready yet", while
@@ -3580,6 +3600,7 @@ def _invalidate_index(index_id: str, user_id: str, *, strict: bool) -> None:
 
     # Never delete persisted state underneath an active build. This lock also
     # covers resume builds, which share the same cache-key convention.
+    _ensure_embed_dim_warm()
     build_lock = _get_build_lock(cache_key)
     with build_lock:
         with _index_cache_lock:  # see lock comment: every access must hold it
