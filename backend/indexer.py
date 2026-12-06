@@ -2127,9 +2127,15 @@ def _ensure_embed_dim_warm() -> None:
     if _embed_dim_cache is not None or not _use_qdrant_kb():
         return
     try:
+        from openai import OpenAIError
+    except ImportError:
+        openai_errors: tuple[type[BaseException], ...] = ()
+    else:
+        openai_errors = (OpenAIError,)
+    try:
         _init_llama_settings()
         _current_embed_dim()
-    except (OSError, RuntimeError, ValueError, TimeoutError):
+    except (OSError, RuntimeError, ValueError, TimeoutError, *openai_errors):
         # Let the downstream Qdrant load path surface/handle real provider errors.
         pass
 
@@ -3600,7 +3606,6 @@ def _invalidate_index(index_id: str, user_id: str, *, strict: bool) -> None:
 
     # Never delete persisted state underneath an active build. This lock also
     # covers resume builds, which share the same cache-key convention.
-    _ensure_embed_dim_warm()
     build_lock = _get_build_lock(cache_key)
     with build_lock:
         with _index_cache_lock:  # see lock comment: every access must hold it
