@@ -1018,6 +1018,40 @@ def schedule_index_rebuild(topic: str, user_id: str, file_count: int = 0,
     return result.task_id
 
 
+def schedule_shared_seed_build(dir_name: str, *, force: bool = False) -> bool:
+    """Enqueue a deduplicated background build for one global shared-seed topic."""
+    if not dir_name:
+        return False
+    task_id = f"shared_seed:{dir_name}"
+    if not force:
+        status = _task_queue.get_status(task_id)
+        if status is not None:
+            if status.state in {"pending", "running"}:
+                return False
+            if status.state == "failed" and status.finished_at and (time.time() - status.finished_at) < 60.0:
+                return False
+    has_loop = False
+    try:
+        asyncio.get_running_loop()
+        has_loop = True
+    except RuntimeError:
+        has_loop = False
+    if not _task_queue._started and not has_loop:
+        return False
+    with _ensure_request_id():
+        return _task_queue.submit(
+            task_id,
+            _do_shared_seed_build,
+            dir_name,
+            force=force,
+            priority=TaskPriority.LOW,
+            max_retries=2,
+            topic=dir_name,
+            label=f"构建共享知识库 {dir_name}",
+            coalesce=force,
+        )
+
+
 def schedule_incremental_insert(
     topic: str, user_id: str, text: str, source: str = "auto_evolution",
 ) -> bool:
@@ -1122,6 +1156,19 @@ def _do_index_rebuild(topic: str, user_id: str, force_invalidate: bool = False, 
         raise
     clear_pending(user_id, topic, intent_generation)
     logger.info(f"Background index rebuild completed: topic={topic}, user={user_id}")
+
+
+def _do_shared_seed_build(dir_name: str, force: bool = False) -> None:
+    """Synchronous shared-seed index build (runs in thread pool)."""
+    from backend.indexer import build_shared_seed_topic_index
+
+    task_id = f"shared_seed:{dir_name}"
+
+    def _progress(done: int, total: int) -> None:
+        _task_queue.set_progress(task_id, done, total)
+
+    build_shared_seed_topic_index(dir_name, force=force, progress_cb=_progress)
+    logger.info("Background shared-seed index build completed: dir=%s", dir_name)
 
 
 def _do_incremental_insert(topic: str, user_id: str, text: str, source: str = "auto_evolution"):

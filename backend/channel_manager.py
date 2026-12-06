@@ -284,11 +284,21 @@ class ChannelManager:
         channel_id: str,
         probe_token: str | None = None,
         generation: str | None = None,
+        *,
+        status_code: int | None = None,
+        background: bool = False,
     ):
         with self._lock:
             state = self._states.get(section, {}).get(channel_id)
-            if state:
-                state.mark_error(probe_token, generation)
+            if not state:
+                return
+            if background and status_code == 429:
+                # Background index 429 bursts are backpressure, not channel failure:
+                # keep interactive query embeddings healthy without triggering 60s cooldown.
+                if generation is None or generation == state.generation:
+                    state.release_probe(probe_token)
+                return
+            state.mark_error(probe_token, generation)
 
     def report_success(
         self,
@@ -385,8 +395,23 @@ def get_channel(section: str) -> dict | None:
 def get_next_channel(section: str, exclude: set[str]) -> dict | None:
     return _manager.get_next_channel(section, exclude)
 
-def report_error(section: str, channel_id: str, probe_token: str | None = None, generation: str | None = None):
-    _manager.report_error(section, channel_id, probe_token=probe_token, generation=generation)
+def report_error(
+    section: str,
+    channel_id: str,
+    probe_token: str | None = None,
+    generation: str | None = None,
+    *,
+    status_code: int | None = None,
+    background: bool = False,
+):
+    _manager.report_error(
+        section,
+        channel_id,
+        probe_token=probe_token,
+        generation=generation,
+        status_code=status_code,
+        background=background,
+    )
 
 def reject_llm_key(selected: dict) -> bool:
     return _manager.reject_llm_key(selected)

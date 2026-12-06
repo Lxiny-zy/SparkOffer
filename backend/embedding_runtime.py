@@ -65,6 +65,10 @@ class BoundedEmbedding(BaseEmbedding):
     def text_cache_identity(self) -> str | None:
         return self._cache_identity
 
+    @property
+    def for_index(self) -> bool:
+        return self._background
+
     def _budget(self):
         timeout = settings.embedding_index_call_timeout_seconds if self._background else settings.embedding_call_timeout_seconds
         return CallBudget.start(timeout)

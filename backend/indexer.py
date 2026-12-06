@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -128,10 +128,42 @@ def _get_index_dirty_generation(cache_dir: Path) -> int:
 
 def clear_index_cache() -> int:
     """Drop all in-memory indexes without touching persisted stores."""
+    with _SHARED_SEED_LOCAL_CACHE_LOCK:
+        _SHARED_SEED_LOCAL_INDEX_CACHE.clear()
     with _index_cache_lock:
         count = len(_index_cache)
         _index_cache.clear()
         return count
+
+
+class SharedSeedIndex:
+    """Process-wide read-only handle around a local shared-seed index."""
+
+    def __init__(self, index: "VectorStoreIndex", *, seed_dir: str, identity: str):
+        self._index = index
+        self.seed_dir = seed_dir
+        self.identity = identity
+
+    @property
+    def docstore(self):
+        return self._index.docstore
+
+    @property
+    def storage_context(self):
+        return self._index.storage_context
+
+    def as_retriever(self, *args, **kwargs):
+        return self._index.as_retriever(*args, **kwargs)
+
+    def as_query_engine(self, *args, **kwargs):
+        return self._index.as_query_engine(*args, **kwargs)
+
+    def insert_nodes(self, *_args, **_kwargs):
+        raise RuntimeError("SharedSeedIndex is read-only")
+
+
+_SHARED_SEED_LOCAL_CACHE_LOCK = threading.Lock()
+_SHARED_SEED_LOCAL_INDEX_CACHE: dict[tuple[str, str], SharedSeedIndex] = {}
 
 # Background rebuild lock — prevent concurrent rebuilds for the same (user, topic).
 # WeakValueDictionary so idle locks (no in-flight rebuild holding a reference) are
@@ -484,6 +516,142 @@ _SHARED_SEED_RETIRED: dict[str, str] = {}
 _SHARED_SEED_RETIRED_LOCK = threading.Lock()
 
 
+@dataclass
+class _BuildTelemetry:
+    scope: str
+    topic: str
+    embed_called: bool = False
+    chunks: int = 0
+    batches: int = 0
+    batch_size: int = 0
+    workers: int = 1
+    elapsed_ms: float = 0.0
+    retries: int = 0
+    rate_limited_429: int = 0
+    channel: str = ""
+
+
+_ACTIVE_BUILD_TELEMETRY: contextvars.ContextVar[_BuildTelemetry | None] = (
+    contextvars.ContextVar("active_build_telemetry", default=None)
+)
+
+
+def _redact_build_error(text: str) -> str:
+    value = str(text or "")
+    value = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@", r"\1[redacted]@", value)
+    value = re.sub(
+        r"([?&](?:api[-_]?key|key|access[-_]?token|auth[-_]?token|token|secret|password|passwd|sig|signature)=)([^&#\s\"']+)",
+        r"\1[redacted]",
+        value,
+        flags=re.IGNORECASE,
+    )
+    value = re.sub(r"(Bearer\s+)[^\s,;\"')\]]+", r"\1[redacted]", value, flags=re.IGNORECASE)
+    value = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[redacted]", value)
+    return value[:300]
+
+
+def _write_index_build_log(
+    *,
+    scope: str,
+    topic: str,
+    status: str,
+    chunks: int,
+    batches: int,
+    batch_size: int,
+    workers: int,
+    elapsed_ms: float,
+    retries: int,
+    rate_limited_429: int,
+    channel: str,
+    error: str = "",
+) -> None:
+    try:
+        from backend.storage.index_build_logs import record_index_build
+
+        record_index_build(
+            scope=scope,
+            topic=topic,
+            status=status,
+            chunks=chunks,
+            batches=batches,
+            batch_size=batch_size,
+            workers=workers,
+            elapsed_ms=elapsed_ms,
+            retries=retries,
+            rate_limited_429=rate_limited_429,
+            channel=channel,
+            error=_redact_build_error(error) if error else "",
+        )
+    except (ImportError, OSError, RuntimeError) as exc:
+        logger.warning("Index build telemetry write skipped: %s", exc)
+
+
+@contextmanager
+def _build_telemetry_scope(scope: str, topic: str):
+    state = _BuildTelemetry(scope=scope, topic=topic)
+    token = _ACTIVE_BUILD_TELEMETRY.set(state)
+    started = time.perf_counter()
+    err_msg = ""
+    failed = False
+    try:
+        yield state
+    except (IndexNotReady, IndexBusy):
+        raise
+    except Exception as exc:
+        failed = True
+        err_msg = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        _ACTIVE_BUILD_TELEMETRY.reset(token)
+        if state.embed_called or failed:
+            elapsed = state.elapsed_ms if state.embed_called else (time.perf_counter() - started) * 1000
+            _write_index_build_log(
+                scope=state.scope,
+                topic=state.topic,
+                status="failed" if failed else "completed",
+                chunks=state.chunks,
+                batches=state.batches,
+                batch_size=state.batch_size,
+                workers=state.workers,
+                elapsed_ms=elapsed,
+                retries=state.retries,
+                rate_limited_429=state.rate_limited_429,
+                channel=state.channel,
+                error=err_msg,
+            )
+
+
+def _qdrant_read_exceptions() -> tuple[type[BaseException], ...]:
+    types: list[type[BaseException]] = [OSError, TimeoutError, RuntimeError, ValueError]
+    try:
+        import httpx
+
+        types.append(httpx.HTTPError)
+    except ImportError:
+        pass
+    try:
+        from qdrant_client.http.exceptions import (
+            ApiException,
+            ResponseHandlingException,
+        )
+
+        types.extend([ApiException, ResponseHandlingException])
+    except ImportError:
+        pass
+    return tuple(types)
+
+
+def _evict_shared_seed_local_cache(seed_dir: Path | None = None, *, keep_identity: str | None = None) -> None:
+    resolved = str(seed_dir.resolve(strict=False)) if seed_dir is not None else None
+    with _SHARED_SEED_LOCAL_CACHE_LOCK:
+        if resolved is None:
+            _SHARED_SEED_LOCAL_INDEX_CACHE.clear()
+            return
+        for key in list(_SHARED_SEED_LOCAL_INDEX_CACHE):
+            if key[0] == resolved and (keep_identity is None or key[1] != keep_identity):
+                _SHARED_SEED_LOCAL_INDEX_CACHE.pop(key, None)
+
+
 def _retire_superseded_shared_seed(
     dir_name: str, current_collection: str, current_cache: Path,
 ) -> None:
@@ -524,6 +692,15 @@ def _retire_superseded_shared_seed(
                 and cached.seed_collection != current_collection
             ):
                 _index_cache.pop(key, None)
+    try:
+        from backend.seed_knowledge import seed_topic_dir
+
+        seed_dir = seed_topic_dir(dir_name)
+    except (ImportError, ValueError):
+        seed_dir = None
+    if seed_dir is not None:
+        keep_id = f"{_shared_seed_identity(dir_name)}:{_embedding_fingerprint()}"
+        _evict_shared_seed_local_cache(seed_dir, keep_identity=keep_id)
     for name in stale_collections:
         logger.info("Retiring superseded shared seed collection %s", name)
         client.delete_collection(name)
@@ -537,19 +714,46 @@ def _retire_superseded_shared_seed(
 def _build_source_index(
     *, collection: str, source_dir: Path, cache_dir: Path, force_rebuild: bool,
     required_exts: list[str], progress_cb, build_if_missing: bool,
+    skip_incremental: bool = False, shared_cache_key: tuple[str, str] | None = None,
 ) -> VectorStoreIndex:
     """Build/load one source-only index using the configured vector backend."""
     if _use_qdrant_kb():
+        kwargs: dict = {
+            "required_exts": required_exts,
+            "allow_empty": True,
+            "progress_cb": progress_cb,
+            "build_if_missing": build_if_missing,
+            "manifest_dir": cache_dir,
+        }
+        if skip_incremental:
+            kwargs["skip_incremental"] = True
         return _build_or_load_qdrant_index(
-            collection, source_dir, force_rebuild, required_exts=required_exts,
-            allow_empty=True, progress_cb=progress_cb,
-            build_if_missing=build_if_missing, manifest_dir=cache_dir,
+            collection, source_dir, force_rebuild, **kwargs,
         )
-    return _build_or_load_local_index(
-        cache_dir, source_dir, force_rebuild, required_exts=required_exts,
-        allow_empty=True, progress_cb=progress_cb,
-        build_if_missing=build_if_missing,
+    if shared_cache_key is not None and not force_rebuild:
+        with _SHARED_SEED_LOCAL_CACHE_LOCK:
+            cached_seed = _SHARED_SEED_LOCAL_INDEX_CACHE.get(shared_cache_key)
+        if cached_seed is not None and _embedding_fingerprint_matches(cache_dir):
+            return cached_seed
+    local_kwargs: dict = {
+        "required_exts": required_exts,
+        "allow_empty": True,
+        "progress_cb": progress_cb,
+        "build_if_missing": build_if_missing,
+    }
+    if skip_incremental:
+        local_kwargs["skip_incremental"] = True
+    index = _build_or_load_local_index(
+        cache_dir, source_dir, force_rebuild, **local_kwargs,
     )
+    if shared_cache_key is not None:
+        wrapped = SharedSeedIndex(
+            index, seed_dir=shared_cache_key[0], identity=shared_cache_key[1],
+        )
+        with _SHARED_SEED_LOCAL_CACHE_LOCK:
+            _SHARED_SEED_LOCAL_INDEX_CACHE[shared_cache_key] = wrapped
+        return wrapped
+    return index
 
 
 def _tree_stat_signature(root: Path | None, required_exts: list[str]) -> list[tuple[str, int, int]]:
@@ -604,6 +808,183 @@ def _queryable_source(collection: str) -> bool:
     return not _use_qdrant_kb() or _get_qdrant_client().collection_exists(collection)
 
 
+def _overlay_relpaths(
+    overlay_dir: Path | None,
+    required_exts: list[str] | None = None,
+) -> set[str]:
+    """Return indexable POSIX relative paths present under ``overlay_dir``."""
+    if overlay_dir is None or not overlay_dir.is_dir():
+        return set()
+    allowed = {ext.lower() for ext in (required_exts or [".md", ".txt", ".py"])}
+    out: set[str] = set()
+    with _shared_source_view():
+        for path in overlay_dir.rglob("*"):
+            if (
+                not path.is_file()
+                or _scan_skips(path, overlay_dir)
+                or path.suffix.lower() not in allowed
+            ):
+                continue
+            out.add(path.relative_to(overlay_dir).as_posix())
+    return out
+
+
+def _shared_seed_index_status(
+    dir_name: str,
+    required_exts: list[str] | None = None,
+) -> tuple[bool, bool]:
+    """Return ``(seed_has_content, seed_ready)`` for one seed directory."""
+    from backend.seed_knowledge import seed_topic_dir
+
+    exts = required_exts or [".md", ".txt", ".py"]
+    seed_dir = seed_topic_dir(dir_name)
+    if seed_dir is None:
+        return False, True
+    with _shared_source_view():
+        seed_has_content = bool(_tree_stat_signature(seed_dir, exts))
+    seed_identity = _shared_seed_identity(dir_name)
+    seed_cache = _shared_seed_cache_dir(dir_name, seed_identity)
+    seed_collection = _shared_seed_collection(dir_name, seed_identity)
+    if _use_qdrant_kb():
+        client = _get_qdrant_client()
+        seed_ready = _embedding_fingerprint_matches(seed_cache) and (
+            client.collection_exists(seed_collection)
+            or _is_clean_empty_index(seed_cache, seed_collection)
+        )
+    else:
+        seed_ready = _embedding_fingerprint_matches(seed_cache)
+    return seed_has_content, seed_ready
+
+
+def shared_seed_index_exists(dir_name: str) -> bool:
+    """Return True when the shared seed index for ``dir_name`` is published and current."""
+    try:
+        _has_content, ready = _shared_seed_index_status(dir_name)
+        return ready
+    except _qdrant_read_exceptions() as exc:
+        logger.warning("shared_seed_index_exists failed for %s: %s", dir_name, exc)
+        return False
+
+
+def _maybe_schedule_shared_seed_build(dir_name: str) -> bool:
+    """Best-effort deduplicated enqueue of a missing shared-seed index build."""
+    try:
+        from backend.embedding_tasks import schedule_shared_seed_build
+
+        return schedule_shared_seed_build(dir_name)
+    except (ImportError, RuntimeError) as exc:
+        logger.warning("schedule_shared_seed_build failed for %s: %s", dir_name, exc)
+        return False
+
+
+@_shared_source_view()
+def _load_or_build_shared_seed_index(
+    dir_name: str,
+    *,
+    seed_dir: Path | None = None,
+    force_rebuild: bool = False,
+    skip_incremental: bool = False,
+    progress_cb=None,
+    build_if_missing: bool = True,
+    required_exts: list[str] | None = None,
+    label_topic: str | None = None,
+):
+    """Build or load the global shared-seed index for ``dir_name`` under its lock."""
+    from backend.seed_knowledge import seed_topic_dir
+
+    exts = required_exts or [".md", ".txt", ".py"]
+    if seed_dir is None:
+        seed_dir = seed_topic_dir(dir_name)
+    namespace = _shared_seed_namespace(dir_name)
+    if seed_dir is None:
+        return None, False, False, namespace, ""
+
+    seed_identity = _shared_seed_identity(dir_name)
+    seed_cache = _shared_seed_cache_dir(dir_name, seed_identity)
+    seed_collection = _shared_seed_collection(dir_name, seed_identity)
+    seed_has_content = bool(_tree_stat_signature(seed_dir, exts))
+    seed_needs_index = force_rebuild or (
+        seed_has_content
+        and (
+            not _embedding_fingerprint_matches(seed_cache)
+            or _dirty_path(seed_cache).exists()
+            or (
+                _use_qdrant_kb()
+                and not _get_qdrant_client().collection_exists(seed_collection)
+            )
+        )
+    )
+    # All tenants converge on the same global collection. One lock per seed
+    # directory serializes its first build/recovery and the retirement of
+    # superseded snapshots without serializing unrelated tenant overlays.
+    # Request-path loads must not queue behind a long background seed build
+    # (they hold this tenant's build lock and an asyncio.to_thread worker).
+    seed_lock = _get_build_lock(("__shared_seed__", namespace))
+    if not seed_lock.acquire(blocking=build_if_missing or force_rebuild):
+        raise IndexBusy(f"shared seed index build in progress: {label_topic or dir_name}")
+    try:
+        if force_rebuild:
+            with _index_cache_lock:
+                for key, (_exp, cached, _fp) in list(_index_cache.items()):
+                    if isinstance(cached, _SharedSeedOverlayIndex) and cached.seed_namespace == namespace:
+                        _index_cache.pop(key, None)
+            _evict_shared_seed_local_cache(seed_dir)
+            with _SHARED_SEED_RETIRED_LOCK:
+                _SHARED_SEED_RETIRED.pop(namespace, None)
+
+        local_cache_key = (
+            str(seed_dir.resolve(strict=False)),
+            f"{seed_identity}:{_embedding_fingerprint()}",
+        )
+        seed_index = _build_source_index(
+            collection=seed_collection,
+            source_dir=seed_dir,
+            cache_dir=seed_cache,
+            force_rebuild=force_rebuild,
+            required_exts=exts,
+            progress_cb=progress_cb if seed_needs_index else None,
+            build_if_missing=build_if_missing,
+            skip_incremental=skip_incremental,
+            shared_cache_key=local_cache_key,
+        )
+        # The global corpus may be edited while a rebuild is running. Do not
+        # publish/cache a handle whose versioned collection ID describes a
+        # different seed snapshot.
+        if _shared_seed_identity(dir_name) != seed_identity:
+            with _SHARED_SEED_RETIRED_LOCK:
+                _SHARED_SEED_RETIRED.pop(namespace, None)
+            raise IndexSnapshotChanged(
+                f"Shared seed corpus changed during index load: {label_topic or dir_name}"
+            )
+        seed_queryable = _queryable_source(seed_collection)
+        _retire_superseded_shared_seed(dir_name, seed_collection, seed_cache)
+        return seed_index, seed_queryable, seed_needs_index, namespace, seed_collection
+    finally:
+        seed_lock.release()
+
+
+def build_shared_seed_topic_index(
+    topic_dir_name: str,
+    force: bool = False,
+    progress_cb=None,
+) -> VectorStoreIndex:
+    """Public helper to pre-build or repair one global shared-seed topic index."""
+    from backend.seed_knowledge import seed_topic_dir
+
+    if seed_topic_dir(topic_dir_name) is None:
+        raise FileNotFoundError(f"Seed topic directory not found: {topic_dir_name}")
+    _init_llama_settings()
+    with _build_telemetry_scope("seed", topic_dir_name):
+        seed_index, _queryable, _needs, _ns, _col = _load_or_build_shared_seed_index(
+            topic_dir_name,
+            force_rebuild=force,
+            skip_incremental=force,
+            progress_cb=progress_cb,
+            build_if_missing=True,
+        )
+        return seed_index
+
+
 @_shared_source_view()
 def _build_shared_topic_index(
     topic: str,
@@ -624,66 +1005,73 @@ def _build_shared_topic_index(
     namespace = _shared_seed_namespace(dir_name)
     seed_collection = ""
     if seed_dir is not None:
-        seed_identity = _shared_seed_identity(dir_name)
-        seed_cache = _shared_seed_cache_dir(dir_name, seed_identity)
-        seed_collection = _shared_seed_collection(dir_name, seed_identity)
-        seed_has_content = bool(_tree_stat_signature(seed_dir, required_exts))
-        seed_needs_index = (
-            seed_has_content
-            and (
-                not _embedding_fingerprint_matches(seed_cache)
-                or _dirty_path(seed_cache).exists()
-                or (
-                    _use_qdrant_kb()
-                    and not _get_qdrant_client().collection_exists(seed_collection)
+        with _build_telemetry_scope("seed", dir_name):
+            try:
+                seed_index, seed_queryable, seed_needs_index, namespace, seed_collection = (
+                    _load_or_build_shared_seed_index(
+                        dir_name,
+                        seed_dir=seed_dir,
+                        force_rebuild=False,
+                        skip_incremental=False,
+                        progress_cb=progress_cb,
+                        build_if_missing=build_if_missing,
+                        required_exts=required_exts,
+                        label_topic=topic,
+                    )
                 )
-            )
-        )
-        # All tenants converge on the same global collection. One lock per seed
-        # directory serializes its first build/recovery and the retirement of
-        # superseded snapshots without serializing unrelated tenant overlays.
-        # Request-path loads must not queue behind a long background seed build
-        # (they hold this tenant's build lock and an asyncio.to_thread worker).
-        seed_lock = _get_build_lock(("__shared_seed__", namespace))
-        if not seed_lock.acquire(blocking=build_if_missing or force_rebuild):
-            raise IndexBusy(f"shared seed index build in progress: {topic}")
-        try:
-            seed_index = _build_source_index(
-                collection=seed_collection,
-                source_dir=seed_dir,
-                cache_dir=seed_cache,
-                force_rebuild=False,
-                required_exts=required_exts,
-                progress_cb=progress_cb if seed_needs_index else None,
-                build_if_missing=build_if_missing,
-            )
-            # The global corpus may be edited while a rebuild is running. Do not
-            # publish/cache a handle whose versioned collection ID describes a
-            # different seed snapshot.
-            if _shared_seed_identity(dir_name) != seed_identity:
-                with _SHARED_SEED_RETIRED_LOCK:
-                    _SHARED_SEED_RETIRED.pop(namespace, None)
-                raise IndexSnapshotChanged(
-                    f"Shared seed corpus changed during index load: {topic}"
-                )
-            seed_queryable = _queryable_source(seed_collection)
-            _retire_superseded_shared_seed(dir_name, seed_collection, seed_cache)
-        finally:
-            seed_lock.release()
+            except IndexNotReady:
+                if not build_if_missing:
+                    _maybe_schedule_shared_seed_build(dir_name)
+                raise
 
     overlay_cache = settings.user_index_cache_path(user_id) / index_id
     overlay_collection = _kb_collection_name(user_id, index_id)
-    overlay_index = _build_source_index(
-        collection=overlay_collection,
-        source_dir=overlay_dir,
-        cache_dir=overlay_cache,
-        force_rebuild=force_rebuild,
-        required_exts=required_exts,
-        progress_cb=progress_cb if not seed_needs_index else None,
-        build_if_missing=build_if_missing,
-    )
+    overlay_has_files = bool(_tree_stat_signature(overlay_dir, required_exts))
+    if (
+        not build_if_missing
+        and not force_rebuild
+        and not overlay_has_files
+        and not _dirty_path(overlay_cache).exists()
+        and not any(_load_floating_sources(overlay_cache))
+    ):
+        if _use_qdrant_kb():
+            client = _get_qdrant_client()
+            if not client.collection_exists(overlay_collection):
+                overlay_index = VectorStoreIndex.from_vector_store(
+                    _new_kb_vector_store(client, overlay_collection),
+                )
+                return _SharedSeedOverlayIndex(
+                    seed_index, overlay_index, seed_dir=seed_dir,
+                    overlay_dir=overlay_dir, tombstones=tombstones,
+                    seed_queryable=seed_queryable,
+                    overlay_queryable=False,
+                    seed_namespace=namespace,
+                    seed_collection=seed_collection,
+                )
+        elif not overlay_cache.exists():
+            overlay_index = VectorStoreIndex([])
+            return _SharedSeedOverlayIndex(
+                seed_index, overlay_index, seed_dir=seed_dir,
+                overlay_dir=overlay_dir, tombstones=tombstones,
+                seed_queryable=seed_queryable,
+                overlay_queryable=False,
+                seed_namespace=namespace,
+                seed_collection=seed_collection,
+            )
+
+    with _build_telemetry_scope("overlay", topic):
+        overlay_index = _build_source_index(
+            collection=overlay_collection,
+            source_dir=overlay_dir,
+            cache_dir=overlay_cache,
+            force_rebuild=force_rebuild,
+            required_exts=required_exts,
+            progress_cb=progress_cb if not seed_needs_index else None,
+            build_if_missing=build_if_missing,
+        )
     return _SharedSeedOverlayIndex(
-        seed_index, overlay_index, seed_dir=seed_dir, tombstones=tombstones,
+        seed_index, overlay_index, seed_dir=seed_dir, overlay_dir=overlay_dir,
+        tombstones=tombstones,
         seed_queryable=seed_queryable,
         overlay_queryable=_queryable_source(overlay_collection),
         seed_namespace=namespace,
@@ -1933,114 +2321,326 @@ def _load_nodes_for_files(
     return nodes
 
 
-def _embed_nodes_with_progress(nodes, embed_model, progress_cb=None) -> None:
-    """Pre-embed provider-sized batches with bounded, order-preserving concurrency.
+def _index_embed_is_api(embed_model) -> bool:
+    """Return True when ``embed_model`` routes to a network/API embedding endpoint."""
+    inner_model = getattr(embed_model, "_inner", embed_model)
+    return bool(getattr(inner_model, "api_base", None) or hasattr(embed_model, "_space"))
+
+
+def effective_index_embed_workers(
+    embed_model=None,
+    batch_count: int | None = None,
+) -> int:
+    """Compute effective worker concurrency for background index embedding."""
+    workers = min(
+        max(1, _EMBED_NUM_WORKERS),
+        max(1, settings.embedding_background_concurrency),
+        max(1, settings.embedding_channel_concurrency),
+        max(1, settings.embedding_user_concurrency),
+        max(1, settings.embedding_concurrency - 1),
+    )
+    if batch_count is not None:
+        workers = min(workers, max(1, int(batch_count)))
+    if embed_model is not None and not _index_embed_is_api(embed_model):
+        workers = 1
+    return max(1, workers)
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    from backend.llm_provider import _extract_status_code
+
+    return _extract_status_code(exc) == 429
+
+
+def _embed_stage_file(stage_dir: Path) -> Path:
+    digest = hashlib.sha256(str(stage_dir.resolve(strict=False)).encode("utf-8")).hexdigest()[:24]
+    return settings.base_dir / "data" / ".index_cache" / "_embed_stage" / f"{digest}.jsonl"
+
+
+def _load_embed_stage(stage_dir: Path | None, stage_identity: str) -> dict[str, list]:
+    if stage_dir is None:
+        return {}
+    path = _embed_stage_file(stage_dir)
+    if not path.is_file():
+        return {}
+    staged: dict[str, list] = {}
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict) or row.get("id") != stage_identity:
+                    continue
+                text_hash = row.get("h")
+                vec = row.get("v")
+                if isinstance(text_hash, str) and isinstance(vec, list) and vec:
+                    staged[text_hash] = vec
+    except OSError as exc:
+        logger.warning("Could not load staged embeddings from %s: %s", path, exc)
+        return {}
+    return staged
+
+
+def _append_embed_stage(
+    stage_dir: Path | None,
+    stage_identity: str,
+    entries: list[tuple[str, list]],
+) -> None:
+    if stage_dir is None or not entries:
+        return
+    path = _embed_stage_file(stage_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            for text_hash, vec in entries:
+                fh.write(
+                    json.dumps(
+                        {"id": stage_identity, "h": text_hash, "v": vec},
+                        separators=(",", ":"),
+                    ) + "\n"
+                )
+    except OSError as exc:
+        logger.warning("Could not persist staged embeddings to %s: %s", path, exc)
+
+
+def _clear_embed_stage(stage_dir: Path | None) -> None:
+    if stage_dir is None:
+        return
+    try:
+        _embed_stage_file(stage_dir).unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Could not clear staged embeddings for %s: %s", stage_dir, exc)
+
+
+def _embed_nodes_with_progress(
+    nodes,
+    embed_model,
+    progress_cb=None,
+    *,
+    stage_dir: Path | None = None,
+    scope: str | None = None,
+    topic: str | None = None,
+) -> None:
+    """Pre-embed provider-sized batches with bounded AIMD concurrency and batch staging.
 
     LlamaIndex's synchronous ``get_text_embedding_batch`` path is serial even
     when ``num_workers`` is greater than one. This method submits complete
     provider-sized batches to a small thread pool; the embedding adapter's
     shared admission layer remains the final concurrency limit. Results are
-    staged and attached only after every request succeeds, avoiding partial
-    publication on a failed batch.
-
-    Uses node.get_content(MetadataMode.EMBED) — the exact text LlamaIndex would
-    embed — so vectors are identical to the opaque path. A callback is optional,
-    but batching is always used so every build follows the same bounded path.
+    staged (and optionally checkpointed to ``stage_dir`` across retries) and
+    attached to ``nodes`` only after every batch succeeds.
     """
     if not nodes:
         return
     if progress_cb is None:
         progress_cb = lambda *_: None
     total = len(nodes)
-    done = 0
     progress_cb(0, total)
 
-    batch_size = max(1, _EMBED_BATCH_SIZE)
-    batch_starts = range(0, total, batch_size)
-    batch_count = len(batch_starts)
-    worker_count = min(
-        max(1, _EMBED_NUM_WORKERS),
-        max(1, settings.embedding_background_concurrency),
-        max(1, settings.embedding_channel_concurrency),
-        max(1, settings.embedding_user_concurrency),
-        max(1, settings.embedding_concurrency - 1),
-        batch_count,
+    from backend.embedding_router import (
+        EmbedEventCollector,
+        collect_embed_events,
+        extract_retry_after,
     )
-    # API-backed batches wait on network I/O and may overlap safely behind the
-    # adapter's admission limit. Keep local model inference serial: it can be
-    # CPU/GPU-bound and sharing a loaded model across threads can raise memory
-    # use without increasing provider throughput.
-    inner_model = getattr(embed_model, "_inner", embed_model)
-    if not getattr(inner_model, "api_base", None) and not hasattr(embed_model, "_space"):
-        worker_count = 1
-    staged: dict[int, list] = {}
+
+    stage_identity = embedding_producer_identity(embed_model)
+    node_texts = [n.get_content(metadata_mode=MetadataMode.EMBED) for n in nodes]
+    node_hashes = [
+        hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+        for text in node_texts
+    ]
+    staged_vectors = _load_embed_stage(stage_dir, stage_identity)
+    staged_by_idx: dict[int, list] = {}
+    pending_indices: list[int] = []
+    for idx, text_hash in enumerate(node_hashes):
+        cached_vec = staged_vectors.get(text_hash)
+        if cached_vec is not None:
+            staged_by_idx[idx] = cached_vec
+        else:
+            pending_indices.append(idx)
+
+    done = len(staged_by_idx)
+    if done:
+        progress_cb(done, total)
+
+    batch_size = max(1, _EMBED_BATCH_SIZE)
+    pending_batches = [
+        pending_indices[start:start + batch_size]
+        for start in range(0, len(pending_indices), batch_size)
+    ]
+    batch_count = len(pending_batches)
+    worker_count = effective_index_embed_workers(embed_model, max(1, batch_count))
     batch_latencies_ms: list[float] = []
     started = time.perf_counter()
+    collector = EmbedEventCollector()
+    local_retries = 0
+    local_429s = 0
+    max_429_batch_retries = 4
+    aimd_increase_threshold = 4
 
-    def _embed_batch(batch_nodes):
+    def _embed_batch(batch_indices: list[int]):
         batch_started = time.perf_counter()
-        texts = [n.get_content(metadata_mode=MetadataMode.EMBED) for n in batch_nodes]
+        texts = [node_texts[i] for i in batch_indices]
+        before_429 = collector.snapshot()[1]
         embeddings = embed_model.get_text_embedding_batch(texts)
-        if len(embeddings) != len(batch_nodes):
+        if len(embeddings) != len(batch_indices):
             # Never publish a partially embedded batch (or let LlamaIndex fill
             # the missing rows with a different query-time model).
             raise RuntimeError("Index embedding provider returned an incomplete batch")
-        return embeddings, (time.perf_counter() - batch_started) * 1000
+        after_429 = collector.snapshot()[1]
+        return embeddings, (time.perf_counter() - batch_started) * 1000, after_429 > before_429
 
     logger.info(
-        "Index embedding started: nodes=%d batch_size=%d batches=%d workers=%d",
-        total, batch_size, batch_count, worker_count,
+        "Index embedding started: nodes=%d batch_size=%d batches=%d workers=%d cached=%d",
+        total, batch_size, batch_count, worker_count, done,
     )
-    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="kb-embed") as pool:
-        futures = {}
-        remaining_starts = iter(batch_starts)
+    active_telemetry = _ACTIVE_BUILD_TELEMETRY.get()
+    build_failed = False
+    build_error = ""
 
-        def _submit_next() -> bool:
-            try:
-                start = next(remaining_starts)
-            except StopIteration:
-                return False
-            batch_nodes = nodes[start:start + batch_size]
-            # Each thread gets its own context snapshot so request/user/deadline
-            # context remains attached to synchronous provider calls.
-            context = contextvars.copy_context()
-            futures[pool.submit(context.run, _embed_batch, batch_nodes)] = (
-                start, len(batch_nodes),
+    try:
+        if pending_batches:
+            active_limit = worker_count
+            consecutive_successes = 0
+            pending_queue: deque[tuple[list[int], int]] = deque(
+                (batch_indices, 0) for batch_indices in pending_batches
             )
-            return True
+            next_allowed_submit_at = 0.0
 
-        for _ in range(worker_count):
-            _submit_next()
-        try:
-            while futures:
-                completed, _ = wait(futures, return_when=FIRST_COMPLETED)
-                for future in completed:
-                    start, batch_len = futures.pop(future)
-                    embeddings, batch_ms = future.result()
-                    staged[start] = embeddings
-                    batch_latencies_ms.append(batch_ms)
-                    done += batch_len
-                    progress_cb(done, total)
-                    _submit_next()
-        except BaseException:
-            for future in futures:
-                future.cancel()
-            raise
+            with (
+                collect_embed_events(collector),
+                ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="kb-embed") as pool,
+            ):
+                futures: dict = {}
+                try:
+                    while pending_queue or futures:
+                        while pending_queue and len(futures) < active_limit:
+                            now_mono = time.monotonic()
+                            if now_mono < next_allowed_submit_at:
+                                wait_for = next_allowed_submit_at - now_mono
+                                if not futures:
+                                    time.sleep(wait_for)
+                                else:
+                                    break
+                            batch_indices, attempt = pending_queue.popleft()
+                            # Each thread gets its own context snapshot so request/user/deadline
+                            # context remains attached to synchronous provider calls.
+                            context = contextvars.copy_context()
+                            futures[pool.submit(context.run, _embed_batch, batch_indices)] = (
+                                batch_indices, attempt,
+                            )
+                        if not futures:
+                            continue
+                        wait_timeout = None
+                        if pending_queue and next_allowed_submit_at > time.monotonic():
+                            wait_timeout = max(0.01, next_allowed_submit_at - time.monotonic())
+                        completed, _ = wait(
+                            futures, timeout=wait_timeout, return_when=FIRST_COMPLETED,
+                        )
+                        if not completed:
+                            continue
+                        for future in completed:
+                            batch_indices, attempt = futures.pop(future)
+                            try:
+                                embeddings, batch_ms, saw_internal_429 = future.result()
+                            except Exception as exc:
+                                if _is_rate_limit_error(exc) and attempt < max_429_batch_retries:
+                                    local_429s += 1
+                                    local_retries += 1
+                                    active_limit = max(1, active_limit // 2)
+                                    consecutive_successes = 0
+                                    delay = extract_retry_after(exc)
+                                    if delay is None:
+                                        delay = min(30.0, 0.5 * (2 ** attempt))
+                                    next_allowed_submit_at = max(
+                                        next_allowed_submit_at,
+                                        time.monotonic() + delay,
+                                    )
+                                    logger.warning(
+                                        "Index embedding batch hit 429 (attempt %d/%d); "
+                                        "AIMD workers=%d backoff=%.2fs",
+                                        attempt + 1, max_429_batch_retries, active_limit, delay,
+                                    )
+                                    pending_queue.appendleft((batch_indices, attempt + 1))
+                                    continue
+                                raise
+                            stage_entries: list[tuple[str, list]] = []
+                            for idx, embedding in zip(batch_indices, embeddings):
+                                staged_by_idx[idx] = embedding
+                                text_hash = node_hashes[idx]
+                                staged_vectors[text_hash] = embedding
+                                stage_entries.append((text_hash, embedding))
+                            _append_embed_stage(stage_dir, stage_identity, stage_entries)
+                            batch_latencies_ms.append(batch_ms)
+                            done += len(batch_indices)
+                            progress_cb(done, total)
+                            if saw_internal_429:
+                                active_limit = max(1, active_limit // 2)
+                                consecutive_successes = 0
+                            else:
+                                consecutive_successes += 1
+                                if active_limit < worker_count and consecutive_successes >= aimd_increase_threshold:
+                                    active_limit += 1
+                                    consecutive_successes = 0
+                except BaseException:
+                    for future in futures:
+                        future.cancel()
+                    raise
 
-    # Keep the original node order and avoid mutating any node until all batches
-    # have succeeded and passed the completeness check.
-    for start in batch_starts:
-        batch_nodes = nodes[start:start + batch_size]
-        for node, embedding in zip(batch_nodes, staged[start]):
-            node.embedding = embedding
+        # Keep the original node order and avoid mutating any node until all batches
+        # have succeeded and passed the completeness check.
+        for idx, node in enumerate(nodes):
+            node.embedding = staged_by_idx[idx]
+    except Exception as exc:
+        build_failed = True
+        build_error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        col_retries, col_429s, col_channel = collector.snapshot()
+        total_retries = col_retries + local_retries
+        total_429s = col_429s + local_429s
+        channel_label = col_channel or str(getattr(embed_model, "model_name", "") or "local")
+        if active_telemetry is not None:
+            active_telemetry.embed_called = True
+            active_telemetry.chunks += total
+            active_telemetry.batches += batch_count
+            active_telemetry.batch_size = batch_size
+            active_telemetry.workers = worker_count
+            active_telemetry.elapsed_ms += elapsed_ms
+            active_telemetry.retries += total_retries
+            active_telemetry.rate_limited_429 += total_429s
+            if channel_label:
+                active_telemetry.channel = channel_label
+        elif scope is not None or build_failed or pending_batches:
+            _write_index_build_log(
+                scope=scope or "direct",
+                topic=topic or "",
+                status="failed" if build_failed else "completed",
+                chunks=total,
+                batches=batch_count,
+                batch_size=batch_size,
+                workers=worker_count,
+                elapsed_ms=elapsed_ms,
+                retries=total_retries,
+                rate_limited_429=total_429s,
+                channel=channel_label,
+                error=build_error,
+            )
 
-    elapsed_ms = (time.perf_counter() - started) * 1000
     logger.info(
         "Index embedding complete: nodes=%d batches=%d workers=%d elapsed_ms=%.1f "
-        "avg_batch_ms=%.1f max_batch_ms=%.1f",
+        "avg_batch_ms=%.1f max_batch_ms=%.1f retries=%d rate_limited_429=%d",
         total, batch_count, worker_count, elapsed_ms,
         sum(batch_latencies_ms) / max(1, len(batch_latencies_ms)),
         max(batch_latencies_ms, default=0.0),
+        total_retries,
+        total_429s,
     )
 
 
@@ -2170,7 +2770,9 @@ def _try_incremental_qdrant_update(
         index = VectorStoreIndex.from_vector_store(vector_store, embed_model=embed_model)
         # Prepare embeddings before any destructive operation. A provider
         # outage leaves the collection and its incremental baseline intact.
-        _embed_nodes_with_progress(new_nodes, embed_model, progress_cb or (lambda *_: None))
+        _embed_nodes_with_progress(
+            new_nodes, embed_model, progress_cb or (lambda *_: None), stage_dir=manifest_dir,
+        )
         _discard_embedding_fingerprint(manifest_dir)
         _qdrant_delete_kb_points(client, collection, files_to_remove, sources_to_purge)
         if new_nodes:
@@ -2185,6 +2787,7 @@ def _try_incremental_qdrant_update(
                 f"Source or embedding config changed during Qdrant rebuild: {collection}"
             )
         _clear_floating_sources(manifest_dir)
+        _clear_embed_stage(manifest_dir)
         return index
 
 
@@ -2196,6 +2799,7 @@ def _build_or_load_qdrant_index(
     *,
     max_pdf_pages: int | None = None,
     max_nodes: int | None = None,
+    skip_incremental: bool = False,
 ) -> VectorStoreIndex:
     """Qdrant 版构建/加载：已有 collection 直接 from_vector_store 恢复（不重嵌入），
     否则从磁盘文档构建并写入 Qdrant（不再用本地 persist_dir）。
@@ -2237,18 +2841,17 @@ def _build_or_load_qdrant_index(
         else:
             return VectorStoreIndex.from_vector_store(vector_store)
 
-    if exists and force_rebuild:
+    if exists and force_rebuild and not skip_incremental and manifest_dir:
         # Incremental first: diff the file-hash manifest and only re-embed the
         # changed files (the all-or-nothing skip lived here before — any single
         # changed file used to trigger delete_collection + full re-embed).
-        if manifest_dir:
-            index = _try_incremental_qdrant_update(
-                client, collection, vector_store, source_dir,
-                manifest_dir, required_exts, progress_cb,
-                max_pdf_pages=max_pdf_pages, max_nodes=max_nodes,
-            )
-            if index is not None:
-                return index
+        index = _try_incremental_qdrant_update(
+            client, collection, vector_store, source_dir,
+            manifest_dir, required_exts, progress_cb,
+            max_pdf_pages=max_pdf_pages, max_nodes=max_nodes,
+        )
+        if index is not None:
+            return index
 
     if not exists and not force_rebuild and manifest_dir:
         floating_s, floating_f = _load_floating_sources(manifest_dir)
@@ -2286,7 +2889,9 @@ def _build_or_load_qdrant_index(
             raise ValueError(f"No documents found in {source_dir}")
 
         embed_model = get_embedding_for_index()
-        _embed_nodes_with_progress(nodes, embed_model, progress_cb or (lambda *_: None))
+        _embed_nodes_with_progress(
+            nodes, embed_model, progress_cb or (lambda *_: None), stage_dir=manifest_dir,
+        )
         if _embedding_fingerprint() != build_fingerprint or get_embedding_epoch() != build_config_version:
             raise IndexSnapshotChanged(f"Embedding configuration changed before Qdrant publish: {collection}")
         if manifest_dir:
@@ -2309,6 +2914,7 @@ def _build_or_load_qdrant_index(
             )
         if manifest_dir:
             _clear_floating_sources(manifest_dir)
+            _clear_embed_stage(manifest_dir)
         return index
 
 
@@ -2438,7 +3044,9 @@ def _try_incremental_local_update(
                 )
                 if new_nodes:
                     embed_model = get_embedding_for_index()
-                    _embed_nodes_with_progress(new_nodes, embed_model, progress_cb)
+                    _embed_nodes_with_progress(
+                        new_nodes, embed_model, progress_cb, stage_dir=cache_dir,
+                    )
                     index.insert_nodes(new_nodes)
                     logger.info(
                         "Incremental: inserted %d nodes from %d files",
@@ -2459,6 +3067,7 @@ def _try_incremental_local_update(
                 f"Source or embedding config changed during local rebuild: {cache_dir.name}"
             )
         _clear_floating_sources(cache_dir)
+        _clear_embed_stage(cache_dir)
         return index
 
 
@@ -2469,6 +3078,7 @@ def _build_or_load_local_index(
     *,
     max_pdf_pages: int | None = None,
     max_nodes: int | None = None,
+    skip_incremental: bool = False,
 ) -> VectorStoreIndex:
     """本地 SimpleVectorStore 版构建/加载（默认后端，也是 Qdrant 不可用时的降级路径）。
 
@@ -2487,7 +3097,7 @@ def _build_or_load_local_index(
         force_rebuild = True
 
     # force_rebuild with an existing index on disk → try incremental update
-    if force_rebuild and cache_dir.exists():
+    if force_rebuild and cache_dir.exists() and not skip_incremental:
         result = _try_incremental_local_update(
             cache_dir, source_dir, required_exts, progress_cb,
             max_pdf_pages=max_pdf_pages, max_nodes=max_nodes,
@@ -2518,7 +3128,7 @@ def _build_or_load_local_index(
             raise ValueError(f"No documents found in {source_dir}")
 
         embed_model = get_embedding_for_index()
-        _embed_nodes_with_progress(nodes, embed_model, progress_cb)
+        _embed_nodes_with_progress(nodes, embed_model, progress_cb, stage_dir=cache_dir)
         index = VectorStoreIndex(nodes, embed_model=embed_model)
         cache_dir.mkdir(parents=True, exist_ok=True)
         index.storage_context.persist(persist_dir=str(cache_dir))
@@ -2531,6 +3141,7 @@ def _build_or_load_local_index(
                 f"Source or embedding config changed during local build: {cache_dir.name}"
             )
         _clear_floating_sources(cache_dir)
+        _clear_embed_stage(cache_dir)
         return index
 
 
@@ -2552,24 +3163,25 @@ def build_resume_index(user_id: str, force_rebuild: bool = False) -> VectorStore
         cache_dir = settings.user_index_cache_path(user_id) / _RESUME_INDEX_ID
         collection = _kb_collection_name(user_id, _RESUME_INDEX_ID)
 
-        if _use_qdrant_kb():
-            # Qdrant-only：错误收敛成 IndexNotReady，绝不退本地（与 build_topic_index 一致）。
-            try:
-                index = _build_or_load_qdrant_index(
-                    collection, resume_path, force_rebuild, allow_empty=True,
-                    manifest_dir=cache_dir,
+        with _build_telemetry_scope("resume", _RESUME_INDEX_ID):
+            if _use_qdrant_kb():
+                # Qdrant-only：错误收敛成 IndexNotReady，绝不退本地（与 build_topic_index 一致）。
+                try:
+                    index = _build_or_load_qdrant_index(
+                        collection, resume_path, force_rebuild, allow_empty=True,
+                        manifest_dir=cache_dir,
+                        max_pdf_pages=_MAX_RESUME_PDF_PAGES, max_nodes=_MAX_RESUME_NODES,
+                    )
+                except (IndexNotReady, IndexSnapshotChanged, ValueError, FileNotFoundError):
+                    raise
+                except Exception as e:
+                    logger.warning("Qdrant KB 操作失败（resume/%s）：%s", user_id, e)
+                    raise IndexNotReady(f"qdrant kb unavailable: resume/{user_id}") from e
+            else:
+                index = _build_or_load_local_index(
+                    cache_dir, resume_path, force_rebuild, allow_empty=True,
                     max_pdf_pages=_MAX_RESUME_PDF_PAGES, max_nodes=_MAX_RESUME_NODES,
                 )
-            except (IndexNotReady, IndexSnapshotChanged, ValueError, FileNotFoundError):
-                raise
-            except Exception as e:
-                logger.warning("Qdrant KB 操作失败（resume/%s）：%s", user_id, e)
-                raise IndexNotReady(f"qdrant kb unavailable: resume/{user_id}") from e
-        else:
-            index = _build_or_load_local_index(
-                cache_dir, resume_path, force_rebuild, allow_empty=True,
-                max_pdf_pages=_MAX_RESUME_PDF_PAGES, max_nodes=_MAX_RESUME_NODES,
-            )
 
         persisted_fingerprint = _load_embedding_fingerprint(cache_dir)
         if not persisted_fingerprint or not _cache_set(
@@ -2651,26 +3263,35 @@ def build_topic_index(topic: str, user_id: str, force_rebuild: bool = False,
             # Qdrant-only：配置走 Qdrant 时绝不退本地。任何 Qdrant 错误（缺 collection /
             # 连接失败）都收敛成 IndexNotReady —— 请求路径据此降级空上下文 + 调度后台重建；
             # 后台重建失败则由任务队列重试。全程不读写本地 .index_cache。
-            try:
-                index = _build_or_load_qdrant_index(
-                    _kb_collection_name(user_id, index_id), topic_dir, force_rebuild,
-                    required_exts=exts, allow_empty=True,
-                    progress_cb=progress_cb, build_if_missing=build_if_missing,
-                    manifest_dir=cache_dir,
-                )
-            except (IndexNotReady, IndexSnapshotChanged, ValueError, FileNotFoundError):
-                raise
-            except Exception as e:
-                logger.warning("Qdrant KB 操作失败（%s/%s）：%s", topic, user_id, e)
-                raise IndexNotReady(f"qdrant kb unavailable: {topic}") from e
+            with _build_telemetry_scope("legacy", topic):
+                try:
+                    index = _build_or_load_qdrant_index(
+                        _kb_collection_name(user_id, index_id), topic_dir, force_rebuild,
+                        required_exts=exts, allow_empty=True,
+                        progress_cb=progress_cb, build_if_missing=build_if_missing,
+                        manifest_dir=cache_dir,
+                    )
+                except (IndexNotReady, IndexSnapshotChanged, ValueError, FileNotFoundError):
+                    raise
+                except Exception as e:
+                    logger.warning("Qdrant KB 操作失败（%s/%s）：%s", topic, user_id, e)
+                    raise IndexNotReady(f"qdrant kb unavailable: {topic}") from e
         else:
-            index = _build_or_load_local_index(
-                cache_dir, topic_dir, force_rebuild, required_exts=exts,
-                allow_empty=True,
-                progress_cb=progress_cb, build_if_missing=build_if_missing,
-            )
+            with _build_telemetry_scope("legacy", topic):
+                index = _build_or_load_local_index(
+                    cache_dir, topic_dir, force_rebuild, required_exts=exts,
+                    allow_empty=True,
+                    progress_cb=progress_cb, build_if_missing=build_if_missing,
+                )
 
         persisted_fingerprint = _load_embedding_fingerprint(cache_dir)
+        if (
+            not persisted_fingerprint
+            and isinstance(index, _SharedSeedOverlayIndex)
+            and not index.overlay_queryable
+            and index.seed_queryable
+        ):
+            persisted_fingerprint = _embedding_fingerprint()
         if not persisted_fingerprint or not _cache_set(
             cache_key, index, persisted_fingerprint,
         ):
@@ -2691,40 +3312,54 @@ def topic_index_exists(topic: str, user_id: str) -> bool:
         dir_name = topics[topic]["dir"]
         sources = _user_topic_sources(user_id, topic, dir_name)
         if sources is not None:
-            seed_dir, _overlay_dir, _tombstones = sources
+            seed_dir, overlay_dir, _tombstones = sources
+            exts = [".md", ".txt", ".py"]
+            with _shared_source_view():
+                overlay_has_files = bool(_tree_stat_signature(overlay_dir, exts))
+            overlay_clean_empty = (
+                seed_dir is not None
+                and not overlay_has_files
+                and not _dirty_path(cache_dir).exists()
+                and not any(_load_floating_sources(cache_dir))
+            )
             if _use_qdrant_kb():
                 try:
                     client = _get_qdrant_client()
                     # No seed directory means no seed side to wait for (same
                     # as the local branch below), e.g. a tenant-created topic.
-                    seed_ready = seed_dir is None
+                    seed_has_content = False
+                    seed_ready = True
                     if seed_dir is not None:
-                        seed_identity = _shared_seed_identity(dir_name)
-                        seed_cache = _shared_seed_cache_dir(dir_name, seed_identity)
-                        seed_collection = _shared_seed_collection(dir_name, seed_identity)
-                        seed_ready = (
-                            _embedding_fingerprint_matches(seed_cache)
-                            and (
-                                client.collection_exists(seed_collection)
-                                or _is_clean_empty_index(seed_cache, seed_collection)
-                            )
+                        seed_has_content, seed_ready = _shared_seed_index_status(dir_name, exts)
+                        if seed_has_content and not seed_ready:
+                            _maybe_schedule_shared_seed_build(dir_name)
+                    overlay_col = _kb_collection_name(user_id, index_id)
+                    overlay_col_exists = client.collection_exists(overlay_col)
+                    if overlay_clean_empty and not overlay_col_exists:
+                        overlay_ready = True
+                    else:
+                        overlay_ready = _embedding_fingerprint_matches(cache_dir) and (
+                            overlay_col_exists
+                            or _is_clean_empty_index(cache_dir, overlay_col)
                         )
-                    overlay_ready = (
-                        _embedding_fingerprint_matches(cache_dir)
-                        and (
-                            client.collection_exists(_kb_collection_name(user_id, index_id))
-                            or _is_clean_empty_index(
-                                cache_dir, _kb_collection_name(user_id, index_id),
-                            )
-                        )
-                    )
                     return seed_ready and overlay_ready
-                except Exception:
+                except _qdrant_read_exceptions() as exc:
+                    logger.warning(
+                        "topic_index_exists (shared/qdrant) failed for %s/%s: %s",
+                        topic, user_id, exc,
+                    )
                     return False
-            seed_ready = seed_dir is None or _embedding_fingerprint_matches(
-                _shared_seed_cache_dir(dir_name, _shared_seed_identity(dir_name))
-            )
-            return seed_ready and _embedding_fingerprint_matches(cache_dir)
+            seed_has_content = False
+            seed_ready = True
+            if seed_dir is not None:
+                seed_has_content, seed_ready = _shared_seed_index_status(dir_name, exts)
+                if seed_has_content and not seed_ready:
+                    _maybe_schedule_shared_seed_build(dir_name)
+            if overlay_clean_empty and not (cache_dir / "docstore.json").exists():
+                overlay_ready = True
+            else:
+                overlay_ready = _embedding_fingerprint_matches(cache_dir)
+            return seed_ready and overlay_ready
     if not _embedding_fingerprint_matches(cache_dir):
         return False
     if _is_published_empty_topic(topic, user_id):
@@ -2732,7 +3367,11 @@ def topic_index_exists(topic: str, user_id: str) -> bool:
     if _use_qdrant_kb():
         try:
             return _get_qdrant_client().collection_exists(_kb_collection_name(user_id, index_id))
-        except Exception:
+        except _qdrant_read_exceptions() as exc:
+            logger.warning(
+                "topic_index_exists (qdrant) failed for %s/%s: %s",
+                topic, user_id, exc,
+            )
             return False
     return True
 
@@ -2747,11 +3386,12 @@ def topic_chunk_count(topic: str, user_id: str) -> int:
         sources = _user_topic_sources(user_id, topic, dir_name)
         if sources is not None:
             # Count only a published effective index, from the stores
-            # themselves (no corpus parse): seed chunks minus tombstoned seed
-            # files, plus the tenant overlay (which keeps same-path replacements).
+            # themselves (no corpus parse): seed chunks minus tombstoned or
+            # overlaid seed files, plus the tenant overlay.
             if not topic_index_exists(topic, user_id):
                 return 0
-            seed_dir, _overlay_dir, tombstones = sources
+            seed_dir, overlay_dir, tombstones = sources
+            effective_mask = set(tombstones) | _overlay_relpaths(overlay_dir, [".md", ".txt", ".py"])
             total = _stored_chunk_count(
                 _kb_collection_name(user_id, index_id),
                 settings.user_index_cache_path(user_id) / index_id,
@@ -2761,7 +3401,7 @@ def topic_chunk_count(topic: str, user_id: str) -> int:
                 total += _stored_chunk_count(
                     _shared_seed_collection(dir_name, seed_identity),
                     _shared_seed_cache_dir(dir_name, seed_identity),
-                    masked=tombstones,
+                    masked=effective_mask,
                 )
             return total
     if _use_qdrant_kb():
@@ -3043,8 +3683,9 @@ def incremental_insert_to_index(topic: str, user_id: str, new_text: str, source:
             for i, node in enumerate(nodes):
                 node.id_ = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([user_id, topic, source, fragment_id, i])))
             embed_model = get_embedding_for_index()
-            _embed_nodes_with_progress(nodes, embed_model, lambda _done, _total: None)
-            index.insert_nodes(nodes)
+            with _build_telemetry_scope("incremental", topic):
+                _embed_nodes_with_progress(nodes, embed_model, lambda _done, _total: None)
+                index.insert_nodes(nodes)
             _record_floating_source(cache_dir, source, deposit_file_name)
             if (
                 _embedding_fingerprint() != build_fingerprint
@@ -3130,30 +3771,48 @@ class ChunkWithMeta:
 class _SharedSeedOverlayRetriever:
     """Merge read-only seed and one tenant's overlay without crossing tenants."""
 
-    def __init__(self, seed_index, overlay_index, *, seed_dir, tombstones, top_k: int):
+    def __init__(
+        self,
+        seed_index,
+        overlay_index,
+        *,
+        seed_dir,
+        tombstones,
+        top_k: int,
+        overlay_dir: Path | None = None,
+    ):
         # ``None`` means "no store on that side" (absent seed dir or a clean
         # 0-document Qdrant baseline without a collection): skip, don't query.
         self.seed_index = seed_index
         self.overlay_index = overlay_index
         self.seed_dir = seed_dir
+        self.overlay_dir = overlay_dir
         self.tombstones = set(tombstones or ())
         self.top_k = max(1, int(top_k))
 
-    def _seed_node_is_masked(self, node) -> bool:
-        return _seed_node_is_masked(node, self.seed_dir, self.tombstones)
+    def _effective_masked_paths(self) -> set[str]:
+        return self.tombstones | _overlay_relpaths(self.overlay_dir)
+
+    def _seed_node_is_masked(self, node, masked: set[str] | None = None) -> bool:
+        return _seed_node_is_masked(
+            node,
+            self.seed_dir,
+            self.tombstones if masked is None else masked,
+        )
 
     def retrieve(self, query: str):
         candidates: list[tuple[int, int, object]] = []
-        # Seed tombstones apply only to the shared corpus. A same-path overlay is
-        # the tenant's replacement and must remain visible.
+        # Seed tombstones and same-path overlay files apply only to the shared
+        # corpus. A same-path overlay is the tenant's replacement and stays visible.
         if self.seed_index is not None:
-            seed_k = min(200, max(self.top_k * 2, self.top_k + min(len(self.tombstones), 32)))
+            masked = self._effective_masked_paths()
+            seed_k = min(200, max(self.top_k * 2, self.top_k + min(len(masked), 32)))
             seed_nodes = []
             while True:
                 seed_nodes = self.seed_index.as_retriever(
                     similarity_top_k=seed_k,
                 ).retrieve(query)
-                visible = [node for node in seed_nodes if not self._seed_node_is_masked(node)]
+                visible = [node for node in seed_nodes if not self._seed_node_is_masked(node, masked)]
                 if len(visible) >= self.top_k or len(seed_nodes) < seed_k or seed_k >= 200:
                     break
                 seed_k = min(200, seed_k * 2)
@@ -3200,10 +3859,12 @@ class _SharedSeedOverlayIndex:
         self, seed_index, overlay_index, *, seed_dir, tombstones,
         seed_queryable: bool = True, overlay_queryable: bool = True,
         seed_namespace: str = "", seed_collection: str = "",
+        overlay_dir: Path | None = None,
     ):
         self.seed_index = seed_index
         self.overlay_index = overlay_index
         self.seed_dir = seed_dir
+        self.overlay_dir = overlay_dir
         self.tombstones = set(tombstones or ())
         self.seed_queryable = seed_queryable
         self.overlay_queryable = overlay_queryable
@@ -3239,6 +3900,7 @@ class _SharedSeedOverlayIndex:
             self.seed_index if self.seed_queryable else None,
             self.overlay_index if self.overlay_queryable else None,
             seed_dir=self.seed_dir,
+            overlay_dir=self.overlay_dir,
             tombstones=self.tombstones,
             top_k=similarity_top_k,
         )
@@ -3289,7 +3951,8 @@ def _is_clean_empty_index(cache_dir: Path, collection: str | None = None) -> boo
             if not client.collection_exists(collection):
                 return True
             return client.count(collection).count == 0
-        except Exception:
+        except _qdrant_read_exceptions() as exc:
+            logger.warning("Qdrant empty-index check failed for %s: %s", collection, exc)
             return False
     return True
 
@@ -3303,15 +3966,24 @@ def _extract_node_lineage(node) -> tuple[str, str]:
     return source_file, header_path
 
 
-def _seed_node_is_masked(node, seed_dir: Path | None, tombstones: set[str]) -> bool:
+def _seed_node_is_masked(
+    node,
+    seed_dir: Path | None,
+    tombstones: set[str],
+    overlay_dir: Path | None = None,
+) -> bool:
     """Exact seed-relative path match only.
 
     Nodes built in the shared view carry ``source_relpath``. Older/foreign
     nodes fall back to resolving ``file_path`` under the current seed dir; a
     bare basename is never used (a tombstone for ``a/README.md`` must not hide
-    every ``README.md``).
+    every ``README.md``). Any path present under ``overlay_dir`` structurally
+    masks the corresponding seed node even when the tombstone file lacks it.
     """
-    if not tombstones:
+    masked = set(tombstones or ())
+    if overlay_dir is not None:
+        masked |= _overlay_relpaths(overlay_dir)
+    if not masked:
         return False
     metadata = getattr(node, "metadata", None) or {}
     relative = str(metadata.get(_SOURCE_RELPATH_KEY) or "")
@@ -3321,7 +3993,7 @@ def _seed_node_is_masked(node, seed_dir: Path | None, tombstones: set[str]) -> b
             relative = Path(raw_path).resolve().relative_to(seed_dir.resolve()).as_posix()
         except (OSError, ValueError):
             relative = ""
-    return bool(relative) and relative in tombstones
+    return bool(relative) and relative in masked
 
 
 _CORPUS_CACHE_LOCK = threading.RLock()
@@ -3375,9 +4047,10 @@ def load_topic_corpus(topic: str, user_id: str) -> list[ChunkWithMeta]:
         source_dirs = [(settings.user_knowledge_path(user_id) / info["dir"], None, set())]
     else:
         seed_dir, overlay_dir, tombstones = sources
+        effective_mask = set(tombstones) | _overlay_relpaths(overlay_dir, exts)
         source_dirs = []
         if seed_dir is not None:
-            source_dirs.append((seed_dir, seed_dir, tombstones))
+            source_dirs.append((seed_dir, seed_dir, effective_mask))
         source_dirs.append((overlay_dir, None, set()))
 
     chunks: list[ChunkWithMeta] = []
@@ -3716,6 +4389,39 @@ async def warmup_user_indices(user_id: str | None = None) -> None:
     if _use_qdrant_kb():
         _qdrant_kb_available()
 
+    # Proactively schedule missing global shared-seed builds at startup even
+    # before any shared-seed user triggers a drill.
+    seed_root = settings.base_dir / "data" / "knowledge"
+    if seed_root.is_dir():
+        candidate_dirs: list[str] = []
+        global_topics_path = settings.base_dir / "data" / "topics.json"
+        if global_topics_path.is_file():
+            try:
+                global_topics = json.loads(global_topics_path.read_text(encoding="utf-8"))
+                if isinstance(global_topics, dict):
+                    for t_info in global_topics.values():
+                        if isinstance(t_info, dict) and t_info.get("dir"):
+                            d_name = str(t_info["dir"])
+                            if d_name not in candidate_dirs:
+                                candidate_dirs.append(d_name)
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                logger.warning("Index warmup: could not parse global topics.json: %s", exc)
+        if not candidate_dirs:
+            candidate_dirs = sorted(
+                p.name for p in seed_root.iterdir() if p.is_dir() and not p.name.startswith(".")
+            )
+        for dir_name in candidate_dirs:
+            try:
+                has_content, ready = _shared_seed_index_status(dir_name)
+                if has_content and not ready:
+                    logger.info(
+                        "Index warmup: shared seed topic=%s missing — scheduling background build",
+                        dir_name,
+                    )
+                    _maybe_schedule_shared_seed_build(dir_name)
+            except _qdrant_read_exceptions() as exc:
+                logger.warning("Index warmup: shared seed check failed for %s: %s", dir_name, exc)
+
     if user_id is None:
         user_id = _first_user_id()
     if not user_id:
@@ -3736,7 +4442,19 @@ async def warmup_user_indices(user_id: str | None = None) -> None:
         return
 
     def _source_weight(key: str) -> int:
-        d = settings.user_knowledge_path(user_id) / topics[key].get("dir", key)
+        dir_name = topics[key].get("dir", key)
+        sources = _user_topic_sources(user_id, key, dir_name)
+        if sources is not None:
+            seed_dir, overlay_dir, _tombstones = sources
+            total = 0
+            for root in (seed_dir, overlay_dir):
+                if root is not None and root.is_dir():
+                    try:
+                        total += sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
+                    except OSError:
+                        pass
+            return total
+        d = settings.user_knowledge_path(user_id) / dir_name
         try:
             return sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
         except OSError:
@@ -3760,11 +4478,26 @@ async def warmup_user_indices(user_id: str | None = None) -> None:
             logger.info("Index warmup cancelled.")
             raise
         except IndexNotReady:
-            logger.info(
-                "Index warmup: topic=%s has no built index — scheduling background rebuild",
-                key,
-            )
-            _schedule_topic_rebuild(key, user_id)
+            dir_name = topics[key].get("dir", key)
+            sources = _user_topic_sources(user_id, key, dir_name)
+            if sources is not None:
+                seed_dir, overlay_dir, _tombstones = sources
+                with _shared_source_view():
+                    overlay_has_files = bool(_tree_stat_signature(overlay_dir, [".md", ".txt", ".py"]))
+                if seed_dir is not None:
+                    _maybe_schedule_shared_seed_build(dir_name)
+                if overlay_has_files or _dirty_path(settings.user_index_cache_path(user_id) / _topic_index_id(key)).exists():
+                    logger.info(
+                        "Index warmup: topic=%s overlay not built — scheduling background rebuild",
+                        key,
+                    )
+                    _schedule_topic_rebuild(key, user_id)
+            else:
+                logger.info(
+                    "Index warmup: topic=%s has no built index — scheduling background rebuild",
+                    key,
+                )
+                _schedule_topic_rebuild(key, user_id)
         except asyncio.TimeoutError:
             logger.warning(
                 "Index warmup: loading topic=%s exceeded %.0fs — skipping; "
