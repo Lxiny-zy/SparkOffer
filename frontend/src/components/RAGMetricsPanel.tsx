@@ -3,7 +3,7 @@ import { ChevronDown, ChevronUp, FileText } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { fmtPct01, metricColorClass, metricBarClass, metricTierLabel, metricBarPct } from "@/lib/metrics";
 import { MetricInfoTooltip } from "@/components/MetricInfoTooltip";
-import type { RAGRetrievalMetrics } from "@/api/interview";
+import type { RAGRetrievalMetrics, SparseRetrievalStatus } from "@/types/generation";
 
 interface RAGMetricsPanelProps {
   metrics: RAGRetrievalMetrics & { from_cache?: boolean };
@@ -21,14 +21,34 @@ const METRIC_LABEL: Record<string, string> = {
   diversity: "多样性",
 };
 
+function formatScoreNum(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  return value.toFixed(3);
+}
+
 export function RAGMetricsPanel({ metrics }: RAGMetricsPanelProps) {
   const [expanded, setExpanded] = useState(false);
   const chunks = metrics.chunk_details ?? [];
+  const detail = (metrics.detail ?? {}) as Record<string, any>;
+  const denseChunks = metrics.dense_chunks ?? (typeof detail.dense_chunks === "number" ? detail.dense_chunks : undefined);
+  const sparseChunks = metrics.sparse_chunks ?? (typeof detail.sparse_chunks === "number" ? detail.sparse_chunks : undefined);
+  const sparseOnlyChunks =
+    metrics.sparse_only_chunks ?? (typeof detail.sparse_only_chunks === "number" ? detail.sparse_only_chunks : undefined);
+  const sparseStatus = (metrics.sparse_status ?? detail.sparse_status) as SparseRetrievalStatus | undefined;
+  const sparseFailures = (metrics.sparse_failures ?? detail.sparse_failures) as string[] | undefined;
+  const denseUnavailable = Boolean(
+    metrics.dense_unavailable ??
+    metrics.dense_index_not_ready ??
+    detail.dense_unavailable ??
+    detail.dense_index_not_ready ??
+    (denseChunks === 0 && (sparseChunks ?? 0) > 0 && (metrics.failed_queries ?? 0) > 0),
+  );
+  const hasComposition = denseChunks != null || sparseChunks != null;
 
   return (
     <div className="rounded-md border border-border/60 bg-muted/30 p-3 space-y-2">
-      <div className="flex items-center justify-between text-xs">
-        <div className="flex items-center gap-2">
+      <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
+        <div className="flex items-center gap-2 flex-wrap">
           <span className="font-medium text-muted-fg">RAG 检索质量</span>
           {metrics.from_cache && (
             <span
@@ -36,6 +56,28 @@ export function RAGMetricsPanel({ metrics }: RAGMetricsPanelProps) {
               title="本次检索命中上下文缓存，指标沿用缓存源检索结果"
             >
               缓存复用
+            </span>
+          )}
+          {hasComposition && (
+            <span className="sig-badge text-[10px] py-0.5 px-1.5 font-mono">
+              向量 {denseChunks ?? 0} 条 · 关键词 {sparseChunks ?? 0} 条
+              {(sparseOnlyChunks ?? 0) > 0 ? ` · 仅关键词 +${sparseOnlyChunks}` : ""}
+            </span>
+          )}
+          {sparseStatus === "degraded" && (
+            <span
+              className="sig-badge sig-badge-warning text-[10px] py-0.5 px-1.5"
+              title={sparseFailures?.length ? sparseFailures.join("；") : "BM25 关键词检索降级"}
+            >
+              关键词检索已降级
+            </span>
+          )}
+          {denseUnavailable && (
+            <span
+              className="sig-badge sig-badge-warning text-[10px] py-0.5 px-1.5"
+              title="向量索引重建中或暂不可用，本轮仅使用关键词检索"
+            >
+              索引重建中
             </span>
           )}
         </div>
@@ -83,20 +125,28 @@ export function RAGMetricsPanel({ metrics }: RAGMetricsPanelProps) {
 
       {expanded && chunks.length > 0 && (
         <div className="space-y-1 pt-1">
-          {chunks.map((chunk, i) => (
-            <div
-              key={i}
-              className="flex items-center gap-2 text-[11px] px-2 py-1 rounded bg-card/40 border border-border/30"
-            >
-              <span className={cn("font-mono tabular-nums shrink-0 w-12 text-right", metricColorClass(chunk.score, "relevance"))}>
-                {fmtPct01(chunk.score)}
-              </span>
-              <FileText size={11} className="text-muted-fg shrink-0" />
-              <span className="truncate text-muted-fg" title={chunk.source}>
-                {chunk.source || "unknown"}
-              </span>
-            </div>
-          ))}
+          {chunks.map((chunk, i) => {
+            const hasSplitScores = chunk.dense_score !== undefined || chunk.sparse_score !== undefined;
+            return (
+              <div
+                key={i}
+                className="flex items-center gap-2 text-[11px] px-2 py-1 rounded bg-card/40 border border-border/30"
+              >
+                <span className={cn("font-mono tabular-nums shrink-0 w-12 text-right", metricColorClass(chunk.score, "relevance"))}>
+                  {fmtPct01(chunk.score)}
+                </span>
+                <FileText size={11} className="text-muted-fg shrink-0" />
+                <span className="truncate text-muted-fg flex-1 min-w-0" title={chunk.source}>
+                  {chunk.source || "unknown"}
+                </span>
+                {hasSplitScores && (
+                  <span className="font-mono tabular-nums text-[10px] text-muted-fg shrink-0">
+                    向量 {formatScoreNum(chunk.dense_score)} · 关键词 {formatScoreNum(chunk.sparse_score)}
+                  </span>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

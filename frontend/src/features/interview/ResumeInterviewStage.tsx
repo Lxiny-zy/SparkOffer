@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from "react";
-import { Loader2, RefreshCw, Send } from "lucide-react";
+import { BookOpen, Loader2, RefreshCw, Send } from "lucide-react";
 import ChatBubble from "../../components/ChatBubble";
 import { scrollToElement } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -207,11 +207,23 @@ export function ResumeInterviewStage({
           )}
 
         {sending && (
-          <div className="flex items-center gap-2 px-4 py-3 text-dim text-sm">
-            <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot" />
-            <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot [animation-delay:0.2s]" />
-            <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot [animation-delay:0.4s]" />
-            <span className="ml-1">{sendProgress || "面试官思考中..."}</span>
+          <div className="flex flex-wrap items-center gap-2 px-4 py-3 text-dim text-sm">
+            <div className="flex gap-1.5">
+              <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot" />
+              <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot [animation-delay:0.2s]" />
+              <div className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot [animation-delay:0.4s]" />
+            </div>
+            {sendProgress && (sendProgress.includes("知识库") || sendProgress.includes("查阅")) ? (
+              <span
+                role="status"
+                className="inline-flex items-center gap-1.5 rounded-full border border-primary/25 bg-primary/8 px-2.5 py-0.5 text-xs text-primary/90"
+              >
+                <BookOpen size={12} className="shrink-0" />
+                <span>{sendProgress}</span>
+              </span>
+            ) : (
+              <span className="ml-1">{sendProgress || "面试官思考中..."}</span>
+            )}
           </div>
         )}
         <div ref={chatEndRef} />

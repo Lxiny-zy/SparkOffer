@@ -685,7 +685,13 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
       const data = await sendMessage(
         sessionId,
         text,
-        { onProgress: (msg) => setSendProgress(msg) },
+        {
+          onProgress: (msg) => {
+            if (mounted.current && resumeRequestRef.current === controller) {
+              setSendProgress(msg);
+            }
+          },
+        },
         controller.signal
       );
       setMessages((prev) => [...prev, { role: "assistant", content: data.message }]);
@@ -708,6 +714,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
       if (resumeRequestRef.current === controller) resumeRequestRef.current = null;
       setSending(false);
       sendingRef.current = false;
+      setSendProgress("");
     }
   };
 

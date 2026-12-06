@@ -3,7 +3,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { FileText, ArrowRight, ArrowUpRight, Target, Zap, BriefcaseBusiness, CheckCircle2, Brain, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 import TopicCard from "../components/TopicCard";
-import { getTopics, getProfile, getDueReviews, startInterview, startInterviewStream, getResumeStatus, uploadResume } from "../api/interview";
+import { getTopics, getProfile, getDueReviews, getKnowledgeOverview, startInterview, startInterviewStream, getResumeStatus, uploadResume } from "../api/interview";
 import { cn } from "@/lib/utils";
 import { formatQuestionLabel } from "@/lib/question";
 import { Button } from "@/components/ui/button";
@@ -60,11 +60,38 @@ const MODE_CARDS: ModeCard[] = [
 
 const MAX_RESUME_SIZE_BYTES = 30 * 1024 * 1024;
 
+type TopicIndexState = "ready" | "building" | "queued" | "failed";
+
+interface TopicReadinessInfo {
+  index_state?: TopicIndexState;
+  queue_position?: number | null;
+}
+
+const INDEX_STATE_META: Record<TopicIndexState, { label: string; className: string }> = {
+  ready: {
+    label: "可检索",
+    className: "border-green/35 bg-green/10 text-green",
+  },
+  building: {
+    label: "准备中",
+    className: "border-primary/35 bg-primary/10 text-primary",
+  },
+  queued: {
+    label: "排队中",
+    className: "border-orange/35 bg-orange/10 text-orange",
+  },
+  failed: {
+    label: "失败",
+    className: "border-red/35 bg-red/10 text-red",
+  },
+};
+
 export default function Training() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const [mode, setMode] = useState<string | null>(() => searchParams.get("mode") || "topic_drill");
   const [topics, setTopics] = useState<Record<string, TopicInfo>>({});
+  const [topicReadiness, setTopicReadiness] = useState<Record<string, TopicReadinessInfo>>({});
   const [questionCount, setQuestionCount] = useState(10);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [dueReviews, setDueReviews] = useState<DueReview[]>([]);
@@ -156,10 +183,22 @@ export default function Training() {
     }).catch((error: Error) => {
       if (active) setLoadError(error.message);
     }).finally(() => { if (active) setPageLoading(false); });
-    Promise.allSettled([getProfile(), getDueReviews()]).then(([profileResult, dueResult]) => {
+    Promise.allSettled([getProfile(), getDueReviews(), getKnowledgeOverview()]).then(([profileResult, dueResult, overviewResult]) => {
       if (!active) return;
       if (profileResult.status === "fulfilled") setProfile(profileResult.value);
       if (dueResult.status === "fulfilled") setDueReviews(Array.isArray(dueResult.value) ? dueResult.value : []);
+      if (overviewResult.status === "fulfilled" && overviewResult.value?.topics) {
+        const nextReadiness: Record<string, TopicReadinessInfo> = {};
+        for (const [k, item] of Object.entries(overviewResult.value.topics as Record<string, any>)) {
+          if (item && typeof item === "object" && item.index_state) {
+            nextReadiness[k] = {
+              index_state: item.index_state as TopicIndexState,
+              queue_position: item.queue_position ?? null,
+            };
+          }
+        }
+        setTopicReadiness(nextReadiness);
+      }
     });
     return () => { active = false; };
   }, [searchParams]);
@@ -487,8 +526,11 @@ export default function Training() {
               </Card>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3 mb-8 stagger-children">
-                {enabledEntries.map(([key, info]) => (
-                  <div key={key} className="relative">
+                {enabledEntries.map(([key, info]) => {
+                  const readiness = topicReadiness[key];
+                  const stateMeta = readiness?.index_state ? INDEX_STATE_META[readiness.index_state] : null;
+                  return (
+                  <div key={key} className="relative flex flex-col gap-1">
                     <TopicCard
                       topicKey={key}
                       name={info.name || (key === "resume_gaps" ? "简历补充知识" : key)}
@@ -502,6 +544,17 @@ export default function Training() {
                         setSelectedTopic(key);
                       }}
                     />
+                    {stateMeta && (
+                      <div className="flex items-center justify-between px-1 text-[10px]">
+                        <span className="text-dim">索引状态</span>
+                        <span className={cn("sig-badge border text-[10px] py-0 px-1.5", stateMeta.className)}>
+                          {stateMeta.label}
+                          {readiness.index_state === "queued" && readiness.queue_position != null && readiness.queue_position > 1
+                            ? ` · 前面 ${readiness.queue_position - 1} 个`
+                            : ""}
+                        </span>
+                      </div>
+                    )}
                     {key === "resume_gaps" && (
                       <span
                         title="由简历缺口 AI 补写的知识模块"
@@ -511,7 +564,16 @@ export default function Training() {
                       </span>
                     )}
                   </div>
-                ))}
+                  );
+                })}
+              </div>
+            )}
+            {selectedTopic && topicReadiness[selectedTopic]?.index_state && topicReadiness[selectedTopic].index_state !== "ready" && (
+              <div className="mb-4 rounded-md border border-orange/35 bg-orange/10 px-3 py-2 text-xs text-orange">
+                当前领域索引状态：{INDEX_STATE_META[topicReadiness[selectedTopic].index_state!]?.label}。
+                {topicReadiness[selectedTopic].index_state === "failed"
+                  ? "向量索引构建失败，本次出题将先尝试关键词检索，可在知识库页面重试重建。"
+                  : "向量索引正在后台准备，本次出题会先使用关键词检索。"}
               </div>
             )}
           </div>

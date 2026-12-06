@@ -16,11 +16,30 @@ export interface QuestionQuality {
   actual?: number;
 }
 
+export type SparseRetrievalStatus = "applied" | "off" | "degraded" | "empty";
+
+export interface RAGChunkDetail {
+  score: number;
+  source: string;
+  dense_score?: number | null;
+  sparse_score?: number | null;
+}
+
 export interface RAGRetrievalMetrics {
   relevance: number;
   coverage: number;
   diversity: number;
-  chunk_details: { score: number; source: string }[];
+  chunk_details: RAGChunkDetail[];
+  from_cache?: boolean;
+  dense_chunks?: number;
+  sparse_chunks?: number;
+  sparse_only_chunks?: number;
+  sparse_status?: SparseRetrievalStatus;
+  sparse_failures?: string[];
+  dense_unavailable?: boolean;
+  dense_index_not_ready?: boolean;
+  failed_queries?: number;
+  detail?: Record<string, unknown>;
 }
 
 export interface PipelineStageEvent {
@@ -32,6 +51,24 @@ export interface PipelineStageEvent {
   duration_ms?: number;
   detail?: string;
   rag_metrics?: RAGRetrievalMetrics;
+  dense_chunks?: number;
+  sparse_chunks?: number;
+  sparse_only_chunks?: number;
+  sparse_status?: SparseRetrievalStatus;
+  sparse_failures?: string[];
+  dense_unavailable?: boolean;
+  dense_index_not_ready?: boolean;
+  index_not_ready?: boolean;
+  retrieval?: {
+    dense_chunks?: number;
+    sparse_chunks?: number;
+    sparse_only_chunks?: number;
+    sparse_status?: SparseRetrievalStatus;
+    sparse_failures?: string[];
+    dense_unavailable?: boolean;
+    dense_index_not_ready?: boolean;
+    failed_queries?: number;
+  };
 }
 
 export interface GenerationCallbacks {

@@ -8,11 +8,12 @@ import { getTuning, saveTuning } from "@/api/settings";
 
 // Keep in sync with backend ai_config.RETRIEVAL_PRESETS / _RETRIEVAL_CLAMP.
 const RETRIEVAL_FIELDS: { key: string; label: string; min: number; max: number; step: number; hint?: string }[] = [
-  { key: "per_query_top_k", label: "每路 top_k", min: 1, max: 20, step: 1, hint: "每个薄弱点检索条数" },
+  { key: "per_query_top_k", label: "每路 top_k", min: 1, max: 20, step: 1, hint: "每个查询的向量与关键词（启用时）基础召回条数" },
+  { key: "sparse_top_k", label: "关键词召回条数 (0=关闭)", min: 0, max: 20, step: 1, hint: "BM25 关键词每路召回上限；0 表示关闭关键词召回，仅用向量检索" },
   { key: "final_top_n", label: "最终 top_n", min: 1, max: 50, step: 1, hint: "融合去重后保留条数" },
-  { key: "embed_concurrency", label: "embedding 并发", min: 1, max: 16, step: 1, hint: "并发嵌入请求；DashScope 单 key 建议 ≤2" },
+  { key: "embed_concurrency", label: "embedding 并发", min: 1, max: 16, step: 1, hint: "查询嵌入并发；与后台索引共享全局 Embedding 并发上限（默认 3）" },
   { key: "dedup_threshold", label: "去重阈值", min: 0.5, max: 0.99, step: 0.01, hint: "余弦 ≥ 此值视为重复片段" },
-  { key: "end_to_end_timeout", label: "总超时 (秒)", min: 10, max: 600, step: 5, hint: "RAG 整体预算；超时降级空上下文" },
+  { key: "end_to_end_timeout", label: "总超时 (秒)", min: 10, max: 600, step: 5, hint: "RAG 整体预算；超时后本轮不再附带知识库上下文" },
   { key: "per_query_timeout", label: "单路超时 (秒)", min: 5, max: 300, step: 5 },
   { key: "reranker_read_timeout", label: "rerank 超时 (秒)", min: 5, max: 120, step: 5 },
 ];
@@ -34,7 +35,11 @@ export default function TuningSettings() {
       const data = await getTuning();
       const v = data.values || {};
       const r = v.retrieval || {};
-      const { preset: p, ...nums } = r;
+      const { preset: p, ...rest } = r;
+      const nums: NumMap = {};
+      for (const [k, val] of Object.entries(rest)) {
+        if (typeof val === "number") nums[k] = val;
+      }
       setPreset(p || "balanced");
       setRetrieval(nums);
       setPresets(data.presets || {});
@@ -89,7 +94,7 @@ export default function TuningSettings() {
             <option key={p} value={p}>{PRESET_LABELS[p]}{p === "balanced" ? "（默认）" : ""}</option>
           ))}
         </select>
-        <p className="text-[10px] text-dim mt-1">快速 / 均衡 / 充分 一键设定下面 7 项；手改任一项会转为「自定义」</p>
+        <p className="text-[10px] text-dim mt-1">快速 / 均衡 / 充分 一键设定下面 8 项（含混合检索与并发参数）；手改任一项会转为「自定义」</p>
       </div>
 
       {/* 高级（折叠） */}
@@ -105,8 +110,9 @@ export default function TuningSettings() {
           <div className="grid grid-cols-2 gap-3 mt-2">
             {RETRIEVAL_FIELDS.map((f) => (
               <div key={f.key}>
-                <Label className="text-xs">{f.label}</Label>
+                <Label htmlFor={`tuning-${f.key}`} className="text-xs">{f.label}</Label>
                 <Input
+                  id={`tuning-${f.key}`}
                   type="number" min={f.min} max={f.max} step={f.step}
                   value={retrieval[f.key] ?? ""}
                   placeholder="留空回退默认"

@@ -1,14 +1,14 @@
 import AssessmentExperiments from "../components/AssessmentExperiments";
 import { useState, useEffect, useCallback, useRef } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import {
   Activity, AlertTriangle, RefreshCw, Search, Trash2, Wrench,
-  Database, HardDrive, Cpu, Copy, ChevronDown, ChevronUp, Layers, Coins,
+  Database, HardDrive, Cpu, Copy, ChevronDown, ChevronUp, Layers, Coins, ServerCog,
 } from "lucide-react";
 import {
   fetchDiagnosticsSummary, fetchDiagnosticsErrors, clearDiagnosticsErrors,
-  fetchRebuilds, runMaintenance, optimizeVectorStore, fetchVersion,
+  fetchRebuilds, runMaintenance, optimizeVectorStore, rebuildSharedSeed, fetchVersion,
   type DiagnosticsSummary, type DiagnosticsErrorItem, type DiagnosticsErrorStats,
   type LlmUsageSummary,
   type RebuildItem,
@@ -159,21 +159,27 @@ function ErrorRow({ item }: { item: DiagnosticsErrorItem }) {
 export default function Diagnostics() {
   const { user } = useAuth();
   const isOwner = !!user?.is_owner;
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlRequestId = (searchParams.get("request_id") ?? "").trim();
   const [summary, setSummary] = useState<DiagnosticsSummary | null>(null);
   const [errors, setErrors] = useState<DiagnosticsErrorItem[]>([]);
   const [rebuilds, setRebuilds] = useState<RebuildItem[]>([]);
   const [build, setBuild] = useState<string>("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
-  const [requestIdQuery, setRequestIdQuery] = useState("");
+  const [requestIdQuery, setRequestIdQuery] = useState(urlRequestId);
   const [levelFilter, setLevelFilter] = useState("");
-  const [appliedFilters, setAppliedFilters] = useState({ requestId: "", level: "" });
+  const [appliedFilters, setAppliedFilters] = useState({ requestId: urlRequestId, level: "" });
   const [searching, setSearching] = useState(false);
+  const [selectedSeedTopic, setSelectedSeedTopic] = useState("");
+  const [confirmSeedOpen, setConfirmSeedOpen] = useState(false);
   // Keep draft controls independent from the filters used by the last query.
   // Typing in either control must not reload the whole diagnostics page.
-  const appliedFiltersRef = useRef({ requestId: "", level: "" });
+  const appliedFiltersRef = useRef({ requestId: urlRequestId, level: "" });
   const loadGenerationRef = useRef(0);
   const errorGenerationRef = useRef(0);
+  const errorsSectionRef = useRef<HTMLDivElement | null>(null);
+  const lastHandledUrlRequestIdRef = useRef(urlRequestId);
 
   const loadAll = useCallback(async () => {
     const loadGeneration = ++loadGenerationRef.current;
@@ -247,8 +253,28 @@ export default function Diagnostics() {
   const clearFilters = useCallback(() => {
     setRequestIdQuery("");
     setLevelFilter("");
+    if (searchParams.has("request_id")) {
+      const next = new URLSearchParams(searchParams);
+      next.delete("request_id");
+      setSearchParams(next, { replace: true });
+    }
     void searchErrors({ requestId: "", level: "" });
-  }, [searchErrors]);
+  }, [searchErrors, searchParams, setSearchParams]);
+
+  useEffect(() => {
+    if (!isOwner) return;
+    if (urlRequestId === lastHandledUrlRequestIdRef.current) return;
+    lastHandledUrlRequestIdRef.current = urlRequestId;
+    setRequestIdQuery(urlRequestId);
+    setLevelFilter("");
+    void searchErrors({ requestId: urlRequestId, level: "" });
+  }, [isOwner, searchErrors, urlRequestId]);
+
+  useEffect(() => {
+    if (!loading && urlRequestId && errorsSectionRef.current) {
+      errorsSectionRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [loading, urlRequestId]);
 
   const act = useCallback(async (name: string, fn: () => Promise<any>, done: (r: any) => string) => {
     setBusy(name);
@@ -271,6 +297,12 @@ export default function Diagnostics() {
   const vector = summary?.vector_store ?? {};
   const usage = (summary?.llm_usage ?? {}) as Partial<LlmUsageSummary> & { error?: string };
   const errStats = (summary?.errors ?? {}) as Partial<DiagnosticsErrorStats> & { error?: string };
+  const sharedSeed = summary?.shared_seed;
+  const lexicalCache = summary?.lexical_cache;
+  const embeddingRuntime = summary?.embedding_runtime;
+  const indexCache = summary?.index_cache;
+  const aiRuntime = summary?.ai_runtime;
+  const hasRetrievalHealth = Boolean(sharedSeed || lexicalCache || embeddingRuntime || indexCache);
   const needsOptimization: string[] = vector.needs_optimization ?? [];
   const failedRebuilds = rebuilds.filter((r) => r.status === "failed");
   const gitSha = build || proc.git_sha;
@@ -413,8 +445,211 @@ export default function Diagnostics() {
         </div>
       )}
 
+      {/* ── 检索与共享种子健康 ── */}
+      {hasRetrievalHealth && (
+        <section aria-label="检索与共享种子健康" className="mb-8 space-y-4">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2">
+              <ServerCog size={15} />
+              <h2 className="font-bold text-sm">检索与共享种子健康</h2>
+            </div>
+            {sharedSeed && !sharedSeed.error && (
+              <div className="flex items-center gap-2 flex-wrap">
+                {(sharedSeed.collections ?? []).length > 0 && (
+                  <select
+                    aria-label="选择要重建的内置领域"
+                    className="sig-input text-xs h-8 px-2"
+                    value={selectedSeedTopic}
+                    onChange={(e) => setSelectedSeedTopic(e.target.value)}
+                    disabled={busy !== ""}
+                  >
+                    <option value="">全部内置领域</option>
+                    {(sharedSeed.collections ?? []).map((col) => (
+                      <option key={col.name} value={col.topic_dir}>
+                        {col.topic_dir} ({col.points})
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busy !== ""}
+                  onClick={() => setConfirmSeedOpen(true)}
+                >
+                  <RefreshCw size={13} className={busy === "rebuild-seed" ? "animate-spin" : ""} />
+                  重建内置知识库索引
+                </Button>
+              </div>
+            )}
+          </div>
+
+          {sharedSeed && (
+            sharedSeed.error ? <SectionError error={sharedSeed.error} /> : (
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <Stat
+                    label="共享用户 / 老用户"
+                    value={`${sharedSeed.shared_users ?? 0} / ${sharedSeed.legacy_users ?? 0}`}
+                    hint="共享种子租户与私有副本租户"
+                  />
+                  <Stat
+                    label="共享内置集合"
+                    value={(sharedSeed.collections ?? []).length}
+                    hint="Qdrant kb_seed_* 集合"
+                  />
+                  <Stat
+                    label="共享语料缓存"
+                    value={formatBytes(sharedSeed.corpus_cache_bytes)}
+                    hint="共享语料常驻内存估算"
+                  />
+                  <Stat
+                    label="进程内索引缓存"
+                    value={indexCache?.error ? "异常" : (indexCache?.cached ?? "—")}
+                    hint={aiRuntime && !aiRuntime.error
+                      ? `LLM 活跃 ${aiRuntime.active_model_calls ?? 0}/${aiRuntime.model_limit ?? "—"}`
+                      : "LlamaIndex LRU"}
+                    tone={indexCache?.error ? "warn" : "normal"}
+                  />
+                </div>
+                {(sharedSeed.collections ?? []).length > 0 && (
+                  <div className="sig-card p-3">
+                    <div className="sig-kicker text-[10px] mb-2">共享种子集合明细</div>
+                    <div className="space-y-1.5">
+                      {(sharedSeed.collections ?? []).map((col) => (
+                        <div key={col.name} className="flex items-center justify-between gap-3 text-xs">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Badge variant="outline" className="text-[10px] py-0 shrink-0">共享内置</Badge>
+                            <span className="font-medium shrink-0">{col.topic_dir}</span>
+                            <span className="font-mono text-[11px] text-dim truncate">{col.name}</span>
+                          </div>
+                          <span className="tabular-nums text-dim shrink-0">
+                            {(col.points ?? 0).toLocaleString()} 点
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )
+          )}
+
+          {indexCache?.error && <SectionError error={indexCache.error} />}
+
+          {lexicalCache && (
+            lexicalCache.error ? <SectionError error={lexicalCache.error} /> : (() => {
+              const hits = lexicalCache.hits ?? 0;
+              const misses = lexicalCache.misses ?? 0;
+              const totalLookups = hits + misses;
+              const hitRate = totalLookups > 0 ? `${((hits / totalLookups) * 100).toFixed(1)}%` : "—";
+              const degradedSkips = (lexicalCache.busy_skips ?? 0) + (lexicalCache.corpus_limit_skips ?? 0);
+              return (
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <Stat
+                    label="BM25 缓存条目"
+                    value={lexicalCache.entries ?? 0}
+                    hint={`含共享种子 ${lexicalCache.seed_entries ?? 0}`}
+                  />
+                  <Stat
+                    label="BM25 估算内存"
+                    value={formatBytes(lexicalCache.estimated_bytes)}
+                    hint={`${(lexicalCache.total_chars ?? 0).toLocaleString()} 字符`}
+                  />
+                  <Stat
+                    label="BM25 命中率"
+                    value={hitRate}
+                    hint={`命中 ${hits} · 未命中 ${misses}`}
+                  />
+                  <Stat
+                    label="BM25 降级跳过"
+                    value={degradedSkips}
+                    hint={`锁忙 ${lexicalCache.busy_skips ?? 0} · 语料超限 ${lexicalCache.corpus_limit_skips ?? 0}`}
+                    tone={degradedSkips > 0 ? "warn" : "normal"}
+                  />
+                </div>
+              );
+            })()
+          )}
+
+          {embeddingRuntime && (
+            embeddingRuntime.error ? <SectionError error={embeddingRuntime.error} /> : (
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <Stat
+                    label="有效索引 Worker"
+                    value={embeddingRuntime.effective_index_workers ?? "—"}
+                    hint={`配置 workers ${embeddingRuntime.embed_num_workers ?? "—"} · batch ${embeddingRuntime.embed_batch_size ?? "—"}`}
+                  />
+                  <Stat
+                    label="Embedding 并发"
+                    value={`${embeddingRuntime.active ?? 0} / ${embeddingRuntime.concurrency ?? "—"}`}
+                    hint={`后台 ${embeddingRuntime.background_active ?? 0}/${embeddingRuntime.background_concurrency ?? "—"} · 排队 ${embeddingRuntime.waiters ?? 0}`}
+                    tone={(embeddingRuntime.waiters ?? 0) > 0 ? "warn" : "normal"}
+                  />
+                  <Stat
+                    label="渠道 / 用户并发上限"
+                    value={`${embeddingRuntime.channel_concurrency ?? "—"} / ${embeddingRuntime.user_concurrency ?? "—"}`}
+                    hint="单渠道与单用户准入配额"
+                  />
+                  <Stat
+                    label="近期构建记录"
+                    value={(embeddingRuntime.recent_builds ?? []).length}
+                    hint="最近索引嵌入批次统计"
+                  />
+                </div>
+                {(embeddingRuntime.recent_builds ?? []).length > 0 && (
+                  <div className="sig-card p-3 overflow-x-auto">
+                    <div className="sig-kicker text-[10px] mb-2">近期索引嵌入耗时（recent_builds）</div>
+                    <table className="w-full text-[11px] min-w-[680px]">
+                      <thead>
+                        <tr className="border-b border-border text-dim">
+                          <th className="text-left py-1.5 px-2 font-medium">范围 / Topic</th>
+                          <th className="text-right py-1.5 px-2 font-medium">Chunks</th>
+                          <th className="text-right py-1.5 px-2 font-medium">批次 (大小)</th>
+                          <th className="text-right py-1.5 px-2 font-medium">Workers</th>
+                          <th className="text-right py-1.5 px-2 font-medium">耗时</th>
+                          <th className="text-right py-1.5 px-2 font-medium">重试 / 429</th>
+                          <th className="text-left py-1.5 px-2 font-medium">渠道</th>
+                          <th className="text-left py-1.5 px-2 font-medium">时间</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(embeddingRuntime.recent_builds ?? []).map((b: Record<string, any>, idx: number) => (
+                          <tr key={String(b.id ?? idx)} className="border-b border-border/50">
+                            <td className="py-1.5 px-2">
+                              <span className="font-medium">{String(b.topic ?? "—")}</span>
+                              {b.scope && <span className="ml-1.5 text-dim">({String(b.scope)})</span>}
+                            </td>
+                            <td className="py-1.5 px-2 text-right tabular-nums">{b.chunks ?? "—"}</td>
+                            <td className="py-1.5 px-2 text-right tabular-nums">
+                              {b.batches ?? "—"} ({b.batch_size ?? "—"})
+                            </td>
+                            <td className="py-1.5 px-2 text-right tabular-nums">{b.workers ?? "—"}</td>
+                            <td className="py-1.5 px-2 text-right tabular-nums">
+                              {b.elapsed_ms != null ? `${Math.round(Number(b.elapsed_ms))} ms` : "—"}
+                            </td>
+                            <td className="py-1.5 px-2 text-right tabular-nums">
+                              {b.retries ?? 0} / {b.rate_limited_429 ?? 0}
+                            </td>
+                            <td className="py-1.5 px-2 truncate max-w-[140px]">{String(b.channel ?? "—")}</td>
+                            <td className="py-1.5 px-2 text-dim tabular-nums">
+                              {b.created_at ? String(b.created_at).slice(0, 19).replace("T", " ") : "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )
+          )}
+        </section>
+      )}
+
       {/* ── 错误查询：这一节是「前端报错 → 后端堆栈」的入口 ── */}
-      <div className="flex items-center gap-2 mb-2">
+      <div ref={errorsSectionRef} id="diagnostics-errors" className="flex items-center gap-2 mb-2">
         <AlertTriangle size={15} />
         <h2 className="font-bold text-sm">错误日志</h2>
         <span className="text-[11px] text-dim">
@@ -476,7 +711,9 @@ export default function Diagnostics() {
         {rebuilds.length === 0 ? (
           <div className="sig-card p-4 text-center text-xs text-dim">没有待办重建。</div>
         ) : (
-          rebuilds.map((item) => (
+          rebuilds.map((item) => {
+            const rebuildReqId = item.origin_request_id || item.request_id;
+            return (
             <div key={`${item.user_id}:${item.topic}`} className="sig-card p-3 text-xs">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="font-bold">{item.topic}</span>
@@ -495,10 +732,28 @@ export default function Diagnostics() {
                   </span>
                 </div>
               </div>
-              <div className="text-dim mt-1 flex flex-wrap gap-x-3">
+              <div className="text-dim mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
                 <span>{item.updated_at_iso}</span>
                 <span>user {item.user_id}</span>
                 {item.reason && <span>来源 {item.reason}</span>}
+                {rebuildReqId && (
+                  <span className="inline-flex items-center gap-1 font-mono">
+                    诊断号 {rebuildReqId}
+                    <CopyButton text={rebuildReqId} label="复制" />
+                    <button
+                      type="button"
+                      className="text-primary hover:underline"
+                      onClick={() => {
+                        setRequestIdQuery(rebuildReqId);
+                        setLevelFilter("");
+                        void searchErrors({ requestId: rebuildReqId, level: "" });
+                        errorsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+                      }}
+                    >
+                      查看堆栈
+                    </button>
+                  </span>
+                )}
               </div>
               {item.last_error && (
                 <div className="mt-1.5 break-words" style={{ color: "var(--sig-danger)" }}>
@@ -506,7 +761,8 @@ export default function Diagnostics() {
                 </div>
               )}
             </div>
-          ))
+            );
+          })
         )}
       </div>
 
@@ -707,6 +963,60 @@ export default function Diagnostics() {
           ))}
         </div>
       </div>
+      {confirmSeedOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ background: "var(--sig-overlay)" }}
+          onClick={() => { if (busy === "") setConfirmSeedOpen(false); }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="rebuild-seed-dialog-title"
+            className="sig-card w-full max-w-md p-5 space-y-4 bg-card border border-border rounded-lg shadow-lg"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle size={18} className="shrink-0 mt-0.5" style={{ color: "var(--sig-accent)" }} />
+              <div className="space-y-1.5">
+                <h3 id="rebuild-seed-dialog-title" className="text-sm font-bold">
+                  确认重建内置知识库索引？
+                </h3>
+                <p className="text-xs text-dim leading-relaxed">
+                  将对{selectedSeedTopic ? `内置领域「${selectedSeedTopic}」` : "全部共享内置领域"}重新嵌入并构建共享向量集合。
+                  这会影响所有使用内置知识库的用户，重建期间相关向量检索可能暂时降级为关键词检索。
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy !== ""}
+                onClick={() => setConfirmSeedOpen(false)}
+              >
+                取消
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={busy !== ""}
+                onClick={() => {
+                  const target = selectedSeedTopic || null;
+                  setConfirmSeedOpen(false);
+                  void act(
+                    "rebuild-seed",
+                    () => rebuildSharedSeed(target),
+                    (r) => `已提交共享内置索引重建：${(r?.topics ?? []).join("、") || "全部内置领域"}`,
+                  );
+                }}
+              >
+                确认重建
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

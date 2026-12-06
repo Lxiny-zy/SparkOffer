@@ -63,13 +63,30 @@ export async function getChannelsHealth(): Promise<any> {
 
 // ── Runtime tuning (retrieval) ──
 
-export async function getTuning(): Promise<any> {
+export interface RetrievalTuningConfig {
+  preset?: string;
+  per_query_top_k?: number;
+  sparse_top_k?: number;
+  final_top_n?: number;
+  embed_concurrency?: number;
+  dedup_threshold?: number;
+  end_to_end_timeout?: number;
+  per_query_timeout?: number;
+  reranker_read_timeout?: number;
+  [key: string]: number | string | undefined;
+}
+
+export async function getTuning(): Promise<{
+  values?: { retrieval?: RetrievalTuningConfig };
+  presets?: Record<string, Record<string, number>>;
+  [key: string]: any;
+}> {
   const res = await authFetch(`${API_BASE}/settings/tuning`);
   if (!res.ok) throw await readApiError(res);
   return res.json();
 }
 
-export async function saveTuning(config: any): Promise<any> {
+export async function saveTuning(config: { retrieval: RetrievalTuningConfig } | Record<string, any>): Promise<any> {
   const res = await authFetch(`${API_BASE}/settings/tuning`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },

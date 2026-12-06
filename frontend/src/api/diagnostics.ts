@@ -42,6 +42,49 @@ export interface RebuildItem {
   last_error: string;
   updated_at: number;
   updated_at_iso: string;
+  origin_request_id?: string | null;
+  request_id?: string | null;
+}
+
+export interface SharedSeedCollection {
+  name: string;
+  topic_dir: string;
+  points: number;
+}
+
+export interface SharedSeedSummary {
+  shared_users: number;
+  legacy_users: number;
+  collections: SharedSeedCollection[];
+  corpus_cache_bytes: number;
+  error?: string;
+}
+
+export interface LexicalCacheSummary {
+  entries: number;
+  seed_entries: number;
+  total_chars: number;
+  estimated_bytes: number;
+  hits: number;
+  misses: number;
+  busy_skips: number;
+  corpus_limit_skips: number;
+  error?: string;
+}
+
+export interface EmbeddingRuntimeSummary {
+  concurrency: number;
+  background_concurrency: number;
+  channel_concurrency: number;
+  user_concurrency: number;
+  embed_num_workers: number;
+  embed_batch_size: number;
+  effective_index_workers: number;
+  active: number;
+  background_active: number;
+  waiters: number;
+  recent_builds: Record<string, unknown>[];
+  error?: string;
 }
 
 /** LLM token ledger rollup. `token_hit_rate` is null when the gateway never
@@ -81,8 +124,12 @@ export interface DiagnosticsSummary {
   circuit_breakers?: Record<string, any>;
   embedding_queue?: Record<string, any>;
   cache?: Record<string, any>;
-  index_cache?: Record<string, any>;
+  index_cache?: { cached?: number; keys?: string[]; error?: string };
   vector_store?: Record<string, any>;
+  shared_seed?: SharedSeedSummary;
+  lexical_cache?: LexicalCacheSummary;
+  embedding_runtime?: EmbeddingRuntimeSummary;
+  ai_runtime?: Record<string, any>;
   llm_usage?: LlmUsageSummary & { error?: string };
   rebuilds?: Record<string, any>;
   errors?: DiagnosticsErrorStats & { error?: string };
@@ -141,6 +188,18 @@ export async function optimizeVectorStore(): Promise<Record<string, any>> {
   const res = await authFetch(
     `${API_BASE}/diagnostics/vector-store/optimize`, { method: "POST" },
   );
+  if (!res.ok) throw await readApiError(res);
+  return res.json();
+}
+
+export async function rebuildSharedSeed(
+  topic: string | null = null,
+): Promise<{ status: string; topics: string[] }> {
+  const res = await authFetch(`${API_BASE}/diagnostics/rebuild-shared-seed`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic }),
+  });
   if (!res.ok) throw await readApiError(res);
   return res.json();
 }

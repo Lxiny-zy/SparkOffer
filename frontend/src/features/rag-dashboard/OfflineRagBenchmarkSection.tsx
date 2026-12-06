@@ -39,11 +39,13 @@ import {
   manifestCorpusHash,
   manifestDatasetHash,
   retrievalModeLabel,
+  runComparableGroupKey,
   runComparisonSignature,
   runCorpusHash,
   runDatasetHash,
   runEvalKind,
   runExecutionProfile,
+  runPipelineBadgeLabel,
   runRetrievalMode,
   shortHash,
   strictComparisonEligibility,
@@ -159,7 +161,7 @@ export function OfflineRagBenchmarkSection({
                     aria-selected={retrievalMode === mode}
                     disabled={evalRunning}
                     onClick={() => onRetrievalModeChange(mode)}
-                    title={mode === "atomic_dense" ? "只评测基础向量召回" : "复放多查询、RRF、去重与重排链路"}
+                    title={mode === "atomic_dense" ? "只评测基础向量召回" : "复放多查询、向量+关键词(BM25) 混合召回、RRF、语义去重与重排链路"}
                     className={cn(
                       "h-7 px-2.5 text-xs rounded-sm transition-colors disabled:opacity-50",
                       retrievalMode === mode
@@ -254,7 +256,7 @@ export function OfflineRagBenchmarkSection({
                 ? "固定版本查询集，不调用 LLM 裁判；适合回归门禁。"
                 : "从当前知识库按 seed=42 合成 golden 集并调用 LLM 裁判；结果有模型随机性。"}
               {retrievalMode === "production_replay"
-                ? " 当前复放多查询、RRF、语义去重与重排链路。"
+                ? " 当前复放多查询、向量+关键词(BM25) 混合召回、RRF、语义去重与重排链路。"
                 : " 当前只检查单查询基础向量召回。"}
             </span>
           </div>
@@ -365,9 +367,9 @@ function RagEvalHistory({
   const groupCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const run of runs) {
-      const signature = runComparisonSignature(run);
-      if (signature && strictComparisonEligibility(run).eligible) {
-        counts.set(signature, (counts.get(signature) || 0) + 1);
+      const groupKey = runComparableGroupKey(run);
+      if (groupKey && strictComparisonEligibility(run).eligible) {
+        counts.set(groupKey, (counts.get(groupKey) || 0) + 1);
       }
     }
     return counts;
@@ -376,9 +378,9 @@ function RagEvalHistory({
   const groupIds = useMemo(() => {
     const ids = new Map<string, number>();
     for (const run of runs) {
-      const signature = runComparisonSignature(run);
-      if (signature && (groupCounts.get(signature) || 0) > 1 && !ids.has(signature)) {
-        ids.set(signature, ids.size + 1);
+      const groupKey = runComparableGroupKey(run);
+      if (groupKey && (groupCounts.get(groupKey) || 0) > 1 && !ids.has(groupKey)) {
+        ids.set(groupKey, ids.size + 1);
       }
     }
     return ids;
@@ -408,7 +410,7 @@ function RagEvalHistory({
         </div>
 
         <div className="rounded-md border border-border bg-muted/20 px-3 py-2 text-[11px] text-muted-fg">
-          严格签名由后端综合 Topic、评测类型、检索链路、数据集与 case、语料和索引 revision、K / 裁判模式、检索配置、模型/provider、向量后端、切片参数、prompt、评测协议、依赖版本及指标语义生成。当前有 {comparableGroupCount} 组可比基线；旧记录无签名、运行期状态变化或降级结果均不进入严格比较组。
+          严格签名由后端综合 Topic、评测类型、检索链路、检索流水线标识（含 sparse 配置与分词器版本）、数据集与 case、语料和索引 revision、K / 裁判模式、检索配置、模型/provider、向量后端、切片参数、prompt、评测协议、依赖版本及指标语义生成。当前有 {comparableGroupCount} 组可比基线；旧记录无签名、流水线版本不同、运行期状态变化或降级结果均不进入严格比较组。
         </div>
 
         {error && <div className="text-[11px]" style={{ color: "var(--sig-danger)" }}>{error}</div>}
@@ -436,11 +438,12 @@ function RagEvalHistory({
               <tbody>
                 {runs.map((run) => {
                   const signature = runComparisonSignature(run);
-                  const groupId = groupIds.get(signature) || 0;
+                  const groupKey = runComparableGroupKey(run);
+                  const groupId = groupIds.get(groupKey) || 0;
                   const datasetHash = runDatasetHash(run);
                   const corpusHash = runCorpusHash(run);
                   const eligibility = strictComparisonEligibility(run);
-                  const sameGroupRuns = signature ? (groupCounts.get(signature) || 0) : 0;
+                  const sameGroupRuns = groupKey ? (groupCounts.get(groupKey) || 0) : 0;
                   const comparable = eligibility.eligible && sameGroupRuns > 1;
                   const comparisonReason = comparable
                     ? `严格签名组 ${groupId}，共 ${sameGroupRuns} 次健康运行`
@@ -452,6 +455,7 @@ function RagEvalHistory({
                     : "legacy / 不可严格比较";
                   const kind = runEvalKind(run);
                   const mode = runRetrievalMode(run);
+                  const pipelineBadge = runPipelineBadgeLabel(run);
                   const isExpanded = expandedRunId === run.id;
                   const detailQuestions = expandedRun?.detail?.questions || [];
                   return (
@@ -470,6 +474,9 @@ function RagEvalHistory({
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <Badge variant="outline" className="text-[10px]">{evalKindLabel(kind)}</Badge>
                             <Badge variant="outline" className="text-[10px]">{retrievalModeLabel(mode)}</Badge>
+                            {pipelineBadge && (
+                              <Badge variant="outline" className="text-[10px] font-mono">{pipelineBadge}</Badge>
+                            )}
                             <Badge variant="outline" className="text-[10px]">
                               K={run.k}{kind === "synthetic_e2e" ? ` · ${run.judge_mode}` : ""}
                             </Badge>
@@ -548,15 +555,29 @@ function RagEvalHistory({
                                       return (
                                         <div
                                           key={question.id || `${run.id}-${index}`}
-                                          className="grid grid-cols-[minmax(0,1fr)_90px_70px] gap-2 border-b border-border/50 py-1.5"
+                                          className="border-b border-border/50 py-1.5 space-y-1"
                                         >
-                                          <span className="truncate" title={question.question}>
-                                            {question.question}
-                                          </span>
-                                          <span className="text-muted-fg">{outcome}</span>
-                                          <span className="text-right sig-num">
-                                            {latency == null ? "--" : `${Math.round(latency)} ms`}
-                                          </span>
+                                          <div className="grid grid-cols-[minmax(0,1fr)_90px_70px] gap-2">
+                                            <span className="truncate" title={question.question}>
+                                              {question.question}
+                                            </span>
+                                            <span className="text-muted-fg">{outcome}</span>
+                                            <span className="text-right sig-num">
+                                              {latency == null ? "--" : `${Math.round(latency)} ms`}
+                                            </span>
+                                          </div>
+                                          {Array.isArray(question.chunk_details) && question.chunk_details.length > 0 && (
+                                            <div className="pl-2 space-y-0.5 text-[10px] text-muted-fg">
+                                              {question.chunk_details.map((c, ci) => (
+                                                <div key={ci} className="flex items-center justify-between gap-2 font-mono">
+                                                  <span className="truncate">{c.source || `chunk-${ci + 1}`}</span>
+                                                  <span className="shrink-0 tabular-nums">
+                                                    向量 {c.dense_score != null ? c.dense_score.toFixed(3) : "—"} · 关键词 {c.sparse_score != null ? c.sparse_score.toFixed(3) : "—"}
+                                                  </span>
+                                                </div>
+                                              ))}
+                                            </div>
+                                          )}
                                         </div>
                                       );
                                     })}
@@ -702,7 +723,7 @@ function RagEvalResultCard({ status, topicName }: { status: RagEvalStatus; topic
           <>
             合成端到端评测从当前语料生成 golden 问答并由 LLM 评判；不同 golden hash 的运行不可直接比较。
             {retrievalMode === "production_replay"
-              ? "检索使用生产形态的多查询、RRF、语义去重与重排。"
+              ? "检索使用生产形态的多查询、向量+关键词(BM25) 混合召回、RRF、语义去重与重排。"
               : "检索只使用单查询基础向量召回。"}
           </>
         ) : (

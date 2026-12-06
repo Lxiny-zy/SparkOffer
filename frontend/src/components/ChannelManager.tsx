@@ -16,6 +16,18 @@ import type { ChannelHealth } from "@/types/channels";
 
 type ChannelData = Record<string, any>;
 
+function embeddingIdentitySnapshot(list: ChannelData[]): string {
+  return JSON.stringify(
+    list.map((c) => ({
+      backend: String(c.backend || "api").trim(),
+      api_base: String(c.api_base || "").trim(),
+      api_model: String(c.api_model || "").trim(),
+      local_model: String(c.local_model || "").trim(),
+      local_path: String(c.local_path || "").trim(),
+    })),
+  );
+}
+
 interface ChannelManagerProps {
   section: "llm" | "embedding" | "reranker";
   onDirty?: (dirty: boolean) => void;
@@ -70,7 +82,9 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [confirmEmbeddingOpen, setConfirmEmbeddingOpen] = useState(false);
   const savingRef = useRef(false);
+  const loadedEmbeddingIdentityRef = useRef<string | null>(null);
   const mountedRef = useRef(false);
   const testTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const testGenRef = useRef<Record<string, number>>({});
@@ -100,11 +114,15 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
       const sec = data[section] || {};
       if (section === "llm" && sec.defaults) modelDefaults.current = sec.defaults;
       const loadedChannels = Array.isArray(sec.channels) ? sec.channels : [];
-      setChannels(loadedChannels.map((ch: ChannelData, index: number) => ({
+      const normalized = loadedChannels.map((ch: ChannelData, index: number) => ({
         ...ch,
         keys: Array.isArray(ch.keys) ? ch.keys : [],
         priority: Number.isFinite(ch.priority) ? ch.priority : index + 1,
-      })));
+      }));
+      if (section === "embedding") {
+        loadedEmbeddingIdentityRef.current = embeddingIdentitySnapshot(normalized);
+      }
+      setChannels(normalized);
       const hm: Record<string, ChannelHealth> = {};
       for (const h of sec.health || []) hm[h.id] = h;
       setHealthMap(hm);
@@ -245,11 +263,9 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
     testTimersRef.current.set(chId, timer);
   };
 
-  const handleSave = async () => {
-    if (loadError || saving || savingRef.current || anyTesting || testInFlightRef.current.size > 0) return;
+  const performSave = async (snapshot: ChannelData[], saveGeneration: number, identityChanged: boolean) => {
+    if (savingRef.current) return;
     savingRef.current = true;
-    const saveGeneration = editGenerationRef.current;
-    const snapshot = channels;
     setSaving(true);
     try {
       const cleanChannels = snapshot.map((ch, index) => {
@@ -273,7 +289,11 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
       // request was in flight. (The fieldset is disabled for normal UI edits,
       // but this also protects against parent-driven updates and hot reloads.)
       if (editGenerationRef.current !== saveGeneration) return;
-      toast.success("渠道配置已保存");
+      toast.success(
+        identityChanged
+          ? "渠道配置已保存，所有向量索引（含内置知识库）将在后台失效重建"
+          : "渠道配置已保存",
+      );
       onDirty?.(false);
       await load();
     } catch (e: any) {
@@ -282,6 +302,21 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
       savingRef.current = false;
       if (mountedRef.current) setSaving(false);
     }
+  };
+
+  const handleSave = async () => {
+    if (loadError || saving || savingRef.current || anyTesting || testInFlightRef.current.size > 0) return;
+    const saveGeneration = editGenerationRef.current;
+    const snapshot = channels;
+    const embeddingIdentityChanged =
+      section === "embedding" &&
+      loadedEmbeddingIdentityRef.current !== null &&
+      embeddingIdentitySnapshot(snapshot) !== loadedEmbeddingIdentityRef.current;
+    if (embeddingIdentityChanged) {
+      setConfirmEmbeddingOpen(true);
+      return;
+    }
+    await performSave(snapshot, saveGeneration, false);
   };
 
   const embeddingModel = section === "embedding" ? (channels.find((c) => c.api_model)?.api_model || "") : "";
@@ -556,6 +591,61 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
           Save {section.toUpperCase()} Channels
         </Button>
       </div>
+
+      {confirmEmbeddingOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ background: "var(--sig-overlay)" }}
+          onClick={() => { if (!saving) setConfirmEmbeddingOpen(false); }}
+        >
+          <Card
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="embedding-confirm-title"
+            className="w-full max-w-md animate-fade-in"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <CardContent className="p-5 space-y-4">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle size={18} className="text-orange shrink-0 mt-0.5" />
+                <div className="space-y-1.5">
+                  <h3 id="embedding-confirm-title" className="text-sm font-semibold">
+                    确认更改 Embedding 渠道配置？
+                  </h3>
+                  <p className="text-xs text-dim leading-relaxed">
+                    切换 Embedding 模型、接口地址或后端会使所有向量索引失效并触发重建（包括所有用户共用的内置知识库），期间检索会暂时降级为关键词检索。确定继续保存？
+                  </p>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={saving}
+                  onClick={() => setConfirmEmbeddingOpen(false)}
+                >
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  disabled={saving}
+                  onClick={() => {
+                    const saveGeneration = editGenerationRef.current;
+                    const snapshot = channels;
+                    setConfirmEmbeddingOpen(false);
+                    void performSave(snapshot, saveGeneration, true);
+                  }}
+                >
+                  确认保存
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      )}
     </fieldset>
   );
 }

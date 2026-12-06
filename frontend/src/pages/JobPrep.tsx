@@ -12,7 +12,18 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { PipelineTimeline, applyStageEvent, type PipelineStages } from "@/components/PipelineTimeline";
+import { RAGMetricsPanel } from "@/components/RAGMetricsPanel";
 import useDraftPersist from "../hooks/useDraftPersist";
+
+function isRetrievalProgressNotice(msg: string): boolean {
+  return (
+    msg.includes("向量") ||
+    msg.includes("关键词") ||
+    msg.includes("索引准备") ||
+    msg.includes("索引重建")
+  );
+}
 
 // The JD form and its analysis result survive refresh/navigation. The preview
 // is an LLM call the user paid for — losing it to an accidental refresh forces
@@ -62,6 +73,8 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   const [previewProgress, setPreviewProgress] = useState<string>("");
   const [starting, setStarting] = useState<boolean>(false);
   const [startProgress, setStartProgress] = useState<string>("");
+  const [retrievalNotice, setRetrievalNotice] = useState<string>("");
+  const [pipelineStages, setPipelineStages] = useState<PipelineStages>({});
   const [error, setError] = useState<string>("");
   // Aborts the in-flight preview/start stream on unmount so the SSE connection
   // is released instead of lingering and firing setState on an unmounted page.
@@ -162,6 +175,8 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
     busyRef.current = true;
     setPreviewing(true);
     setPreviewProgress("");
+    setRetrievalNotice("");
+    setPipelineStages({});
     setError("");
     previewAbortRef.current?.abort();
     const controller = new AbortController();
@@ -169,7 +184,15 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
     try {
       const data = await previewJobPrep(payload, {
         onProgress: (msg) => {
-          if (mountedRef.current && previewAbortRef.current === controller) setPreviewProgress(msg);
+          if (mountedRef.current && previewAbortRef.current === controller) {
+            setPreviewProgress(msg);
+            if (isRetrievalProgressNotice(msg)) setRetrievalNotice(msg);
+          }
+        },
+        onStage: (evt) => {
+          if (mountedRef.current && previewAbortRef.current === controller) {
+            setPipelineStages((prev) => applyStageEvent(prev, evt));
+          }
         },
       }, controller.signal);
       if (!mountedRef.current || controller.signal.aborted || previewAbortRef.current !== controller) return;
@@ -193,6 +216,8 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
     busyRef.current = true;
     setStarting(true);
     setStartProgress("");
+    setRetrievalNotice("");
+    setPipelineStages({});
     setError("");
     startAbortRef.current?.abort();
     const controller = new AbortController();
@@ -206,7 +231,15 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
       }
       const data = await startJobPrep({ ...payload, preview_data: preview, job_target_id: persisted.id, job_target_version: persisted.version }, {
         onProgress: (msg) => {
-          if (mountedRef.current && startAbortRef.current === controller) setStartProgress(msg);
+          if (mountedRef.current && startAbortRef.current === controller) {
+            setStartProgress(msg);
+            if (isRetrievalProgressNotice(msg)) setRetrievalNotice(msg);
+          }
+        },
+        onStage: (evt) => {
+          if (mountedRef.current && startAbortRef.current === controller) {
+            setPipelineStages((prev) => applyStageEvent(prev, evt));
+          }
         },
       }, controller.signal);
       if (!mountedRef.current || controller.signal.aborted || startAbortRef.current !== controller) return;
@@ -503,6 +536,29 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
           </Button>
         </div>
         {(previewing || starting) && <p role="status" className="text-sm text-dim mt-3 break-words">{previewing ? previewProgress || "正在分析岗位..." : startProgress || "正在准备训练..."}</p>}
+        {retrievalNotice && (
+          <div className="mt-3 rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs flex flex-wrap items-center gap-2">
+            <span className="text-dim font-mono">{retrievalNotice}</span>
+            {(retrievalNotice.includes("索引准备中") || retrievalNotice.includes("索引重建中")) && (
+              <span className="sig-badge sig-badge-warning text-[10px] py-0 px-1.5">
+                索引重建中
+              </span>
+            )}
+            {retrievalNotice.includes("关键词检索已降级") && (
+              <span className="sig-badge sig-badge-warning text-[10px] py-0 px-1.5">
+                关键词检索已降级
+              </span>
+            )}
+          </div>
+        )}
+        {Object.keys(pipelineStages).length > 0 && (
+          <div className="mt-3 space-y-3">
+            <PipelineTimeline stages={pipelineStages} />
+            {pipelineStages.retrieve?.rag_metrics && (
+              <RAGMetricsPanel metrics={pipelineStages.retrieve.rag_metrics} />
+            )}
+          </div>
+        )}
         {savedTarget?.recent_sessions && savedTarget.recent_sessions.length > 0 && <section className="mt-8 border-t border-border pt-5">
           <h3 className="text-base font-semibold mb-3">关联训练</h3>
           {savedTarget.recent_sessions.map((session) => <button key={session.session_id} className="workspace-session-row w-full text-left" onClick={() => navigate(`/${session.status === "completed" ? "review" : "interview"}/${session.session_id}`)}>

@@ -79,6 +79,48 @@ export function runComparisonSignature(run: Pick<RagEvalRun, "manifest">): strin
   return typeof signature === "string" ? signature.trim() : "";
 }
 
+export function runPipelineMeta(run: Pick<RagEvalRun, "manifest">): {
+  sparseTopK: number | null;
+  tokenizerVersion: string | null;
+} {
+  const manifest = run.manifest;
+  const dims = (manifest?.comparison_dimensions ?? {}) as Record<string, any>;
+  const lexical = (dims.lexical ?? manifest?.lexical ?? {}) as Record<string, any>;
+  const retrievalCfg = (dims.retrieval_config ?? manifest?.retrieval_config ?? {}) as Record<string, any>;
+  const sparseTopK =
+    typeof lexical.sparse_top_k === "number"
+      ? lexical.sparse_top_k
+      : typeof retrievalCfg.sparse_top_k === "number"
+        ? retrievalCfg.sparse_top_k
+        : null;
+  const tokenizerVersion =
+    typeof lexical.tokenizer_version === "string" && lexical.tokenizer_version.trim()
+      ? lexical.tokenizer_version.trim()
+      : null;
+  return { sparseTopK, tokenizerVersion };
+}
+
+/** Strict grouping key combining backend signature with sparse/tokenizer identity. */
+export function runComparableGroupKey(run: Pick<RagEvalRun, "manifest">): string {
+  const signature = runComparisonSignature(run);
+  if (!signature) return "";
+  const { sparseTopK, tokenizerVersion } = runPipelineMeta(run);
+  if (sparseTopK == null && tokenizerVersion == null) return signature;
+  return `${signature}|sparse=${sparseTopK ?? "na"}|tok=${tokenizerVersion ?? "na"}`;
+}
+
+export function runPipelineBadgeLabel(run: Pick<RagEvalRun, "manifest">): string | null {
+  const { sparseTopK, tokenizerVersion } = runPipelineMeta(run);
+  if (sparseTopK === 0 || tokenizerVersion === "none") return "纯向量";
+  if (tokenizerVersion || (sparseTopK != null && sparseTopK > 0)) {
+    const parts = ["向量+BM25"];
+    if (tokenizerVersion) parts.push(tokenizerVersion);
+    if (sparseTopK != null) parts.push(`k=${sparseTopK}`);
+    return parts.join(" · ");
+  }
+  return null;
+}
+
 export function runExecutionProfile(run: Pick<RagEvalRun, "manifest">): string {
   const profile = run.manifest?.comparison_dimensions?.execution_profile;
   return typeof profile === "string" ? profile : "";

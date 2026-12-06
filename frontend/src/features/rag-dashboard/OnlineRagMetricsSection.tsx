@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { Fragment, useMemo, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -11,12 +11,13 @@ import {
   PolarRadiusAxis,
   Radar,
   RadarChart,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
-import { ExternalLink, GitBranch } from "lucide-react";
+import { ChevronDown, ChevronUp, ExternalLink, FileText, GitBranch } from "lucide-react";
 import type { RAGMetricsRecord } from "@/api/interview";
 import { METRIC_SPEC } from "@/lib/metrics";
 import { Card, CardContent } from "@/components/ui/card";
@@ -85,6 +86,7 @@ export function OnlineRagMetricsSection({
   topics,
   onOpenSessionReview,
 }: OnlineRagMetricsSectionProps) {
+  const [expandedSessionId, setExpandedSessionId] = useState<string | null>(null);
   const filtered = useMemo(() => {
     if (!selectedTopic) return records;
     return records.filter((r) => splitTopicKeys(r.topic).includes(selectedTopic));
@@ -119,9 +121,45 @@ export function OnlineRagMetricsSection({
         relevance: r.relevance,
         coverage: r.coverage,
         diversity: r.diversity,
+        sparse_status: r.detail?.sparse_status as string | undefined,
       })),
     [retrievalRecords, topics],
   );
+
+  const firstHybridMarkerDate = useMemo(() => {
+    const idx = retrievalTrend.findIndex((pt) => pt.sparse_status === "applied");
+    if (idx <= 0) return null;
+    return retrievalTrend[idx].date || null;
+  }, [retrievalTrend]);
+
+  const hybridSummary = useMemo(() => {
+    let applied = 0;
+    let degraded = 0;
+    let off = 0;
+    let empty = 0;
+    let sparseOnlySum = 0;
+    let sparseOnlyCount = 0;
+    for (const r of retrievalRecords) {
+      const status = r.detail?.sparse_status;
+      if (status === "applied") applied += 1;
+      else if (status === "degraded") degraded += 1;
+      else if (status === "off") off += 1;
+      else if (status === "empty") empty += 1;
+      if (typeof r.detail?.sparse_only_chunks === "number" && Number.isFinite(r.detail.sparse_only_chunks)) {
+        sparseOnlySum += r.detail.sparse_only_chunks;
+        sparseOnlyCount += 1;
+      }
+    }
+    const totalTracked = applied + degraded + off + empty;
+    return {
+      totalTracked,
+      applied,
+      degraded,
+      off,
+      empty,
+      avgSparseOnly: sparseOnlyCount > 0 ? (sparseOnlySum / sparseOnlyCount).toFixed(1) : null,
+    };
+  }, [retrievalRecords]);
 
   // User-answer grounding trend: scores the user's submitted answer against
   // retrieved references (answer_eval stage), not model output.
@@ -255,6 +293,14 @@ export function OnlineRagMetricsSection({
                       />
                       <Tooltip content={<RetrievalTrendTooltip />} />
                       <Legend wrapperStyle={{ fontSize: 10 }} iconSize={8} />
+                      {firstHybridMarkerDate && (
+                        <ReferenceLine
+                          x={firstHybridMarkerDate}
+                          stroke="var(--sig-accent)"
+                          strokeDasharray="3 3"
+                          label={{ value: "启用混合检索", position: "insideTopRight", fontSize: 10, fill: "var(--sig-accent)" }}
+                        />
+                      )}
                       <Line type="monotone" dataKey="relevance" stroke="var(--primary)" strokeWidth={2} dot={false} name="相关度" />
                       <Line type="monotone" dataKey="coverage" stroke="var(--green)" strokeWidth={1.5} dot={false} name="覆盖度" />
                       <Line type="monotone" dataKey="diversity" stroke="var(--warning)" strokeWidth={1.5} dot={false} name="多样性" />
@@ -351,7 +397,20 @@ export function OnlineRagMetricsSection({
 
           <Card>
             <CardContent className="p-4">
-              <div className="text-xs font-medium text-muted-fg mb-3">近期在线 Session 明细</div>
+              <div className="flex items-center justify-between gap-2 flex-wrap mb-3">
+                <div className="text-xs font-medium text-muted-fg">近期在线 Session 明细</div>
+                {hybridSummary.totalTracked > 0 && (
+                  <div className="text-[11px] text-muted-fg font-mono flex flex-wrap items-center gap-2">
+                    <span>
+                      混合检索：已生效 {hybridSummary.applied} · 降级 {hybridSummary.degraded} · 关闭 {hybridSummary.off}
+                      {hybridSummary.empty > 0 ? ` · 空语料 ${hybridSummary.empty}` : ""}
+                    </span>
+                    {hybridSummary.avgSparseOnly != null && (
+                      <span>· 平均仅关键词 +{hybridSummary.avgSparseOnly} 条</span>
+                    )}
+                  </div>
+                )}
+              </div>
               {recentSessions.length === 0 ? (
                 <div className="py-8 text-center text-sm text-muted-fg">暂无数据</div>
               ) : (
@@ -371,54 +430,116 @@ export function OnlineRagMetricsSection({
                       </tr>
                     </thead>
                     <tbody>
-                      {recentSessions.map(({ session_id, retrieval, eval: evalR }) => (
-                        <tr key={session_id} className="border-b border-border/50 hover:bg-muted/30 transition-colors">
-                          <td className="py-2 px-2 sig-num text-[11px] text-muted-fg">
-                            <div className="inline-flex items-center gap-1.5 flex-wrap">
-                              <span>{session_id.slice(0, 8)}</span>
-                              {Boolean(retrieval?.detail?.from_cache) && (
-                                <span
-                                  className="sig-badge text-[10px] py-0.5 px-1.5"
-                                  title="本次检索命中上下文缓存，指标沿用缓存源检索结果"
-                                >
-                                  缓存复用
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="py-2 px-2">
-                            {formatTopicLabel(retrieval?.topic || evalR?.topic, topics)}
-                          </td>
-                          <td className="py-2 px-2 text-center">
-                            <MetricPill value={retrieval?.relevance} metricKey="relevance" />
-                          </td>
-                          <td className="py-2 px-2 text-center">
-                            <MetricPill value={retrieval?.coverage} metricKey="coverage" />
-                          </td>
-                          <td className="py-2 px-2 text-center">
-                            <MetricPill value={retrieval?.diversity} metricKey="diversity" />
-                          </td>
-                          <td className="py-2 px-2 text-center">
-                            <MetricPill value={evalR?.faithfulness} metricKey="online_faithfulness" />
-                          </td>
-                          <td className="py-2 px-2 text-center">
-                            <MetricPill value={evalR?.answer_relevance} metricKey="answer_relevance" />
-                          </td>
-                          <td className="py-2 px-2 text-center sig-num text-muted-fg">
-                            {(retrieval?.created_at || evalR?.created_at || "").slice(0, 10)}
-                          </td>
-                          <td className="py-2 px-2">
-                            <button
-                              type="button"
-                              onClick={() => onOpenSessionReview(session_id)}
-                              className="text-primary hover:text-primary/80 transition-colors"
-                              title="查看复盘"
-                            >
-                              <ExternalLink size={13} />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                      {recentSessions.map(({ session_id, retrieval, eval: evalR }) => {
+                        const detail = (retrieval?.detail ?? {}) as Record<string, any>;
+                        const denseChunks = typeof detail.dense_chunks === "number" ? detail.dense_chunks : null;
+                        const sparseChunks = typeof detail.sparse_chunks === "number" ? detail.sparse_chunks : null;
+                        const sparseOnly = typeof detail.sparse_only_chunks === "number" ? detail.sparse_only_chunks : null;
+                        const sparseStatus = detail.sparse_status as string | undefined;
+                        const sparseFailures = Array.isArray(detail.sparse_failures) ? detail.sparse_failures : [];
+                        const chunkDetails: Array<Record<string, any>> = Array.isArray(detail.chunk_details)
+                          ? detail.chunk_details
+                          : [];
+                        const isChunksOpen = expandedSessionId === session_id;
+                        return (
+                        <Fragment key={session_id}>
+                          <tr className="border-b border-border/50 hover:bg-muted/30 transition-colors">
+                            <td className="py-2 px-2 sig-num text-[11px] text-muted-fg">
+                              <div className="inline-flex items-center gap-1.5 flex-wrap">
+                                <span>{session_id.slice(0, 8)}</span>
+                                {Boolean(detail.from_cache) && (
+                                  <span
+                                    className="sig-badge text-[10px] py-0.5 px-1.5"
+                                    title="本次检索命中上下文缓存，指标沿用缓存源检索结果"
+                                  >
+                                    缓存复用
+                                  </span>
+                                )}
+                                {(denseChunks != null || sparseChunks != null) && (
+                                  <span className="sig-badge text-[10px] py-0.5 px-1.5 font-mono">
+                                    向量 {denseChunks ?? 0} · 关键词 {sparseChunks ?? 0}
+                                    {sparseOnly != null && sparseOnly > 0 ? ` (+${sparseOnly})` : ""}
+                                  </span>
+                                )}
+                                {sparseStatus === "degraded" && (
+                                  <span
+                                    className="sig-badge sig-badge-warning text-[10px] py-0.5 px-1.5"
+                                    title={sparseFailures.length ? sparseFailures.join("；") : "BM25 关键词检索降级"}
+                                  >
+                                    关键词检索已降级
+                                  </span>
+                                )}
+                                {chunkDetails.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setExpandedSessionId((cur) => (cur === session_id ? null : session_id))}
+                                    className="inline-flex items-center gap-0.5 text-[10px] text-primary hover:underline"
+                                  >
+                                    片段 ({chunkDetails.length})
+                                    {isChunksOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-2 px-2">
+                              {formatTopicLabel(retrieval?.topic || evalR?.topic, topics)}
+                            </td>
+                            <td className="py-2 px-2 text-center">
+                              <MetricPill value={retrieval?.relevance} metricKey="relevance" />
+                            </td>
+                            <td className="py-2 px-2 text-center">
+                              <MetricPill value={retrieval?.coverage} metricKey="coverage" />
+                            </td>
+                            <td className="py-2 px-2 text-center">
+                              <MetricPill value={retrieval?.diversity} metricKey="diversity" />
+                            </td>
+                            <td className="py-2 px-2 text-center">
+                              <MetricPill value={evalR?.faithfulness} metricKey="online_faithfulness" />
+                            </td>
+                            <td className="py-2 px-2 text-center">
+                              <MetricPill value={evalR?.answer_relevance} metricKey="answer_relevance" />
+                            </td>
+                            <td className="py-2 px-2 text-center sig-num text-muted-fg">
+                              {(retrieval?.created_at || evalR?.created_at || "").slice(0, 10)}
+                            </td>
+                            <td className="py-2 px-2">
+                              <button
+                                type="button"
+                                onClick={() => onOpenSessionReview(session_id)}
+                                className="text-primary hover:text-primary/80 transition-colors"
+                                title="查看复盘"
+                              >
+                                <ExternalLink size={13} />
+                              </button>
+                            </td>
+                          </tr>
+                          {isChunksOpen && chunkDetails.length > 0 && (
+                            <tr className="bg-muted/20 border-b border-border/50">
+                              <td colSpan={9} className="px-3 py-2">
+                                <div className="space-y-1">
+                                  {chunkDetails.map((chunk, ci) => (
+                                    <div
+                                      key={ci}
+                                      className="flex items-center gap-2 text-[11px] px-2 py-1 rounded bg-card/50 border border-border/40"
+                                    >
+                                      <FileText size={11} className="text-muted-fg shrink-0" />
+                                      <span className="truncate text-muted-fg flex-1 min-w-0" title={chunk.source}>
+                                        {chunk.source || `片段 ${ci + 1}`}
+                                      </span>
+                                      <span className="font-mono tabular-nums text-[10px] text-muted-fg shrink-0">
+                                        {typeof chunk.score === "number" ? `综合 ${(chunk.score * 100).toFixed(0)}% · ` : ""}
+                                        向量 {typeof chunk.dense_score === "number" ? chunk.dense_score.toFixed(3) : "—"} · 关键词{" "}
+                                        {typeof chunk.sparse_score === "number" ? chunk.sparse_score.toFixed(3) : "—"}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

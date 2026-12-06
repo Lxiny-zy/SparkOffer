@@ -100,6 +100,17 @@ export interface RagEvalQuestionDetail {
   n_chunks?: number;
   n_relevant_chunks?: number;
   latency_ms?: number;
+  dense_chunks?: number;
+  sparse_chunks?: number;
+  sparse_only_chunks?: number;
+  sparse_status?: "applied" | "off" | "degraded" | "empty" | string;
+  sparse_failures?: string[];
+  chunk_details?: Array<{
+    score?: number;
+    dense_score?: number | null;
+    sparse_score?: number | null;
+    source?: string;
+  }>;
 }
 
 export interface RagEvalDetail {
