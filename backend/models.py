@@ -327,6 +327,7 @@ class TestChannelRequest(BaseModel):
 class RetrievalTuning(BaseModel):
     preset: str = "balanced"  # fast | balanced | thorough | custom (UI hint only)
     per_query_top_k: int | None = None
+    sparse_top_k: int | None = None
     final_top_n: int | None = None
     embed_concurrency: int | None = None
     dedup_threshold: float | None = None

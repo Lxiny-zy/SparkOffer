@@ -25,15 +25,18 @@ error text, which is not user-facing data.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import time
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from pydantic import BaseModel
 
 from backend.auth import require_owner
 from backend.config import settings
+from backend.utils import request_context
 from backend.utils.error_store import get_error_store
 
 logger = logging.getLogger("uvicorn")
@@ -191,6 +194,147 @@ def _qdrant_state() -> dict:
     return out
 
 
+def _shared_seed_dirs() -> dict[str, str]:
+    """Return {topic_dir_name: topic_dir_name} for seed knowledge directories."""
+    knowledge_root = settings.base_dir / "data" / "knowledge"
+    dirs: dict[str, str] = {}
+    topics_file = settings.base_dir / "data" / "topics.json"
+    if topics_file.is_file():
+        try:
+            raw = json.loads(topics_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for key, info in raw.items():
+                    if isinstance(info, dict) and isinstance(info.get("dir"), str):
+                        d = info["dir"].strip()
+                        if d and (knowledge_root / d).is_dir():
+                            dirs[key] = d
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+    if knowledge_root.is_dir():
+        for child in sorted(knowledge_root.iterdir()):
+            if child.is_dir() and not child.name.startswith("."):
+                dirs.setdefault(child.name, child.name)
+    return dirs
+
+
+def _shared_seed_state() -> dict:
+    """Shared-seed user counts, kb_seed_* collection points, and corpus cache bytes."""
+    from backend import indexer as _indexer
+    from backend.indexer import (
+        _CORPUS_CACHE_LOCK,
+        _get_qdrant_client,
+        _shared_seed_collection_prefix,
+    )
+    from backend.seed_knowledge import is_shared_seed_user
+
+    shared_users = 0
+    legacy_users = 0
+    users_root = settings.base_dir / "data" / "users"
+    if users_root.is_dir():
+        for user_dir in sorted(users_root.iterdir()):
+            if not user_dir.is_dir() or user_dir.name.startswith("."):
+                continue
+            try:
+                if is_shared_seed_user(user_dir.name):
+                    shared_users += 1
+                else:
+                    legacy_users += 1
+            except (OSError, ValueError, json.JSONDecodeError):
+                legacy_users += 1
+
+    corpus_cache_bytes = 0
+    try:
+        with _CORPUS_CACHE_LOCK:
+            corpus_cache_bytes = int(getattr(_indexer, "_CORPUS_CACHE_BYTES", 0) or 0)
+    except (TypeError, ValueError, RuntimeError):
+        corpus_cache_bytes = 0
+
+    collections: list[dict] = []
+    if settings.vector_backend_mode() == "qdrant":
+        dir_names = sorted(set(_shared_seed_dirs().values()))
+        prefix_to_dir = {
+            _shared_seed_collection_prefix(d): d for d in dir_names
+        }
+        client = _get_qdrant_client()
+        names = sorted(
+            c.name for c in client.get_collections().collections
+            if c.name.startswith("kb_seed_")
+        )
+        for name in names:
+            topic_dir = ""
+            for prefix, d in prefix_to_dir.items():
+                if name.startswith(prefix):
+                    topic_dir = d
+                    break
+            points = 0
+            try:
+                info = client.get_collection(name)
+                points = int(getattr(info, "points_count", 0) or 0)
+            except (OSError, RuntimeError, ValueError, TypeError):
+                points = 0
+            collections.append({
+                "name": name,
+                "topic_dir": topic_dir,
+                "points": points,
+            })
+
+    return {
+        "shared_users": shared_users,
+        "legacy_users": legacy_users,
+        "collections": collections,
+        "corpus_cache_bytes": corpus_cache_bytes,
+    }
+
+
+def _lexical_cache_state() -> dict:
+    from backend.graphs.hybrid_retrieval import get_lexical_cache_stats
+
+    return get_lexical_cache_stats()
+
+
+def _embedding_runtime_state() -> dict:
+    from backend.ai_config import get_effective
+    from backend.ai_runtime import embedding_admission
+    from backend.llm_provider import _EMBED_BATCH_SIZE, _EMBED_NUM_WORKERS
+
+    emb_backend = get_effective("embedding", "backend") or settings.embedding_backend_mode()
+    effective_workers = min(
+        max(1, _EMBED_NUM_WORKERS),
+        max(1, settings.embedding_background_concurrency),
+        max(1, settings.embedding_channel_concurrency),
+        max(1, settings.embedding_user_concurrency),
+        max(1, settings.embedding_concurrency - 1),
+    )
+    if emb_backend != "api":
+        effective_workers = 1
+
+    with embedding_admission.lock:
+        active = int(embedding_admission.active)
+        background_active = int(embedding_admission.background_active)
+        waiters = int(embedding_admission.waiters)
+
+    try:
+        from backend.storage.index_build_logs import list_recent_index_builds
+
+        recent_builds = list_recent_index_builds(limit=20)
+    except ImportError:
+        recent_builds = []
+
+    return {
+        "concurrency": int(settings.embedding_concurrency),
+        "background_concurrency": int(settings.embedding_background_concurrency),
+        "channel_concurrency": int(settings.embedding_channel_concurrency),
+        "user_concurrency": int(settings.embedding_user_concurrency),
+        "embed_num_workers": int(_EMBED_NUM_WORKERS),
+        "embed_batch_size": int(_EMBED_BATCH_SIZE),
+        "effective_index_workers": int(effective_workers),
+        "active": active,
+        "background_active": background_active,
+        "waiters": waiters,
+        "recent_builds": recent_builds,
+    }
+
+
 @router.get("/summary")
 def diagnostics_summary(_owner: str = Depends(require_owner)):
     """One aggregated snapshot. Every section is independently fault-isolated so a
@@ -254,9 +398,65 @@ def diagnostics_summary(_owner: str = Depends(require_owner)):
                                    "background_limit": min(settings.embedding_background_concurrency, max(1, settings.embedding_concurrency - 1))}
         return status
     _collect("ai_runtime", runtime_status)
+    _collect("shared_seed", _shared_seed_state)
+    _collect("lexical_cache", _lexical_cache_state)
+    _collect("embedding_runtime", _embedding_runtime_state)
     _collect("rebuilds", rebuild_queue.stats)
     _collect("errors", lambda: get_error_store().stats())
     return sections
+
+
+class RebuildSharedSeedRequest(BaseModel):
+    topic: str | None = None
+
+
+def _run_rebuild_shared_seed(topics: list[str], origin_request_id: str) -> None:
+    from backend import indexer
+
+    tokens = request_context.bind(
+        request_id=origin_request_id or request_context.new_request_id(),
+        route="",
+        stage="bg:rebuild_shared_seed",
+    )
+    try:
+        builder = getattr(indexer, "build_shared_seed_topic_index", None)
+        for dir_name in topics:
+            try:
+                if callable(builder):
+                    builder(dir_name, force=True)
+                else:
+                    logger.warning(
+                        "Shared seed rebuild skipped for %s: build_shared_seed_topic_index unavailable",
+                        dir_name,
+                    )
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                logger.warning("Shared seed rebuild failed for %s: %s", dir_name, exc)
+    finally:
+        request_context.unbind(tokens)
+
+
+@router.post("/rebuild-shared-seed")
+def diagnostics_rebuild_shared_seed(
+    req: RebuildSharedSeedRequest,
+    background_tasks: BackgroundTasks,
+    _owner: str = Depends(require_owner),
+):
+    """Schedule forced rebuilds for one or all built-in shared-seed topic indices."""
+    seed_map = _shared_seed_dirs()
+    if req.topic is not None and req.topic.strip():
+        requested = req.topic.strip()
+        if requested in seed_map:
+            target_dirs = [seed_map[requested]]
+        elif requested in seed_map.values():
+            target_dirs = [requested]
+        else:
+            raise HTTPException(400, f"Unknown shared seed topic: {requested}")
+    else:
+        target_dirs = sorted(set(seed_map.values()))
+
+    origin_request_id = request_context.get_request_id()
+    background_tasks.add_task(_run_rebuild_shared_seed, target_dirs, origin_request_id)
+    return {"status": "scheduled", "topics": target_dirs}
 
 
 @router.get("/llm-attempts")

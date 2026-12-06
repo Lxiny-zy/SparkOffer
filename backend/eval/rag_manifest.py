@@ -231,6 +231,7 @@ def build_run_manifest(
     retrieval_config_snapshot: dict[str, Any] | None = None,
 ) -> dict:
     from backend.ai_config import get_config_version, get_retrieval_setting
+    from backend.eval.lexical import LEXICAL_TOKENIZER_VERSION
     from backend.indexer import (
         _CHUNK_OVERLAP,
         _MAX_CHUNK_TOKENS,
@@ -245,6 +246,7 @@ def build_run_manifest(
 
     retrieval_keys = (
         "per_query_top_k",
+        "sparse_top_k",
         "final_top_n",
         "embed_concurrency",
         "dedup_threshold",
@@ -257,6 +259,8 @@ def build_run_manifest(
         if retrieval_config_snapshot is not None
         else {key: get_retrieval_setting(key) for key in retrieval_keys}
     )
+    if "sparse_top_k" not in retrieval_config:
+        retrieval_config["sparse_top_k"] = get_retrieval_setting("sparse_top_k")
     provider_config = _provider_snapshot()
     index_source = _index_source_snapshot(topic, user_id)
     index_payload = {
@@ -289,10 +293,19 @@ def build_run_manifest(
         if retrieval_mode == "production_replay"
         else {
             "top_k": k,
+            "sparse_top_k": 0,
             "per_query_timeout": retrieval_config["per_query_timeout"],
             "indexer_default_timeout": _RETRIEVAL_TIMEOUT,
             "build_if_missing": False,
         }
+    )
+    lexical_info = (
+        {
+            "tokenizer_version": LEXICAL_TOKENIZER_VERSION,
+            "sparse_top_k": int(retrieval_config.get("sparse_top_k", 0) or 0),
+        }
+        if retrieval_mode == "production_replay"
+        else {"tokenizer_version": "none", "sparse_top_k": 0}
     )
     manifest = {
         "schema_version": 1,
@@ -317,6 +330,7 @@ def build_run_manifest(
         "runtime": runtime,
         "indexing": indexing,
         "retrieval_config": retrieval_config,
+        "lexical": lexical_info,
         "prompt_hash": prompt_hash,
         "protocol": protocol or {},
     }
@@ -337,6 +351,7 @@ def build_run_manifest(
         "k": k,
         "judge_mode": judge_mode if eval_kind == "synthetic_e2e" else "none",
         "retrieval_config": mode_retrieval_config,
+        "lexical": lexical_info,
         "providers": comparison_providers,
         "vector_backend": runtime["vector_backend"],
         "indexing": indexing,

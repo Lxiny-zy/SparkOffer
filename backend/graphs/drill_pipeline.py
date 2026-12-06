@@ -200,10 +200,24 @@ class DrillPipeline:
                     "degraded": " · 重排已降级",
                     "off": " · 重排 未启用",
                 }.get(stats.reranker_status, "")
+                sparse_seg = ""
+                if stats.sparse_status == "applied":
+                    sparse_seg = (
+                        f" · 稠密 {stats.dense_chunks} + 关键词 {stats.sparse_chunks}"
+                        f" (仅关键词 +{stats.sparse_only_chunks})"
+                    )
+                elif stats.sparse_status == "degraded":
+                    codes = ",".join(stats.sparse_failures) or "degraded"
+                    sparse_seg = f" · 关键词检索已降级({codes})"
+                elif stats.sparse_status == "empty":
+                    sparse_seg = f" · 稠密 {stats.dense_chunks} + 关键词 0"
+                notice = ""
+                if self.ctx.get("dense_index_not_ready") or stats.dense_index_not_ready:
+                    notice = " · 向量索引准备中，本次仅用关键词检索"
                 return (
                     f"{queries} 路检索 · {stats.raw_chunks}→{stats.fused_chunks}→{n} 片段 · "
                     f"缓存 {stats.embed_cache_hits}/{stats.embed_cache_hits + stats.embed_cache_misses}"
-                    f"{rerank_seg}"
+                    f"{sparse_seg}{rerank_seg}{notice}"
                 )
             return f"{queries} 次检索 · {n} 个去重后片段"
         if stage == "generate":
@@ -358,23 +372,46 @@ class DrillPipeline:
         # Empty result + no built index = the retrieve path hit IndexNotReady and
         # scheduled a background rebuild. Flag it so the timeline shows 「索引重建中」
         # rather than a silent empty retrieval; cleared implicitly once built.
-        if not chunks and not await asyncio.to_thread(topic_index_exists, self.topic, self.user_id):
+        dense_not_ready = bool(
+            stats and (
+                stats.dense_index_not_ready
+                or any(code in {"index_not_ready", "index_busy"} for code in stats.failure_codes)
+            )
+        )
+        if not chunks and (
+            dense_not_ready
+            or not await asyncio.to_thread(topic_index_exists, self.topic, self.user_id)
+        ):
             self.ctx["index_not_ready"] = True
+        elif dense_not_ready:
+            self.ctx["dense_index_not_ready"] = True
 
         # Cache TTL 1h — long enough to span a multi-drill sitting but short
         # enough that knowledge-base edits propagate the same day. Only cache
-        # non-empty results: a transient RAG timeout/failure degraded to empty
-        # chunks above, and caching that would poison every same-key drill for
-        # the next hour ("缓存命中 · 0 片段").
-        if chunks and cache_key == await asyncio.to_thread(self._knowledge_cache_key, all_weak):
+        # healthy, non-empty results: transient dense/sparse degradations must
+        # not poison repeat drills for the next hour.
+        dense_degraded = bool(stats and (stats.failed_queries or stats.failure_codes or dense_not_ready))
+        sparse_degraded = bool(stats and stats.sparse_status == "degraded")
+        if (
+            chunks
+            and stats is not None
+            and not dense_degraded
+            and not sparse_degraded
+            and cache_key == await asyncio.to_thread(self._knowledge_cache_key, all_weak)
+        ):
             await asyncio.to_thread(cache.set_json, cache_key, {
                 "knowledge_ctx": knowledge_ctx,
                 "chunks": len(chunks),
-                "queries": stats.queries if stats else 0,
+                "queries": stats.queries,
                 # Carried so a cache hit can still report retrieval health — see
                 # the rehydration branch above. Mirrors what the JD path caches.
-                "rag_metrics": stats.rag_metrics if stats else None,
-                "reranker_status": stats.reranker_status if stats else "off",
+                "rag_metrics": stats.rag_metrics,
+                "reranker_status": stats.reranker_status,
+                "dense_chunks": stats.dense_chunks,
+                "sparse_chunks": stats.sparse_chunks,
+                "sparse_only_chunks": stats.sparse_only_chunks,
+                "sparse_status": stats.sparse_status,
+                "sparse_failures": list(stats.sparse_failures),
             }, 3600)
 
     def _stats_from_cache(self, payload: dict) -> RetrievalStats | None:
@@ -399,6 +436,11 @@ class DrillPipeline:
             embed_cache_misses=0,
             reranker_status=payload.get("reranker_status", "off"),
             rag_metrics={**metrics, "from_cache": True},
+            dense_chunks=int(payload.get("dense_chunks") or 0),
+            sparse_chunks=int(payload.get("sparse_chunks") or 0),
+            sparse_only_chunks=int(payload.get("sparse_only_chunks") or 0),
+            sparse_status=payload.get("sparse_status") or "off",
+            sparse_failures=list(payload.get("sparse_failures") or []),
         )
 
     def _knowledge_cache_key(self, weak_points: list[str]) -> str:
@@ -431,21 +473,35 @@ class DrillPipeline:
         return f"{topic_name} 核心知识点 面试常见问题"
 
     def _rag_metrics_payload(self) -> dict:
-        """Build optional rag_metrics dict for the SSE pipeline_stage event."""
+        """Build optional rag_metrics + sparse composition for the SSE pipeline_stage event."""
         stats = self.ctx.get("retrieval_stats")
-        if stats is None or stats.rag_metrics is None:
-            return {}
-        m = stats.rag_metrics
-        # m is already RetrievalMetrics.to_dict() (values rounded) — pass through.
-        return {
-            "rag_metrics": {
+        dense_not_ready = bool(
+            self.ctx.get("dense_index_not_ready")
+            or self.ctx.get("index_not_ready")
+            or (stats and stats.dense_index_not_ready)
+        )
+        if stats is None:
+            return {"dense_index_not_ready": True} if dense_not_ready else {}
+        sparse_fields = {
+            "dense_chunks": stats.dense_chunks,
+            "sparse_chunks": stats.sparse_chunks,
+            "sparse_only_chunks": stats.sparse_only_chunks,
+            "sparse_status": stats.sparse_status,
+            "sparse_failures": list(stats.sparse_failures),
+            "dense_index_not_ready": dense_not_ready,
+        }
+        payload: dict = dict(sparse_fields)
+        if stats.rag_metrics is not None:
+            m = stats.rag_metrics
+            payload["rag_metrics"] = {
                 "relevance": m.get("relevance"),
                 "coverage": m.get("coverage"),
                 "diversity": m.get("diversity"),
                 "chunk_details": m.get("chunk_details", []),
                 "from_cache": bool(m.get("from_cache")),
+                **sparse_fields,
             }
-        }
+        return payload
 
     def _rag_quality_hint(self) -> str:
         """Tell the LLM how much to lean on knowledge_context this round.
@@ -989,6 +1045,11 @@ class DrillPipeline:
                         # True when the knowledge cache served this round, so the
                         # dashboard can tell a fresh measurement from a reused one.
                         "from_cache": bool(m.get("from_cache")),
+                        "dense_chunks": stats.dense_chunks,
+                        "sparse_chunks": stats.sparse_chunks,
+                        "sparse_only_chunks": stats.sparse_only_chunks,
+                        "sparse_status": stats.sparse_status,
+                        "sparse_failures": list(stats.sparse_failures),
                     },
                 )
             except Exception as exc:

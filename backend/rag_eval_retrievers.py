@@ -17,6 +17,7 @@ EvalRetrievalMode = Literal["atomic_dense", "production_replay"]
 VALID_RETRIEVAL_MODES = {"atomic_dense", "production_replay"}
 RETRIEVAL_CONFIG_KEYS = (
     "per_query_top_k",
+    "sparse_top_k",
     "final_top_n",
     "embed_concurrency",
     "dedup_threshold",
@@ -155,6 +156,7 @@ async def retrieve_for_evaluation(
             },
         )
 
+    from backend.eval.lexical import LEXICAL_TOKENIZER_VERSION
     from backend.graphs.rag_retrieval import retrieve_for_drill
 
     # Resolve the hot-reloadable knobs once per bundle. A settings edit halfway
@@ -169,6 +171,7 @@ async def retrieve_for_evaluation(
                 weak_points=queries,
                 fallback_query=fallback_query,
                 per_query_top_k=retrieval_config["per_query_top_k"],
+                sparse_top_k=retrieval_config.get("sparse_top_k"),
                 final_top_n=retrieval_config["final_top_n"],
                 timeout=retrieval_config["per_query_timeout"],
                 embed_concurrency=retrieval_config["embed_concurrency"],
@@ -231,10 +234,13 @@ async def retrieve_for_evaluation(
         stats.failed_queries
         or stats.reranker_status == "degraded"
         or stats.dedup_embedding_failures
+        or stats.sparse_status == "degraded"
     ):
         status = "degraded"
         if stats.failed_queries:
             error_code = "partial_retrieval_failure"
+        elif stats.sparse_status == "degraded":
+            error_code = "sparse_degraded"
         elif stats.reranker_status == "degraded":
             error_code = "reranker_degraded"
         else:
@@ -256,6 +262,12 @@ async def retrieve_for_evaluation(
             "failure_codes": failure_codes,
             "failure_details": stats.failure_details or [],
             "raw_chunks": stats.raw_chunks,
+            "dense_chunks": stats.dense_chunks,
+            "sparse_chunks": stats.sparse_chunks,
+            "sparse_only_chunks": stats.sparse_only_chunks,
+            "sparse_status": stats.sparse_status,
+            "sparse_failures": list(stats.sparse_failures),
+            "lexical_tokenizer_version": LEXICAL_TOKENIZER_VERSION,
             "fused_chunks": stats.fused_chunks,
             "final_chunks": stats.final_chunks,
             "embed_cache_hits": stats.embed_cache_hits,

@@ -132,6 +132,7 @@ class QuestionResult:
     judge_successes: int = 0
     judge_attempts: int = 0
     metric_observation_success: bool = True
+    sparse_status: str = "off"
 
     def to_dict(self) -> dict:
         def r(v):
@@ -162,6 +163,7 @@ class QuestionResult:
                 if self.judge_attempts else None
             ),
             "metric_observation_success": self.metric_observation_success,
+            "sparse_status": self.sparse_status,
         }
 
 
@@ -674,6 +676,7 @@ async def evaluate_question(
         judge_successes=judge_successes,
         judge_attempts=judge_attempts,
         metric_observation_success=metric_observation_success,
+        sparse_status=str((outcome.trace or {}).get("sparse_status") or "off"),
     )
 
 

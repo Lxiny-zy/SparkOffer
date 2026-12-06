@@ -17,6 +17,7 @@ This module:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from dataclasses import dataclass, field
@@ -34,6 +35,9 @@ from backend.vector_store.base import _cosine_similarity
 from backend.utils.safe_logging import log_content_failure
 
 logger = logging.getLogger("uvicorn")
+_DEFAULT_SAFE_RETRIEVE = safe_retrieve_topic_context_with_scores
+_SPARSE_WARN_COOLDOWN_S = 300.0
+_sparse_warn_last: dict[tuple[str, str, str], float] = {}
 
 
 SIMILARITY_THRESHOLD = 0.85   # cosine — > this means "the same chunk paraphrased"
@@ -69,8 +73,10 @@ class RetrievalStats:
     dense_chunks: int = 0
     sparse_chunks: int = 0
     sparse_only_chunks: int = 0
-    sparse_status: str = "off"   # "applied" | "degraded" | "off"
-    sparse_failures: list[dict] = field(default_factory=list)
+    sparse_status: str = "off"   # "applied" | "off" | "degraded" | "empty"
+    sparse_failures: list[str] = field(default_factory=list)
+    sparse_failure_details: list[dict] = field(default_factory=list)
+    dense_index_not_ready: bool = False
 
 
 def _chunk_fusion_key(cm: ChunkWithMeta) -> str:
@@ -84,8 +90,10 @@ def _chunk_fusion_key(cm: ChunkWithMeta) -> str:
 
 def _retrieval_failure_code(exc: BaseException) -> str:
     """Normalize sub-query failures for evaluator diagnostics."""
-    from backend.indexer import IndexNotReady
+    from backend.indexer import IndexBusy, IndexNotReady
 
+    if isinstance(exc, IndexBusy):
+        return "index_busy"
     if isinstance(exc, IndexNotReady):
         return "index_not_ready"
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
@@ -95,6 +103,28 @@ def _retrieval_failure_code(exc: BaseException) -> str:
     return type(exc).__name__ or "error"
 
 
+def _log_sparse_skip(user_id: str, topic: str, code: str) -> None:
+    """Log index_busy at INFO and rate-limit corpus_limit WARNINGs."""
+    if code == "index_busy":
+        logger.info("RAG sparse retrieval skipped for topic=%s (%s)", topic, code)
+        return
+    now = time.monotonic()
+    key = (str(user_id), str(topic), str(code))
+    last = _sparse_warn_last.get(key)
+    if last is None or (now - last) >= _SPARSE_WARN_COOLDOWN_S:
+        _sparse_warn_last[key] = now
+        if len(_sparse_warn_last) > 512:
+            _sparse_warn_last.clear()
+            _sparse_warn_last[key] = now
+        logger.warning(
+            "RAG sparse retrieval skipped for topic=%s (%s)", topic, code,
+        )
+    else:
+        logger.info(
+            "RAG sparse retrieval skipped for topic=%s (%s, suppressed warning)", topic, code,
+        )
+
+
 async def retrieve_for_drill(
     topic: str,
     user_id: str,
@@ -102,6 +132,7 @@ async def retrieve_for_drill(
     fallback_query: str,
     *,
     per_query_top_k: int | None = None,
+    sparse_top_k: int | None = None,
     final_top_n: int | None = None,
     timeout: float | None = None,
     embed_concurrency: int | None = None,
@@ -124,7 +155,8 @@ async def retrieve_for_drill(
     """
     return await _retrieve_fused(
         [topic], user_id, weak_points, fallback_query,
-        per_query_top_k=per_query_top_k, final_top_n=final_top_n,
+        per_query_top_k=per_query_top_k, sparse_top_k=sparse_top_k,
+        final_top_n=final_top_n,
         timeout=timeout, embed_concurrency=embed_concurrency,
         dedup_threshold=dedup_threshold,
         reranker_read_timeout=reranker_read_timeout, strict=strict,
@@ -138,9 +170,11 @@ async def retrieve_for_job_prep(
     fallback_query: str,
     *,
     per_query_top_k: int | None = None,
+    sparse_top_k: int | None = None,
     final_top_n: int | None = None,
     timeout: float | None = None,
     rerank_query: str | None = None,
+    sparse_queries: list[str] | None = None,
 ) -> tuple[list[str], RetrievalStats]:
     """Multi-topic variant for JD prep.
 
@@ -156,8 +190,9 @@ async def retrieve_for_job_prep(
     """
     return await _retrieve_fused(
         topics, user_id, queries, fallback_query,
-        per_query_top_k=per_query_top_k, final_top_n=final_top_n,
-        timeout=timeout, rerank_query=rerank_query,
+        per_query_top_k=per_query_top_k, sparse_top_k=sparse_top_k,
+        final_top_n=final_top_n,
+        timeout=timeout, rerank_query=rerank_query, sparse_queries=sparse_queries,
     )
 
 
@@ -168,12 +203,14 @@ async def _retrieve_fused(
     fallback_query: str,
     *,
     per_query_top_k: int | None = None,
+    sparse_top_k: int | None = None,
     final_top_n: int | None = None,
     timeout: float | None = None,
     embed_concurrency: int | None = None,
     dedup_threshold: float | None = None,
     reranker_read_timeout: float | None = None,
     rerank_query: str | None = None,
+    sparse_queries: list[str] | None = None,
     strict: bool = False,
 ) -> tuple[list[str], RetrievalStats]:
     """Shared fan-out → RRF → dedup → rerank → metrics pipeline.
@@ -194,6 +231,11 @@ async def _retrieve_fused(
         per_query_top_k if per_query_top_k is not None
         else get_retrieval_setting("per_query_top_k")
     )
+    sparse_top_k = (
+        sparse_top_k if sparse_top_k is not None
+        else get_retrieval_setting("sparse_top_k")
+    )
+    sparse_top_k = max(0, int(sparse_top_k or 0))
     final_top_n = (
         final_top_n if final_top_n is not None
         else get_retrieval_setting("final_top_n")
@@ -255,88 +297,148 @@ async def _retrieve_fused(
                     topic, query, user_id, top_k=per_query_top_k,
                     timeout=timeout, build_if_missing=False,
                 )
-            return await safe_retrieve_topic_context_with_scores(
-                topic, query, user_id, top_k=per_query_top_k, timeout=timeout,
-                build_if_missing=False,
+            if safe_retrieve_topic_context_with_scores is not _DEFAULT_SAFE_RETRIEVE:
+                return await safe_retrieve_topic_context_with_scores(
+                    topic, query, user_id, top_k=per_query_top_k, timeout=timeout,
+                    build_if_missing=False,
+                )
+            from backend.indexer import (
+                IndexBusy,
+                IndexNotReady,
+                _schedule_topic_rebuild,
+                async_retrieve_topic_context_with_scores,
             )
-
-    async def _load_sparse_topics():
-        from backend.graphs.hybrid_retrieval import load_topic_lexical_index
-
-        load_started = time.perf_counter()
-        results = []
-        # A cold corpus load parses documents and builds term counters. Keep it
-        # sequential within this request, overlapping dense retrieval but not
-        # creating one CPU-heavy worker per topic.
-        for topic in scoped_topics:
             try:
-                result = await asyncio.to_thread(load_topic_lexical_index, topic, user_id)
-            except Exception as exc:  # noqa: BLE001 - sparse is additive; dense must still return
-                result = exc
-            results.append(result)
-        return results, round((time.perf_counter() - load_started) * 1000, 2)
+                return await async_retrieve_topic_context_with_scores(
+                    topic, query, user_id, top_k=per_query_top_k,
+                    timeout=timeout, build_if_missing=False,
+                )
+            except IndexBusy as exc:
+                return exc
+            except IndexNotReady as exc:
+                _schedule_topic_rebuild(topic, user_id)
+                return exc
+            except asyncio.TimeoutError as exc:
+                return exc
+            except Exception as exc:  # noqa: BLE001 - soft degrade on request path
+                return exc
 
-    sparse_task = asyncio.create_task(_load_sparse_topics())
-    raw_results = await asyncio.gather(
-        *[_bounded(topic, query) for topic, query in fanout],
-        return_exceptions=True,
-    )
-    stage_latency_ms["dense_fanout"] = round((time.perf_counter() - stage_started) * 1000, 2)
-    sparse_results, sparse_index_latency = await sparse_task
-    stage_latency_ms["sparse_index"] = sparse_index_latency
+    effective_sparse_queries = list(
+        dict.fromkeys(q for q in (sparse_queries or queries) if q and q.strip())
+    ) or list(queries)
 
     topic_lexical: dict[str, tuple] = {}
-    sparse_failures: list[dict] = []
-    for topic, result in zip(scoped_topics, sparse_results):
-        if isinstance(result, BaseException):
-            sparse_failures.append({"topic": topic, "code": type(result).__name__})
-            log_content_failure(
-                logger, "RAG sparse corpus load failed", exc=result,
-                level=logging.WARNING, topic=topic,
+    sparse_failure_details: list[dict] = []
+    sparse_failure_codes: list[str] = []
+
+    def _add_sparse_failure(topic: str, code: str) -> None:
+        sparse_failure_details.append({"topic": topic, "code": code})
+        if code not in sparse_failure_codes:
+            sparse_failure_codes.append(code)
+
+    if sparse_top_k > 0:
+        async def _run_sparse():
+            from backend.graphs.hybrid_retrieval import (
+                load_topic_lexical_index,
+                search_topic_queries,
             )
-            continue
-        lexical_index, corpus, disabled_reason = result
-        if disabled_reason:
-            sparse_failures.append({"topic": topic, "code": disabled_reason})
-            logger.warning(
-                "RAG sparse retrieval skipped for topic=%s (%s)", topic, disabled_reason,
-            )
-        if lexical_index is not None:
-            topic_lexical[topic] = (lexical_index, corpus)
 
-    sparse_search_started = time.perf_counter()
-
-    async def _search_sparse_topics():
-        from backend.graphs.hybrid_retrieval import search_topic_queries
-
-        def _search_all_topics():
-            results = {}
-            for topic, (lexical_index, _corpus) in topic_lexical.items():
+            load_started = time.perf_counter()
+            load_results = []
+            # A cold corpus load parses documents and builds term counters. Keep it
+            # sequential within this request, overlapping dense retrieval but not
+            # creating one CPU-heavy worker per topic.
+            for topic in scoped_topics:
                 try:
-                    results[topic] = search_topic_queries(
-                        lexical_index, queries, per_query_top_k,
+                    result = await asyncio.to_thread(load_topic_lexical_index, topic, user_id)
+                except Exception as exc:  # noqa: BLE001 - sparse is additive; dense must still return
+                    result = exc
+                load_results.append(result)
+            load_ms = round((time.perf_counter() - load_started) * 1000, 2)
+
+            loaded_map: dict[str, tuple] = {}
+            for topic, result in zip(scoped_topics, load_results):
+                if isinstance(result, BaseException):
+                    _add_sparse_failure(topic, type(result).__name__)
+                    log_content_failure(
+                        logger, "RAG sparse corpus load failed", exc=result,
+                        level=logging.WARNING, topic=topic,
                     )
-                except Exception as exc:  # noqa: BLE001 - degrade only this topic to dense
-                    results[topic] = exc
-            return results
+                    continue
+                lexical_index, corpus, disabled_reason = result
+                if disabled_reason:
+                    _add_sparse_failure(topic, disabled_reason)
+                    _log_sparse_skip(user_id, topic, disabled_reason)
+                if lexical_index is not None:
+                    loaded_map[topic] = (lexical_index, corpus)
 
-        return await asyncio.to_thread(_search_all_topics)
+            search_started = time.perf_counter()
+            if loaded_map:
+                def _search_all_topics():
+                    out = {}
+                    for topic, (lexical_index, _corpus) in loaded_map.items():
+                        try:
+                            out[topic] = search_topic_queries(
+                                lexical_index, effective_sparse_queries, sparse_top_k,
+                            )
+                        except Exception as exc:  # noqa: BLE001 - degrade only this topic to dense
+                            out[topic] = exc
+                    return out
 
-    sparse_rankings = await _search_sparse_topics()
-    stage_latency_ms["sparse_search"] = round(
-        (time.perf_counter() - sparse_search_started) * 1000, 2,
-    )
-    for topic, result in sparse_rankings.items():
-        if isinstance(result, BaseException):
-            topic_lexical.pop(topic, None)
-            sparse_failures.append({"topic": topic, "code": type(result).__name__})
-            log_content_failure(
-                logger, "RAG sparse ranking failed", exc=result,
-                level=logging.WARNING, topic=topic,
+                rankings_map = await asyncio.to_thread(_search_all_topics)
+            else:
+                rankings_map = {}
+            search_ms = round((time.perf_counter() - search_started) * 1000, 2)
+            return load_ms, search_ms, loaded_map, rankings_map
+
+        sparse_task = asyncio.create_task(_run_sparse())
+        try:
+            raw_results = await asyncio.gather(
+                *[_bounded(topic, query) for topic, query in fanout],
+                return_exceptions=True,
             )
-        else:
-            lexical_index, corpus = topic_lexical[topic]
-            topic_lexical[topic] = (lexical_index, corpus, result)
+            stage_latency_ms["dense_fanout"] = round((time.perf_counter() - stage_started) * 1000, 2)
+            sparse_budget = max(0.05, float(timeout))
+            try:
+                sparse_index_latency, sparse_search_latency, loaded_map, sparse_rankings = (
+                    await asyncio.wait_for(sparse_task, timeout=sparse_budget)
+                )
+            except asyncio.TimeoutError:
+                sparse_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await sparse_task
+                for topic in scoped_topics:
+                    _add_sparse_failure(topic, "timeout")
+                logger.warning("RAG sparse retrieval timed out after %.1fs; degrading to dense", sparse_budget)
+                sparse_index_latency = round((time.perf_counter() - stage_started) * 1000, 2)
+                sparse_search_latency = 0.0
+                loaded_map = {}
+                sparse_rankings = {}
+        finally:
+            if not sparse_task.done():
+                sparse_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await sparse_task
+
+        stage_latency_ms["sparse_index"] = sparse_index_latency
+        stage_latency_ms["sparse_search"] = sparse_search_latency
+
+        for topic, (lexical_index, corpus) in loaded_map.items():
+            result = sparse_rankings.get(topic)
+            if isinstance(result, BaseException):
+                _add_sparse_failure(topic, type(result).__name__)
+                log_content_failure(
+                    logger, "RAG sparse ranking failed", exc=result,
+                    level=logging.WARNING, topic=topic,
+                )
+            elif isinstance(result, dict):
+                topic_lexical[topic] = (lexical_index, corpus, result)
+    else:
+        raw_results = await asyncio.gather(
+            *[_bounded(topic, query) for topic, query in fanout],
+            return_exceptions=True,
+        )
+        stage_latency_ms["dense_fanout"] = round((time.perf_counter() - stage_started) * 1000, 2)
 
     per_query_chunks: list[list[ChunkWithMeta]] = []
     per_query_keys: list[list[str]] = []
@@ -376,20 +478,24 @@ async def _retrieve_fused(
             per_query_keys.append(seen_in_ranking)
             dense_keys_seen.update(seen_in_ranking)
 
-        lexical_entry = topic_lexical.get(topic)
-        if lexical_entry is not None:
+    if sparse_top_k > 0:
+        for topic in scoped_topics:
+            lexical_entry = topic_lexical.get(topic)
+            if lexical_entry is None:
+                continue
             _lexical_index, corpus, rankings = lexical_entry
-            sparse_rows = rankings.get(q, [])
-            sparse_raw_count += len(sparse_rows)
-            sparse_keys: list[str] = []
-            for corpus_index, ck, score in sparse_rows:
-                if ck not in sparse_keys:
-                    sparse_keys.append(ck)
-                sparse_keys_seen.add(ck)
-                sparse_score_map[ck] = max(sparse_score_map.get(ck, 0.0), float(score))
-                if ck not in chunk_meta_map and 0 <= corpus_index < len(corpus):
-                    chunk_meta_map[ck] = corpus[corpus_index]
-            per_query_keys.append(sparse_keys)
+            for sq in effective_sparse_queries:
+                sparse_rows = rankings.get(sq, [])
+                sparse_raw_count += len(sparse_rows)
+                sparse_keys: list[str] = []
+                for corpus_index, ck, score in sparse_rows:
+                    if ck not in sparse_keys:
+                        sparse_keys.append(ck)
+                    sparse_keys_seen.add(ck)
+                    sparse_score_map[ck] = max(sparse_score_map.get(ck, 0.0), float(score))
+                    if ck not in chunk_meta_map and 0 <= corpus_index < len(corpus):
+                        chunk_meta_map[ck] = corpus[corpus_index]
+                per_query_keys.append(sparse_keys)
 
     sparse_only_keys = sparse_keys_seen - dense_keys_seen
 
@@ -503,9 +609,28 @@ async def _retrieve_fused(
             chunk_embeddings=final_embeddings,
             chunk_sources=final_sources,
         )
-        rag_metrics_dict = metrics.to_dict() if metrics is not None else None
+        if metrics is not None:
+            rag_metrics_dict = metrics.to_dict()
+            details = rag_metrics_dict.get("chunk_details")
+            if isinstance(details, list) and len(details) == len(final_chunk_details):
+                for item, detail in zip(details, final_chunk_details):
+                    if isinstance(item, dict):
+                        item["dense_score"] = detail.get("dense_score")
+                        item["sparse_score"] = detail.get("sparse_score")
     except Exception as exc:
         log_content_failure(logger, "RAG metrics computation failed", exc=exc, level=logging.WARNING)
+
+    if sparse_top_k <= 0:
+        sparse_status = "off"
+    elif sparse_failure_codes:
+        sparse_status = "degraded"
+    elif sparse_raw_count > 0:
+        sparse_status = "applied"
+    else:
+        sparse_status = "empty"
+    dense_index_not_ready = any(
+        code in {"index_not_ready", "index_busy"} for code in failure_codes
+    )
 
     stats = RetrievalStats(
         queries=len(fanout),
@@ -528,12 +653,10 @@ async def _retrieve_fused(
         dense_chunks=dense_count,
         sparse_chunks=sparse_raw_count,
         sparse_only_chunks=len(sparse_only_keys),
-        sparse_status=(
-            "degraded" if sparse_failures and topic_lexical else
-            "applied" if topic_lexical else
-            "degraded" if sparse_failures else "off"
-        ),
-        sparse_failures=sparse_failures,
+        sparse_status=sparse_status,
+        sparse_failures=sparse_failure_codes,
+        sparse_failure_details=sparse_failure_details,
+        dense_index_not_ready=dense_index_not_ready,
     )
     return final, stats
 

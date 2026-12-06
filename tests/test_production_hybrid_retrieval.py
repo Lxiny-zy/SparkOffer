@@ -166,6 +166,7 @@ def test_sparse_only_exact_symbol_survives_dense_miss(monkeypatch):
             ["E0425 -XX:MaxTenuringThreshold"],
             "garbage collection",
             per_query_top_k=1,
+            sparse_top_k=5,
             final_top_n=5,
         )
     )
@@ -182,6 +183,54 @@ def test_sparse_only_exact_symbol_survives_dense_miss(monkeypatch):
     assert "sparse_index" in stats.stage_latency_ms
     assert "sparse_search" in stats.stage_latency_ms
     hybrid_retrieval.clear_topic_lexical_cache()
+
+
+def test_sparse_top_k_zero_skips_lexical_load_completely(monkeypatch):
+    hybrid_retrieval.clear_topic_lexical_cache()
+    dense = ChunkWithMeta(
+        content="Dense only result.",
+        score=0.92,
+        source_file="gc.md",
+        header_path="Overview",
+        node_id="dense-only",
+    )
+
+    def forbidden_load(*_args, **_kwargs):
+        raise AssertionError("load_topic_lexical_index must not be called when sparse_top_k=0")
+
+    monkeypatch.setattr(hybrid_retrieval, "load_topic_lexical_index", forbidden_load)
+
+    async def dense_only(_topic, _query, _user, **_kwargs):
+        return [dense]
+
+    async def no_dedup(chunks, **_kwargs):
+        return chunks, 0, 0, [None] * len(chunks)
+
+    async def no_rerank(_queries, chunks, **_kwargs):
+        return chunks, "off"
+
+    monkeypatch.setattr(rag_retrieval, "safe_retrieve_topic_context_with_scores", dense_only)
+    monkeypatch.setattr(rag_retrieval, "_semantic_dedup", no_dedup)
+    monkeypatch.setattr(rag_retrieval, "_rerank_if_available", no_rerank)
+
+    chunks, stats = asyncio.run(
+        rag_retrieval.retrieve_for_drill(
+            "java",
+            "u1",
+            ["GC tuning"],
+            "garbage collection",
+            per_query_top_k=2,
+            sparse_top_k=0,
+            final_top_n=5,
+        )
+    )
+
+    assert chunks == ["Dense only result."]
+    assert stats.sparse_status == "off"
+    assert stats.sparse_chunks == 0
+    assert stats.sparse_only_chunks == 0
+    assert "sparse_index" not in stats.stage_latency_ms
+    assert "sparse_search" not in stats.stage_latency_ms
 
 
 def test_warm_bm25_hit_does_not_need_the_cold_build_slot(monkeypatch):

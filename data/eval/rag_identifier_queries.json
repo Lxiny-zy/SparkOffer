@@ -1,0 +1,274 @@
+{
+  "version": 1,
+  "description": "Exact identifier / flag / error-code retrieval evaluation set for EV-03 (comparing dense vs dense+BM25 on production drill path). Every target symbol and source_file was verified against data/knowledge/.",
+  "scoring": {
+    "method": "keyword_match",
+    "rule": "chunk 文本中包含 must_include_any 中任一精确标识符（不区分大小写）即视为命中"
+  },
+  "queries": [
+    {
+      "id": "id-java-01",
+      "topic": "java",
+      "difficulty": "hard",
+      "type": "exact_flag",
+      "query": "-XX:MaxTenuringThreshold 默认值与进入老年代条件",
+      "must_include_any": ["-XX:MaxTenuringThreshold"],
+      "expected_keywords": ["-XX:MaxTenuringThreshold", "老年代", "15"],
+      "source_file": "java-05_JVM.md",
+      "notes": "Exact JVM flag for tenuring threshold"
+    },
+    {
+      "id": "id-java-02",
+      "topic": "java",
+      "difficulty": "hard",
+      "type": "exact_flag",
+      "query": "-XX:+UseG1GC 与 -XX:MaxGCPauseMillis 调优参数",
+      "must_include_any": ["-XX:+UseG1GC"],
+      "expected_keywords": ["-XX:+UseG1GC", "-XX:MaxGCPauseMillis"],
+      "source_file": "extra-01-JVM调优实战.md",
+      "notes": "Exact G1GC JVM flags"
+    },
+    {
+      "id": "id-java-03",
+      "topic": "java",
+      "difficulty": "hard",
+      "type": "exact_flag",
+      "query": "-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath 内存溢出转储配置",
+      "must_include_any": ["-XX:+HeapDumpOnOutOfMemoryError"],
+      "expected_keywords": ["-XX:+HeapDumpOnOutOfMemoryError", "-XX:HeapDumpPath"],
+      "source_file": "extra-01-JVM调优实战.md",
+      "notes": "Exact OOM heap dump flag"
+    },
+    {
+      "id": "id-java-04",
+      "topic": "java",
+      "difficulty": "hard",
+      "type": "exact_flag",
+      "query": "-XX:G1HeapRegionSize 与 -XX:InitiatingHeapOccupancyPercent=45 作用",
+      "must_include_any": ["-XX:G1HeapRegionSize", "-XX:InitiatingHeapOccupancyPercent=45"],
+      "expected_keywords": ["-XX:G1HeapRegionSize", "Region"],
+      "source_file": "extra-01-JVM调优实战.md",
+      "notes": "Exact G1 region and IHOP flags"
+    },
+    {
+      "id": "id-java-05",
+      "topic": "java",
+      "difficulty": "hard",
+      "type": "exact_exception",
+      "query": "ConcurrentModificationException 异常触发原因与解决方法",
+      "must_include_any": ["ConcurrentModificationException"],
+      "expected_keywords": ["ConcurrentModificationException", "modCount", "Iterator"],
+      "source_file": "java-03_集合框架.md",
+      "notes": "Exact Java exception class name"
+    },
+    {
+      "id": "id-java-06",
+      "topic": "java",
+      "difficulty": "hard",
+      "type": "exact_annotation",
+      "query": "@Transactional 注解使用场景与事务失效问题",
+      "must_include_any": ["@Transactional"],
+      "expected_keywords": ["@Transactional", "事务"],
+      "source_file": "arch-01_接口设计与RESTful.md",
+      "notes": "Exact Spring annotation"
+    },
+    {
+      "id": "id-java-07",
+      "topic": "java",
+      "difficulty": "hard",
+      "type": "exact_annotation",
+      "query": "@SpringBootApplication 组合了哪三个核心注解",
+      "must_include_any": ["@SpringBootApplication"],
+      "expected_keywords": ["@SpringBootApplication", "@EnableAutoConfiguration", "@ComponentScan"],
+      "source_file": "proj-03_高频八股综合.md",
+      "notes": "Exact Spring Boot composite annotation"
+    },
+    {
+      "id": "id-java-08",
+      "topic": "java",
+      "difficulty": "hard",
+      "type": "exact_config",
+      "query": "Redis maxmemory 淘汰策略 allkeys-lru 的含义",
+      "must_include_any": ["allkeys-lru"],
+      "expected_keywords": ["allkeys-lru", "LRU"],
+      "source_file": "db-03_Redis.md",
+      "notes": "Exact Redis eviction policy identifier"
+    },
+    {
+      "id": "id-py-01",
+      "topic": "python",
+      "difficulty": "hard",
+      "type": "exact_dunder",
+      "query": "Python 类定义 __slots__ 如何优化内存占用",
+      "must_include_any": ["__slots__"],
+      "expected_keywords": ["__slots__", "__dict__"],
+      "source_file": "extra-02-性能调优与GIL.md",
+      "notes": "Exact Python dunder attribute"
+    },
+    {
+      "id": "id-py-02",
+      "topic": "python",
+      "difficulty": "hard",
+      "type": "exact_dunder",
+      "query": "Python 对象创建过程中 __new__ 与 __init__ 的区别",
+      "must_include_any": ["__new__"],
+      "expected_keywords": ["__new__", "__init__"],
+      "source_file": "py-03_面向对象.md",
+      "notes": "Exact Python constructor dunder"
+    },
+    {
+      "id": "id-py-03",
+      "topic": "python",
+      "difficulty": "hard",
+      "type": "exact_dunder",
+      "query": "Python 多继承 __mro__ 方法解析顺序与 C3 算法",
+      "must_include_any": ["__mro__"],
+      "expected_keywords": ["__mro__", "C3"],
+      "source_file": "py-03_面向对象.md",
+      "notes": "Exact MRO dunder attribute"
+    },
+    {
+      "id": "id-py-04",
+      "topic": "python",
+      "difficulty": "hard",
+      "type": "exact_annotation",
+      "query": "@asynccontextmanager 装饰器实现异步上下文管理器",
+      "must_include_any": ["@asynccontextmanager", "asynccontextmanager"],
+      "expected_keywords": ["@asynccontextmanager", "async"],
+      "source_file": "py-06_异常处理与上下文管理.md",
+      "notes": "Exact Python stdlib decorator"
+    },
+    {
+      "id": "id-py-05",
+      "topic": "python",
+      "difficulty": "hard",
+      "type": "exact_annotation",
+      "query": "Pydantic v2 中 @field_validator 与 model_config 变化",
+      "must_include_any": ["@field_validator"],
+      "expected_keywords": ["@field_validator", "model_config"],
+      "source_file": "extra-03-Web框架对比与FastAPI实战.md",
+      "notes": "Exact Pydantic v2 decorator"
+    },
+    {
+      "id": "id-py-06",
+      "topic": "python",
+      "difficulty": "hard",
+      "type": "exact_api",
+      "query": "Python 3.11 asyncio.TaskGroup 结构化并发用法",
+      "must_include_any": ["asyncio.TaskGroup", "TaskGroup"],
+      "expected_keywords": ["TaskGroup", "结构化并发"],
+      "source_file": "extra-01-asyncio深入.md",
+      "notes": "Exact asyncio API"
+    },
+    {
+      "id": "id-py-07",
+      "topic": "python",
+      "difficulty": "hard",
+      "type": "exact_exception",
+      "query": "Python RecursionError 默许递归深度限制与解决方式",
+      "must_include_any": ["RecursionError"],
+      "expected_keywords": ["RecursionError", "1000"],
+      "source_file": "py-02_函数与作用域.md",
+      "notes": "Exact Python exception"
+    },
+    {
+      "id": "id-py-08",
+      "topic": "python",
+      "difficulty": "hard",
+      "type": "exact_exception",
+      "query": "Python 迭代器耗尽触发 StopIteration 异常机制",
+      "must_include_any": ["StopIteration"],
+      "expected_keywords": ["StopIteration", "next"],
+      "source_file": "py-04_迭代器与生成器.md",
+      "notes": "Exact Python iterator exception"
+    },
+    {
+      "id": "id-agent-01",
+      "topic": "agent",
+      "difficulty": "hard",
+      "type": "exact_api",
+      "query": "微调加载模型时 bnb_4bit_compute_dtype=torch.bfloat16 配置",
+      "must_include_any": ["torch.bfloat16"],
+      "expected_keywords": ["torch.bfloat16", "bnb_4bit"],
+      "source_file": "ai-02_大模型训练与微调.md",
+      "notes": "Exact PyTorch dtype identifier"
+    },
+    {
+      "id": "id-agent-02",
+      "topic": "agent",
+      "difficulty": "hard",
+      "type": "exact_annotation",
+      "query": "LangSmith 中 @traceable 装饰器链路追踪用法",
+      "must_include_any": ["@traceable"],
+      "expected_keywords": ["@traceable", "langsmith"],
+      "source_file": "ai-08_LangChain与LangGraph.md",
+      "notes": "Exact LangSmith decorator"
+    },
+    {
+      "id": "id-agent-03",
+      "topic": "agent",
+      "difficulty": "hard",
+      "type": "exact_annotation",
+      "query": "Langfuse 使用 @observe() 自动追踪 Agent 调用",
+      "must_include_any": ["@observe"],
+      "expected_keywords": ["@observe", "Langfuse"],
+      "source_file": "agent-05_Agent评估与可观测性.md",
+      "notes": "Exact Langfuse decorator"
+    },
+    {
+      "id": "id-agent-04",
+      "topic": "agent",
+      "difficulty": "hard",
+      "type": "exact_exception",
+      "query": "LLM 调用针对 APIConnectionError 与 RateLimitError 的重试策略",
+      "must_include_any": ["RateLimitError"],
+      "expected_keywords": ["RateLimitError", "APIConnectionError"],
+      "source_file": "agent-07_AI工程化最佳实践.md",
+      "notes": "Exact OpenAI SDK exception"
+    },
+    {
+      "id": "id-agent-05",
+      "topic": "agent",
+      "difficulty": "hard",
+      "type": "exact_module",
+      "query": "python -m vllm.entrypoints.openai.api_server 启动命令参数",
+      "must_include_any": ["vllm.entrypoints.openai.api_server"],
+      "expected_keywords": ["vllm.entrypoints.openai.api_server", "Qwen"],
+      "source_file": "ai-03_大模型推理与部署.md",
+      "notes": "Exact vLLM module path"
+    },
+    {
+      "id": "id-agent-06",
+      "topic": "agent",
+      "difficulty": "hard",
+      "type": "exact_api",
+      "query": "LangGraph 使用 SqliteSaver.from_conn_string 持久化状态",
+      "must_include_any": ["SqliteSaver"],
+      "expected_keywords": ["SqliteSaver", "checkpoints.db"],
+      "source_file": "ai-08_LangChain与LangGraph.md",
+      "notes": "Exact LangGraph checkpointer class"
+    },
+    {
+      "id": "id-agent-07",
+      "topic": "agent",
+      "difficulty": "hard",
+      "type": "exact_term",
+      "query": "vLLM 核心技术 PagedAttention 分页显存管理原理",
+      "must_include_any": ["PagedAttention"],
+      "expected_keywords": ["PagedAttention", "KV Cache", "Block"],
+      "source_file": "ai-03_大模型推理与部署.md",
+      "notes": "Exact vLLM algorithm identifier"
+    },
+    {
+      "id": "id-agent-08",
+      "topic": "agent",
+      "difficulty": "hard",
+      "type": "exact_model",
+      "query": "BAAI/bge-m3 向量模型在语义评估与检索中的应用",
+      "must_include_any": ["bge-m3"],
+      "expected_keywords": ["bge-m3", "SentenceTransformer"],
+      "source_file": "agent-05_Agent评估与可观测性.md",
+      "notes": "Exact embedding model identifier"
+    }
+  ]
+}

@@ -113,6 +113,27 @@ def save_jd_rag_metrics(
                 detail={
                     "chunk_details": metrics.get("chunk_details", []),
                     "from_cache": from_cache,
+                    "dense_chunks": int(
+                        payload.get("dense_chunks")
+                        if payload.get("dense_chunks") is not None
+                        else (metrics.get("dense_chunks") or 0)
+                    ),
+                    "sparse_chunks": int(
+                        payload.get("sparse_chunks")
+                        if payload.get("sparse_chunks") is not None
+                        else (metrics.get("sparse_chunks") or 0)
+                    ),
+                    "sparse_only_chunks": int(
+                        payload.get("sparse_only_chunks")
+                        if payload.get("sparse_only_chunks") is not None
+                        else (metrics.get("sparse_only_chunks") or 0)
+                    ),
+                    "sparse_status": payload.get("sparse_status") or metrics.get("sparse_status") or "off",
+                    "sparse_failures": list(
+                        payload.get("sparse_failures")
+                        if payload.get("sparse_failures") is not None
+                        else (metrics.get("sparse_failures") or [])
+                    ),
                 },
             )
         except Exception as exc:
@@ -192,7 +213,11 @@ def _jd_rerank_query(topics: list[str], jd_text: str) -> str:
 
 
 async def _get_knowledge_for_jd(
-    jd_text: str, user_id: str, *, metrics_out: list[dict] | None = None,
+    jd_text: str,
+    user_id: str,
+    *,
+    metrics_out: list[dict] | None = None,
+    retrieval_out: list[dict] | None = None,
 ) -> str:
     """Retrieve knowledge base context for a JD via the shared RAG pipeline.
 
@@ -222,6 +247,17 @@ async def _get_knowledge_for_jd(
             if isinstance(cached, str):
                 return cached
             context = cached.get("context", "")
+            sparse_meta = {
+                "dense_chunks": int(cached.get("dense_chunks") or 0),
+                "sparse_chunks": int(cached.get("sparse_chunks") or 0),
+                "sparse_only_chunks": int(cached.get("sparse_only_chunks") or 0),
+                "sparse_status": cached.get("sparse_status") or "off",
+                "sparse_failures": list(cached.get("sparse_failures") or []),
+                "dense_index_not_ready": False,
+                "from_cache": True,
+            }
+            if retrieval_out is not None:
+                retrieval_out.append(sparse_meta)
             # The preview step warms this cache, so question-gen (the step that
             # carries metrics_out) normally short-circuits here — collect the
             # retrieval metrics from the cached run so the JD path still lands
@@ -229,9 +265,9 @@ async def _get_knowledge_for_jd(
             if metrics_out is not None and cached.get("metrics"):
                 metrics_out.append({
                     "topics": cached.get("topics") or matched[:5],
-                    "metrics": {**cached["metrics"], "from_cache": True},
+                    "metrics": {**cached["metrics"], **sparse_meta, "from_cache": True},
                     "chunk_count": cached.get("chunk_count"),
-                    "from_cache": True,
+                    **sparse_meta,
                 })
             return context
 
@@ -240,21 +276,39 @@ async def _get_knowledge_for_jd(
         # WHICH index to hit and never influenced WHAT was retrieved — every JD
         # got the same generic chunks back.
         query = jd_text.strip()[:_JD_QUERY_CHARS]
+        distilled_query = _jd_rerank_query(matched[:5], jd_text)
         chunks, stats = await retrieve_for_job_prep(
             matched[:5], user_id, [query], query, per_query_top_k=3, final_top_n=12,
-            rerank_query=_jd_rerank_query(matched[:5], jd_text),
+            rerank_query=distilled_query,
+            sparse_queries=[distilled_query] if distilled_query else None,
         )
         logger.info(
-            "JD RAG: topics=%s fanout=%d raw=%d fused=%d final=%d reranker=%s",
-            matched[:5], stats.queries, stats.raw_chunks, stats.fused_chunks,
+            "JD RAG: topics=%s fanout=%d dense=%d sparse=%d sparse_only=%d sparse_status=%s "
+            "fused=%d final=%d reranker=%s",
+            matched[:5], stats.queries, stats.dense_chunks, stats.sparse_chunks,
+            stats.sparse_only_chunks, stats.sparse_status, stats.fused_chunks,
             stats.final_chunks, stats.reranker_status,
         )
+        sparse_meta = {
+            "dense_chunks": stats.dense_chunks,
+            "sparse_chunks": stats.sparse_chunks,
+            "sparse_only_chunks": stats.sparse_only_chunks,
+            "sparse_status": stats.sparse_status,
+            "sparse_failures": list(stats.sparse_failures),
+            "dense_index_not_ready": bool(
+                stats.dense_index_not_ready
+                or any(code in {"index_not_ready", "index_busy"} for code in stats.failure_codes)
+            ),
+            "from_cache": False,
+        }
+        if retrieval_out is not None:
+            retrieval_out.append(sparse_meta)
         if metrics_out is not None and stats.rag_metrics:
             metrics_out.append({
                 "topics": matched[:5],
-                "metrics": {**stats.rag_metrics, "from_cache": False},
+                "metrics": {**stats.rag_metrics, **sparse_meta, "from_cache": False},
                 "chunk_count": stats.final_chunks,
-                "from_cache": False,
+                **sparse_meta,
             })
         if chunks:
             result = "\n\n---\n\n".join(chunks)
@@ -265,8 +319,20 @@ async def _get_knowledge_for_jd(
             "metrics": stats.rag_metrics,
             "chunk_count": stats.final_chunks,
             "topics": matched[:5],
+            "dense_chunks": stats.dense_chunks,
+            "sparse_chunks": stats.sparse_chunks,
+            "sparse_only_chunks": stats.sparse_only_chunks,
+            "sparse_status": stats.sparse_status,
+            "sparse_failures": list(stats.sparse_failures),
         }
-        if chunks and ck == await asyncio.to_thread(_jd_cache_key, jd_text, user_id):
+        dense_degraded = bool(stats.failed_queries or stats.failure_codes or stats.dense_index_not_ready)
+        sparse_degraded = stats.sparse_status == "degraded"
+        if (
+            chunks
+            and not dense_degraded
+            and not sparse_degraded
+            and ck == await asyncio.to_thread(_jd_cache_key, jd_text, user_id)
+        ):
             await asyncio.to_thread(cache.set_json, ck, payload, _JD_KNOWLEDGE_TTL)
         return result
     except Exception as e:
@@ -339,6 +405,23 @@ def _normalize_preview(
 
 
 
+def _format_jd_retrieval_progress(info: dict) -> str:
+    dense = int(info.get("dense_chunks") or 0)
+    sparse = int(info.get("sparse_chunks") or 0)
+    sparse_only = int(info.get("sparse_only_chunks") or 0)
+    status = info.get("sparse_status") or "off"
+    if info.get("dense_index_not_ready"):
+        return "向量索引准备中，本次仅用关键词检索"
+    parts = [f"向量 {dense} 条"]
+    if status == "applied":
+        parts.append(f"关键词 {sparse} 条")
+        if sparse_only:
+            parts.append(f"仅关键词 +{sparse_only}")
+    elif status == "degraded":
+        parts.append("关键词检索已降级")
+    return f"已检索知识库（{' · '.join(parts)}）"
+
+
 async def stream_generate_job_prep_preview(
     jd_text: str,
     user_id: str,
@@ -352,7 +435,15 @@ async def stream_generate_job_prep_preview(
     try:
         set_stage("jd_prep:retrieve")
         resume_context, resume_used = _get_resume_context(user_id, use_resume)
-        knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id)
+        retrieval_info: list[dict] = []
+        knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id, retrieval_out=retrieval_info)
+        if retrieval_info:
+            info = retrieval_info[-1]
+            yield ("sse", sse_event({
+                "type": "progress",
+                "message": _format_jd_retrieval_progress(info),
+                **info,
+            }))
         prompt = JOB_PREP_PREVIEW_PROMPT.format(
             company=(company or "未提供").strip(),
             position=(position or "未提供").strip(),
@@ -419,7 +510,17 @@ async def stream_generate_job_prep_questions(
     try:
         set_stage("jd_prep:retrieve")
         resume_context, _ = _get_resume_context(user_id, use_resume)
-        knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id, metrics_out=metrics_out)
+        retrieval_info: list[dict] = []
+        knowledge_ctx = await _get_knowledge_for_jd(
+            jd_text, user_id, metrics_out=metrics_out, retrieval_out=retrieval_info,
+        )
+        if retrieval_info:
+            info = retrieval_info[-1]
+            yield ("sse", sse_event({
+                "type": "progress",
+                "message": _format_jd_retrieval_progress(info),
+                **info,
+            }))
         # Server-owned snapshot: never trust a browser-supplied knowledge snapshot.
         # Persist the exact generation context so evaluation survives cache expiry,
         # edits and restarts without silently judging against new references.

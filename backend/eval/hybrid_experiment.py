@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from backend.eval.lexical import BM25, rrf
+from backend.eval.lexical import BM25, LEXICAL_TOKENIZER_VERSION, rrf
 
 
 def validate_fixture(fixture):
@@ -90,8 +90,17 @@ def main():
     validate_fixture(fixture)
     if not 1 <= args.top_k <= 50:
         parser.error("top-k must be 1..50")
-    report = {"experiment": "frozen-hybrid-v1", "fixture_sha256": hashlib.sha256(raw).hexdigest(),
-              "live_execution": args.execute, "top_k": args.top_k, "query_count": len(fixture["queries"])}
+    from backend.eval.rag_manifest import _git_sha
+
+    report = {
+        "experiment": "frozen-hybrid-v2",
+        "tokenizer_version": LEXICAL_TOKENIZER_VERSION,
+        "git_sha": _git_sha(),
+        "fixture_sha256": hashlib.sha256(raw).hexdigest(),
+        "live_execution": args.execute,
+        "top_k": args.top_k,
+        "query_count": len(fixture["queries"]),
+    }
     if args.execute:
         from backend.ai_config import init_config
         init_config()

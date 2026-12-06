@@ -69,3 +69,43 @@ def test_generation_overwrites_untrusted_snapshot_and_eval_uses_persisted_eviden
     asyncio.run(run_eval())
     assert "generation evidence" in seen[0]
     assert "_knowledge_snapshot" not in seen[0]
+
+
+def test_retrieval_identity_rotates_on_sparse_top_k_and_tokenizer_version(isolated_knowledge, monkeypatch):
+    base = retrieval_identity.retrieval_identity("cache-test", ["python"])
+    current = retrieval_identity.get_retrieval_setting
+    monkeypatch.setattr(
+        retrieval_identity,
+        "get_retrieval_setting",
+        lambda key: 5 if key == "sparse_top_k" else current(key),
+    )
+    with_sparse = retrieval_identity.retrieval_identity("cache-test", ["python"])
+    assert with_sparse != base
+
+    monkeypatch.setattr(retrieval_identity, "LEXICAL_TOKENIZER_VERSION", "v999")
+    bumped_tokenizer = retrieval_identity.retrieval_identity("cache-test", ["python"])
+    assert bumped_tokenizer != with_sparse
+
+
+def test_retrieval_identity_rotates_on_shared_seed_change(tmp_path, monkeypatch):
+    from backend import seed_knowledge
+    from backend.auth import _init_user_knowledge
+
+    monkeypatch.setattr(indexer.settings, "base_dir", tmp_path)
+    seed_dir = tmp_path / "data" / "knowledge" / "java"
+    seed_dir.mkdir(parents=True)
+    doc = seed_dir / "gc.md"
+    doc.write_text("# GC\n\ninitial content", encoding="utf-8")
+    (tmp_path / "data" / "topics.json").write_text(
+        json.dumps({"java": {"name": "Java", "dir": "java"}}),
+        encoding="utf-8",
+    )
+    _init_user_knowledge("shared-id")
+    assert seed_knowledge.is_shared_seed_user("shared-id")
+
+    before = retrieval_identity.retrieval_identity("shared-id", ["java"])
+    doc.write_text("# GC\n\nupdated seed content", encoding="utf-8")
+    with seed_knowledge._IDENTITY_LOCK:
+        seed_knowledge._IDENTITY_CACHE.clear()
+    after = retrieval_identity.retrieval_identity("shared-id", ["java"])
+    assert after != before

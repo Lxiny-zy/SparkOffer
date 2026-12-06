@@ -148,7 +148,15 @@ def _score_query(chunks: list[str], q: dict, k: int) -> dict:
 
 # ── Retrieval ──────────────────────────────────────────────────────────────────
 
-async def _retrieve(topic: str, query: str, user_id: str, k: int, via: str) -> list[str]:
+async def _retrieve(
+    topic: str,
+    query: str,
+    user_id: str,
+    k: int,
+    via: str,
+    *,
+    sparse_top_k: int | None = None,
+) -> list[str]:
     """Run one query through the chosen retrieval path; return chunk texts."""
     if via == "drill":
         # Exercise the RRF fusion path. Treating the single eval query as the
@@ -157,7 +165,8 @@ async def _retrieve(topic: str, query: str, user_id: str, k: int, via: str) -> l
         from backend.graphs.rag_retrieval import retrieve_for_drill
         chunks, _stats = await retrieve_for_drill(
             topic=topic, user_id=user_id, weak_points=[query],
-            fallback_query=f"{topic} 核心知识点", per_query_top_k=k, final_top_n=k,
+            fallback_query=f"{topic} 核心知识点", per_query_top_k=k,
+            sparse_top_k=sparse_top_k, final_top_n=k,
         )
         return chunks
     # Default: dense single-query retrieval — the atomic capability all paths build on.
@@ -219,11 +228,23 @@ def _print_group(label: str, rows: list[dict]):
     )
 
 
+def _resolve_queries_path(raw: str | None) -> Path:
+    if not raw:
+        return QUERIES_PATH
+    path = Path(raw)
+    if not path.is_absolute() and not path.exists():
+        candidate = settings.base_dir / path
+        if candidate.exists():
+            return candidate
+    return path
+
+
 async def _main_async(args: argparse.Namespace) -> int:
-    if not QUERIES_PATH.exists():
-        print(f"ERROR: eval set not found at {QUERIES_PATH}", file=sys.stderr)
+    queries_path = _resolve_queries_path(getattr(args, "queries", ""))
+    if not queries_path.exists():
+        print(f"ERROR: eval set not found at {queries_path}", file=sys.stderr)
         return 2
-    spec = json.loads(QUERIES_PATH.read_text(encoding="utf-8"))
+    spec = json.loads(queries_path.read_text(encoding="utf-8"))
     queries: list[dict] = spec.get("queries", [])
 
     if args.topic:
@@ -241,10 +262,11 @@ async def _main_async(args: argparse.Namespace) -> int:
         )
         return 2
 
+    sparse_top_k = getattr(args, "sparse_top_k", None)
     topic_map = load_topics(user_id)
     print(
         f"RAG recall eval · user={user_id} · via={args.via} · k={args.top_k} · "
-        f"{len(queries)} queries · topics={list(topic_map.keys())}"
+        f"sparse_top_k={sparse_top_k} · {len(queries)} queries · topics={list(topic_map.keys())}"
     )
     print("-" * 78)
 
@@ -256,7 +278,10 @@ async def _main_async(args: argparse.Namespace) -> int:
             continue
         t0 = time.perf_counter()
         try:
-            chunks = await _retrieve(topic, q["query"], user_id, args.top_k, args.via)
+            chunks = await _retrieve(
+                topic, q["query"], user_id, args.top_k, args.via,
+                sparse_top_k=sparse_top_k,
+            )
         except Exception as e:
             logger.exception("Retrieval failed for %s: %s", q.get("id"), e)
             chunks = []
@@ -345,7 +370,22 @@ async def _main_async(args: argparse.Namespace) -> int:
 
 def build_summary(results: list[dict], args: argparse.Namespace, user_id: str) -> dict:
     """Citable headline metrics + the provenance that makes them reproducible."""
-    from backend.eval.rag_manifest import hash_file, _git_sha
+    from backend.ai_config import get_retrieval_setting
+    from backend.eval.lexical import LEXICAL_TOKENIZER_VERSION
+    from backend.eval.rag_manifest import _git_sha, hash_file
+
+    queries_path = _resolve_queries_path(getattr(args, "queries", ""))
+    try:
+        eval_set_rel = queries_path.relative_to(settings.base_dir).as_posix()
+    except ValueError:
+        eval_set_rel = queries_path.as_posix()
+    raw_sparse_k = getattr(args, "sparse_top_k", None)
+    if args.via == "drill":
+        resolved_sparse_k = int(
+            raw_sparse_k if raw_sparse_k is not None else get_retrieval_setting("sparse_top_k")
+        )
+    else:
+        resolved_sparse_k = 0
 
     hits = sum(1 for r in results if r["hit_rate"] > 0)
     latencies = [float(r["ms"]) for r in results]
@@ -382,10 +422,16 @@ def build_summary(results: list[dict], args: argparse.Namespace, user_id: str) -
             "git_sha": _git_sha(),
             # as_posix() so a report generated on Windows and one from the Linux
             # container carry the identical path string and stay diffable.
-            "eval_set_path": QUERIES_PATH.relative_to(settings.base_dir).as_posix(),
-            "eval_set_sha256": hash_file(QUERIES_PATH),
+            "eval_set_path": eval_set_rel,
+            "eval_set_sha256": hash_file(queries_path),
             "retrieval_path": args.via,
             "top_k": args.top_k,
+            "sparse_top_k": resolved_sparse_k,
+            "tokenizer_version": (
+                LEXICAL_TOKENIZER_VERSION
+                if args.via == "drill" and resolved_sparse_k > 0
+                else "none"
+            ),
             "user_id": user_id,
             "topic_filter": args.topic or "all",
             "embedding_target": settings.active_embedding_target(),
@@ -414,9 +460,15 @@ def main():
     p.add_argument("--via", choices=["topic_context", "drill"], default="topic_context",
                    help="Retrieval path: 'topic_context' = dense single-query (default), "
                         "'drill' = RRF fusion pipeline")
+    p.add_argument("--sparse-top-k", type=int, default=None,
+                   help="Override sparse_top_k for --via drill (0..20, 0=off)")
+    p.add_argument("--queries", default="",
+                   help="Path to queries JSON (default: data/eval/rag_queries.json)")
     p.add_argument("--user-id", default="", help="Retrieval user (default: auto-discover)")
     p.add_argument("--output-csv", default="", help="CSV path (default: reports/rag_recall_<ts>.csv)")
     args = p.parse_args()
+    if args.sparse_top_k is not None and not 0 <= args.sparse_top_k <= 20:
+        p.error("--sparse-top-k must be 0..20")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 

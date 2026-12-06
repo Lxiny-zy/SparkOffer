@@ -72,6 +72,27 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing embedding backend=%s target=%s", emb_backend, emb_model)
     get_embedding()
     _init_llama_settings()
+    from backend.llm_provider import _EMBED_BATCH_SIZE, _EMBED_NUM_WORKERS
+    effective_index_workers = min(
+        max(1, _EMBED_NUM_WORKERS),
+        max(1, settings.embedding_background_concurrency),
+        max(1, settings.embedding_channel_concurrency),
+        max(1, settings.embedding_user_concurrency),
+        max(1, settings.embedding_concurrency - 1),
+    )
+    if emb_backend != "api":
+        effective_index_workers = 1
+    logger.info(
+        "Embedding runtime config: concurrency=%d background=%d channel=%d user=%d "
+        "embed_num_workers=%d embed_batch_size=%d effective_index_workers=%d",
+        settings.embedding_concurrency,
+        settings.embedding_background_concurrency,
+        settings.embedding_channel_concurrency,
+        settings.embedding_user_concurrency,
+        _EMBED_NUM_WORKERS,
+        _EMBED_BATCH_SIZE,
+        effective_index_workers,
+    )
     logger.info("Embedding backend ready.")
 
     cleanup_expired_sessions()

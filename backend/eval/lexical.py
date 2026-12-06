@@ -4,6 +4,8 @@ import math
 import re
 from collections import Counter
 
+LEXICAL_TOKENIZER_VERSION = "v2"
+
 _IDENTIFIER_RE = re.compile(
     r"(?<![a-z0-9_])(?:"
     r"-[a-z0-9_]+(?:(?:::|[.:-])[a-z0-9_]+)*"
@@ -45,11 +47,24 @@ class BM25:
         self.avg_length = sum(self.lengths) / max(1, len(chunks))
         self.df = Counter(token for document in self.documents for token in document)
 
-    def search(self, query, top_k=10):
+    def search(
+        self,
+        query,
+        top_k=10,
+        *,
+        min_score: float = 0.0,
+        excluded_indices: set[int] | frozenset[int] | None = None,
+    ):
+        if top_k <= 0:
+            return []
         query_tokens = set(tokens(query))
+        if not query_tokens:
+            return []
         scores = []
         n = len(self.documents)
         for index, (document, length) in enumerate(zip(self.documents, self.lengths)):
+            if excluded_indices and index in excluded_indices:
+                continue
             score = 0.0
             for token in query_tokens:
                 frequency = document.get(token, 0)
@@ -67,7 +82,7 @@ class BM25:
                         + 1.2 * (0.25 + 0.75 * length / max(1, self.avg_length))
                     )
                 )
-            if score > 0:
+            if score > 0 and score >= min_score:
                 scores.append((index, score))
         return sorted(scores, key=lambda item: (-item[1], item[0]))[:top_k]
 
