@@ -254,7 +254,12 @@ def apply_drill_session_sr(topic, user_id, session_id, evidence, legacy_operatio
             else:
                 row_score = max(0.0, min(10.0, float(row["score"])))
                 wp = by_label[key][0] if row_score < 6 and key and len(by_label[key]) == 1 else None
-            if wp and question_counts[str(row["question_id"])] == 1 and not any(label in key or key in label for label in legacy_labels):
+            target_key = key or (_point_key(wp.get("point")) if wp else "")
+            legacy_hit = bool(target_key) and any(
+                bool(label) and (label in target_key or target_key in label)
+                for label in legacy_labels
+            )
+            if wp and question_counts[str(row["question_id"])] == 1 and not legacy_hit:
                 groups[wp["id"]].append(row)
         for point_id, rows in groups.items():
             wp = by_id[point_id]
@@ -289,7 +294,11 @@ def init_sr_for_existing_points(user_id: str):
                 changed = True
             if "mastery" not in wp:
                 tm = topic_mastery.get(wp.get("topic", ""), {})
-                wp["mastery"] = int(tm.get("score", 20))  # 20 = "未证明" 默认值
+                tm_dict = tm if isinstance(tm, dict) else {}
+                raw_score = tm_dict.get("score")
+                if raw_score is None:
+                    raw_score = int((tm_dict.get("level") or 0) * 20) or 20
+                wp["mastery"] = int(raw_score)  # 20 = "未证明" 默认值
                 changed = True
             if "attempts" not in wp:
                 wp["attempts"] = int(wp.get("times_seen", 1))

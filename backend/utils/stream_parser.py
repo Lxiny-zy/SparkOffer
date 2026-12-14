@@ -13,6 +13,10 @@ class QuestionArrayStream:
         self.escape = False
         self.buffer = []
         self.scanned = 0
+        self.in_think = False
+        self._open_tail = ""
+        self._think_tail = ""
+        self.parsed_count = 0
 
     def feed(self, delta: str) -> list[dict]:
         objects = []
@@ -20,14 +24,33 @@ class QuestionArrayStream:
             self.scanned += 1
             if self.finished:
                 continue
-            if not self.started:
-                if char == "[": self.started = True
+            if self.in_think:
+                self._think_tail = (self._think_tail + char)[-8:]
+                if self._think_tail.lower() == "</think>":
+                    self.in_think = False
+                    self._think_tail = ""
+                    self._open_tail = ""
                 continue
             if self.depth == 0:
-                if char == "]": self.finished = True
+                self._open_tail = (self._open_tail + char)[-7:]
+                if self._open_tail.lower() == "<think>":
+                    self.in_think = True
+                    self._open_tail = ""
+                    self._think_tail = ""
+                    continue
+                if not self.started:
+                    if char == "[":
+                        self.started = True
+                    continue
+                if char == "]":
+                    if self.parsed_count > 0:
+                        self.finished = True
+                    else:
+                        self.started = False
                 elif char == "{":
                     self.depth = 1
                     self.buffer = [char]
+                    self._open_tail = ""
                 continue
             self.buffer.append(char)
             if self.escape:
@@ -43,7 +66,9 @@ class QuestionArrayStream:
                     if self.depth == 0:
                         try:
                             obj = json.loads("".join(self.buffer))
-                            if isinstance(obj, dict): objects.append(obj)
+                            if isinstance(obj, dict):
+                                objects.append(obj)
+                                self.parsed_count += 1
                         except json.JSONDecodeError:
                             pass  # The full artifact is validated after streaming.
                         self.buffer = []

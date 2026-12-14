@@ -36,6 +36,7 @@ from backend.graphs.job_prep import stream_evaluate_job_prep_answers
 from backend.graphs.review import stream_generate_review
 from backend.formatters import format_drill_review, format_job_prep_review
 from backend.live_store import (
+    _FOREIGN_ENTRY,
     graphs, drill_sessions, job_prep_sessions,
     save_live, get_live, del_live,
 )
@@ -728,9 +729,18 @@ def _get_resume_graph(session_id: str, user_id: str) -> dict | None:
     on the next ``invoke``/``get_state``. Returns None when no such session
     exists (caller raises 404).
     """
-    cached = graphs.get(session_id)
-    if cached is not None:
-        return cached
+    if hasattr(graphs, "get_for_user"):
+        cached = graphs.get_for_user(session_id, user_id)
+        if cached is _FOREIGN_ENTRY:
+            return None
+        if cached is not None:
+            return cached
+    else:
+        cached = graphs.get(session_id)
+        if cached is not None:
+            if isinstance(cached, dict) and cached.get("user_id") not in (None, user_id):
+                return None
+            return cached
     # Prefer the live_sessions meta (type-scoped so a drill/JD row can never be
     # mistaken for a resume one). Fall back to the durable `sessions` row when the
     # live row has been TTL-cleaned (>24h) or was written by a different worker:
@@ -1205,6 +1215,7 @@ def _regenerate_resume_graph_reply(entry: dict, message: str) -> tuple[dict, str
         ("is_finished", False),
         ("last_eval", {}),
         ("eval_history", []),
+        ("phase_knowledge_contexts", {}),
     ):
         updates[key] = generated.get(key, pre_ask.get(key, default))
     graph.update_state(config, updates, as_node="ask")

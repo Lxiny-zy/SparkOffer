@@ -27,6 +27,7 @@ from backend.indexer import (
 from backend.llm_provider import get_embedding, get_langchain_llm
 from backend.memory import get_profile_summary
 from backend.models import InterviewPhase, ResumeInterviewState
+from backend.prompts._common import escape_xml_tags
 from backend.prompts.interviewer import (
     RESUME_INTERVIEWER_SYSTEM,
     RESUME_TURN_CONTEXT,  # noqa: F401 - re-exported for legacy callers/tests
@@ -475,8 +476,8 @@ def _make_init_interview(user_id: str):
         # phase + asked-questions ride in RESUME_TURN_CONTEXT instead, so this
         # prefix stays byte-identical across turns → prompt-prefix cache hits.
         system_prompt = RESUME_INTERVIEWER_SYSTEM.format(
-            resume_context=resume_ctx,
-            knowledge_context=knowledge_ctx or "（暂无知识库数据）",
+            resume_context=escape_xml_tags(resume_ctx, ("resume", "knowledge")),
+            knowledge_context=escape_xml_tags(knowledge_ctx or "（暂无知识库数据）", ("resume", "knowledge")),
             user_profile=profile,
         )
 
@@ -578,8 +579,8 @@ def _make_interviewer_ask(user_id: str, *, checkpointer=None):
         stable = state.get("system_prompt")
         if not stable:
             stable = RESUME_INTERVIEWER_SYSTEM.format(
-                resume_context=state.get("resume_context", ""),
-                knowledge_context=state.get("knowledge_context", "") or "（暂无知识库数据）",
+                resume_context=escape_xml_tags(state.get("resume_context", ""), ("resume", "knowledge")),
+                knowledge_context=escape_xml_tags(state.get("knowledge_context", "") or "（暂无知识库数据）", ("resume", "knowledge")),
                 user_profile=get_profile_summary(user_id),
             )
 

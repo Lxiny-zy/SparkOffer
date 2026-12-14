@@ -50,16 +50,23 @@ class BuildJob:
         self.user_id = user_id
         self.kind: JobKind = kind
         self.events: list[dict[str, Any]] = []
+        self._entries: list[tuple[int, dict[str, Any]]] = []
+        self._seq: int = 0
         self.done = False
         self.task: asyncio.Task | None = None
         self._signal = asyncio.Event()
 
     def publish(self, event: dict[str, Any]) -> None:
+        self._seq += 1
+        entry = (self._seq, event)
         if len(self.events) >= MAX_JOB_EVENTS and event.get("type") == "progress":
-            # Keep the log bounded; terminal events are always recorded.
+            # Keep the log bounded; overwrite the tail progress slot with a new
+            # monotonic sequence number so live observers still receive it.
             self.events[-1] = event
+            self._entries[-1] = entry
         else:
             self.events.append(event)
+            self._entries.append(entry)
         self._wake()
 
     def finish(self) -> None:
@@ -70,17 +77,45 @@ class BuildJob:
         signal, self._signal = self._signal, asyncio.Event()
         signal.set()
 
-    async def follow(self) -> AsyncIterator[dict[str, Any]]:
-        """Yield every event from the start, then live ones until the job ends."""
-        cursor = 0
+    async def follow(self, heartbeat_seconds: float = 30.0) -> AsyncIterator[dict[str, Any]]:
+        """Yield every event from the start, then live ones until the job ends.
+
+        Emits ``{"type": "ping"}`` on ``heartbeat_seconds`` idle intervals so
+        proxies do not tear down long-running streams.
+        """
+        last_seq = 0
         while True:
             signal = self._signal
-            while cursor < len(self.events):
-                yield self.events[cursor]
-                cursor += 1
+            pending = [(seq, ev) for seq, ev in self._entries if seq > last_seq]
+            for seq, ev in pending:
+                last_seq = seq
+                yield ev
             if self.done:
+                if any(seq > last_seq for seq, _ in self._entries):
+                    continue
                 return
-            await signal.wait()
+            if self._signal is not signal:
+                continue
+            if heartbeat_seconds is None or heartbeat_seconds <= 0:
+                await signal.wait()
+                continue
+            waiter = asyncio.create_task(signal.wait())
+            try:
+                done, _ = await asyncio.wait({waiter}, timeout=heartbeat_seconds)
+                if not done:
+                    waiter.cancel()
+                    try:
+                        await waiter
+                    except asyncio.CancelledError:
+                        pass
+                    yield {"type": "ping"}
+            except BaseException:
+                waiter.cancel()
+                try:
+                    await waiter
+                except asyncio.CancelledError:
+                    pass
+                raise
 
 
 _jobs: dict[str, BuildJob] = {}

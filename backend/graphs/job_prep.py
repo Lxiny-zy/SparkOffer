@@ -20,6 +20,7 @@ from backend.utils.request_context import set_stage
 from backend.utils.sse_helpers import iter_llm_stream, chunk_text
 from backend.utils.safe_logging import log_content_failure
 from backend.redis_cache import get_cache
+from backend.prompts._common import escape_xml_tags
 from backend.prompts.job_prep import (
     JOB_PREP_EVAL_PROMPT,
     JOB_PREP_PREVIEW_PROMPT,
@@ -327,10 +328,14 @@ async def _get_knowledge_for_jd(
         }
         dense_degraded = bool(stats.failed_queries or stats.failure_codes or stats.dense_index_not_ready)
         sparse_degraded = stats.sparse_status == "degraded"
+        reranker_degraded = stats.reranker_status == "degraded"
+        dedup_degraded = bool(getattr(stats, "dedup_embedding_failures", 0) > 0)
         if (
             chunks
             and not dense_degraded
             and not sparse_degraded
+            and not reranker_degraded
+            and not dedup_degraded
             and ck == await asyncio.to_thread(_jd_cache_key, jd_text, user_id)
         ):
             await asyncio.to_thread(cache.set_json, ck, payload, _JD_KNOWLEDGE_TTL)
@@ -434,7 +439,7 @@ async def stream_generate_job_prep_preview(
 
     try:
         set_stage("jd_prep:retrieve")
-        resume_context, resume_used = _get_resume_context(user_id, use_resume)
+        resume_context, resume_used = await asyncio.to_thread(_get_resume_context, user_id, use_resume)
         retrieval_info: list[dict] = []
         knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id, retrieval_out=retrieval_info)
         if retrieval_info:
@@ -447,10 +452,10 @@ async def stream_generate_job_prep_preview(
         prompt = JOB_PREP_PREVIEW_PROMPT.format(
             company=(company or "未提供").strip(),
             position=(position or "未提供").strip(),
-            jd_text=jd_text.strip(),
+            jd_text=escape_xml_tags(jd_text.strip(), ("jd", "resume", "knowledge")),
             user_profile=get_profile_summary(user_id),
-            resume_context=resume_context,
-            knowledge_context=knowledge_ctx or "（暂无知识库数据）",
+            resume_context=escape_xml_tags(resume_context, ("jd", "resume", "knowledge")),
+            knowledge_context=escape_xml_tags(knowledge_ctx or "（暂无知识库数据）", ("jd", "resume", "knowledge")),
         )
 
         lc_messages = [
@@ -509,7 +514,7 @@ async def stream_generate_job_prep_questions(
 
     try:
         set_stage("jd_prep:retrieve")
-        resume_context, _ = _get_resume_context(user_id, use_resume)
+        resume_context, _ = await asyncio.to_thread(_get_resume_context, user_id, use_resume)
         retrieval_info: list[dict] = []
         knowledge_ctx = await _get_knowledge_for_jd(
             jd_text, user_id, metrics_out=metrics_out, retrieval_out=retrieval_info,
@@ -529,13 +534,16 @@ async def stream_generate_job_prep_questions(
         preview["_knowledge_snapshot"] = {"version": 1, "jd_identity": jd_identity(jd_text), "context": knowledge_ctx}
 
         prompt = JOB_PREP_QUESTION_GEN_PROMPT.format(
-            preview_json=json.dumps({key: value for key, value in preview.items() if not key.startswith("_")}, ensure_ascii=False, indent=2),
+            preview_json=escape_xml_tags(
+                json.dumps({key: value for key, value in preview.items() if not key.startswith("_")}, ensure_ascii=False, indent=2),
+                ("preview", "jd", "resume", "knowledge"),
+            ),
             company=preview.get("company") or "未提供",
             position=preview.get("position") or "未提供",
-            jd_text=jd_text.strip(),
+            jd_text=escape_xml_tags(jd_text.strip(), ("preview", "jd", "resume", "knowledge")),
             user_profile=get_profile_summary(user_id),
-            resume_context=resume_context,
-            knowledge_context=knowledge_ctx or "（暂无知识库数据）",
+            resume_context=escape_xml_tags(resume_context, ("preview", "jd", "resume", "knowledge")),
+            knowledge_context=escape_xml_tags(knowledge_ctx or "（暂无知识库数据）", ("preview", "jd", "resume", "knowledge")),
         )
 
         lc_messages = [
@@ -620,9 +628,12 @@ async def stream_evaluate_job_prep_answers(
         prompt = JOB_PREP_EVAL_PROMPT.format(
             company=preview.get("company") or "未提供",
             position=preview.get("position") or "未提供",
-            preview_json=json.dumps({key: value for key, value in preview.items() if not key.startswith("_")}, ensure_ascii=False, indent=2),
-            qa_pairs="\n\n".join(qa_lines) or "候选人未作答",
-            knowledge_context=knowledge_ctx or "（暂无知识库数据）",
+            preview_json=escape_xml_tags(
+                json.dumps({key: value for key, value in preview.items() if not key.startswith("_")}, ensure_ascii=False, indent=2),
+                ("preview", "qa_pairs", "knowledge"),
+            ),
+            qa_pairs=escape_xml_tags("\n\n".join(qa_lines) or "候选人未作答", ("preview", "qa_pairs", "knowledge")),
+            knowledge_context=escape_xml_tags(knowledge_ctx or "（暂无知识库数据）", ("preview", "qa_pairs", "knowledge")),
         )
 
         llm = get_langchain_llm()

@@ -40,6 +40,7 @@ from backend.config import settings
 from backend.ai_config import get_retrieval_setting
 from backend.live_store import drill_sessions, save_live
 from backend.memory import get_profile_summary_for_drill, get_topic_context_for_drill, _load_profile
+from backend.prompts._common import escape_xml_tags
 from backend.prompts.interviewer import (
     DRILL_REPAIR_PROMPT,
     recent_drill_history_block,
@@ -50,7 +51,7 @@ from backend.redis_cache import get_cache
 from backend.spaced_repetition import get_due_reviews, init_sr_for_existing_points
 from backend.storage.sessions import create_session, new_session_id
 from backend.utils.request_context import set_stage, set_session_id
-from backend.utils.sse_helpers import sse_event, iter_llm_stream, stream_awaitable_sse
+from backend.utils.sse_helpers import chunk_text, sse_event, iter_llm_stream, stream_awaitable_sse
 from backend.utils.stream_parser import QuestionArrayStream
 from backend.artifacts import QuestionBatch, validate_questions
 from backend.artifact_validation import validate_or_repair
@@ -392,11 +393,15 @@ class DrillPipeline:
         # not poison repeat drills for the next hour.
         dense_degraded = bool(stats and (stats.failed_queries or stats.failure_codes or dense_not_ready))
         sparse_degraded = bool(stats and stats.sparse_status == "degraded")
+        reranker_degraded = bool(stats and stats.reranker_status == "degraded")
+        dedup_degraded = bool(stats and getattr(stats, "dedup_embedding_failures", 0) > 0)
         if (
             chunks
             and stats is not None
             and not dense_degraded
             and not sparse_degraded
+            and not reranker_degraded
+            and not dedup_degraded
             and cache_key == await asyncio.to_thread(self._knowledge_cache_key, all_weak)
         ):
             await asyncio.to_thread(cache.set_json, cache_key, {
@@ -613,14 +618,14 @@ class DrillPipeline:
         template = sized_drill_prompt(self.question_count)
         prompt = template.format(
             topic_name=topic_name,
-            knowledge_context=knowledge_text,
+            knowledge_context=escape_xml_tags(knowledge_text, ("knowledge", "historical_memory")),
             rag_quality_hint=self._rag_quality_hint(),
             user_profile=profile_summary,
             mastery_info=drill_ctx["mastery_info"],
             weak_points=weak_points_text,
             high_freq_questions=high_freq or "暂无",
             recent_history=recent_drill_history_block(drill_ctx.get("recent_questions", [])),
-            past_insights=past_insights_text or "暂无历史数据",
+            past_insights=escape_xml_tags(past_insights_text or "暂无历史数据", ("knowledge", "historical_memory")),
             question_strategy=question_strategy,
             diff_min=diff_min,
             diff_max=diff_max,
@@ -628,7 +633,9 @@ class DrillPipeline:
         target = (self.session_meta or {}).get("practice_target")
         if target:
             from backend.prompts.practice import TARGETED_PRACTICE_PROMPT
-            prompt += TARGETED_PRACTICE_PROMPT.format(target=target["point"])
+            prompt += TARGETED_PRACTICE_PROMPT.format(
+                target=escape_xml_tags(target["point"], ("practice_target",)),
+            )
 
         async for event in self._stream_questions([
             SystemMessage(content="你是专项训练出题引擎。只返回 JSON 数组，不要其他内容。"),
@@ -724,7 +731,7 @@ class DrillPipeline:
         template = sized_drill_prompt(self.question_count, cold=True)
         prompt = template.format(
             topic_name=topic_name,
-            knowledge_context=knowledge_raw,
+            knowledge_context=escape_xml_tags(knowledge_raw, ("knowledge_context",)),
             rag_quality_hint=self._rag_quality_hint(),
             recent_history=recent_drill_history_block(self.ctx.get("drill_ctx", {}).get("recent_questions", [])),
         )
@@ -917,7 +924,9 @@ class DrillPipeline:
         # objective. Keep the same target while asking for a different task.
         if target := (self.session_meta or {}).get("practice_target"):
             from backend.prompts.practice import TARGETED_PRACTICE_PROMPT
-            prompt += TARGETED_PRACTICE_PROMPT.format(target=target["point"])
+            prompt += TARGETED_PRACTICE_PROMPT.format(
+                target=escape_xml_tags(target["point"], ("practice_target",)),
+            )
 
         from langchain_core.messages import HumanMessage as _Hum, SystemMessage as _Sys
 
@@ -926,7 +935,7 @@ class DrillPipeline:
             _Sys(content="你是出题修复引擎。只返回 JSON 数组，长度严格等于需要重出的题数。"),
             _Hum(content=prompt),
         ])
-        raw = response.content if hasattr(response, "content") else str(response)
+        raw = chunk_text(response) if hasattr(response, "content") else str(response)
         parsed = _parse_json_response(raw)
         if not isinstance(parsed, list):
             raise RuntimeError(f"Repair returned non-list: {type(parsed).__name__}")

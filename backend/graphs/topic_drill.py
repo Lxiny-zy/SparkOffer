@@ -9,6 +9,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from backend.config import settings
 from backend.llm_provider import get_langchain_llm
 from backend.indexer import safe_retrieve_topic_context, load_topics
+from backend.prompts._common import escape_xml_tags
 from backend.prompts.interviewer import DRILL_BATCH_EVAL_PROMPT
 from backend.utils.sse_helpers import iter_llm_stream
 from backend.utils.safe_logging import log_content_failure
@@ -124,8 +125,8 @@ async def stream_evaluate_drill_answers(
     prompt = DRILL_BATCH_EVAL_PROMPT.format(
         topic_name=topic_name,
         topic_key=topic,
-        qa_pairs="\n\n".join(qa_lines),
-        references="\n\n".join(ref_lines),
+        qa_pairs=escape_xml_tags("\n\n".join(qa_lines), ("qa_pairs", "references")),
+        references=escape_xml_tags("\n\n".join(ref_lines), ("qa_pairs", "references")),
     )
 
     llm = get_langchain_llm()

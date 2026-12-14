@@ -365,6 +365,8 @@ async def _llm_text(messages: list[dict[str, str]], emit: Emit, label: str) -> s
                 await emit(f"{label}…（{len(text)} 字）")
         elif kind == "reasoning":
             await emit(f"{label}…（思考中）")
+        elif kind == "idle" and emit is not None:
+            await emit(f"{label}…（等待响应中）")
     if not text.strip():
         raise ResumeIndexError("AI 未返回内容，请稍后重试")
     return text

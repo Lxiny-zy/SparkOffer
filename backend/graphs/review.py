@@ -9,7 +9,7 @@ from backend.llm_provider import get_langchain_llm
 from backend.prompts.reviewer import REVIEW_SYSTEM
 from backend.models import InterviewMode
 from backend.utils.request_context import set_stage
-from backend.utils.sse_helpers import iter_llm_stream
+from backend.utils.sse_helpers import chunk_text, iter_llm_stream
 from backend.utils.safe_logging import log_content_failure
 
 _logger = logging.getLogger("uvicorn")
@@ -93,7 +93,7 @@ def generate_review(
     )
     llm = get_langchain_llm()
     response = llm.invoke(lc_messages)
-    return response.content
+    return chunk_text(response)
 
 
 async def stream_generate_review(

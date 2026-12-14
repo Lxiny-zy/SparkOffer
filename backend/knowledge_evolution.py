@@ -24,6 +24,7 @@ from backend.utils.files import (
     exclusive_file_lock,
     file_mutation_lock_path,
 )
+from backend.utils.sse_helpers import chunk_text
 
 logger = logging.getLogger("uvicorn")
 
@@ -346,7 +347,7 @@ async def extract_and_writeback(
         llm = get_langchain_llm()
         from langchain_core.messages import HumanMessage
         response = await llm.ainvoke([HumanMessage(content=_EXTRACT_PROMPT.format(qa_text=qa_text))])
-        extracted = response.content.strip()
+        extracted = chunk_text(response).strip()
         if not extracted or len(extracted) < 20:
             return True
 
@@ -541,7 +542,7 @@ async def ingest_qa_card_to_knowledge(
                     card=card_content,
                 )
             )])
-            raw_key = (resp.content or "").strip()
+            raw_key = chunk_text(resp).strip()
         except Exception as e:
             logger.warning("QA card topic classify failed: %s", e)
             return {"ok": False, "topic": None, "reason": "主题分类失败，请重试"}
@@ -562,7 +563,7 @@ async def ingest_qa_card_to_knowledge(
                     card=card_content
                 )
             )])
-            cleaned = (resp2.content or "").strip()
+            cleaned = chunk_text(resp2).strip()
         except Exception as e:
             logger.warning("QA card clean failed: %s", e)
             return {"ok": False, "topic": None, "reason": "清洗失败，请重试"}

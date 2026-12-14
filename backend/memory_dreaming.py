@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from backend.config import settings
 from backend.prompts.memory import DREAM_MEMORY_PROMPT
 from backend.utils import request_context
+from backend.utils.sse_helpers import chunk_text
 
 logger = logging.getLogger("uvicorn")
 
@@ -324,8 +325,8 @@ async def consolidate_topic_memory(user_id: str, topic: str, *, llm=None) -> dic
         {"role": "system", "content": "你是证据约束的记忆整理器。只按 schema 提交可核验的候选观察。"},
         {"role": "user", "content": prompt},
     ])
-    content = getattr(response, "content", "")
-    if not isinstance(content, str):
+    content = chunk_text(response)
+    if not content.strip():
         return {"status": "invalid_response", "items": 0}
     try:
         draft = _parse_json_safe(content)

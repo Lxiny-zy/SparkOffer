@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import threading
+import time
 import uuid
 import weakref
 from collections.abc import AsyncGenerator
@@ -23,7 +24,12 @@ from backend.prompts.qa_arena import (
 )
 from backend.utils import request_context
 from backend.utils.files import atomic_write_text
-from backend.utils.sse_helpers import chunk_text as _chunk_text, chunk_reasoning as _chunk_reasoning, iter_chunks_with_idle
+from backend.utils.sse_helpers import (
+    chunk_text as _chunk_text,
+    chunk_reasoning as _chunk_reasoning,
+    iter_chunks_with_idle,
+    iter_llm_stream,
+)
 
 logger = logging.getLogger("uvicorn")
 
@@ -237,13 +243,29 @@ def save_uploaded_images(session_id: str, user_id: str, data_urls: list[str] | N
 def get_image_path(session_id: str, user_id: str, name: str) -> Path | None:
     """Resolve a stored image filename to its path. Returns None if the name is
     unsafe (path-traversal guard) or the file is missing."""
-    if not name or not _SAFE_NAME_RE.match(name):
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in {".", ".."}
+        or name.startswith(".")
+        or not _SAFE_NAME_RE.match(name)
+    ):
         return None
     try:
-        p = _session_upload_dir(user_id, session_id) / name
+        upload_dir = _session_upload_dir(user_id, session_id)
+        p = upload_dir / name
     except ValueError:
         return None
-    return p if p.exists() else None
+    try:
+        if p.is_symlink() or not p.is_file():
+            return None
+        resolved_dir = upload_dir.resolve()
+        resolved_path = p.resolve()
+    except OSError:
+        return None
+    if resolved_path.parent != resolved_dir:
+        return None
+    return p
 
 
 def _image_data_url(session_id: str, user_id: str, name: str) -> str | None:
@@ -552,16 +574,20 @@ async def _stream_chat_answer(
         try:
             llm = get_langchain_llm()
             aiter = llm.astream(lc_messages).__aiter__()
+            last_beat = time.monotonic()
             async for _kind, chunk in iter_chunks_with_idle(aiter, IDLE_HEARTBEAT_SECONDS):
                 if _kind == "idle":
                     # No chunk for IDLE_HEARTBEAT_SECONDS — upstream is genuinely silent (deep
                     # reasoning with no streamed trace, or a stalled relay). Ping to keep the
                     # proxy from closing the idle connection; the read itself stays in flight.
+                    last_beat = time.monotonic()
                     yield _sse({"type": "ping"})
                     continue
+                emitted = False
                 reasoning = _chunk_reasoning(chunk)
                 if reasoning:
                     had_reasoning = True
+                    emitted = True
                     yield _sse({"type": "reasoning", "content": reasoning})
                 token = _chunk_text(chunk)
                 if token:
@@ -570,7 +596,13 @@ async def _stream_chat_answer(
                         request_context.set_stage("answering")
                         yield _sse({"type": "stage", "stage": "answering", "message": "正在作答…"})
                     content += token
+                    emitted = True
                     yield _sse({"type": "token", "content": token})
+                if emitted:
+                    last_beat = time.monotonic()
+                elif time.monotonic() - last_beat >= IDLE_HEARTBEAT_SECONDS:
+                    last_beat = time.monotonic()
+                    yield _sse({"type": "ping"})
         except ContextBudgetExceeded as exc:
             yield _sse({"type": "error", "message": str(exc)})
             return
@@ -850,19 +882,22 @@ async def stream_generate_summary(
         content = ""
         try:
             llm = get_langchain_llm()
-            aiter = llm.astream([
-                {"role": "system", "content": SUMMARY_SYSTEM},
-                {"role": "user", "content": prompt_text},
-            ]).__aiter__()
             chars_since_heartbeat = 0
-            async for _kind, chunk in iter_chunks_with_idle(aiter, IDLE_HEARTBEAT_SECONDS):
+            async for _kind, delta in iter_llm_stream(
+                llm,
+                [
+                    {"role": "system", "content": SUMMARY_SYSTEM},
+                    {"role": "user", "content": prompt_text},
+                ],
+                idle_timeout=IDLE_HEARTBEAT_SECONDS,
+            ):
                 if _kind == "idle":
                     yield f"data: {json.dumps({'type': 'ping'})}\n\n"
-                    continue
-                token = _chunk_text(chunk)
-                if token:
-                    content += token
-                    chars_since_heartbeat += len(token)
+                elif _kind == "reasoning":
+                    yield f"data: {json.dumps({'type': 'progress', 'message': '正在生成知识卡片...（思考中）'}, ensure_ascii=False)}\n\n"
+                elif _kind == "token":
+                    content += delta
+                    chars_since_heartbeat += len(delta)
                     if chars_since_heartbeat >= 200:
                         yield f"data: {json.dumps({'type': 'progress', 'message': f'正在生成知识卡片... ({len(content)} 字)'}, ensure_ascii=False)}\n\n"
                         chars_since_heartbeat = 0
@@ -874,10 +909,13 @@ async def stream_generate_summary(
             yield f"data: {json.dumps({'type': 'error', 'message': '生成失败，请稍后重试'}, ensure_ascii=False)}\n\n"
             return
 
-        content = content.strip()
+        content = re.sub(r"<think>[\s\S]*?</think>", "", content, flags=re.IGNORECASE).strip()
+        if content.lower().startswith("<think>"):
+            content = ""
         if content.startswith("```"):
             content = re.sub(r"^```\w*\n?", "", content)
             content = re.sub(r"\n?```\s*$", "", content)
+        content = content.strip()
 
         # Model occasionally returns an empty completion (transient channel cooldown/failover)
         # without raising — don't persist a blank card or send an empty "complete"; surface a retry.

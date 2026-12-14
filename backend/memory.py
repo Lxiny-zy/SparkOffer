@@ -109,7 +109,9 @@ DEFAULT_PROFILE = {
     },
 }
 
+from backend.prompts._common import escape_xml_tags
 from backend.prompts.memory import EXTRACT_PROMPT  # noqa: E402  (提取 prompt 已集中到 prompts/)
+from backend.utils.sse_helpers import chunk_text  # noqa: E402
 
 
 # ── Per-user path helpers ──
@@ -1071,27 +1073,17 @@ def get_profile_summary_for_drill(user_id: str) -> str:
 
 # ── Mem0-style LLM profile update ──
 
-def _parse_json_safe(content: str) -> dict | list:
-    """Parse JSON from LLM response, handling markdown code blocks."""
-    content = content.strip()
-    try:
-        return json.loads(content)
-    except json.JSONDecodeError:
-        pass
-    m = re.search(r"```(?:json)?\s*\n?([\s\S]*?)\n?```", content)
-    if m:
-        try:
-            return json.loads(m.group(1).strip())
-        except json.JSONDecodeError:
-            pass
-    for i, c in enumerate(content):
-        if c in ("[", "{"):
-            try:
-                return json.loads(content[i:])
-            except json.JSONDecodeError:
-                pass
-            break
-    raise json.JSONDecodeError("No valid JSON found", content, 0)
+def _parse_json_safe(content) -> dict | list:
+    """Parse JSON from LLM response, handling <think> blocks, fences, list blocks, and trailing prose."""
+    from backend.graphs.topic_drill import _parse_json_response
+
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        text = chunk_text(type("_Chunk", (), {"content": content})())
+    else:
+        text = chunk_text(content)
+    return _parse_json_response(text)
 
 
 def _weak_key(text):
@@ -1313,8 +1305,12 @@ def _apply_memory_ops(profile: dict, ops: dict, topic: str | None, now: str,
                         continue
                     if (scope, key) in accounted:
                         continue
-                if op.get("topic") and op["topic"] != scope:
-                    continue
+                if op.get("topic"):
+                    op_topic = _canonicalize_point_topic(
+                        op["topic"], topics_map=topics_map, catalog_configured=catalog_configured,
+                    )
+                    if op_topic != scope:
+                        continue
                 if op.get("new_point") and (_inactive_exact(profile, op["new_point"], scope) or any(
                     other is not wp and (other.get("topic") or "") == scope
                     and _weak_key(other.get("point")) == _weak_key(op["new_point"]) for other in weak_points)):
@@ -1697,7 +1693,7 @@ async def llm_update_profile(
         try:
             from backend.artifact_validation import validate_or_repair
             from backend.artifacts import MemoryOperations
-            artifact = await validate_or_repair(response.content,
+            artifact = await validate_or_repair(chunk_text(response),
                 lambda value: MemoryOperations.model_validate(value).model_dump(exclude_none=True),
                 MemoryOperations.model_json_schema(), llm=llm, context=messages)
             ops = artifact.value
@@ -1843,7 +1839,7 @@ async def update_profile_after_interview(
         current_profile=json.dumps(profile_context, ensure_ascii=False),
         mode=mode,
         topic=topic or "综合",
-        transcript="\n".join(transcript_lines),
+        transcript=escape_xml_tags("\n".join(transcript_lines), ("transcript",)),
         scores=score_text or "无",
     )
 
@@ -1852,15 +1848,13 @@ async def update_profile_after_interview(
         HumanMessage(content=extract_msg),
     ])
 
+    raw_extract = chunk_text(response)
     try:
-        # Reuse the hardened parser (handles raw JSON, ```json fences, and
-        # leading prose) instead of a fragile split("```")[1] that breaks on
-        # unfenced output and silently discarded the whole session's signal.
-        extraction = _parse_json_safe(response.content)
-        if not isinstance(extraction, dict):
-            raise ValueError("extraction is not a JSON object")
-    except (json.JSONDecodeError, ValueError):
-        extraction = {"session_summary": "提取失败", "weak_points": [], "strong_points": []}
+        extraction = _parse_json_safe(raw_extract)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Failed to extract valid JSON from profile analysis response") from exc
+    if not isinstance(extraction, dict):
+        raise ValueError("Profile extraction response must be a JSON object")
 
     # An LLM can return syntactically valid JSON with malformed field shapes.
     # Normalize before llm_update_profile writes its durable operation marker,
