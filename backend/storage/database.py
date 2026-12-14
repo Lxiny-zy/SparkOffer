@@ -3,6 +3,7 @@
 每个线程持有独立的 SQLite 连接，避免多线程/并发请求共用同一连接导致锁定和状态污染。
 init_all_tables() 在启动时调用一次，创建所有表、索引和迁移。
 """
+from contextlib import contextmanager
 import logging
 import sqlite3
 import threading
@@ -52,6 +53,25 @@ def reset_stale_transaction(conn: sqlite3.Connection) -> sqlite3.Connection:
     if conn.in_transaction:
         conn.rollback()
     return conn
+
+
+@contextmanager
+def write_tx(
+    conn: sqlite3.Connection | None = None,
+    *,
+    immediate: bool = False,
+):
+    """Run a SQLite write transaction with stale-transaction reset and rollback on error."""
+    resolved = get_db() if conn is None else conn
+    reset_stale_transaction(resolved)
+    if immediate:
+        resolved.execute("BEGIN IMMEDIATE")
+    try:
+        yield resolved
+        resolved.commit()
+    except BaseException:
+        reset_stale_transaction(resolved)
+        raise
 
 
 def init_all_tables():
@@ -230,16 +250,13 @@ def init_all_tables():
         )
     """)
 
-    # Migration: add context_summary column to qa_sessions
-    try:
-        conn.execute("SELECT context_summary FROM qa_sessions LIMIT 1")
-    except Exception:
+    # Migration: add context_summary / summary_msg_count / message_version columns to qa_sessions
+    qa_session_columns = {row[1] for row in conn.execute("PRAGMA table_info(qa_sessions)")}
+    if "context_summary" not in qa_session_columns:
         conn.execute("ALTER TABLE qa_sessions ADD COLUMN context_summary TEXT")
+    if "summary_msg_count" not in qa_session_columns:
         conn.execute("ALTER TABLE qa_sessions ADD COLUMN summary_msg_count INTEGER DEFAULT 0")
-
-    try:
-        conn.execute("SELECT message_version FROM qa_sessions LIMIT 1")
-    except sqlite3.OperationalError:
+    if "message_version" not in qa_session_columns:
         conn.execute(
             "ALTER TABLE qa_sessions ADD COLUMN message_version INTEGER NOT NULL DEFAULT 0"
         )
@@ -258,9 +275,8 @@ def init_all_tables():
 
     # Migration: add images column to qa_messages (multimodal attachments —
     # JSON array of stored image filenames under data/users/<uid>/qa_uploads/<sid>/)
-    try:
-        conn.execute("SELECT images FROM qa_messages LIMIT 1")
-    except Exception:
+    qa_message_columns = {row[1] for row in conn.execute("PRAGMA table_info(qa_messages)")}
+    if "images" not in qa_message_columns:
         conn.execute("ALTER TABLE qa_messages ADD COLUMN images TEXT")
 
     # ── 索引 ──
@@ -324,6 +340,10 @@ def init_all_tables():
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_qa_ingest_marker "
         "ON qa_ingest_requests(user_id, idempotency_marker)"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_qa_ingest_session "
+        "ON qa_ingest_requests(session_id)"
+    )
 
     # ── rag_metrics ──
     # Legacy SQLite tables cannot be altered in place to add foreign keys.
@@ -371,6 +391,7 @@ def init_all_tables():
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_rag_metrics_user ON rag_metrics(user_id, created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_rag_metrics_topic ON rag_metrics(user_id, topic, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_rag_metrics_session ON rag_metrics(session_id)")
 
     # question_gen stage moved off circular precision/recall to non-circular
     # relevance/coverage/diversity. Old context_* + discrimination columns kept
@@ -722,9 +743,11 @@ def init_all_tables():
     #   checkpoint_orphan_watch   —— 孤儿 LangGraph checkpoint 的宽限期观察表
     from backend.storage.maintenance import ensure_maintenance_tables
     from backend.storage.rebuild_queue import ensure_tables as ensure_rebuild_tables
+    from backend.storage.index_build_logs import ensure_tables as ensure_index_build_log_tables
 
     ensure_rebuild_tables()
     ensure_maintenance_tables()
+    ensure_index_build_log_tables()
 
     from backend.storage.workspace import ensure_tables as ensure_workspace_tables
     ensure_workspace_tables()

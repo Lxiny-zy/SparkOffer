@@ -1,9 +1,9 @@
 """收藏夹持久化 (SQLite)."""
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, write_tx
 
 
 def _row_to_dict(row) -> dict:
@@ -16,18 +16,17 @@ def add_favorite(*, user_id: str, session_id: str = None, question: str,
                  user_answer: str = "", reference_answer: str = "",
                  score: float = None, assessment: str = "",
                  topic: str = "", difficulty: str = "", tags: list = None) -> dict:
-    conn = get_db()
     fav_id = uuid.uuid4().hex[:12]
     tags_json = json.dumps(tags or [], ensure_ascii=False)
-    conn.execute(
-        "INSERT INTO favorites (id, user_id, session_id, question, user_answer, "
-        "reference_answer, score, assessment, topic, difficulty, tags) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (fav_id, user_id, session_id, question, user_answer,
-         reference_answer, score, assessment, topic, difficulty, tags_json),
-    )
-    conn.commit()
-    row = conn.execute("SELECT * FROM favorites WHERE id = ?", (fav_id,)).fetchone()
+    with write_tx(get_db()) as conn:
+        conn.execute(
+            "INSERT INTO favorites (id, user_id, session_id, question, user_answer, "
+            "reference_answer, score, assessment, topic, difficulty, tags) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (fav_id, user_id, session_id, question, user_answer,
+             reference_answer, score, assessment, topic, difficulty, tags_json),
+        )
+        row = conn.execute("SELECT * FROM favorites WHERE id = ?", (fav_id,)).fetchone()
     return _row_to_dict(row)
 
 
@@ -65,7 +64,6 @@ def list_favorites(*, user_id: str, topic: str = None, tag: str = None,
 
 
 def update_favorite(fav_id: str, *, user_id: str, tags: list = None, note: str = None) -> bool:
-    conn = get_db()
     updates = []
     params = []
     if tags is not None:
@@ -77,21 +75,20 @@ def update_favorite(fav_id: str, *, user_id: str, tags: list = None, note: str =
     if not updates:
         return False
     params.extend([fav_id, user_id])
-    cursor = conn.execute(
-        f"UPDATE favorites SET {', '.join(updates)} WHERE id = ? AND user_id = ?",
-        params,
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE favorites SET {', '.join(updates)} WHERE id = ? AND user_id = ?",
+            params,
+        )
     return cursor.rowcount > 0
 
 
 def delete_favorite(fav_id: str, *, user_id: str) -> bool:
-    conn = get_db()
-    cursor = conn.execute(
-        "DELETE FROM favorites WHERE id = ? AND user_id = ?",
-        (fav_id, user_id),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            "DELETE FROM favorites WHERE id = ? AND user_id = ?",
+            (fav_id, user_id),
+        )
     return cursor.rowcount > 0
 
 
@@ -135,7 +132,7 @@ def export_favorites(*, user_id: str, ids: list = None,
 def _to_markdown(items: list[dict]) -> str:
     lines = [
         "# SparkOffer 收藏夹导出",
-        f"导出时间: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+        f"导出时间: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"共 {len(items)} 题",
         "",
         "---",

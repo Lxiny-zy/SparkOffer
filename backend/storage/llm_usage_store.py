@@ -31,7 +31,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, reset_stale_transaction
 
 logger = logging.getLogger("uvicorn")
 
@@ -76,6 +76,7 @@ def record_usage(
     Called from the LLM failover wrapper on the success path only, so a row here
     means "one billable provider call completed".
     """
+    conn = None
     try:
         conn = get_db()
         conn.execute(
@@ -104,6 +105,11 @@ def record_usage(
         conn.commit()
         return True
     except (sqlite3.Error, Exception) as exc:  # telemetry must never break a call
+        if conn is not None:
+            try:
+                reset_stale_transaction(conn)
+            except Exception:
+                logger.warning("llm_usage rollback failed", exc_info=True)
         logger.warning("llm_usage write failed: %s: %s", type(exc).__name__, exc)
         return False
 
@@ -151,7 +157,7 @@ def summary(window_hours: int = 24) -> dict:
                 COALESCE(SUM(CASE WHEN {valid_cache}
                          THEN input_tokens ELSE 0 END), 0)        AS reported_input_tokens
             FROM llm_usage
-            WHERE julianday(created_at) >= julianday('now', ?)
+            WHERE created_at >= datetime('now', ?)
             """,
             (cutoff,),
         ).fetchone()
@@ -184,7 +190,7 @@ def summary(window_hours: int = 24) -> dict:
                        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                        ROUND(AVG(latency_ms), 1)           AS avg_latency_ms
                 FROM llm_usage
-                WHERE julianday(created_at) >= julianday('now', ?)
+                WHERE created_at >= datetime('now', ?)
                 GROUP BY stage
                 ORDER BY input_tokens DESC
                 LIMIT 20

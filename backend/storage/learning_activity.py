@@ -2,11 +2,11 @@
 import json
 import time
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, reset_stale_transaction, write_tx
 
 
 def ensure_tables():
-    get_db().executescript("""
+    reset_stale_transaction(get_db()).executescript("""
         CREATE TABLE IF NOT EXISTS learning_activity (
             session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
             phase TEXT NOT NULL, bucket INTEGER NOT NULL, active_ms INTEGER NOT NULL,
@@ -28,9 +28,7 @@ def _owned(conn, session_id, user_id):
 def record_activity(session_id, user_id, phase, bucket, active_ms):
     if phase not in {"training", "review"} or not 0 <= active_ms <= 15000 or not int(time.time() // 15) - 8 <= bucket <= int(time.time() // 15) + 1:
         raise ValueError("活动采样已过期或超出范围")
-    conn = get_db()
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         _owned(conn, session_id, user_id)
         # Tabs and retries of the same time bucket cannot multiply its duration.
         conn.execute("""INSERT INTO learning_activity VALUES(?,?,?,?)
@@ -39,9 +37,7 @@ def record_activity(session_id, user_id, phase, bucket, active_ms):
 
 
 def save_reflection(session_id, user_id, note, acknowledged):
-    conn = get_db()
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         _owned(conn, session_id, user_id)
         conn.execute("""INSERT INTO learning_reflections(session_id,note,acknowledged) VALUES(?,?,?)
             ON CONFLICT(session_id) DO UPDATE SET note=excluded.note,acknowledged=excluded.acknowledged,updated_at=CURRENT_TIMESTAMP""",

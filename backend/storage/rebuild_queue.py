@@ -26,8 +26,9 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, write_tx
 
 logger = logging.getLogger("uvicorn")
 
@@ -49,38 +50,37 @@ class RebuildIntent:
 
 def ensure_tables() -> None:
     """Create the table + index. Called from ``init_all_tables``."""
-    conn = get_db()
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS pending_index_rebuilds (
-            user_id    TEXT NOT NULL,
-            topic      TEXT NOT NULL,
-            reason     TEXT DEFAULT '',
-            status     TEXT NOT NULL DEFAULT 'pending'
-                       CHECK (status IN ('pending', 'failed')),
-            attempts   INTEGER NOT NULL DEFAULT 0,
-            generation TEXT NOT NULL DEFAULT 'legacy',
-            force_invalidate INTEGER NOT NULL DEFAULT 0,
-            last_error TEXT DEFAULT '',
-            created_at REAL NOT NULL,
-            updated_at REAL NOT NULL,
-            PRIMARY KEY (user_id, topic)
+    with write_tx(get_db()) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_index_rebuilds (
+                user_id    TEXT NOT NULL,
+                topic      TEXT NOT NULL,
+                reason     TEXT DEFAULT '',
+                status     TEXT NOT NULL DEFAULT 'pending'
+                           CHECK (status IN ('pending', 'failed')),
+                attempts   INTEGER NOT NULL DEFAULT 0,
+                generation TEXT NOT NULL DEFAULT 'legacy',
+                force_invalidate INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (user_id, topic)
+            )
+            """
         )
-        """
-    )
-    columns = {r[1] for r in conn.execute("PRAGMA table_info(pending_index_rebuilds)")}
-    if "generation" not in columns:
-        conn.execute("ALTER TABLE pending_index_rebuilds ADD COLUMN generation TEXT NOT NULL DEFAULT 'legacy'")
-    if "force_invalidate" not in columns:
-        conn.execute("ALTER TABLE pending_index_rebuilds ADD COLUMN force_invalidate INTEGER NOT NULL DEFAULT 0")
-    # Old versions could set an exhausted row to 'pending' without resetting
-    # its counter, leaving a supposedly pending intent that startup never ran.
-    conn.execute("UPDATE pending_index_rebuilds SET status='failed' WHERE status='pending' AND attempts >= ?", (MAX_ATTEMPTS,))
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_pending_rebuilds_status "
-        "ON pending_index_rebuilds(status, updated_at)"
-    )
-    conn.commit()
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(pending_index_rebuilds)")}
+        if "generation" not in columns:
+            conn.execute("ALTER TABLE pending_index_rebuilds ADD COLUMN generation TEXT NOT NULL DEFAULT 'legacy'")
+        if "force_invalidate" not in columns:
+            conn.execute("ALTER TABLE pending_index_rebuilds ADD COLUMN force_invalidate INTEGER NOT NULL DEFAULT 0")
+        # Old versions could set an exhausted row to 'pending' without resetting
+        # its counter, leaving a supposedly pending intent that startup never ran.
+        conn.execute("UPDATE pending_index_rebuilds SET status='failed' WHERE status='pending' AND attempts >= ?", (MAX_ATTEMPTS,))
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pending_rebuilds_status "
+            "ON pending_index_rebuilds(status, updated_at)"
+        )
 
 
 def mark_pending(user_id: str, topic: str, reason: str = "", *, force_invalidate=False, passive=False) -> RebuildIntent | None:
@@ -92,32 +92,30 @@ def mark_pending(user_id: str, topic: str, reason: str = "", *, force_invalidate
     if not user_id or not topic:
         return
     now = time.time()
-    conn = get_db()
     try:
-        conn.execute(
-            """
-            INSERT INTO pending_index_rebuilds
-                (user_id, topic, reason, status, attempts, created_at, updated_at, generation, force_invalidate)
-            VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)
-            ON CONFLICT(user_id, topic) """ + ("DO NOTHING" if passive else """DO UPDATE SET
-                reason     = COALESCE(
-                                 NULLIF(pending_index_rebuilds.reason, ''),
-                                 excluded.reason
-                             ),
-                status     = 'pending',
-                attempts   = 0,
-                last_error = '',
-                generation = excluded.generation,
-                force_invalidate = MAX(pending_index_rebuilds.force_invalidate, excluded.force_invalidate),
-                updated_at = excluded.updated_at
-            """),
-            (user_id, topic, reason[:200], now, now, uuid.uuid4().hex, int(force_invalidate)),
-        )
-        row = conn.execute("SELECT generation,force_invalidate,status FROM pending_index_rebuilds WHERE user_id=? AND topic=?", (user_id, topic)).fetchone()
-        conn.commit()
+        with write_tx(get_db()) as conn:
+            conn.execute(
+                """
+                INSERT INTO pending_index_rebuilds
+                    (user_id, topic, reason, status, attempts, created_at, updated_at, generation, force_invalidate)
+                VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)
+                ON CONFLICT(user_id, topic) """ + ("DO NOTHING" if passive else """DO UPDATE SET
+                    reason     = COALESCE(
+                                     NULLIF(pending_index_rebuilds.reason, ''),
+                                     excluded.reason
+                                 ),
+                    status     = 'pending',
+                    attempts   = 0,
+                    last_error = '',
+                    generation = excluded.generation,
+                    force_invalidate = MAX(pending_index_rebuilds.force_invalidate, excluded.force_invalidate),
+                    updated_at = excluded.updated_at
+                """),
+                (user_id, topic, reason[:200], now, now, uuid.uuid4().hex, int(force_invalidate)),
+            )
+            row = conn.execute("SELECT generation,force_invalidate,status FROM pending_index_rebuilds WHERE user_id=? AND topic=?", (user_id, topic)).fetchone()
         return RebuildIntent(row[0], bool(row[1]), row[2])
     except Exception as exc:
-        conn.rollback()
         # Bookkeeping must never break the caller's real work (an upload, a
         # retrieval degrading to empty context). Losing a marker costs a restart's
         # worth of self-healing, not correctness.
@@ -128,15 +126,13 @@ def clear_pending(user_id: str, topic: str, generation: str | None) -> None:
     """Drop only the work this task completed; a newer follow-up survives."""
     if not user_id or not topic or not generation:
         return
-    conn = get_db()
     try:
-        conn.execute(
-            "DELETE FROM pending_index_rebuilds WHERE user_id = ? AND topic = ? AND generation = ?",
-            (user_id, topic, generation),
-        )
-        conn.commit()
+        with write_tx(get_db()) as conn:
+            conn.execute(
+                "DELETE FROM pending_index_rebuilds WHERE user_id = ? AND topic = ? AND generation = ?",
+                (user_id, topic, generation),
+            )
     except Exception as exc:
-        conn.rollback()
         logger.warning("Could not clear pending rebuild %s/%s: %s", user_id, topic, exc)
 
 
@@ -144,15 +140,13 @@ def delete_pending(user_id: str, topic: str) -> None:
     """Remove any pending or failed rebuild row for a deleted/unknown topic."""
     if not user_id or not topic:
         return
-    conn = get_db()
     try:
-        conn.execute(
-            "DELETE FROM pending_index_rebuilds WHERE user_id = ? AND topic = ?",
-            (user_id, topic),
-        )
-        conn.commit()
+        with write_tx(get_db()) as conn:
+            conn.execute(
+                "DELETE FROM pending_index_rebuilds WHERE user_id = ? AND topic = ?",
+                (user_id, topic),
+            )
     except Exception as exc:
-        conn.rollback()
         logger.warning("Could not delete pending rebuild %s/%s: %s", user_id, topic, exc)
 
 
@@ -161,29 +155,27 @@ def record_failure(user_id: str, topic: str, error: str, *, generation: str | No
     if not user_id or not topic:
         return
     now = time.time()
-    conn = get_db()
     try:
-        if generation is None:
-            # Legacy/direct scheduler with no marker: make its failure visible
-            # but never charge an existing row that it cannot prove it owns.
-            generation = uuid.uuid4().hex
-            conn.execute("""INSERT INTO pending_index_rebuilds
-                (user_id,topic,generation,reason,created_at,updated_at) VALUES (?,?,?,'failure',?,?)
-                ON CONFLICT(user_id,topic) DO NOTHING""", (user_id, topic, generation, now, now))
-        conn.execute(
-            """
-            UPDATE pending_index_rebuilds
-               SET attempts   = attempts + 1,
-                   last_error = ?,
-                   updated_at = ?,
-                   status     = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END
-             WHERE user_id = ? AND topic = ? AND generation = ? AND status = 'pending'
-            """,
-            (str(error)[:_MAX_ERROR_CHARS], now, MAX_ATTEMPTS, user_id, topic, generation),
-        )
-        conn.commit()
+        with write_tx(get_db()) as conn:
+            if generation is None:
+                # Legacy/direct scheduler with no marker: make its failure visible
+                # but never charge an existing row that it cannot prove it owns.
+                generation = uuid.uuid4().hex
+                conn.execute("""INSERT INTO pending_index_rebuilds
+                    (user_id,topic,generation,reason,created_at,updated_at) VALUES (?,?,?,'failure',?,?)
+                    ON CONFLICT(user_id,topic) DO NOTHING""", (user_id, topic, generation, now, now))
+            conn.execute(
+                """
+                UPDATE pending_index_rebuilds
+                   SET attempts   = attempts + 1,
+                       last_error = ?,
+                       updated_at = ?,
+                       status     = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END
+                 WHERE user_id = ? AND topic = ? AND generation = ? AND status = 'pending'
+                """,
+                (str(error)[:_MAX_ERROR_CHARS], now, MAX_ATTEMPTS, user_id, topic, generation),
+            )
     except Exception as exc:
-        conn.rollback()
         logger.warning("Could not record rebuild failure %s/%s: %s", user_id, topic, exc)
 
 
@@ -205,9 +197,9 @@ def list_pending(*, status: str | None = None, limit: int = 100) -> list[dict]:
     out = []
     for row in rows:
         item = dict(row)
-        item["updated_at_iso"] = time.strftime(
-            "%Y-%m-%dT%H:%M:%S", time.localtime(item.get("updated_at") or 0)
-        )
+        item["updated_at_iso"] = datetime.fromtimestamp(
+            float(item.get("updated_at") or 0), tz=timezone.utc
+        ).isoformat(timespec="seconds")
         out.append(item)
     return out
 

@@ -540,7 +540,7 @@ def test_list_sessions_by_topic_includes_sessions_beyond_50_with_questions(isola
             "UPDATE sessions SET created_at = ? WHERE session_id = ?",
             (f"2026-01-01 00:{idx:02d}:00", sid),
         )
-    database.get_db().commit()
+        database.get_db().commit()
 
     listed = sessions.list_sessions_by_topic("golang", user_id="u1", limit=50)
     assert len(listed) == 50

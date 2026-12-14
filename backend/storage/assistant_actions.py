@@ -2,7 +2,7 @@
 import json
 import uuid
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, write_tx
 
 
 def create_action(user_id: str, mode: str, topic: str | None) -> str:
@@ -10,10 +10,8 @@ def create_action(user_id: str, mode: str, topic: str | None) -> str:
     run_id = get_run_id()
     turn_id = run_id if run_id.startswith("assistant-") else ""
     action_id = uuid.uuid5(uuid.NAMESPACE_URL, f"assistant:{user_id}:{turn_id}").hex if turn_id else uuid.uuid4().hex
-    conn = get_db()
-    with conn:
+    with write_tx(get_db(), immediate=bool(turn_id)) as conn:
         if turn_id:
-            conn.execute("BEGIN IMMEDIATE")
             if not conn.execute("SELECT 1 FROM assistant_turns WHERE turn_id=? AND user_id=? AND status='running'",(turn_id,user_id)).fetchone():
                 raise LookupError("助手执行已结束或清除")
         existing=conn.execute("SELECT mode,topic FROM assistant_actions WHERE action_id=? AND user_id=?",(action_id,user_id)).fetchone()
@@ -39,9 +37,7 @@ def record_result(action_id: str, user_id: str, succeeded: bool, session_id: str
     creation exactly-once. Replayed identical receipts are harmless, conflicting
     receipts fail instead of overwriting history.
     """
-    conn = get_db()
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         row = conn.execute(
             "SELECT * FROM assistant_actions WHERE action_id=? AND user_id=?",
             (action_id, user_id),

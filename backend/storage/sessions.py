@@ -1,11 +1,14 @@
 """面试记录持久化 (SQLite)."""
 import json
+import logging
 import math
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, write_tx
 from backend.utils.question_text import question_text_key
+
+logger = logging.getLogger("uvicorn")
 
 
 def _utc_now() -> datetime:
@@ -54,8 +57,7 @@ def new_session_id() -> str:
 def create_session(session_id: str, mode: str, topic: str | None = None,
                    questions: list | None = None, meta: dict | None = None, *, user_id: str,
                    task_claim: tuple[str, str] | None = None):
-    conn = get_db()
-    with conn:
+    with write_tx(get_db()) as conn:
         conn.execute(
             "INSERT INTO sessions (session_id, mode, topic, meta, questions, user_id) VALUES (?, ?, ?, ?, ?, ?)",
             (session_id, mode, topic, json.dumps(meta or {}, ensure_ascii=False),
@@ -79,7 +81,6 @@ def append_messages(session_id: str, messages: list[dict], *, user_id: str) -> b
     if not messages:
         return True
 
-    conn = get_db()
     now = _utc_now_iso()
     encoded = [
         json.dumps(
@@ -93,13 +94,13 @@ def append_messages(session_id: str, messages: list[dict], *, user_id: str) -> b
         for message in messages
     ]
     inserts = ", ".join("'$[#]', json(?)" for _ in encoded)
-    cursor = conn.execute(
-        "UPDATE sessions SET transcript = json_insert("
-        f"COALESCE(NULLIF(transcript, ''), '[]'), {inserts}), "
-        "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ?",
-        [*encoded, session_id, user_id],
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            "UPDATE sessions SET transcript = json_insert("
+            f"COALESCE(NULLIF(transcript, ''), '[]'), {inserts}), "
+            "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ?",
+            [*encoded, session_id, user_id],
+        )
     return cursor.rowcount > 0
 
 
@@ -117,7 +118,7 @@ def _encoded_batch_transcript(conn, session_id: str, user_id: str, answers: list
     ).fetchone()
     if not row:
         return None
-    questions = json.loads(row["questions"])
+    questions = json.loads(row["questions"] or "[]")
     answer_map = {}
     for answer_row in answers or []:
         if not isinstance(answer_row, dict):
@@ -162,23 +163,21 @@ def save_drill_answers(
     evaluation_token: str | None = None,
 ) -> bool:
     """Save canonical Q&A pairs, fenced to the active evaluation generation."""
-    conn = get_db()
-    encoded = _encoded_batch_transcript(conn, session_id, user_id, answers)
-    if encoded is None:
-        return False
-
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
     where = "session_id = ? AND user_id = ?"
-    params = [encoded, session_id, user_id]
-    if evaluation_token is not None:
-        where += f" AND json_extract({doc}, '$.evaluation_claim_token') = ?"
-        params.append(evaluation_token)
-    cursor = conn.execute(
-        "UPDATE sessions SET transcript = ?, updated_at = CURRENT_TIMESTAMP "
-        f"WHERE {where}",
-        params,
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        encoded = _encoded_batch_transcript(conn, session_id, user_id, answers)
+        if encoded is None:
+            return False
+        params = [encoded, session_id, user_id]
+        if evaluation_token is not None:
+            where += f" AND json_extract({doc}, '$.evaluation_claim_token') = ?"
+            params.append(evaluation_token)
+        cursor = conn.execute(
+            "UPDATE sessions SET transcript = ?, updated_at = CURRENT_TIMESTAMP "
+            f"WHERE {where}",
+            params,
+        )
     return cursor.rowcount > 0
 
 
@@ -186,7 +185,6 @@ def save_review(session_id: str, review: str, scores: list = None,
                 weak_points: list = None, overall: dict = None, *, user_id: str,
                 evaluation_token: str | None = None, answers: list[dict] | None = None) -> bool:
     """Optionally publish replacement answers together with their scored review."""
-    conn = get_db()
     where = "session_id = ? AND user_id = ?"
     columns = "review = ?, scores = ?, weak_points = ?, overall = ?"
     params = [
@@ -194,22 +192,22 @@ def save_review(session_id: str, review: str, scores: list = None,
         json.dumps(weak_points or [], ensure_ascii=False),
         json.dumps(overall or {}, ensure_ascii=False),
     ]
-    if answers is not None:
-        encoded = _encoded_batch_transcript(conn, session_id, user_id, answers)
-        if encoded is None:
-            return False
-        columns += ", transcript = ?"
-        params.append(encoded)
-    params.extend((session_id, user_id))
-    if evaluation_token is not None:
-        where += " AND json_extract(COALESCE(NULLIF(meta, ''), '{}'), '$.evaluation_claim_token') = ?"
-        params.append(evaluation_token)
-    cursor = conn.execute(
-        f"UPDATE sessions SET {columns}, updated_at = CURRENT_TIMESTAMP "
-        f"WHERE {where}",
-        params,
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        if answers is not None:
+            encoded = _encoded_batch_transcript(conn, session_id, user_id, answers)
+            if encoded is None:
+                return False
+            columns += ", transcript = ?"
+            params.append(encoded)
+        params.extend((session_id, user_id))
+        if evaluation_token is not None:
+            where += " AND json_extract(COALESCE(NULLIF(meta, ''), '{}'), '$.evaluation_claim_token') = ?"
+            params.append(evaluation_token)
+        cursor = conn.execute(
+            f"UPDATE sessions SET {columns}, updated_at = CURRENT_TIMESTAMP "
+            f"WHERE {where}",
+            params,
+        )
     return cursor.rowcount > 0
 
 
@@ -222,23 +220,22 @@ def save_drill_progress(session_id: str, current_index: int,
     written) are read-only: a late progress POST (e.g. the frontend's unload
     flush racing the evaluation) must not overwrite their stored progress.
     """
-    conn = get_db()
     progress = {
         "current_index": current_index,
         "partial_answers": {str(k): v for k, v in (partial_answers or {}).items()},
         "hints": {str(k): v for k, v in (hints or {}).items()},
         "updated_at": _utc_now_iso(),
     }
-    cursor = conn.execute(
-        "UPDATE sessions SET meta = json_set(COALESCE(NULLIF(meta, ''), '{}'), "
-        "'$.progress', json(?)), updated_at = CURRENT_TIMESTAMP "
-        "WHERE session_id = ? AND user_id = ? AND (review IS NULL OR review = '')",
-        (json.dumps(progress, ensure_ascii=False), session_id, user_id),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            "UPDATE sessions SET meta = json_set(COALESCE(NULLIF(meta, ''), '{}'), "
+            "'$.progress', json(?)), updated_at = CURRENT_TIMESTAMP "
+            "WHERE session_id = ? AND user_id = ? AND (review IS NULL OR review = '')",
+            (json.dumps(progress, ensure_ascii=False), session_id, user_id),
+        )
     if cursor.rowcount > 0:
         return True
-    return conn.execute(
+    return get_db().execute(
         "SELECT 1 FROM sessions WHERE session_id = ? AND user_id = ?",
         (session_id, user_id),
     ).fetchone() is not None
@@ -356,24 +353,24 @@ def try_claim_session_sync(
         params.append(evaluation_stale_before)
     params.append(resume_turn_stale_before)
     params.append(stale_before)
-    cursor = conn.execute(
-        f"""
-        UPDATE sessions
-        SET meta = {claim_doc},
-            updated_at = CURRENT_TIMESTAMP
-        WHERE session_id = ? AND user_id = ?
-          AND json_extract({doc}, '$.synced_at') IS NULL
-          {evaluation_gate}
-          AND (
-            mode != 'resume'
-            OR json_extract({doc}, '$.resume_turn_claim_token') IS NULL
-            OR {_stale_lease_sql(doc, 'resume_turn_claimed_at')}
-          )
-          AND {_stale_lease_sql(doc, 'sync_claimed_at')}
-        """,
-        params,
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"""
+            UPDATE sessions
+            SET meta = {claim_doc},
+                updated_at = CURRENT_TIMESTAMP
+            WHERE session_id = ? AND user_id = ?
+              AND json_extract({doc}, '$.synced_at') IS NULL
+              {evaluation_gate}
+              AND (
+                mode != 'resume'
+                OR json_extract({doc}, '$.resume_turn_claim_token') IS NULL
+                OR {_stale_lease_sql(doc, 'resume_turn_claimed_at')}
+              )
+              AND {_stale_lease_sql(doc, 'sync_claimed_at')}
+            """,
+            params,
+        )
     return claim_token if cursor.rowcount > 0 else None
 
 
@@ -444,15 +441,15 @@ def mark_session_sync_step(session_id: str, step: str, *, user_id: str,
             "completed_at": completed_at,
             "result": result,
         }, ensure_ascii=False)]
-    cursor = conn.execute(
-        f"UPDATE sessions SET meta = json_set({doc}, '$.sync_steps', "
-        f"json_patch(COALESCE(json_extract({doc}, '$.sync_steps'), '{{}}'), "
-        f"json_object(?, {value_sql}))), updated_at = CURRENT_TIMESTAMP "
-        "WHERE session_id = ? AND user_id = ? "
-        f"AND json_extract({doc}, '$.sync_claim_token') = ?",
-        (step, *value_params, session_id, user_id, claim_token),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE sessions SET meta = json_set({doc}, '$.sync_steps', "
+            f"json_patch(COALESCE(json_extract({doc}, '$.sync_steps'), '{{}}'), "
+            f"json_object(?, {value_sql}))), updated_at = CURRENT_TIMESTAMP "
+            "WHERE session_id = ? AND user_id = ? "
+            f"AND json_extract({doc}, '$.sync_claim_token') = ?",
+            (step, *value_params, session_id, user_id, claim_token),
+        )
     return cursor.rowcount > 0
 
 
@@ -500,17 +497,16 @@ def mark_session_synced(session_id: str, *, user_id: str, claim_token: str) -> b
     """
     if not claim_token:
         return False
-    conn = get_db()
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
-    cursor = conn.execute(
-        f"UPDATE sessions SET meta = json_remove(json_set({doc}, "
-        "'$.synced_at', ?), '$.sync_claimed_at', '$.sync_claim_token', "
-        "'$.sync_pending_at'), "
-        "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
-        f"AND json_extract({doc}, '$.sync_claim_token') = ?",
-        (_utc_now_iso(), session_id, user_id, claim_token),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE sessions SET meta = json_remove(json_set({doc}, "
+            "'$.synced_at', ?), '$.sync_claimed_at', '$.sync_claim_token', "
+            "'$.sync_pending_at'), "
+            "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
+            f"AND json_extract({doc}, '$.sync_claim_token') = ?",
+            (_utc_now_iso(), session_id, user_id, claim_token),
+        )
     return cursor.rowcount > 0
 
 
@@ -518,16 +514,15 @@ def release_session_sync_claim(session_id: str, *, user_id: str, claim_token: st
     """Release a failed claim only while this worker still owns it."""
     if not claim_token:
         return False
-    conn = get_db()
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
-    cursor = conn.execute(
-        f"UPDATE sessions SET meta = json_remove({doc}, "
-        "'$.sync_claimed_at', '$.sync_claim_token'), updated_at = CURRENT_TIMESTAMP "
-        "WHERE session_id = ? AND user_id = ? "
-        f"AND json_extract({doc}, '$.sync_claim_token') = ?",
-        (session_id, user_id, claim_token),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE sessions SET meta = json_remove({doc}, "
+            "'$.sync_claimed_at', '$.sync_claim_token'), updated_at = CURRENT_TIMESTAMP "
+            "WHERE session_id = ? AND user_id = ? "
+            f"AND json_extract({doc}, '$.sync_claim_token') = ?",
+            (session_id, user_id, claim_token),
+        )
     return cursor.rowcount > 0
 
 
@@ -546,19 +541,18 @@ def clear_unstarted_sync_pending(session_id: str, *, user_id: str) -> bool:
     sync claim, and no terminal ``synced_at``. Under those conditions no
     side-effect counter can be double-applied by letting the evaluation re-run.
     """
-    conn = get_db()
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
-    cursor = conn.execute(
-        f"UPDATE sessions SET meta = json_remove({doc}, '$.sync_pending_at'), "
-        "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
-        f"AND json_extract({doc}, '$.sync_pending_at') IS NOT NULL "
-        f"AND json_extract({doc}, '$.synced_at') IS NULL "
-        f"AND json_extract({doc}, '$.sync_claim_token') IS NULL "
-        "AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE("
-        f"json_extract({doc}, '$.sync_steps'), '{{}}')))",
-        (session_id, user_id),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE sessions SET meta = json_remove({doc}, '$.sync_pending_at'), "
+            "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
+            f"AND json_extract({doc}, '$.sync_pending_at') IS NOT NULL "
+            f"AND json_extract({doc}, '$.synced_at') IS NULL "
+            f"AND json_extract({doc}, '$.sync_claim_token') IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE("
+            f"json_extract({doc}, '$.sync_steps'), '{{}}')))",
+            (session_id, user_id),
+        )
     return cursor.rowcount > 0
 
 
@@ -573,18 +567,17 @@ def abort_session_sync_claim(
     """
     if not claim_token:
         return False
-    conn = get_db()
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
-    cursor = conn.execute(
-        f"UPDATE sessions SET meta = json_remove({doc}, "
-        "'$.sync_claimed_at', '$.sync_claim_token', '$.sync_pending_at'), "
-        "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
-        f"AND json_extract({doc}, '$.sync_claim_token') = ? "
-        "AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE("
-        f"json_extract({doc}, '$.sync_steps'), '{{}}')))",
-        (session_id, user_id, claim_token),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE sessions SET meta = json_remove({doc}, "
+            "'$.sync_claimed_at', '$.sync_claim_token', '$.sync_pending_at'), "
+            "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
+            f"AND json_extract({doc}, '$.sync_claim_token') = ? "
+            "AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE("
+            f"json_extract({doc}, '$.sync_steps'), '{{}}')))",
+            (session_id, user_id, claim_token),
+        )
     return cursor.rowcount > 0
 
 
@@ -621,37 +614,37 @@ def try_claim_resume_turn(session_id: str, *, user_id: str) -> str | None:
         f"json_set(json_set({claimed_doc}, '$.resume_turn_claimed_at', ?), "
         "'$.resume_turn_claim_token', ?)"
     )
-    cursor = conn.execute(
-        f"""
-        UPDATE sessions
-        SET meta = {claimed_doc}, updated_at = CURRENT_TIMESTAMP
-        WHERE session_id = ? AND user_id = ? AND mode = 'resume'
-          AND (review IS NULL OR review = '')
-          AND json_extract({doc}, '$.sync_pending_at') IS NULL
-          AND NOT EXISTS (
-            SELECT 1 FROM json_each(
-              COALESCE(json_extract({doc}, '$.sync_steps'), '{{}}')
-            )
-          )
-          AND (
-            json_extract({doc}, '$.evaluation_claim_token') IS NULL
-            OR {_stale_lease_sql(doc, 'evaluation_claimed_at')}
-          )
-          AND (
-            json_extract({doc}, '$.sync_claim_token') IS NULL
-            OR {_stale_lease_sql(doc, 'sync_claimed_at')}
-          )
-          AND (
-            json_extract({doc}, '$.resume_turn_claim_token') IS NULL
-            OR {_stale_lease_sql(doc, 'resume_turn_claimed_at')}
-          )
-        """,
-        (
-            claimed_at, claim_token, session_id, user_id,
-            evaluation_stale_before, sync_stale_before, turn_stale_before,
-        ),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"""
+            UPDATE sessions
+            SET meta = {claimed_doc}, updated_at = CURRENT_TIMESTAMP
+            WHERE session_id = ? AND user_id = ? AND mode = 'resume'
+              AND (review IS NULL OR review = '')
+              AND json_extract({doc}, '$.sync_pending_at') IS NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM json_each(
+                  COALESCE(json_extract({doc}, '$.sync_steps'), '{{}}')
+                )
+              )
+              AND (
+                json_extract({doc}, '$.evaluation_claim_token') IS NULL
+                OR {_stale_lease_sql(doc, 'evaluation_claimed_at')}
+              )
+              AND (
+                json_extract({doc}, '$.sync_claim_token') IS NULL
+                OR {_stale_lease_sql(doc, 'sync_claimed_at')}
+              )
+              AND (
+                json_extract({doc}, '$.resume_turn_claim_token') IS NULL
+                OR {_stale_lease_sql(doc, 'resume_turn_claimed_at')}
+              )
+            """,
+            (
+                claimed_at, claim_token, session_id, user_id,
+                evaluation_stale_before, sync_stale_before, turn_stale_before,
+            ),
+        )
     return claim_token if cursor.rowcount > 0 else None
 
 
@@ -663,19 +656,18 @@ def recover_session_claims() -> int:
     resume from their durable ``sync_steps`` while preventing the previous
     process generation from committing with stale tokens.
     """
-    conn = get_db()
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
-    cursor = conn.execute(
-        f"UPDATE sessions SET meta = json_remove({doc}, "
-        "'$.sync_claimed_at', '$.sync_claim_token', "
-        "'$.evaluation_claimed_at', '$.evaluation_claim_token', "
-        "'$.resume_turn_claimed_at', '$.resume_turn_claim_token'), "
-        "updated_at = CURRENT_TIMESTAMP "
-        f"WHERE json_extract({doc}, '$.sync_claim_token') IS NOT NULL "
-        f"OR json_extract({doc}, '$.evaluation_claim_token') IS NOT NULL "
-        f"OR json_extract({doc}, '$.resume_turn_claim_token') IS NOT NULL"
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE sessions SET meta = json_remove({doc}, "
+            "'$.sync_claimed_at', '$.sync_claim_token', "
+            "'$.evaluation_claimed_at', '$.evaluation_claim_token', "
+            "'$.resume_turn_claimed_at', '$.resume_turn_claim_token'), "
+            "updated_at = CURRENT_TIMESTAMP "
+            f"WHERE json_extract({doc}, '$.sync_claim_token') IS NOT NULL "
+            f"OR json_extract({doc}, '$.evaluation_claim_token') IS NOT NULL "
+            f"OR json_extract({doc}, '$.resume_turn_claim_token') IS NOT NULL"
+        )
     return int(cursor.rowcount)
 
 
@@ -685,17 +677,16 @@ def renew_resume_turn_claim(
     """Refresh an owned resume-turn lease without changing its fencing token."""
     if not claim_token:
         return False
-    conn = get_db()
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
-    cursor = conn.execute(
-        f"UPDATE sessions SET meta = json_set({doc}, "
-        "'$.resume_turn_claimed_at', ?), updated_at = CURRENT_TIMESTAMP "
-        "WHERE session_id = ? AND user_id = ? AND mode = 'resume' "
-        "AND (review IS NULL OR review = '') "
-        f"AND json_extract({doc}, '$.resume_turn_claim_token') = ?",
-        (_utc_now_iso(), session_id, user_id, claim_token),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE sessions SET meta = json_set({doc}, "
+            "'$.resume_turn_claimed_at', ?), updated_at = CURRENT_TIMESTAMP "
+            "WHERE session_id = ? AND user_id = ? AND mode = 'resume' "
+            "AND (review IS NULL OR review = '') "
+            f"AND json_extract({doc}, '$.resume_turn_claim_token') = ?",
+            (_utc_now_iso(), session_id, user_id, claim_token),
+        )
     return cursor.rowcount > 0
 
 
@@ -744,16 +735,16 @@ def commit_resume_turn(
     if is_finished is not None:
         meta_expr = f"json_set({meta_expr}, '$.resume_is_finished', json(?))"
         state_params.append("true" if is_finished else "false")
-    cursor = conn.execute(
-        "UPDATE sessions SET transcript = json_insert("
-        f"COALESCE(NULLIF(transcript, ''), '[]'), {inserts}), "
-        f"meta = {meta_expr}, updated_at = CURRENT_TIMESTAMP "
-        "WHERE session_id = ? AND user_id = ? AND mode = 'resume' "
-        "AND (review IS NULL OR review = '') "
-        f"AND json_extract({doc}, '$.resume_turn_claim_token') = ?",
-        [*encoded, *state_params, session_id, user_id, claim_token],
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            "UPDATE sessions SET transcript = json_insert("
+            f"COALESCE(NULLIF(transcript, ''), '[]'), {inserts}), "
+            f"meta = {meta_expr}, updated_at = CURRENT_TIMESTAMP "
+            "WHERE session_id = ? AND user_id = ? AND mode = 'resume' "
+            "AND (review IS NULL OR review = '') "
+            f"AND json_extract({doc}, '$.resume_turn_claim_token') = ?",
+            [*encoded, *state_params, session_id, user_id, claim_token],
+        )
     return cursor.rowcount > 0
 
 
@@ -789,19 +780,19 @@ def replace_resume_reply(
         {"role": "assistant", "content": assistant_message, "time": now},
         ensure_ascii=False,
     )
-    cursor = conn.execute(
-        f"UPDATE sessions SET transcript = json_set({transcript}, '$[#-1]', json(?)), "
-        f"meta = {meta_expr}, updated_at = CURRENT_TIMESTAMP "
-        "WHERE session_id = ? AND user_id = ? AND mode = 'resume' "
-        "AND (review IS NULL OR review = '') "
-        f"AND json_extract({doc}, '$.resume_turn_claim_token') = ? "
-        f"AND json_extract({transcript}, '$[#-1].role') = 'assistant' "
-        f"AND json_extract({transcript}, '$[#-2].role') = 'user' "
-        f"AND json_extract({transcript}, '$[#-2].content') = ?",
-        [replacement, *state_params, session_id, user_id, claim_token,
-         expected_user_message],
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE sessions SET transcript = json_set({transcript}, '$[#-1]', json(?)), "
+            f"meta = {meta_expr}, updated_at = CURRENT_TIMESTAMP "
+            "WHERE session_id = ? AND user_id = ? AND mode = 'resume' "
+            "AND (review IS NULL OR review = '') "
+            f"AND json_extract({doc}, '$.resume_turn_claim_token') = ? "
+            f"AND json_extract({transcript}, '$[#-1].role') = 'assistant' "
+            f"AND json_extract({transcript}, '$[#-2].role') = 'user' "
+            f"AND json_extract({transcript}, '$[#-2].content') = ?",
+            [replacement, *state_params, session_id, user_id, claim_token,
+             expected_user_message],
+        )
     return cursor.rowcount > 0
 
 
@@ -811,17 +802,16 @@ def release_resume_turn_claim(
     """Release a resume turn claim only while this worker owns its token."""
     if not claim_token:
         return False
-    conn = get_db()
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
-    cursor = conn.execute(
-        f"UPDATE sessions SET meta = json_remove({doc}, "
-        "'$.resume_turn_claimed_at', '$.resume_turn_claim_token'), "
-        "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
-        "AND mode = 'resume' "
-        f"AND json_extract({doc}, '$.resume_turn_claim_token') = ?",
-        (session_id, user_id, claim_token),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE sessions SET meta = json_remove({doc}, "
+            "'$.resume_turn_claimed_at', '$.resume_turn_claim_token'), "
+            "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
+            "AND mode = 'resume' "
+            f"AND json_extract({doc}, '$.resume_turn_claim_token') = ?",
+            (session_id, user_id, claim_token),
+        )
     return cursor.rowcount > 0
 
 
@@ -838,30 +828,28 @@ def withdraw_resume_user_tail(
     """
     if not claim_token:
         return False
-    conn = get_db()
     transcript = "COALESCE(NULLIF(transcript, ''), '[]')"
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
     meta_expr = (
         f"json_remove({doc}, '$.resume_turn_claimed_at', "
         "'$.resume_turn_claim_token')"
     )
-    cursor = conn.execute(
-        f"UPDATE sessions SET transcript = json_remove({transcript}, '$[#-1]'), "
-        f"meta = {meta_expr}, updated_at = CURRENT_TIMESTAMP "
-        "WHERE session_id = ? AND user_id = ? AND mode = 'resume' "
-        "AND (review IS NULL OR review = '') "
-        f"AND json_extract({doc}, '$.resume_turn_claim_token') = ? "
-        f"AND json_extract({transcript}, '$[#-1].role') = 'user' "
-        f"AND json_extract({transcript}, '$[#-1].content') = ?",
-        (session_id, user_id, claim_token, expected_message),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE sessions SET transcript = json_remove({transcript}, '$[#-1]'), "
+            f"meta = {meta_expr}, updated_at = CURRENT_TIMESTAMP "
+            "WHERE session_id = ? AND user_id = ? AND mode = 'resume' "
+            "AND (review IS NULL OR review = '') "
+            f"AND json_extract({doc}, '$.resume_turn_claim_token') = ? "
+            f"AND json_extract({transcript}, '$[#-1].role') = 'user' "
+            f"AND json_extract({transcript}, '$[#-1].content') = ?",
+            (session_id, user_id, claim_token, expected_message),
+        )
     return cursor.rowcount > 0
 
 
 def try_claim_session_evaluation(session_id: str, *, user_id: str) -> str | None:
     """Claim report generation so concurrent /end calls cannot race writes."""
-    conn = get_db()
     now = _utc_now()
     claim_token = uuid.uuid4().hex
     stale_before = (now - timedelta(seconds=EVALUATION_CLAIM_TTL_SECONDS)).isoformat()
@@ -877,30 +865,30 @@ def try_claim_session_evaluation(session_id: str, *, user_id: str) -> str | None
         f"json_remove({doc}, '$.sync_claimed_at', '$.sync_claim_token', "
         "'$.resume_turn_claimed_at', '$.resume_turn_claim_token')"
     )
-    cursor = conn.execute(
-        f"UPDATE sessions SET meta = json_set(json_set({evaluation_doc}, "
-        "'$.evaluation_claimed_at', ?), '$.evaluation_claim_token', ?), "
-        "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
-        f"AND {_stale_lease_sql(doc, 'evaluation_claimed_at')} "
-        f"AND {_stale_lease_sql(doc, 'sync_claimed_at')} "
-        f"AND (mode != 'resume' "
-        f"OR json_extract({doc}, '$.resume_turn_claim_token') IS NULL "
-        f"OR {_stale_lease_sql(doc, 'resume_turn_claimed_at')}) "
-        f"AND (mode != 'resume' "
-        f"OR COALESCE(json_extract(COALESCE(NULLIF(transcript, ''), '[]'), "
-        f"'$[#-1].role'), '') != 'user') "
-        # Drill/JD recovery must use the persisted scores until every prior
-        # side-effect step is complete. Resume can re-enter through its graph;
-        # its profile operation marker remains idempotent across retries.
-        f"AND (mode = 'resume' "
-        f"OR json_extract({doc}, '$.synced_at') IS NOT NULL "
-        f"OR (json_extract({doc}, '$.sync_pending_at') IS NULL AND NOT EXISTS ("
-        f"SELECT 1 FROM json_each(COALESCE(json_extract({doc}, '$.sync_steps'), '{{}}'))"
-        f")))",
-        (now.isoformat(), claim_token, session_id, user_id,
-         stale_before, sync_stale_before, resume_turn_stale_before),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE sessions SET meta = json_set(json_set({evaluation_doc}, "
+            "'$.evaluation_claimed_at', ?), '$.evaluation_claim_token', ?), "
+            "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
+            f"AND {_stale_lease_sql(doc, 'evaluation_claimed_at')} "
+            f"AND {_stale_lease_sql(doc, 'sync_claimed_at')} "
+            f"AND (mode != 'resume' "
+            f"OR json_extract({doc}, '$.resume_turn_claim_token') IS NULL "
+            f"OR {_stale_lease_sql(doc, 'resume_turn_claimed_at')}) "
+            f"AND (mode != 'resume' "
+            f"OR COALESCE(json_extract(COALESCE(NULLIF(transcript, ''), '[]'), "
+            f"'$[#-1].role'), '') != 'user') "
+            # Drill/JD recovery must use the persisted scores until every prior
+            # side-effect step is complete. Resume can re-enter through its graph;
+            # its profile operation marker remains idempotent across retries.
+            f"AND (mode = 'resume' "
+            f"OR json_extract({doc}, '$.synced_at') IS NOT NULL "
+            f"OR (json_extract({doc}, '$.sync_pending_at') IS NULL AND NOT EXISTS ("
+            f"SELECT 1 FROM json_each(COALESCE(json_extract({doc}, '$.sync_steps'), '{{}}'))"
+            f")))",
+            (now.isoformat(), claim_token, session_id, user_id,
+             stale_before, sync_stale_before, resume_turn_stale_before),
+        )
     return claim_token if cursor.rowcount > 0 else None
 
 
@@ -909,16 +897,15 @@ def release_session_evaluation_claim(session_id: str, *, user_id: str,
     """Release only the evaluation generation still owned by this worker."""
     if not claim_token:
         return False
-    conn = get_db()
     doc = "COALESCE(NULLIF(meta, ''), '{}')"
-    cursor = conn.execute(
-        f"UPDATE sessions SET meta = json_remove({doc}, "
-        "'$.evaluation_claimed_at', '$.evaluation_claim_token'), "
-        "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
-        f"AND json_extract({doc}, '$.evaluation_claim_token') = ?",
-        (session_id, user_id, claim_token),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE sessions SET meta = json_remove({doc}, "
+            "'$.evaluation_claimed_at', '$.evaluation_claim_token'), "
+            "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ? "
+            f"AND json_extract({doc}, '$.evaluation_claim_token') = ?",
+            (session_id, user_id, claim_token),
+        )
     return cursor.rowcount > 0
 
 
@@ -931,18 +918,17 @@ def get_session(session_id: str, *, user_id: str) -> dict | None:
     if not row:
         return None
     result = dict(row)
-    result["transcript"] = json.loads(result["transcript"])
-    result["meta"] = json.loads(result.get("meta", "{}") or "{}")
-    result["questions"] = json.loads(result.get("questions", "[]"))
-    result["scores"] = json.loads(result["scores"])
-    result["weak_points"] = json.loads(result["weak_points"])
-    result["overall"] = json.loads(result.get("overall", "{}") or "{}")
-    result["reference_answers"] = json.loads(result.get("reference_answers", "{}") or "{}")
+    result["transcript"] = json.loads(result.get("transcript") or "[]")
+    result["meta"] = json.loads(result.get("meta") or "{}")
+    result["questions"] = json.loads(result.get("questions") or "[]")
+    result["scores"] = json.loads(result.get("scores") or "[]")
+    result["weak_points"] = json.loads(result.get("weak_points") or "[]")
+    result["overall"] = json.loads(result.get("overall") or "{}")
+    result["reference_answers"] = json.loads(result.get("reference_answers") or "{}")
     return result
 
 
 def mark_resume_session_initialized(session_id: str, *, user_id: str) -> bool:
-    conn = get_db()
     from backend.training_runs import current_claim
     import time
     claim = current_claim()
@@ -954,16 +940,16 @@ def mark_resume_session_initialized(session_id: str, *, user_id: str) -> bool:
             return False
         fence = " AND EXISTS (SELECT 1 FROM ai_runs WHERE run_id=? AND user_id=? AND session_id=? AND status='running' AND claim_token=? AND claim_until>?)"
         params.extend([run_id, user_id, session_id, token, time.time()])
-    cur = conn.execute(
-        "UPDATE sessions SET meta = json_set("
-        "COALESCE(NULLIF(meta, ''), '{}'), "
-        "'$.initialization_status', 'ready', "
-        "'$.resume_phase', 'greeting', "
-        "'$.resume_is_finished', json('false')"
-        "), updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ?" + fence,
-        params,
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "UPDATE sessions SET meta = json_set("
+            "COALESCE(NULLIF(meta, ''), '{}'), "
+            "'$.initialization_status', 'ready', "
+            "'$.resume_phase', 'greeting', "
+            "'$.resume_is_finished', json('false')"
+            "), updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ?" + fence,
+            params,
+        )
     return cur.rowcount > 0
 
 
@@ -1265,94 +1251,83 @@ def discard_unready_resume(conn, session_id: str, user_id: str) -> bool:
 
 
 def delete_session(session_id: str, *, user_id: str, initialization_failure=False) -> bool:
-    conn = get_db()
-    if conn.in_transaction:
-        conn.rollback()
-    try:
+    deleted = False
+    with write_tx(get_db(), immediate=True) as conn:
         # Lock the parent and its dependents together.  The old implementation
         # deleted the parent first, so a failure while deleting a companion row
         # could leave an orphan even though the API returned an error.
-        conn.execute("BEGIN IMMEDIATE")
         if initialization_failure:
-            discarded = discard_unready_resume(conn, session_id, user_id)
-            conn.commit()
-            if discarded:
-                _cleanup_deleted_session_checkpoints(session_id)
-            return discarded
-        parent = conn.execute(
-            "SELECT review FROM sessions WHERE session_id = ? AND user_id = ?",
-            (session_id, user_id),
-        ).fetchone()
-        if parent is None:
-            conn.rollback()
-            return False
-
-        from backend.storage.integrity import assert_owned_child_rows
-
-        assert_owned_child_rows(
-            conn,
-            table="live_sessions",
-            key_column="session_id",
-            key_value=session_id,
-            user_id=user_id,
-        )
-        assert_owned_child_rows(
-            conn,
-            table="rag_metrics",
-            key_column="session_id",
-            key_value=session_id,
-            user_id=user_id,
-        )
-
-        # These are true dependent rows.  Favorites and memory_vectors are
-        # intentionally retained as snapshots/long-term memory.
-        conn.execute(
-            "DELETE FROM live_sessions WHERE session_id = ? AND user_id = ?",
-            (session_id, user_id),
-        )
-        conn.execute(
-            "DELETE FROM rag_metrics WHERE session_id = ? AND user_id = ?",
-            (session_id, user_id),
-        )
-        if _table_present(conn, "assistant_actions"):
-            conn.execute(
-                "UPDATE assistant_actions SET session_id = NULL WHERE session_id = ? AND user_id = ?",
+            deleted = discard_unready_resume(conn, session_id, user_id)
+        else:
+            parent = conn.execute(
+                "SELECT review FROM sessions WHERE session_id = ? AND user_id = ?",
                 (session_id, user_id),
-            )
-        if parent["review"] and _table_present(conn, "training_tasks"):
-            # Record completion provenance in task JSON before ON DELETE SET NULL
-            # clears training_tasks.session_id.
-            conn.execute(
-                "UPDATE training_tasks SET data = json_set("
-                "COALESCE(NULLIF(data, ''), '{}'), "
-                "'$.completed_before_session_delete', json('true'), "
-                "'$.deleted_session_id', ?"
-                ") WHERE session_id = ? AND user_id = ?",
-                (session_id, session_id, user_id),
-            )
-        # Run events contain previews of this same user artifact. Keep the
-        # idempotency tombstone so a replay cannot recreate a deleted session,
-        # but remove duplicated content alongside the explicit session delete.
-        if _table_present(conn, "ai_runs"):
-            if _table_present(conn, "ai_run_events"):
-                conn.execute("DELETE FROM ai_run_events WHERE run_id IN (SELECT run_id FROM ai_runs WHERE session_id=? AND user_id=?)", (session_id, user_id))
-            conn.execute("UPDATE ai_runs SET status='deleted',result=NULL,payload='{}',snapshot='{}',error='该训练记录已删除',updated_at=CURRENT_TIMESTAMP WHERE session_id=? AND user_id=?", (session_id, user_id))
-        if _table_present(conn, "assistant_turns"):
-            from backend.storage.assistant_turns import redact_session
-            redact_session(conn, session_id, user_id)
-        cursor = conn.execute(
-            "DELETE FROM sessions WHERE session_id = ? AND user_id = ?",
-            (session_id, user_id),
-        )
-        if cursor.rowcount != 1:
-            raise RuntimeError("session disappeared during atomic delete")
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+            ).fetchone()
+            if parent is not None:
+                from backend.storage.integrity import assert_owned_child_rows
 
-    _cleanup_deleted_session_checkpoints(session_id)
-    return True
+                assert_owned_child_rows(
+                    conn,
+                    table="live_sessions",
+                    key_column="session_id",
+                    key_value=session_id,
+                    user_id=user_id,
+                )
+                assert_owned_child_rows(
+                    conn,
+                    table="rag_metrics",
+                    key_column="session_id",
+                    key_value=session_id,
+                    user_id=user_id,
+                )
+
+                # These are true dependent rows.  Favorites and memory_vectors are
+                # intentionally retained as snapshots/long-term memory.
+                conn.execute(
+                    "DELETE FROM live_sessions WHERE session_id = ? AND user_id = ?",
+                    (session_id, user_id),
+                )
+                conn.execute(
+                    "DELETE FROM rag_metrics WHERE session_id = ? AND user_id = ?",
+                    (session_id, user_id),
+                )
+                if _table_present(conn, "assistant_actions"):
+                    conn.execute(
+                        "UPDATE assistant_actions SET session_id = NULL WHERE session_id = ? AND user_id = ?",
+                        (session_id, user_id),
+                    )
+                if parent["review"] and _table_present(conn, "training_tasks"):
+                    # Record completion provenance in task JSON before ON DELETE SET NULL
+                    # clears training_tasks.session_id.
+                    conn.execute(
+                        "UPDATE training_tasks SET data = json_set("
+                        "COALESCE(NULLIF(data, ''), '{}'), "
+                        "'$.completed_before_session_delete', json('true'), "
+                        "'$.deleted_session_id', ?"
+                        ") WHERE session_id = ? AND user_id = ?",
+                        (session_id, session_id, user_id),
+                    )
+                # Run events contain previews of this same user artifact. Keep the
+                # idempotency tombstone so a replay cannot recreate a deleted session,
+                # but remove duplicated content alongside the explicit session delete.
+                if _table_present(conn, "ai_runs"):
+                    if _table_present(conn, "ai_run_events"):
+                        conn.execute("DELETE FROM ai_run_events WHERE run_id IN (SELECT run_id FROM ai_runs WHERE session_id=? AND user_id=?)", (session_id, user_id))
+                    conn.execute("UPDATE ai_runs SET status='deleted',result=NULL,payload='{}',snapshot='{}',error='该训练记录已删除',updated_at=CURRENT_TIMESTAMP WHERE session_id=? AND user_id=?", (session_id, user_id))
+                if _table_present(conn, "assistant_turns"):
+                    from backend.storage.assistant_turns import redact_session
+                    redact_session(conn, session_id, user_id)
+                cursor = conn.execute(
+                    "DELETE FROM sessions WHERE session_id = ? AND user_id = ?",
+                    (session_id, user_id),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("session disappeared during atomic delete")
+                deleted = True
+
+    if deleted:
+        _cleanup_deleted_session_checkpoints(session_id)
+    return deleted
 
 
 def list_distinct_topics(*, user_id: str) -> list[str]:
@@ -1379,11 +1354,10 @@ def get_reference_answer(session_id: str, question_id, *, user_id: str) -> str |
 
 def save_reference_answer(session_id: str, question_id, answer: str, *, user_id: str):
     """Atomically cache one answer without clobbering concurrent questions."""
-    conn = get_db()
-    conn.execute(
-        "UPDATE sessions SET reference_answers = json_patch("
-        "COALESCE(NULLIF(reference_answers, ''), '{}'), json_object(?, ?)), "
-        "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ?",
-        (str(question_id), answer or "", session_id, user_id),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        conn.execute(
+            "UPDATE sessions SET reference_answers = json_patch("
+            "COALESCE(NULLIF(reference_answers, ''), '{}'), json_object(?, ?)), "
+            "updated_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ?",
+            (str(question_id), answer or "", session_id, user_id),
+        )

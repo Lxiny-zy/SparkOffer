@@ -75,6 +75,41 @@ def test_restart_reconciles_failed_resume_with_ready_durable_session(db):
     assert ai_runs.get_run(run["run_id"], "u")["error"] is None
 
 
+def test_finish_error_publishes_a_ready_committed_session_without_restart(db):
+    action = assistant_actions.create_action("u", "topic_drill", "python")
+    run = ai_runs.create_run(
+        "u", f"action:{action}", "interview", {"mode": "topic_drill", "topic": "python"}
+    )
+    token = ai_runs.claim(run["run_id"], "u", 60)
+    marker = training_runs._CLAIM.set((run["run_id"], "u", token))
+    try:
+        create_session(
+            "ready-before-observer-error", "topic_drill", "python",
+            questions=[{"id": 1, "question": "committed question"}], user_id="u",
+        )
+    finally:
+        training_runs._CLAIM.reset(marker)
+
+    assert ai_runs.finish(
+        run["run_id"], "u", token, error="observer failed after session commit"
+    )
+    saved = ai_runs.get_run(run["run_id"], "u")
+    assert saved["status"] == "succeeded"
+    assert saved["result"]["session_id"] == "ready-before-observer-error"
+    assert saved["error"] is None
+
+    # The worker's existing failure receipt path reconciles against the durable
+    # run state and records the success instead of a false failed receipt.
+    receipt = assistant_actions.record_result(action, "u", False, None)
+    assert receipt["status"] == "succeeded"
+    assert tuple(db.execute(
+        "SELECT status,session_id FROM assistant_actions WHERE action_id=?", (action,)
+    ).fetchone()) == ("succeeded", "ready-before-observer-error")
+    assert db.execute(
+        "SELECT COUNT(*) FROM assistant_chats WHERE user_id='u'"
+    ).fetchone()[0] == 1
+
+
 def test_browser_disconnect_does_not_cancel_worker_and_events_replay(db, monkeypatch):
     async def run():
         release = asyncio.Event()

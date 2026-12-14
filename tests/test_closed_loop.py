@@ -210,7 +210,7 @@ def test_summary_list_has_one_query_and_no_artifact_payload(store):
                 json.dumps({"questions": ["x" * 10000]}),
             ),
         )
-    store.commit()
+        store.commit()
     queries = []
     store.set_trace_callback(queries.append)
     items = ai_runs.list_summaries("u")

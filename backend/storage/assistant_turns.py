@@ -3,7 +3,7 @@
 import json
 import time
 import uuid
-from backend.storage.database import get_db
+from backend.storage.database import get_db, reset_stale_transaction, write_tx
 
 
 def effect(tool):
@@ -17,7 +17,7 @@ def effect(tool):
 
 
 def ensure_tables():
-    conn = get_db()
+    conn = reset_stale_transaction(get_db())
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS assistant_turns (
       turn_id TEXT PRIMARY KEY,user_id TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'running',
@@ -29,13 +29,11 @@ def ensure_tables():
       started REAL NOT NULL,duration_ms REAL,retry_of TEXT,
       PRIMARY KEY(turn_id,step_id));
     """)
-    conn.commit()
 
 
 def create(user_id):
     turn_id = "assistant-" + uuid.uuid4().hex
-    conn = get_db()
-    with conn:
+    with write_tx(get_db()) as conn:
         conn.execute(
             "INSERT INTO assistant_turns(turn_id,user_id) VALUES(?,?)",
             (turn_id, user_id),
@@ -44,8 +42,7 @@ def create(user_id):
 
 
 def finish(turn_id, user_id, status):
-    conn = get_db()
-    with conn:
+    with write_tx(get_db()) as conn:
         conn.execute(
             "UPDATE assistant_turns SET status=?,finished_at=CURRENT_TIMESTAMP WHERE turn_id=? AND user_id=? AND status='running'",
             (status, turn_id, user_id),
@@ -57,8 +54,7 @@ def finish(turn_id, user_id, status):
 
 
 def start_step(turn_id, user_id, step_id, tool, args, retry_of=None):
-    conn = get_db()
-    with conn:
+    with write_tx(get_db()) as conn:
         cur = conn.execute(
             """INSERT INTO assistant_steps(turn_id,step_id,tool,effect,arguments,started,retry_of)
           SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM assistant_turns WHERE turn_id=? AND user_id=? AND status='running')""",
@@ -79,8 +75,7 @@ def start_step(turn_id, user_id, step_id, tool, args, retry_of=None):
 
 
 def complete_step(turn_id, user_id, step_id, result, duration_ms):
-    conn = get_db()
-    with conn:
+    with write_tx(get_db()) as conn:
         cur = conn.execute(
             """UPDATE assistant_steps SET status=?,result=?,duration_ms=? WHERE turn_id=? AND step_id=? AND status='running'
           AND EXISTS(SELECT 1 FROM assistant_turns WHERE turn_id=? AND user_id=? AND status='running')""",
@@ -98,7 +93,7 @@ def complete_step(turn_id, user_id, step_id, result, duration_ms):
 
 
 def detail(turn_id, user_id):
-    conn = get_db()
+    conn = reset_stale_transaction(get_db())
     with conn:
         conn.execute("BEGIN")
         row = conn.execute(
@@ -160,8 +155,7 @@ def retry_arguments(turn_id, step_id, user_id):
 
 
 def recover():
-    conn = get_db()
-    with conn:
+    with write_tx(get_db()) as conn:
         conn.execute(
             "UPDATE assistant_steps SET status='interrupted' WHERE status='running'"
         )

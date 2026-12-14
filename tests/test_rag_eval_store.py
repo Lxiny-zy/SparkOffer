@@ -355,7 +355,7 @@ def test_expire_fences_late_renewal_that_already_captured_time(
             self._conn = conn
 
         def execute(self, sql, params=()):
-            if "AND lease_expires_at > ?" in sql:
+            if "julianday(lease_expires_at) > julianday(?)" in sql:
                 renew_reached_update.set()
                 if not allow_renew_update.wait(timeout=2):
                     raise TimeoutError("late renewal test was not released")

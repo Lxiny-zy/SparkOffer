@@ -5,7 +5,7 @@ import logging
 import time
 import uuid
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, reset_stale_transaction, write_tx
 
 
 class RunConflict(ValueError):
@@ -67,7 +67,7 @@ def _public_run(conn, row):
 
 
 def ensure_tables():
-    conn = get_db()
+    conn = reset_stale_transaction(get_db())
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS ai_runs (
             run_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, request_key TEXT NOT NULL,
@@ -85,23 +85,34 @@ def ensure_tables():
         );
         CREATE INDEX IF NOT EXISTS idx_ai_runs_user ON ai_runs(user_id, created_at DESC);
     """)
-    conn.execute("BEGIN IMMEDIATE")
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(ai_runs)")}
-    for name, definition in {"event_seq": "INTEGER NOT NULL DEFAULT 0",
-                             "attempt": "INTEGER NOT NULL DEFAULT 1",
-                             "attempt_start": "INTEGER NOT NULL DEFAULT 0",
-                             "snapshot": "TEXT NOT NULL DEFAULT '{}'"}.items():
-        if name not in columns:
-            conn.execute(f"ALTER TABLE ai_runs ADD COLUMN {name} {definition}")
-    if "snapshot" not in columns:
-        # Existing event logs remain readable after upgrading the schema.
-        for run in conn.execute("SELECT run_id FROM ai_runs").fetchall():
-            snapshot, seq = {}, 0
-            for event in conn.execute("SELECT seq,data FROM ai_run_events WHERE run_id=? ORDER BY seq", (run["run_id"],)):
-                snapshot = _reduce_snapshot(snapshot, json.loads(event["data"]))
-                seq = event["seq"]
-            conn.execute("UPDATE ai_runs SET event_seq=?,snapshot=? WHERE run_id=?", (seq, json.dumps(snapshot, ensure_ascii=False), run["run_id"]))
-    conn.commit()
+    with write_tx(conn, immediate=True):
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(ai_runs)")}
+        for name, definition in {"event_seq": "INTEGER NOT NULL DEFAULT 0",
+                                 "attempt": "INTEGER NOT NULL DEFAULT 1",
+                                 "attempt_start": "INTEGER NOT NULL DEFAULT 0",
+                                 "snapshot": "TEXT NOT NULL DEFAULT '{}'"}.items():
+            if name not in columns:
+                conn.execute(f"ALTER TABLE ai_runs ADD COLUMN {name} {definition}")
+        if {"status", "user_id", "claim_until"} <= columns:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ai_runs_active "
+                "ON ai_runs(status, user_id, claim_until) "
+                "WHERE status IN ('queued', 'running')"
+            )
+        if {"user_id", "session_id"} <= columns:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ai_runs_user_session "
+                "ON ai_runs(user_id, session_id) "
+                "WHERE session_id IS NOT NULL"
+            )
+        if "snapshot" not in columns:
+            # Existing event logs remain readable after upgrading the schema.
+            for run in conn.execute("SELECT run_id FROM ai_runs").fetchall():
+                snapshot, seq = {}, 0
+                for event in conn.execute("SELECT seq,data FROM ai_run_events WHERE run_id=? ORDER BY seq", (run["run_id"],)):
+                    snapshot = _reduce_snapshot(snapshot, json.loads(event["data"]))
+                    seq = event["seq"]
+                conn.execute("UPDATE ai_runs SET event_seq=?,snapshot=? WHERE run_id=?", (seq, json.dumps(snapshot, ensure_ascii=False), run["run_id"]))
 
 
 def _is_worker_active(run_id: str) -> bool:
@@ -190,8 +201,7 @@ def reconcile_expired(*, run_id: str | None = None, user_id: str | None = None) 
         return 0
     reconciled_succeeded: list[str] = []
     count = 0
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(conn, immediate=True):
         check_now = time.time()
         for cid in candidates:
             if _is_worker_active(cid):
@@ -282,9 +292,7 @@ def create_run(user_id, request_key, kind, payload):
     reconcile_expired(user_id=user_id)
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     digest = hashlib.sha256(encoded.encode()).hexdigest()
-    conn = get_db()
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         row = conn.execute("SELECT * FROM ai_runs WHERE user_id=? AND request_key=?", (user_id, request_key)).fetchone()
         if row:
             if row["kind"] != kind or row["payload_hash"] != digest:
@@ -311,8 +319,7 @@ def create_run(user_id, request_key, kind, payload):
 
 def claim(run_id, user_id, duration):
     token = uuid.uuid4().hex
-    conn = get_db()
-    with conn:
+    with write_tx(get_db()) as conn:
         cursor = conn.execute("UPDATE ai_runs SET status='running',claim_token=?,claim_until=?,updated_at=CURRENT_TIMESTAMP WHERE run_id=? AND user_id=? AND status='queued'", (token, time.time() + duration, run_id, user_id))
     return token if cursor.rowcount else None
 
@@ -326,9 +333,7 @@ def link_session(conn, run_id, user_id, token, session_id):
 def append_event(run_id, user_id, token, event):
     if event.get("type") not in {"question", "question_update", "pipeline_stage", "quality", "progress"}:
         return
-    conn = get_db()
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         row = conn.execute("SELECT event_seq,snapshot FROM ai_runs WHERE run_id=? AND user_id=? AND claim_token=? AND status='running' AND claim_until>?", (run_id, user_id, token, time.time())).fetchone()
         if not row:
             raise RunConflict("任务已过期")
@@ -351,7 +356,7 @@ def read_replay(run_id, user_id, after=0):
     The cursor is monotonic for the whole run, including explicit retries.
     """
     reconcile_expired(run_id=run_id, user_id=user_id)
-    conn = get_db()
+    conn = reset_stale_transaction(get_db())
     with conn:
         conn.execute("BEGIN")
         row = conn.execute("SELECT * FROM ai_runs WHERE run_id=? AND user_id=?", (run_id, user_id)).fetchone()
@@ -374,9 +379,8 @@ def read_replay(run_id, user_id, after=0):
 
 
 def finish(run_id, user_id, token, result=None, error=None):
-    conn = get_db()
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
+        recovered_commit = False
         if result:
             owned = conn.execute(
                 "SELECT session_id FROM ai_runs WHERE run_id=? AND user_id=? AND claim_token=? AND status='running' AND claim_until>?",
@@ -391,15 +395,38 @@ def finish(run_id, user_id, token, result=None, error=None):
             result = _session_result(session, result)
         else:
             owned = conn.execute(
-                "SELECT session_id FROM ai_runs WHERE run_id=? AND user_id=? AND claim_token=? AND status='running'",
+                "SELECT * FROM ai_runs WHERE run_id=? AND user_id=? AND claim_token=? AND status='running'",
                 (run_id, user_id, token),
             ).fetchone()
             if owned is None:
                 return False
-            session_id = None
+            # A stream/observer can fail after create_session has already
+            # committed its artifact. Publish that durable artifact as success
+            # immediately instead of leaving the run failed until the next
+            # process restart. An unready resume initializer is deliberately
+            # left failed with its session_id intact: its synchronous worker may
+            # still be running, so only startup recovery may discard it safely.
+            session = (
+                conn.execute(
+                    "SELECT * FROM sessions WHERE session_id=? AND user_id=?",
+                    (owned["session_id"], user_id),
+                ).fetchone()
+                if owned["session_id"]
+                else None
+            )
+            ready = session is not None and (
+                session["mode"] != "resume"
+                or json.loads(session["meta"] or "{}").get("initialization_status") == "ready"
+            )
+            if ready:
+                result = _session_result(session)
+                session_id = owned["session_id"]
+                recovered_commit = True
+            else:
+                session_id = None  # preserve the claimed id via COALESCE below
         cursor = conn.execute(
             "UPDATE ai_runs SET status=?,result=?,error=?,session_id=COALESCE(session_id,?),claim_token=NULL,claim_until=NULL,updated_at=CURRENT_TIMESTAMP WHERE run_id=? AND user_id=? AND claim_token=? AND status='running'",
-            ("succeeded" if result else "failed", json.dumps(result, ensure_ascii=False) if result else None, error, session_id, run_id, user_id, token),
+            ("succeeded" if result else "failed", json.dumps(result, ensure_ascii=False) if result else None, None if recovered_commit else error, session_id if result else None, run_id, user_id, token),
         )
     return bool(cursor.rowcount)
 
@@ -408,7 +435,7 @@ def recover():
     """Single-worker startup: preserve committed results, don't replay side effects."""
     conn = get_db()
     rows = conn.execute("SELECT * FROM ai_runs WHERE status='running' OR (status IN ('failed','interrupted') AND session_id IS NOT NULL)").fetchall()
-    with conn:
+    with write_tx(conn):
         for row in rows:
             _reconcile_row_in_tx(
                 conn, row, error_message="服务重启中断了本次准备，请查看训练记录后重新发起。",
@@ -420,9 +447,7 @@ def recover():
 
 def retry(run_id, user_id):
     reconcile_expired(user_id=user_id)
-    conn = get_db()
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         row = conn.execute("SELECT * FROM ai_runs WHERE run_id=? AND user_id=?", (run_id, user_id)).fetchone()
         if not row:
             raise LookupError("训练任务不存在")

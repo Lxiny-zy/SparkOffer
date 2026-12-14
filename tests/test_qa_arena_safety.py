@@ -4,6 +4,7 @@ import pytest
 
 import backend.storage.database as database
 from backend import qa_arena
+from backend.routers import qa_arena as qa_router
 from backend.storage import qa_sessions
 
 
@@ -82,6 +83,20 @@ def test_summary_lookup_never_falls_back_to_another_session(monkeypatch, tmp_pat
         "session one",
         "2026-01-01-python-session-one.md",
     )
+
+
+def test_summary_download_uses_utf8_extended_filename_parameter(monkeypatch):
+    filename = "2026-01-01-算法面试-session-one.md"
+    monkeypatch.setattr(qa_router.store, "get_session", lambda *_args: {"id": "session-one"})
+    monkeypatch.setattr(qa_arena, "get_summary_file", lambda *_args: ("summary", filename))
+
+    response = qa_router.download_summary("session-one", "user-1")
+
+    disposition = response.headers["content-disposition"]
+    assert 'filename="2026-01-01--session-one.md"' in disposition
+    assert "filename*=UTF-8''" in disposition
+    assert "%E7%AE%97%E6%B3%95%E9%9D%A2%E8%AF%95" in disposition
+    disposition.encode("latin-1")
 
 
 def test_oversized_base64_is_rejected_before_decode(monkeypatch):

@@ -4,7 +4,7 @@ import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, write_tx
 from backend.storage.sessions import new_session_id
 
 
@@ -23,14 +23,13 @@ def _row_to_message(row) -> dict:
 
 
 def create_session(user_id: str, title: str = "新对话") -> dict:
-    conn = get_db()
     sid = new_session_id()
     now = datetime.now(timezone.utc).isoformat()
-    conn.execute(
-        "INSERT INTO qa_sessions (id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-        (sid, user_id, title, now, now),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        conn.execute(
+            "INSERT INTO qa_sessions (id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (sid, user_id, title, now, now),
+        )
     return {"id": sid, "user_id": user_id, "title": title, "created_at": now, "updated_at": now}
 
 
@@ -82,20 +81,17 @@ def message_version_is_current(
 
 
 def update_session_title(session_id: str, user_id: str, title: str) -> bool:
-    conn = get_db()
-    cur = conn.execute(
-        "UPDATE qa_sessions SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-        (title, datetime.now(timezone.utc).isoformat(), session_id, user_id),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "UPDATE qa_sessions SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            (title, datetime.now(timezone.utc).isoformat(), session_id, user_id),
+        )
     return cur.rowcount > 0
 
 
 def delete_session_checked(session_id: str, user_id: str) -> str:
     """Delete a session unless one of its knowledge ingests is still pending."""
-    conn = get_db()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         # Resolve ownership before inspecting or deleting dependents.  The
         # legacy schema has no foreign keys and session ids are opaque, so an
         # unauthorized delete must never remove a child row and then return
@@ -105,7 +101,6 @@ def delete_session_checked(session_id: str, user_id: str) -> str:
             (session_id, user_id),
         ).fetchone()
         if parent is None:
-            conn.rollback()
             return "missing"
 
         # A child with the same session id but a different owner indicates
@@ -139,7 +134,6 @@ def delete_session_checked(session_id: str, user_id: str) -> str:
             (session_id, user_id, cutoff),
         ).fetchone()
         if pending:
-            conn.rollback()
             return "busy"
         conn.execute(
             "DELETE FROM qa_messages WHERE session_id = ? AND user_id = ?",
@@ -153,11 +147,7 @@ def delete_session_checked(session_id: str, user_id: str) -> str:
             "DELETE FROM qa_sessions WHERE id = ? AND user_id = ?",
             (session_id, user_id),
         )
-        conn.commit()
         return "deleted" if cur.rowcount > 0 else "missing"
-    except Exception:
-        conn.rollback()
-        raise
 
 
 def delete_session(session_id: str, user_id: str) -> bool:
@@ -186,28 +176,28 @@ def claim_ingest_request(
     now_text = now.isoformat()
     cutoff = (now - stale_after).isoformat()
     claim_token = uuid.uuid4().hex
-    cur = conn.execute(
-        "INSERT OR IGNORE INTO qa_ingest_requests "
-        "(user_id, session_id, idempotency_key, content_hash, idempotency_marker, "
-        "claim_token, status, response_json, created_at, updated_at) "
-        "SELECT ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ? "
-        "WHERE EXISTS ("
-        "SELECT 1 FROM qa_sessions WHERE id = ? AND user_id = ?"
-        ")",
-        (
-            user_id,
-            session_id,
-            idempotency_key,
-            content_hash,
-            idempotency_marker,
-            claim_token,
-            now_text,
-            now_text,
-            session_id,
-            user_id,
-        ),
-    )
-    conn.commit()
+    with write_tx(conn):
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO qa_ingest_requests "
+            "(user_id, session_id, idempotency_key, content_hash, idempotency_marker, "
+            "claim_token, status, response_json, created_at, updated_at) "
+            "SELECT ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ? "
+            "WHERE EXISTS ("
+            "SELECT 1 FROM qa_sessions WHERE id = ? AND user_id = ?"
+            ")",
+            (
+                user_id,
+                session_id,
+                idempotency_key,
+                content_hash,
+                idempotency_marker,
+                claim_token,
+                now_text,
+                now_text,
+                session_id,
+                user_id,
+            ),
+        )
     if cur.rowcount > 0:
         return "claimed", None, claim_token
 
@@ -237,21 +227,21 @@ def claim_ingest_request(
             return "conflict", None, None
         return "complete", response if isinstance(response, dict) else None, None
 
-    cur = conn.execute(
-        "UPDATE qa_ingest_requests SET claim_token = ?, updated_at = ? "
-        "WHERE user_id = ? AND session_id = ? AND idempotency_key = ? "
-        "AND content_hash = ? AND status = 'pending' AND updated_at < ?",
-        (
-            claim_token,
-            now_text,
-            user_id,
-            session_id,
-            idempotency_key,
-            content_hash,
-            cutoff,
-        ),
-    )
-    conn.commit()
+    with write_tx(conn):
+        cur = conn.execute(
+            "UPDATE qa_ingest_requests SET claim_token = ?, updated_at = ? "
+            "WHERE user_id = ? AND session_id = ? AND idempotency_key = ? "
+            "AND content_hash = ? AND status = 'pending' AND updated_at < ?",
+            (
+                claim_token,
+                now_text,
+                user_id,
+                session_id,
+                idempotency_key,
+                content_hash,
+                cutoff,
+            ),
+        )
     return (
         ("claimed", None, claim_token)
         if cur.rowcount > 0
@@ -284,24 +274,23 @@ def save_ingest_plan(
     normalized_content: str,
 ) -> bool:
     """Persist the post-LLM write plan before touching the knowledge file."""
-    conn = get_db()
-    cur = conn.execute(
-        "UPDATE qa_ingest_requests SET topic_key = ?, normalized_content = ?, "
-        "updated_at = ? WHERE user_id = ? AND idempotency_marker = ? "
-        "AND claim_token = ? AND status = 'pending' "
-        "AND (topic_key IS NULL OR (topic_key = ? AND normalized_content = ?))",
-        (
-            topic_key,
-            normalized_content,
-            datetime.now(timezone.utc).isoformat(),
-            user_id,
-            idempotency_marker,
-            claim_token,
-            topic_key,
-            normalized_content,
-        ),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "UPDATE qa_ingest_requests SET topic_key = ?, normalized_content = ?, "
+            "updated_at = ? WHERE user_id = ? AND idempotency_marker = ? "
+            "AND claim_token = ? AND status = 'pending' "
+            "AND (topic_key IS NULL OR (topic_key = ? AND normalized_content = ?))",
+            (
+                topic_key,
+                normalized_content,
+                datetime.now(timezone.utc).isoformat(),
+                user_id,
+                idempotency_marker,
+                claim_token,
+                topic_key,
+                normalized_content,
+            ),
+        )
     return cur.rowcount > 0
 
 
@@ -313,21 +302,20 @@ def renew_ingest_request(
     claim_token: str,
 ) -> bool:
     """Refresh an active claim lease, scoped to its current owner."""
-    conn = get_db()
-    cur = conn.execute(
-        "UPDATE qa_ingest_requests SET updated_at = ? "
-        "WHERE user_id = ? AND session_id = ? AND idempotency_key = ? "
-        "AND content_hash = ? AND claim_token = ? AND status = 'pending'",
-        (
-            datetime.now(timezone.utc).isoformat(),
-            user_id,
-            session_id,
-            idempotency_key,
-            content_hash,
-            claim_token,
-        ),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "UPDATE qa_ingest_requests SET updated_at = ? "
+            "WHERE user_id = ? AND session_id = ? AND idempotency_key = ? "
+            "AND content_hash = ? AND claim_token = ? AND status = 'pending'",
+            (
+                datetime.now(timezone.utc).isoformat(),
+                user_id,
+                session_id,
+                idempotency_key,
+                content_hash,
+                claim_token,
+            ),
+        )
     return cur.rowcount > 0
 
 
@@ -339,22 +327,21 @@ def complete_ingest_request(
     claim_token: str,
     response: dict,
 ) -> bool:
-    conn = get_db()
-    cur = conn.execute(
-        "UPDATE qa_ingest_requests SET status = 'complete', response_json = ?, updated_at = ? "
-        "WHERE user_id = ? AND session_id = ? AND idempotency_key = ? "
-        "AND content_hash = ? AND claim_token = ? AND status = 'pending'",
-        (
-            json.dumps(response, ensure_ascii=False),
-            datetime.now(timezone.utc).isoformat(),
-            user_id,
-            session_id,
-            idempotency_key,
-            content_hash,
-            claim_token,
-        ),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "UPDATE qa_ingest_requests SET status = 'complete', response_json = ?, updated_at = ? "
+            "WHERE user_id = ? AND session_id = ? AND idempotency_key = ? "
+            "AND content_hash = ? AND claim_token = ? AND status = 'pending'",
+            (
+                json.dumps(response, ensure_ascii=False),
+                datetime.now(timezone.utc).isoformat(),
+                user_id,
+                session_id,
+                idempotency_key,
+                content_hash,
+                claim_token,
+            ),
+        )
     return cur.rowcount > 0
 
 
@@ -366,14 +353,13 @@ def release_ingest_request(
     claim_token: str,
 ) -> bool:
     """Release an unsuccessful claim so an explicit retry can run again."""
-    conn = get_db()
-    cur = conn.execute(
-        "DELETE FROM qa_ingest_requests "
-        "WHERE user_id = ? AND session_id = ? AND idempotency_key = ? "
-        "AND content_hash = ? AND claim_token = ? AND status = 'pending'",
-        (user_id, session_id, idempotency_key, content_hash, claim_token),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "DELETE FROM qa_ingest_requests "
+            "WHERE user_id = ? AND session_id = ? AND idempotency_key = ? "
+            "AND content_hash = ? AND claim_token = ? AND status = 'pending'",
+            (user_id, session_id, idempotency_key, content_hash, claim_token),
+        )
     return cur.rowcount > 0
 
 
@@ -385,29 +371,28 @@ def abandon_ingest_request(
     claim_token: str,
 ) -> bool:
     """Release pre-plan failures, or expire a durable plan for immediate retry."""
-    conn = get_db()
-    cur = conn.execute(
-        "DELETE FROM qa_ingest_requests "
-        "WHERE user_id = ? AND session_id = ? AND idempotency_key = ? "
-        "AND content_hash = ? AND claim_token = ? AND status = 'pending' "
-        "AND topic_key IS NULL",
-        (user_id, session_id, idempotency_key, content_hash, claim_token),
-    )
-    if cur.rowcount == 0:
+    with write_tx(get_db()) as conn:
         cur = conn.execute(
-            "UPDATE qa_ingest_requests SET updated_at = ? "
+            "DELETE FROM qa_ingest_requests "
             "WHERE user_id = ? AND session_id = ? AND idempotency_key = ? "
-            "AND content_hash = ? AND claim_token = ? AND status = 'pending'",
-            (
-                "1970-01-01T00:00:00+00:00",
-                user_id,
-                session_id,
-                idempotency_key,
-                content_hash,
-                claim_token,
-            ),
+            "AND content_hash = ? AND claim_token = ? AND status = 'pending' "
+            "AND topic_key IS NULL",
+            (user_id, session_id, idempotency_key, content_hash, claim_token),
         )
-    conn.commit()
+        if cur.rowcount == 0:
+            cur = conn.execute(
+                "UPDATE qa_ingest_requests SET updated_at = ? "
+                "WHERE user_id = ? AND session_id = ? AND idempotency_key = ? "
+                "AND content_hash = ? AND claim_token = ? AND status = 'pending'",
+                (
+                    "1970-01-01T00:00:00+00:00",
+                    user_id,
+                    session_id,
+                    idempotency_key,
+                    content_hash,
+                    claim_token,
+                ),
+            )
     return cur.rowcount > 0
 
 
@@ -420,7 +405,6 @@ def save_message(
     *,
     expected_message_version: int | None = None,
 ) -> bool:
-    conn = get_db()
     images_json = json.dumps(images) if images else None
     version_clause = "" if expected_message_version is None else " AND message_version = ?"
     params = [
@@ -434,20 +418,19 @@ def save_message(
     ]
     if expected_message_version is not None:
         params.append(expected_message_version)
-    cur = conn.execute(
-        "INSERT INTO qa_messages (session_id, user_id, role, content, images) "
-        "SELECT ?, ?, ?, ?, ? FROM qa_sessions "
-        f"WHERE id = ? AND user_id = ?{version_clause}",
-        params,
-    )
-    if cur.rowcount == 0:
-        conn.rollback()
-        return False
-    conn.execute(
-        "UPDATE qa_sessions SET updated_at = ? WHERE id = ? AND user_id = ?",
-        (datetime.now(timezone.utc).isoformat(), session_id, user_id),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "INSERT INTO qa_messages (session_id, user_id, role, content, images) "
+            "SELECT ?, ?, ?, ?, ? FROM qa_sessions "
+            f"WHERE id = ? AND user_id = ?{version_clause}",
+            params,
+        )
+        if cur.rowcount == 0:
+            return False
+        conn.execute(
+            "UPDATE qa_sessions SET updated_at = ? WHERE id = ? AND user_id = ?",
+            (datetime.now(timezone.utc).isoformat(), session_id, user_id),
+        )
     return True
 
 
@@ -480,9 +463,7 @@ def load_messages(session_id: str, user_id: str, limit: int | None = 100) -> lis
 
 
 def clear_messages(session_id: str, user_id: str) -> bool:
-    conn = get_db()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         cur = conn.execute(
             "UPDATE qa_sessions SET message_version = message_version + 1, "
             "context_summary = NULL, summary_msg_count = 0, updated_at = ? "
@@ -490,17 +471,12 @@ def clear_messages(session_id: str, user_id: str) -> bool:
             (datetime.now(timezone.utc).isoformat(), session_id, user_id),
         )
         if cur.rowcount == 0:
-            conn.rollback()
             return False
         conn.execute(
             "DELETE FROM qa_messages WHERE session_id = ? AND user_id = ?",
             (session_id, user_id),
         )
-        conn.commit()
         return True
-    except Exception:
-        conn.rollback()
-        raise
 
 
 def replace_last_assistant_message(
@@ -517,16 +493,13 @@ def replace_last_assistant_message(
     trailing message is the user question (no prior reply), the new answer is
     appended. Returns False when the session was cleared/deleted meanwhile.
     """
-    conn = get_db()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         cur = conn.execute(
             "UPDATE qa_sessions SET updated_at = ? "
             "WHERE id = ? AND user_id = ? AND message_version = ?",
             (datetime.now(timezone.utc).isoformat(), session_id, user_id, expected_message_version),
         )
         if cur.rowcount == 0:
-            conn.rollback()
             return False
         row = conn.execute(
             "SELECT id, role FROM qa_messages WHERE session_id = ? AND user_id = ? "
@@ -540,8 +513,4 @@ def replace_last_assistant_message(
             "VALUES (?, ?, 'assistant', ?, NULL)",
             (session_id, user_id, content),
         )
-        conn.commit()
         return True
-    except Exception:
-        conn.rollback()
-        raise

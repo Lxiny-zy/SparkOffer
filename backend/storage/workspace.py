@@ -5,7 +5,7 @@ import json
 import time
 import uuid
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, reset_stale_transaction, write_tx
 
 
 class WorkspaceConflict(ValueError):
@@ -13,7 +13,7 @@ class WorkspaceConflict(ValueError):
 
 
 def ensure_tables():
-    conn = get_db()
+    conn = reset_stale_transaction(get_db())
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS job_targets (
             id TEXT PRIMARY KEY,
@@ -91,10 +91,8 @@ def list_targets(user_id: str):
 
 
 def save_target(user_id: str, data: dict, target_id: str | None = None, version: int | None = None):
-    conn = get_db()
     encoded = json.dumps(data, ensure_ascii=False)
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         if target_id:
             row = conn.execute(
                 "SELECT * FROM job_targets WHERE id = ? AND user_id = ? AND version = ? AND status = 'active'",
@@ -125,9 +123,7 @@ def save_target(user_id: str, data: dict, target_id: str | None = None, version:
 
 
 def set_current_target(user_id: str, target_id: str | None):
-    conn = get_db()
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         if target_id and not conn.execute(
             "SELECT 1 FROM job_targets WHERE id = ? AND user_id = ? AND status = 'active'",
             (target_id, user_id),
@@ -139,8 +135,7 @@ def set_current_target(user_id: str, target_id: str | None):
 
 
 def archive_target(user_id: str, target_id: str, archived: bool):
-    conn = get_db()
-    with conn:
+    with write_tx(get_db()) as conn:
         cursor = conn.execute(
             "UPDATE job_targets SET status = ?, is_current = 0, updated_at = CURRENT_TIMESTAMP "
             "WHERE id = ? AND user_id = ?", ("archived" if archived else "active", target_id, user_id),
@@ -175,9 +170,7 @@ def get_plan(user_id: str, day: str, scope: str):
 
 
 def create_plan(user_id: str, day: str, scope: str, minutes: int, candidates: list[dict]):
-    conn = get_db()
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         row = conn.execute(
             "SELECT id FROM training_plans WHERE user_id = ? AND day = ? AND scope = ?",
             (user_id, day, scope),
@@ -231,8 +224,7 @@ def get_task(user_id: str, task_id: str, *, private=False):
 
 
 def skip_task(user_id: str, task_id: str, skipped: bool):
-    conn = get_db()
-    with conn:
+    with write_tx(get_db()) as conn:
         cursor = conn.execute(
             "UPDATE training_tasks SET skipped = ? WHERE id = ? AND user_id = ? "
             "AND session_id IS NULL AND (claim_until IS NULL OR claim_until <= ?)",
@@ -244,9 +236,8 @@ def skip_task(user_id: str, task_id: str, skipped: bool):
 
 
 def claim_task(user_id: str, task_id: str):
-    conn = get_db()
     token = uuid.uuid4().hex
-    with conn:
+    with write_tx(get_db()) as conn:
         cursor = conn.execute(
             "UPDATE training_tasks SET claim_token = ?, claim_until = ? "
             "WHERE id = ? AND user_id = ? AND skipped = 0 AND session_id IS NULL "
@@ -259,8 +250,7 @@ def claim_task(user_id: str, task_id: str):
 
 
 def release_task(user_id: str, task_id: str, token: str):
-    conn = get_db()
-    with conn:
+    with write_tx(get_db()) as conn:
         conn.execute(
             "UPDATE training_tasks SET claim_token = NULL, claim_until = NULL "
             "WHERE id = ? AND user_id = ? AND claim_token = ?", (task_id, user_id, token),

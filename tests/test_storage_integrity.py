@@ -81,6 +81,27 @@ def test_session_delete_rolls_back_when_dependent_cleanup_fails(isolated_db):
     ).fetchone()[0] == 1
 
 
+def test_session_delete_logs_checkpoint_cleanup_failure_without_undoing_delete(
+    isolated_db, monkeypatch, caplog
+):
+    from backend.graphs import checkpointer
+
+    create_session("session-checkpoint-failure", "resume", user_id="user-1")
+
+    def fail_checkpoint_cleanup(_session_id):
+        raise OSError("checkpoint database is temporarily unavailable")
+
+    monkeypatch.setattr(checkpointer, "delete_thread_checkpoints", fail_checkpoint_cleanup)
+
+    assert delete_session("session-checkpoint-failure", user_id="user-1") is True
+    assert database.get_db().execute(
+        "SELECT COUNT(*) FROM sessions WHERE session_id = ?",
+        ("session-checkpoint-failure",),
+    ).fetchone()[0] == 0
+    assert "Could not prune LangGraph checkpoints" in caplog.text
+    assert "checkpoint database is temporarily unavailable" in caplog.text
+
+
 def test_database_restricts_direct_parent_delete_with_dependents(isolated_db):
     create_session("session-3", "topic_drill", user_id="user-1")
     save_live_session("session-3", "drill", "user-1", {"step": 1})

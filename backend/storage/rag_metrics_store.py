@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from typing import Any
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, reset_stale_transaction
 
 
 _UPSERT_RAG_METRICS = """
@@ -50,10 +51,29 @@ def save_rag_metrics(
         chunk_count,
         json.dumps(detail or {}, ensure_ascii=False),
     )
-    if evaluation_token is not None:
-        doc = "COALESCE(NULLIF(meta, ''), '{}')"
-        cursor = conn.execute(
-            f"""INSERT INTO rag_metrics
+    try:
+        if evaluation_token is not None:
+            doc = "COALESCE(NULLIF(meta, ''), '{}')"
+            cursor = conn.execute(
+                f"""INSERT INTO rag_metrics
+                   (session_id, user_id, topic, stage,
+                    context_relevance, coverage, diversity,
+                    faithfulness, answer_relevance, answer_correctness,
+                    chunk_count, detail_json)
+                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                   WHERE EXISTS (
+                     SELECT 1
+                     FROM sessions
+                     WHERE session_id = ?
+                       AND user_id = ?
+                       AND json_extract({doc}, '$.evaluation_claim_token') = ?
+                   )
+                   {_UPSERT_RAG_METRICS}""",
+                (*values, session_id, user_id, evaluation_token),
+            )
+        else:
+            cursor = conn.execute(
+                f"""INSERT INTO rag_metrics
                (session_id, user_id, topic, stage,
                 context_relevance, coverage, diversity,
                 faithfulness, answer_relevance, answer_correctness,
@@ -64,30 +84,15 @@ def save_rag_metrics(
                  FROM sessions
                  WHERE session_id = ?
                    AND user_id = ?
-                   AND json_extract({doc}, '$.evaluation_claim_token') = ?
                )
                {_UPSERT_RAG_METRICS}""",
-            (*values, session_id, user_id, evaluation_token),
-        )
-    else:
-        cursor = conn.execute(
-            f"""INSERT INTO rag_metrics
-           (session_id, user_id, topic, stage,
-            context_relevance, coverage, diversity,
-            faithfulness, answer_relevance, answer_correctness,
-            chunk_count, detail_json)
-           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-           WHERE EXISTS (
-             SELECT 1
-             FROM sessions
-             WHERE session_id = ?
-               AND user_id = ?
-           )
-           {_UPSERT_RAG_METRICS}""",
-            (*values, session_id, user_id),
-        )
-    conn.commit()
-    return cursor.rowcount > 0
+                (*values, session_id, user_id),
+            )
+        conn.commit()
+        return cursor.rowcount > 0
+    except sqlite3.Error:
+        reset_stale_transaction(conn)
+        raise
 
 
 def get_rag_metrics_history(

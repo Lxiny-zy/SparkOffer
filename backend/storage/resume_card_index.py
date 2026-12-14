@@ -10,7 +10,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, write_tx
 
 BUILD_IDLE = "idle"
 BUILD_RUNNING = "building"
@@ -37,17 +37,16 @@ def get_index_row(user_id: str) -> dict[str, Any] | None:
 
 
 def mark_build_started(user_id: str) -> None:
-    conn = get_db()
     now = _now()
-    conn.execute(
-        "INSERT INTO resume_card_indexes (user_id, build_status, build_error, build_started_at, updated_at) "
-        "VALUES (?, ?, '', ?, ?) "
-        "ON CONFLICT(user_id) DO UPDATE SET build_status = excluded.build_status, "
-        " build_error = '', build_started_at = excluded.build_started_at, "
-        " updated_at = excluded.updated_at",
-        (user_id, BUILD_RUNNING, now, now),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        conn.execute(
+            "INSERT INTO resume_card_indexes (user_id, build_status, build_error, build_started_at, updated_at) "
+            "VALUES (?, ?, '', ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET build_status = excluded.build_status, "
+            " build_error = '', build_started_at = excluded.build_started_at, "
+            " updated_at = excluded.updated_at",
+            (user_id, BUILD_RUNNING, now, now),
+        )
 
 
 def save_index(
@@ -58,28 +57,26 @@ def save_index(
     resume_filename: str,
     kb_signature: str,
 ) -> None:
-    conn = get_db()
     now = _now()
-    conn.execute(
-        "UPDATE resume_card_indexes SET build_status = ?, build_error = '', payload = ?, "
-        " resume_sha256 = ?, resume_filename = ?, kb_signature = ?, built_at = ?, updated_at = ? "
-        "WHERE user_id = ?",
-        (
-            BUILD_SUCCEEDED, json.dumps(index, ensure_ascii=False),
-            resume_sha256, resume_filename, kb_signature, now, now, user_id,
-        ),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        conn.execute(
+            "UPDATE resume_card_indexes SET build_status = ?, build_error = '', payload = ?, "
+            " resume_sha256 = ?, resume_filename = ?, kb_signature = ?, built_at = ?, updated_at = ? "
+            "WHERE user_id = ?",
+            (
+                BUILD_SUCCEEDED, json.dumps(index, ensure_ascii=False),
+                resume_sha256, resume_filename, kb_signature, now, now, user_id,
+            ),
+        )
 
 
 def mark_build_failed(user_id: str, message: str) -> None:
-    conn = get_db()
-    conn.execute(
-        "UPDATE resume_card_indexes SET build_status = ?, build_error = ?, updated_at = ? "
-        "WHERE user_id = ?",
-        (BUILD_FAILED, message[:500], _now(), user_id),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        conn.execute(
+            "UPDATE resume_card_indexes SET build_status = ?, build_error = ?, updated_at = ? "
+            "WHERE user_id = ?",
+            (BUILD_FAILED, message[:500], _now(), user_id),
+        )
 
 
 def mark_interrupted_if_running(user_id: str, message: str) -> bool:
@@ -87,11 +84,10 @@ def mark_interrupted_if_running(user_id: str, message: str) -> bool:
 
     Returns True when a row was changed. The previous payload stays intact.
     """
-    conn = get_db()
-    cur = conn.execute(
-        "UPDATE resume_card_indexes SET build_status = ?, build_error = ?, updated_at = ? "
-        "WHERE user_id = ? AND build_status = ?",
-        (BUILD_FAILED, message[:500], _now(), user_id, BUILD_RUNNING),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "UPDATE resume_card_indexes SET build_status = ?, build_error = ?, updated_at = ? "
+            "WHERE user_id = ? AND build_status = ?",
+            (BUILD_FAILED, message[:500], _now(), user_id, BUILD_RUNNING),
+        )
     return cur.rowcount > 0

@@ -3,7 +3,9 @@
 import asyncio
 import hashlib
 import logging
+import re
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import FileResponse, Response
@@ -48,6 +50,16 @@ async def stop(timeout: float = 10.0) -> None:
 
 
 stop_qa_ingest_tasks = stop
+
+
+def _attachment_content_disposition(filename: str) -> str:
+    """Build an ASCII-safe Content-Disposition with an RFC 5987 UTF-8 name."""
+    fallback = filename.encode("ascii", errors="ignore").decode("ascii")
+    fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", fallback).strip("._-")
+    if not fallback:
+        fallback = "summary.md"
+    encoded = quote(filename, safe="!#$&+-.^_`|~", errors="replace")
+    return f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{encoded}'
 
 
 class QASessionCreateRequest(BaseModel):
@@ -383,5 +395,5 @@ def download_summary(session_id: str, user_id: str = Depends(get_current_user)):
     return Response(
         content=content,
         media_type="text/markdown; charset=utf-8",
-        headers={"Content-Disposition": f"attachment; filename={filename}"},
+        headers={"Content-Disposition": _attachment_content_disposition(filename)},
     )

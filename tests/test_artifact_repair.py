@@ -14,7 +14,8 @@ class Model:
         self.calls = []
     async def ainvoke(self, messages):
         self.calls.append(messages)
-        assert task_remaining() is not None and task_remaining() <= 600
+        remaining = task_remaining()
+        assert remaining is not None and remaining <= 600.001
         return SimpleNamespace(content=self.output)
 
 

@@ -3,7 +3,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, write_tx
 
 
 def _row_to_dict(row) -> dict:
@@ -18,21 +18,20 @@ def add_algorithm_card(*, user_id: str, title: str, problem_text: str,
                        solution: str = "", conversation_history: list = None,
                        source_url: str = "", language: str = "python",
                        note: str = "") -> dict:
-    conn = get_db()
     card_id = uuid.uuid4().hex[:12]
     tags_json = json.dumps(tags or [], ensure_ascii=False)
     history_json = json.dumps(conversation_history or [], ensure_ascii=False)
     now = datetime.now(timezone.utc).isoformat()
-    conn.execute(
-        "INSERT INTO algorithm_cards "
-        "(id, user_id, title, problem_text, difficulty, tags, solution, "
-        "conversation_history, source_url, language, note, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (card_id, user_id, title, problem_text, difficulty, tags_json,
-         solution, history_json, source_url, language, note, now, now),
-    )
-    conn.commit()
-    row = conn.execute("SELECT * FROM algorithm_cards WHERE id = ?", (card_id,)).fetchone()
+    with write_tx(get_db()) as conn:
+        conn.execute(
+            "INSERT INTO algorithm_cards "
+            "(id, user_id, title, problem_text, difficulty, tags, solution, "
+            "conversation_history, source_url, language, note, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (card_id, user_id, title, problem_text, difficulty, tags_json,
+             solution, history_json, source_url, language, note, now, now),
+        )
+        row = conn.execute("SELECT * FROM algorithm_cards WHERE id = ?", (card_id,)).fetchone()
     return _row_to_dict(row)
 
 
@@ -84,7 +83,6 @@ def get_algorithm_card(card_id: str, *, user_id: str) -> dict | None:
 
 
 def update_algorithm_card(card_id: str, *, user_id: str, **kwargs) -> bool:
-    conn = get_db()
     updates = []
     params = []
     for key in ("title", "difficulty", "note", "solution", "source_url", "language"):
@@ -99,21 +97,20 @@ def update_algorithm_card(card_id: str, *, user_id: str, **kwargs) -> bool:
     updates.append("updated_at = ?")
     params.append(datetime.now(timezone.utc).isoformat())
     params.extend([card_id, user_id])
-    cursor = conn.execute(
-        f"UPDATE algorithm_cards SET {', '.join(updates)} WHERE id = ? AND user_id = ?",
-        params,
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            f"UPDATE algorithm_cards SET {', '.join(updates)} WHERE id = ? AND user_id = ?",
+            params,
+        )
     return cursor.rowcount > 0
 
 
 def delete_algorithm_card(card_id: str, *, user_id: str) -> bool:
-    conn = get_db()
-    cursor = conn.execute(
-        "DELETE FROM algorithm_cards WHERE id = ? AND user_id = ?",
-        (card_id, user_id),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            "DELETE FROM algorithm_cards WHERE id = ? AND user_id = ?",
+            (card_id, user_id),
+        )
     return cursor.rowcount > 0
 
 
@@ -158,7 +155,7 @@ def _to_markdown(items: list[dict]) -> str:
     diff_map = {"easy": "简单", "medium": "中等", "hard": "困难"}
     lines = [
         "# SparkOffer 算法题收藏导出",
-        f"导出时间: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+        f"导出时间: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"共 {len(items)} 题",
         "",
         "---",

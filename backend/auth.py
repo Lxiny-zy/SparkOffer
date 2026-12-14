@@ -1,5 +1,6 @@
 """Authentication — users table, password hashing, JWT, FastAPI dependency."""
 import re
+import hmac
 import uuid
 import shutil
 import sqlite3
@@ -14,7 +15,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import jwt, JWTError
 
 from backend.config import settings
-from backend.storage.database import get_db
+from backend.storage.database import get_db, reset_stale_transaction, write_tx
 from backend.utils import request_context
 from backend.user_vector_migration import (
     cleanup_qdrant_legacy_user,
@@ -35,6 +36,7 @@ _USER_ID_PATTERN = re.compile(r"^(?:[a-f0-9]{8}|[a-f0-9]{32})$")
 
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 MIN_PASSWORD_LENGTH = 6
+MIN_PRODUCTION_PASSWORD_LENGTH = 12
 MAX_PASSWORD_BYTES = 72
 _QDRANT_CLEANUP_TABLE = "user_id_qdrant_cleanup"
 _KNOWN_PUBLIC_DEFAULT_PASSWORDS = ("legend",)
@@ -46,10 +48,17 @@ _DUMMY_PASSWORD_HASH = "$2b$12$f/DHMFOBQRu1ddBPdpEAiOK0RFejU/GYNakSDJRvigzWeUXLx
 
 def validate_new_password(password: str) -> None:
     """Validate the shared registration/password-change bcrypt contract."""
-    if len(password) < MIN_PASSWORD_LENGTH:
-        raise HTTPException(422, f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
+    min_length = (
+        MIN_PASSWORD_LENGTH
+        if settings.is_development()
+        else MIN_PRODUCTION_PASSWORD_LENGTH
+    )
+    if len(password) < min_length:
+        raise HTTPException(422, f"Password must be at least {min_length} characters")
     if len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
         raise HTTPException(422, f"Password must be at most {MAX_PASSWORD_BYTES} UTF-8 bytes")
+    if password.strip().lower() in _KNOWN_PUBLIC_DEFAULT_PASSWORDS:
+        raise HTTPException(422, "Password cannot use a public default password")
 
 
 def _hash_password(password: str) -> str:
@@ -192,14 +201,14 @@ def _clear_qdrant_cleanup(
     new_user_id: str,
     memory_collection: str,
 ) -> None:
-    conn.execute(
-        f"""
-        DELETE FROM {_QDRANT_CLEANUP_TABLE}
-        WHERE old_user_id = ? AND new_user_id = ? AND memory_collection = ?
-        """,
-        (old_user_id, new_user_id, memory_collection),
-    )
-    conn.commit()
+    with write_tx(conn):
+        conn.execute(
+            f"""
+            DELETE FROM {_QDRANT_CLEANUP_TABLE}
+            WHERE old_user_id = ? AND new_user_id = ? AND memory_collection = ?
+            """,
+            (old_user_id, new_user_id, memory_collection),
+        )
 
 
 def _retry_pending_qdrant_cleanups(conn: sqlite3.Connection) -> int:
@@ -389,6 +398,7 @@ def migrate_user_id(conn: sqlite3.Connection, old_user_id: str, new_user_id: str
     vector_migration = None
     cleanup_memory_collection = None
     try:
+        reset_stale_transaction(conn)
         conn.execute("BEGIN IMMEDIATE")
         changed = migrate_user_references(conn, old_user_id, new_user_id)
         cursor = conn.execute(
@@ -414,7 +424,7 @@ def migrate_user_id(conn: sqlite3.Connection, old_user_id: str, new_user_id: str
         conn.commit()
     except Exception:
         try:
-            conn.rollback()
+            reset_stale_transaction(conn)
         finally:
             _rollback_merged_paths(created_paths)
             if vector_migration is not None:
@@ -491,11 +501,11 @@ def ensure_default_user():
             f"Stable default user id {uid!r} is already assigned to another account"
         )
     hashed = _hash_password(settings.default_password)
-    conn.execute(
-        "INSERT INTO users (id, email, password, name) VALUES (?, ?, ?, ?)",
-        (uid, email, hashed, settings.default_name),
-    )
-    conn.commit()
+    with write_tx(conn):
+        conn.execute(
+            "INSERT INTO users (id, email, password, name) VALUES (?, ?, ?, ?)",
+            (uid, email, hashed, settings.default_name),
+        )
     logger.info(f"Default user created: {email} ({uid})")
     _init_user_knowledge(uid)
 
@@ -503,7 +513,10 @@ def ensure_default_user():
 def create_user(email: str, password: str, name: str = "", invite_code: str = "") -> dict:
     if not settings.allow_registration:
         raise HTTPException(403, "Registration is disabled")
-    if settings.invite_code and invite_code.strip() != settings.invite_code:
+    if settings.invite_code and not hmac.compare_digest(
+        invite_code.strip().encode("utf-8"),
+        settings.invite_code.encode("utf-8"),
+    ):
         raise HTTPException(403, "Invalid invite code")
     email = email.lower().strip()
     if not _EMAIL_PATTERN.match(email):
@@ -511,13 +524,12 @@ def create_user(email: str, password: str, name: str = "", invite_code: str = ""
     validate_new_password(password)
     uid = uuid.uuid4().hex
     hashed = _hash_password(password)
-    conn = get_db()
     try:
-        conn.execute(
-            "INSERT INTO users (id, email, password, name) VALUES (?, ?, ?, ?)",
-            (uid, email, hashed, name.strip()[:50]),
-        )
-        conn.commit()
+        with write_tx(get_db()) as conn:
+            conn.execute(
+                "INSERT INTO users (id, email, password, name) VALUES (?, ?, ?, ?)",
+                (uid, email, hashed, name.strip()[:50]),
+            )
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Email already registered")
     _init_user_knowledge(uid)
@@ -644,9 +656,34 @@ def update_user_profile(
     # Complete validation before starting a write transaction. This prevents a
     # rejected email from leaving a preceding name update pending on the
     # thread-local connection.
+    # Email changes are security-sensitive: require proof of the current
+    # credential BEFORE checking DEFAULT_EMAIL or email uniqueness so a caller
+    # without the current password cannot distinguish taken vs available
+    # emails (409 vs 400 enumeration), and compare-and-swap the exact
+    # credential/token generation that was verified.
+    email_changed = False
+    verified_password_hash = None
+    verified_token_version = None
+    current_email = None
     if normalized_email is not None:
         if not _EMAIL_PATTERN.match(normalized_email):
             raise HTTPException(422, "Invalid email format")
+        current = conn.execute(
+            "SELECT email, password, token_version FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if not current:
+            raise HTTPException(404, "User not found")
+        current_email = (current["email"] or "").lower().strip()
+        email_changed = normalized_email != current_email
+        if email_changed:
+            if not current_password:
+                raise HTTPException(400, "Current password is required to change email")
+            if not _verify_password(current_password, current["password"]):
+                raise HTTPException(400, "Current password is incorrect")
+            verified_password_hash = current["password"]
+            verified_token_version = int(current["token_version"] or 0)
+
         # The owner identity is anchored to DEFAULT_EMAIL (stable-id hash +
         # startup migration in ensure_default_user). Letting the owner move off
         # it, or anyone else onto it, would re-map owner privileges on the next
@@ -663,29 +700,6 @@ def update_user_profile(
         if existing:
             raise HTTPException(409, "Email already in use")
 
-    # Email changes are security-sensitive: require proof of the current
-    # credential and compare-and-swap the exact credential/token generation
-    # that was verified. A concurrent password change must invalidate this
-    # operation rather than letting it mint a token for the newer generation.
-    email_changed = False
-    verified_password_hash = None
-    verified_token_version = None
-    if normalized_email is not None:
-        current = conn.execute(
-            "SELECT email, password, token_version FROM users WHERE id = ?",
-            (user_id,),
-        ).fetchone()
-        if not current:
-            raise HTTPException(404, "User not found")
-        email_changed = normalized_email != (current["email"] or "").lower().strip()
-        if email_changed:
-            if not current_password:
-                raise HTTPException(400, "Current password is required to change email")
-            if not _verify_password(current_password, current["password"]):
-                raise HTTPException(400, "Current password is incorrect")
-            verified_password_hash = current["password"]
-            verified_token_version = int(current["token_version"] or 0)
-
     assignments = []
     values = []
     if normalized_name is not None:
@@ -698,30 +712,28 @@ def update_user_profile(
         assignments.append("token_version = token_version + 1")
 
     if assignments:
-        try:
-            where = "id = ?"
-            where_values: tuple = (user_id,)
-            if email_changed:
-                where += " AND email = ? AND password = ? AND token_version = ?"
-                where_values = (
-                    user_id,
-                    (current["email"] or "").lower().strip(),
-                    verified_password_hash,
-                    verified_token_version,
-                )
-            update_result = conn.execute(
-                f"UPDATE users SET {', '.join(assignments)} WHERE {where}",
-                (*values, *where_values),
+        where = "id = ?"
+        where_values: tuple = (user_id,)
+        if email_changed:
+            where += " AND email = ? AND password = ? AND token_version = ?"
+            where_values = (
+                user_id,
+                current_email,
+                verified_password_hash,
+                verified_token_version,
             )
-            if email_changed and update_result.rowcount != 1:
-                conn.rollback()
-                raise HTTPException(
-                    409,
-                    "Account credentials changed during email update; retry with the current password",
+        try:
+            with write_tx(conn):
+                update_result = conn.execute(
+                    f"UPDATE users SET {', '.join(assignments)} WHERE {where}",
+                    (*values, *where_values),
                 )
-            conn.commit()
+                if email_changed and update_result.rowcount != 1:
+                    raise HTTPException(
+                        409,
+                        "Account credentials changed during email update; retry with the current password",
+                    )
         except sqlite3.IntegrityError as exc:
-            conn.rollback()
             error_text = str(exc).lower()
             if (
                 normalized_email is not None
@@ -732,9 +744,6 @@ def update_user_profile(
                 )
             ):
                 raise HTTPException(409, "Email already in use") from exc
-            raise
-        except Exception:
-            conn.rollback()
             raise
     updated = get_user_by_id(user_id)
     if updated is not None:
@@ -757,13 +766,12 @@ def change_user_password(
     if not row or not _verify_password(current_password, row["password"]):
         return None
     hashed = _hash_password(new_password)
-    cur = conn.execute(
-        "UPDATE users SET password = ?, token_version = token_version + 1 "
-        "WHERE id = ? AND password = ?",
-        (hashed, user_id, row["password"]),
-    )
-    if cur.rowcount == 0:
-        conn.rollback()
-        return None
-    conn.commit()
+    with write_tx(conn):
+        cur = conn.execute(
+            "UPDATE users SET password = ?, token_version = token_version + 1 "
+            "WHERE id = ? AND password = ?",
+            (hashed, user_id, row["password"]),
+        )
+        if cur.rowcount == 0:
+            return None
     return int(row["token_version"] or 0) + 1

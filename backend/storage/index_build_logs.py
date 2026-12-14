@@ -8,17 +8,43 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 from datetime import datetime, timezone
 
-from backend.storage.database import get_db
+from backend.storage import database
+from backend.storage.database import get_db, write_tx
 
 logger = logging.getLogger("uvicorn")
 
 _MAX_ROWS = 500
 _MAX_ERROR_CHARS = 300
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DB_PATHS: set[str] = set()
 
 
-def _ensure_table(conn: sqlite3.Connection) -> None:
+def _db_cache_key(conn: sqlite3.Connection) -> str | None:
+    if conn is getattr(database._local, "conn", None):
+        return str(database.DB_PATH)
+    return None
+
+
+def _is_initialized(conn: sqlite3.Connection) -> bool:
+    key = _db_cache_key(conn)
+    if key is None:
+        return False
+    with _INIT_LOCK:
+        return key in _INITIALIZED_DB_PATHS
+
+
+def _mark_initialized(conn: sqlite3.Connection) -> None:
+    key = _db_cache_key(conn)
+    if key is None:
+        return
+    with _INIT_LOCK:
+        _INITIALIZED_DB_PATHS.add(key)
+
+
+def _create_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS index_build_logs (
@@ -45,6 +71,20 @@ def _ensure_table(conn: sqlite3.Connection) -> None:
     )
 
 
+def ensure_tables(conn: sqlite3.Connection | None = None) -> None:
+    """Create the index_build_logs table and index. Called from init_all_tables."""
+    resolved = get_db() if conn is None else conn
+    with write_tx(resolved):
+        _create_schema(resolved)
+    _mark_initialized(resolved)
+
+
+def _ensure_table(conn: sqlite3.Connection) -> None:
+    if _is_initialized(conn):
+        return
+    _create_schema(conn)
+
+
 def record_index_build(
     *,
     scope: str,
@@ -63,41 +103,42 @@ def record_index_build(
     """Persist one completed or failed index build record, capped at 500 rows."""
     try:
         conn = get_db()
-        _ensure_table(conn)
         now_utc = datetime.now(timezone.utc).isoformat()
-        conn.execute(
-            """
-            INSERT INTO index_build_logs (
-                scope, topic, status, chunks, batches, batch_size, workers,
-                elapsed_ms, retries, rate_limited_429, channel, error, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                str(scope or "unknown")[:32],
-                str(topic or "")[:120],
-                str(status or "completed")[:24],
-                max(0, int(chunks)),
-                max(0, int(batches)),
-                max(0, int(batch_size)),
-                max(1, int(workers)),
-                round(max(0.0, float(elapsed_ms)), 2),
-                max(0, int(retries)),
-                max(0, int(rate_limited_429)),
-                str(channel or "")[:120],
-                str(error or "")[:_MAX_ERROR_CHARS],
-                now_utc,
-            ),
-        )
-        conn.execute(
-            """
-            DELETE FROM index_build_logs
-            WHERE id NOT IN (
-                SELECT id FROM index_build_logs ORDER BY id DESC LIMIT ?
+        with write_tx(conn):
+            _ensure_table(conn)
+            conn.execute(
+                """
+                INSERT INTO index_build_logs (
+                    scope, topic, status, chunks, batches, batch_size, workers,
+                    elapsed_ms, retries, rate_limited_429, channel, error, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(scope or "unknown")[:32],
+                    str(topic or "")[:120],
+                    str(status or "completed")[:24],
+                    max(0, int(chunks)),
+                    max(0, int(batches)),
+                    max(0, int(batch_size)),
+                    max(1, int(workers)),
+                    round(max(0.0, float(elapsed_ms)), 2),
+                    max(0, int(retries)),
+                    max(0, int(rate_limited_429)),
+                    str(channel or "")[:120],
+                    str(error or "")[:_MAX_ERROR_CHARS],
+                    now_utc,
+                ),
             )
-            """,
-            (_MAX_ROWS,),
-        )
-        conn.commit()
+            conn.execute(
+                """
+                DELETE FROM index_build_logs
+                WHERE id NOT IN (
+                    SELECT id FROM index_build_logs ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (_MAX_ROWS,),
+            )
+        _mark_initialized(conn)
         return True
     except (sqlite3.Error, OSError) as exc:
         logger.warning("Failed to record index build log: %s", exc)
@@ -109,7 +150,8 @@ def list_recent_index_builds(limit: int = 20) -> list[dict]:
     safe_limit = max(1, min(int(limit), _MAX_ROWS))
     try:
         conn = get_db()
-        _ensure_table(conn)
+        if not _is_initialized(conn):
+            ensure_tables(conn)
         rows = conn.execute(
             """
             SELECT id, scope, topic, status, chunks, batches, batch_size, workers,

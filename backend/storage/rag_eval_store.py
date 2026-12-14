@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, write_tx
 
 
 class RagEvalPersistenceFenceError(RuntimeError):
@@ -27,6 +27,25 @@ class RagEvalRunConflictError(RagEvalPersistenceFenceError):
 
 
 RagEvalStartClaim = tuple[str, str, str, str, str]
+
+
+def _parse_utc_timestamp(value: object) -> datetime | None:
+    """Normalize naive or aware ISO/SQLite UTC timestamps into UTC-aware datetimes."""
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def claim_rag_eval_start_request(
@@ -48,24 +67,24 @@ def claim_rag_eval_start_request(
     now_text = now.isoformat()
     claim_token = uuid.uuid4().hex
     lease_expires_at = (now + lease_for).isoformat()
-    cur = conn.execute(
-        "INSERT OR IGNORE INTO rag_eval_start_requests "
-        "(user_id, idempotency_key, request_hash, job_id, response_json, claim_token, "
-        "lease_expires_at, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            user_id,
-            idempotency_key,
-            request_hash,
-            candidate_job_id,
-            json.dumps(response or {}, ensure_ascii=False),
-            claim_token,
-            lease_expires_at,
-            now_text,
-            now_text,
-        ),
-    )
-    conn.commit()
+    with write_tx(conn):
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO rag_eval_start_requests "
+            "(user_id, idempotency_key, request_hash, job_id, response_json, claim_token, "
+            "lease_expires_at, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                user_id,
+                idempotency_key,
+                request_hash,
+                candidate_job_id,
+                json.dumps(response or {}, ensure_ascii=False),
+                claim_token,
+                lease_expires_at,
+                now_text,
+                now_text,
+            ),
+        )
     if cur.rowcount > 0:
         return "claimed", candidate_job_id, claim_token
 
@@ -119,13 +138,13 @@ def _start_request_row_to_dict(row) -> dict[str, Any]:
         response = json.loads(row["response_json"] or "{}")
     except (TypeError, ValueError):
         response = {}
-    now_text = datetime.now(timezone.utc).isoformat()
+    expires_at = _parse_utc_timestamp(row["lease_expires_at"])
     return {
         "request_hash": str(row["request_hash"]),
         "job_id": str(row["job_id"]),
         "claim_token": str(row["claim_token"]),
         "response": response if isinstance(response, dict) else {},
-        "lease_active": str(row["lease_expires_at"]) > now_text,
+        "lease_active": expires_at is not None and expires_at > datetime.now(timezone.utc),
     }
 
 
@@ -139,36 +158,36 @@ def reclaim_rag_eval_start_request(
     lease_for: timedelta = timedelta(minutes=2),
 ) -> str | None:
     """Take an expired execution lease while preserving the mapped job id."""
-    conn = get_db()
     now = datetime.now(timezone.utc)
     now_text = now.isoformat()
     claim_token = uuid.uuid4().hex
     response_json = (
         json.dumps(response, ensure_ascii=False) if response is not None else None
     )
-    cur = conn.execute(
-        "UPDATE rag_eval_start_requests "
-        "SET claim_token = ?, lease_expires_at = ?, updated_at = ?, "
-        "response_json = COALESCE(?, response_json) "
-        "WHERE user_id = ? AND idempotency_key = ? AND request_hash = ? "
-        "AND job_id = ? AND lease_expires_at <= ? "
-        "AND NOT EXISTS (SELECT 1 FROM rag_eval_runs "
-        "WHERE user_id = ? AND job_id = ?)",
-        (
-            claim_token,
-            (now + lease_for).isoformat(),
-            now_text,
-            response_json,
-            user_id,
-            idempotency_key,
-            request_hash,
-            job_id,
-            now_text,
-            user_id,
-            job_id,
-        ),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "UPDATE rag_eval_start_requests "
+            "SET claim_token = ?, lease_expires_at = ?, updated_at = ?, "
+            "response_json = COALESCE(?, response_json) "
+            "WHERE user_id = ? AND idempotency_key = ? AND request_hash = ? "
+            "AND job_id = ? "
+            "AND (julianday(lease_expires_at) IS NULL OR julianday(lease_expires_at) <= julianday(?)) "
+            "AND NOT EXISTS (SELECT 1 FROM rag_eval_runs "
+            "WHERE user_id = ? AND job_id = ?)",
+            (
+                claim_token,
+                (now + lease_for).isoformat(),
+                now_text,
+                response_json,
+                user_id,
+                idempotency_key,
+                request_hash,
+                job_id,
+                now_text,
+                user_id,
+                job_id,
+            ),
+        )
     return claim_token if cur.rowcount > 0 else None
 
 
@@ -182,25 +201,25 @@ def renew_rag_eval_start_request(
     lease_for: timedelta = timedelta(minutes=2),
 ) -> bool:
     """Extend the lease held by the worker executing the benchmark."""
-    conn = get_db()
     now = datetime.now(timezone.utc)
-    cur = conn.execute(
-        "UPDATE rag_eval_start_requests "
-        "SET lease_expires_at = ?, updated_at = ? "
-        "WHERE user_id = ? AND idempotency_key = ? AND request_hash = ? "
-        "AND job_id = ? AND claim_token = ? AND lease_expires_at > ?",
-        (
-            (now + lease_for).isoformat(),
-            now.isoformat(),
-            user_id,
-            idempotency_key,
-            request_hash,
-            job_id,
-            claim_token,
-            now.isoformat(),
-        ),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "UPDATE rag_eval_start_requests "
+            "SET lease_expires_at = ?, updated_at = ? "
+            "WHERE user_id = ? AND idempotency_key = ? AND request_hash = ? "
+            "AND job_id = ? AND claim_token = ? "
+            "AND julianday(lease_expires_at) > julianday(?)",
+            (
+                (now + lease_for).isoformat(),
+                now.isoformat(),
+                user_id,
+                idempotency_key,
+                request_hash,
+                job_id,
+                claim_token,
+                now.isoformat(),
+            ),
+        )
     return cur.rowcount > 0
 
 
@@ -212,26 +231,25 @@ def expire_rag_eval_start_request(
     claim_token: str,
 ) -> bool:
     """Release a lease and rotate its token so a late renewal cannot revive it."""
-    conn = get_db()
     now_text = datetime.now(timezone.utc).isoformat()
     released_token = uuid.uuid4().hex
-    cur = conn.execute(
-        "UPDATE rag_eval_start_requests "
-        "SET claim_token = ?, lease_expires_at = ?, updated_at = ? "
-        "WHERE user_id = ? AND idempotency_key = ? AND request_hash = ? "
-        "AND job_id = ? AND claim_token = ?",
-        (
-            released_token,
-            now_text,
-            now_text,
-            user_id,
-            idempotency_key,
-            request_hash,
-            job_id,
-            claim_token,
-        ),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "UPDATE rag_eval_start_requests "
+            "SET claim_token = ?, lease_expires_at = ?, updated_at = ? "
+            "WHERE user_id = ? AND idempotency_key = ? AND request_hash = ? "
+            "AND job_id = ? AND claim_token = ?",
+            (
+                released_token,
+                now_text,
+                now_text,
+                user_id,
+                idempotency_key,
+                request_hash,
+                job_id,
+                claim_token,
+            ),
+        )
     return cur.rowcount > 0
 
 
@@ -328,14 +346,15 @@ def save_rag_eval_run(
             f"SELECT {placeholders} WHERE EXISTS ("
             "SELECT 1 FROM rag_eval_start_requests "
             "WHERE user_id = ? AND idempotency_key = ? AND request_hash = ? "
-            "AND job_id = ? AND claim_token = ? AND lease_expires_at > ?"
+            "AND job_id = ? AND claim_token = ? "
+            "AND julianday(lease_expires_at) > julianday(?)"
             ")"
         )
         params = values + fence_params
     try:
-        cur = conn.execute(sql, params)
+        with write_tx(conn):
+            cur = conn.execute(sql, params)
     except sqlite3.IntegrityError as exc:
-        conn.rollback()
         existing = conn.execute(
             "SELECT 1 FROM rag_eval_runs WHERE user_id = ? AND job_id = ? LIMIT 1",
             (user_id, job_id),
@@ -345,7 +364,6 @@ def save_rag_eval_run(
                 f"RAG eval run already exists for {user_id}/{job_id}"
             ) from exc
         raise
-    conn.commit()
     if cur.rowcount == 0:
         raise RagEvalLeaseLostError(
             f"A valid RAG eval claim is required for {user_id}/{job_id}"

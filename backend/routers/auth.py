@@ -192,10 +192,18 @@ def get_me(user_id: str = Depends(get_current_user)):
 
 @router.put("/auth/profile")
 def update_profile(req: UpdateProfileRequest, request: Request, user_id: str = Depends(get_current_user)):
-    # Settings sends the current password only when the user changes the email.
-    # Charge credential-bearing profile requests to the same budget as password
-    # changes; the service still decides whether the normalized email differs.
-    if req.current_password:
+    # Charge any credential-bearing or email-changing profile request to the
+    # same revalidation budget as password changes, preventing unthrottled
+    # email-change probes even when current_password is omitted.
+    needs_email_revalidation = bool(req.current_password)
+    if not needs_email_revalidation and req.email is not None:
+        existing_user = get_user_by_id(user_id)
+        if (
+            existing_user is None
+            or req.email.lower().strip() != (existing_user.get("email") or "").lower().strip()
+        ):
+            needs_email_revalidation = True
+    if needs_email_revalidation:
         _check_password_revalidation_limit(user_id, request, "profile_email")
     user = update_user_profile(
         user_id, name=req.name, email=req.email,

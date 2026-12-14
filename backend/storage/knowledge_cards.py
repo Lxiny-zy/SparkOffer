@@ -6,7 +6,7 @@ SM-2 间隔重复：到期（next_review <= 今天）的卡进入「到期复习
 """
 import json
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, write_tx
 from backend import spaced_repetition as _sr
 from backend.spaced_repetition import sm2_update
 
@@ -45,11 +45,8 @@ def upsert_cards(user_id: str, topic: str, depth: str, cards: list[dict]) -> lis
     content and review history are never overwritten."""
     if not cards:
         return []
-    conn = get_db()
-    if conn.in_transaction:
-        conn.rollback()
     ids = []
-    with conn:
+    with write_tx(get_db()) as conn:
         for card in cards:
             cid = card.get("id")
             if not cid:
@@ -84,7 +81,7 @@ def upsert_cards(user_id: str, topic: str, depth: str, cards: list[dict]) -> lis
     if not ids:
         return []
     placeholders = ",".join("?" for _ in ids)
-    rows = conn.execute(
+    rows = get_db().execute(
         f"SELECT * FROM knowledge_cards WHERE user_id = ? AND id IN ({placeholders})",
         [user_id, *ids],
     ).fetchall()
@@ -144,18 +141,13 @@ def record_review(*, user_id: str, card_id: str, familiarity: str) -> dict | Non
     Returns the updated card dict, or None if the card doesn't exist."""
     if familiarity not in FAMILIARITY_SCORE:
         raise ValueError(f"unknown familiarity: {familiarity}")
-    conn = get_db()
-    if conn.in_transaction:
-        conn.rollback()
     today_iso = _sr.review_today_iso()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
+    with write_tx(get_db(), immediate=True) as conn:
         row = conn.execute(
             "SELECT * FROM knowledge_cards WHERE user_id = ? AND id = ?",
             (user_id, card_id),
         ).fetchone()
         if row is None:
-            conn.rollback()
             return None
         # Repeating the mark the card already has before it is due again (a retry
         # after a lost response, or a second click) is not a new review: applying
@@ -165,7 +157,6 @@ def record_review(*, user_id: str, card_id: str, familiarity: str) -> dict | Non
             and row["next_review"]
             and str(row["next_review"]) > today_iso
         ):
-            conn.rollback()
             return _row_to_dict(row)
         sr_state = json.loads(row["sr_state"] or "{}")
         new_sr = sm2_update(sr_state, FAMILIARITY_SCORE[familiarity])
@@ -182,11 +173,7 @@ def record_review(*, user_id: str, card_id: str, familiarity: str) -> dict | Non
             "SELECT * FROM knowledge_cards WHERE user_id = ? AND id = ?",
             (user_id, card_id),
         ).fetchone()
-        conn.commit()
         return _row_to_dict(updated)
-    except Exception:
-        conn.rollback()
-        raise
 
 
 def _coverage_refs(
@@ -304,19 +291,17 @@ def topic_saved_counts(user_id: str) -> dict[str, int]:
 
 
 def delete_card(*, user_id: str, card_id: str) -> bool:
-    conn = get_db()
-    cur = conn.execute(
-        "DELETE FROM knowledge_cards WHERE user_id = ? AND id = ?", (user_id, card_id)
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "DELETE FROM knowledge_cards WHERE user_id = ? AND id = ?", (user_id, card_id)
+        )
     return cur.rowcount > 0
 
 
 def delete_topic_cards(*, user_id: str, topic: str) -> int:
-    conn = get_db()
-    cur = conn.execute(
-        "DELETE FROM knowledge_cards WHERE user_id = ? AND topic = ?",
-        (user_id, topic),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "DELETE FROM knowledge_cards WHERE user_id = ? AND topic = ?",
+            (user_id, topic),
+        )
     return max(cur.rowcount, 0)

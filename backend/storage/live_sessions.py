@@ -2,31 +2,29 @@
 import json
 from datetime import datetime, timezone
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, write_tx
 
 
 def save_live_session(session_id: str, session_type: str, user_id: str, data: dict):
-    conn = get_db()
     # UTC-aware, so the stored value carries its own offset ("…+00:00").
     # cleanup_expired_sessions compares in UTC, and the column's
     # DEFAULT CURRENT_TIMESTAMP is UTC too — a naive local timestamp here would
     # make the two disagree by the host's UTC offset.
     now = datetime.now(timezone.utc).isoformat()
-    cursor = conn.execute(
-        """INSERT INTO live_sessions (session_id, session_type, user_id, data, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(session_id) DO UPDATE SET
-             data=excluded.data, updated_at=excluded.updated_at
-           WHERE live_sessions.user_id = excluded.user_id
-             AND live_sessions.session_type = excluded.session_type""",
-        (session_id, session_type, user_id, json.dumps(data, ensure_ascii=False), now, now),
-    )
-    if cursor.rowcount == 0:
-        conn.rollback()
-        raise RuntimeError(
-            f"live session ownership conflict for session_id={session_id!r}"
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            """INSERT INTO live_sessions (session_id, session_type, user_id, data, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(session_id) DO UPDATE SET
+                 data=excluded.data, updated_at=excluded.updated_at
+               WHERE live_sessions.user_id = excluded.user_id
+                 AND live_sessions.session_type = excluded.session_type""",
+            (session_id, session_type, user_id, json.dumps(data, ensure_ascii=False), now, now),
         )
-    conn.commit()
+        if cursor.rowcount == 0:
+            raise RuntimeError(
+                f"live session ownership conflict for session_id={session_id!r}"
+            )
 
 
 def load_live_session(
@@ -60,12 +58,11 @@ def load_live_session(
 
 
 def delete_live_session(session_id: str, user_id: str):
-    conn = get_db()
-    conn.execute(
-        "DELETE FROM live_sessions WHERE session_id = ? AND user_id = ?",
-        (session_id, user_id),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        conn.execute(
+            "DELETE FROM live_sessions WHERE session_id = ? AND user_id = ?",
+            (session_id, user_id),
+        )
 
 
 def cleanup_expired_sessions(max_age_hours: int = 24) -> int:
@@ -85,13 +82,12 @@ def cleanup_expired_sessions(max_age_hours: int = 24) -> int:
     their first re-save, and worst case an already-stale transient row expires up
     to one offset early.
     """
-    conn = get_db()
-    cursor = conn.execute(
-        "DELETE FROM live_sessions "
-        "WHERE updated_at IS NOT NULL "
-        "  AND julianday(updated_at) IS NOT NULL "
-        "  AND julianday(updated_at) < julianday('now', ?)",
-        (f"-{int(max_age_hours)} hours",),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cursor = conn.execute(
+            "DELETE FROM live_sessions "
+            "WHERE updated_at IS NOT NULL "
+            "  AND julianday(updated_at) IS NOT NULL "
+            "  AND julianday(updated_at) < julianday('now', ?)",
+            (f"-{int(max_age_hours)} hours",),
+        )
     return max(0, cursor.rowcount)

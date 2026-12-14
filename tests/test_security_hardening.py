@@ -895,18 +895,24 @@ def test_profile_email_validation_does_not_partially_update_name(
         "password TEXT, name TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP, "
         "token_version INTEGER NOT NULL DEFAULT 0)"
     )
+    password_hash = auth._hash_password("CurrentPass!123")
     conn.executemany(
-        "INSERT INTO users (id, email, password, name) VALUES (?, ?, '', ?)",
+        "INSERT INTO users (id, email, password, name) VALUES (?, ?, ?, ?)",
         [
-            ("profile-user", "current@example.com", "Original name"),
-            ("other-user", "taken@example.com", "Other user"),
+            ("profile-user", "current@example.com", password_hash, "Original name"),
+            ("other-user", "taken@example.com", password_hash, "Other user"),
         ],
     )
     conn.commit()
     monkeypatch.setattr(auth, "get_db", lambda: conn)
 
     with pytest.raises(HTTPException) as exc_info:
-        auth.update_user_profile("profile-user", name="Changed name", email=email)
+        auth.update_user_profile(
+            "profile-user",
+            name="Changed name",
+            email=email,
+            current_password="CurrentPass!123",
+        )
 
     assert exc_info.value.status_code == expected_status
     row = conn.execute(

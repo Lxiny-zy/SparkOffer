@@ -4,8 +4,9 @@ Writers must keep `detail` free of secrets: log channel names / model ids /
 field names, never API keys or passwords.
 """
 import json
+import sqlite3
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, reset_stale_transaction
 
 # Known event names (informal registry — new writers should extend this list):
 #   login_success, login_failed, login_rate_limited,
@@ -19,11 +20,18 @@ def log_event(event: str, *, user_id: str = None, email: str = None,
     if isinstance(detail, dict):
         detail = json.dumps(detail, ensure_ascii=False)
     conn = get_db()
-    conn.execute(
-        "INSERT INTO audit_logs (event, user_id, email, ip, detail) VALUES (?, ?, ?, ?, ?)",
-        (event, user_id, email, ip, detail),
-    )
-    conn.commit()
+    try:
+        conn.execute(
+            "INSERT INTO audit_logs (event, user_id, email, ip, detail) VALUES (?, ?, ?, ?, ?)",
+            (event, user_id, email, ip, detail),
+        )
+        conn.commit()
+    except sqlite3.Error:
+        # Keep an audit failure from leaking an open write transaction into the
+        # next request on this thread-local connection. The caller still sees
+        # the original exception so authentication/config writes fail closed.
+        reset_stale_transaction(conn)
+        raise
 
 
 def list_audit_logs(*, event: str = None, user_id: str = None,
