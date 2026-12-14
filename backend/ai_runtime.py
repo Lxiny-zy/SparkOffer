@@ -30,6 +30,119 @@ class AIQueueFull(RuntimeError):
     """Admission queue is bounded so overload is explicit."""
 
 
+class TurnBudgetExceeded(RuntimeError):
+    """Turn-level model/tool call cap or explicit cancellation was reached.
+
+    This is a turn-policy stop signal, NOT a provider/channel health failure:
+    LLM failover must re-raise it immediately without retrying or cooling down
+    the channel.
+    """
+
+    status_code: int = 409
+
+    def __init__(self, code: str, detail: str = "", *, status_code: int = 409):
+        self.code = code
+        self.detail = detail or code
+        self.status_code = status_code
+        super().__init__(self.detail)
+
+
+class TurnBudget:
+    """Thread-safe turn-level budget fence shared across model and tool calls."""
+
+    def __init__(
+        self,
+        *,
+        max_model_calls: int | None = None,
+        max_tool_calls: int | None = None,
+        cancel_event: threading.Event | asyncio.Event | None = None,
+        started_at: float | None = None,
+    ):
+        self.max_model_calls = max_model_calls
+        self.max_tool_calls = max_tool_calls
+        self.cancel_event = cancel_event
+        self.started_at = time.monotonic() if started_at is None else float(started_at)
+        self.model_calls: int = 0
+        self.tool_calls: int = 0
+        self._model_stages: list[str] = []
+        self._tool_names: list[str] = []
+        self._lock = threading.Lock()
+
+    def is_cancelled(self) -> bool:
+        event = self.cancel_event
+        return bool(event is not None and event.is_set())
+
+    def check_cancelled(self) -> None:
+        if self.is_cancelled():
+            raise TurnBudgetExceeded("TURN_CANCELLED", "当前回合已取消")
+
+    def check_and_record_model_call(self, stage: str = "") -> int:
+        with self._lock:
+            if self.is_cancelled():
+                raise TurnBudgetExceeded("TURN_CANCELLED", "当前回合已取消")
+            if self.max_model_calls is not None and self.model_calls >= self.max_model_calls:
+                raise TurnBudgetExceeded(
+                    "MODEL_CALL_BUDGET_EXCEEDED",
+                    f"本回合模型调用次数已达上限 ({self.max_model_calls})",
+                )
+            self.model_calls += 1
+            if stage:
+                self._model_stages.append(str(stage))
+            return self.model_calls
+
+    def check_and_record_tool_call(self, tool_name: str = "") -> int:
+        with self._lock:
+            if self.is_cancelled():
+                raise TurnBudgetExceeded("TURN_CANCELLED", "当前回合已取消")
+            if self.max_tool_calls is not None and self.tool_calls >= self.max_tool_calls:
+                raise TurnBudgetExceeded(
+                    "TOOL_CALL_BUDGET_EXCEEDED",
+                    f"本回合工具调用次数已达上限 ({self.max_tool_calls})",
+                )
+            self.tool_calls += 1
+            if tool_name:
+                self._tool_names.append(str(tool_name))
+            return self.tool_calls
+
+    def active_seconds(self) -> float:
+        return max(0.0, time.monotonic() - self.started_at)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "model_calls": self.model_calls,
+                "max_model_calls": self.max_model_calls,
+                "tool_calls": self.tool_calls,
+                "max_tool_calls": self.max_tool_calls,
+                "cancelled": self.is_cancelled(),
+                "active_seconds": round(self.active_seconds(), 3),
+                "model_stages": list(self._model_stages),
+                "tool_names": list(self._tool_names),
+            }
+
+
+_ACTIVE_TURN_BUDGET: contextvars.ContextVar[TurnBudget | None] = contextvars.ContextVar(
+    "_ACTIVE_TURN_BUDGET", default=None,
+)
+
+
+def get_active_turn_budget() -> TurnBudget | None:
+    return _ACTIVE_TURN_BUDGET.get()
+
+
+def set_active_turn_budget(budget: TurnBudget | None) -> contextvars.Token:
+    return _ACTIVE_TURN_BUDGET.set(budget)
+
+
+@contextmanager
+def turn_budget_scope(budget: TurnBudget | None):
+    token = _ACTIVE_TURN_BUDGET.set(budget)
+    try:
+        yield budget
+    finally:
+        _ACTIVE_TURN_BUDGET.reset(token)
+
+
 def bind_deadline(seconds: float):
     current = _DEADLINE.get()
     deadline = time.monotonic() + seconds

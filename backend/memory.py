@@ -817,19 +817,46 @@ async def _ensure_profile_artifacts(
 
     if operation_id:
         # A stable session id makes retries upserts in both vector backends.
-        # Await completion so a process exit cannot strand a queued-only write
-        # after the session has already been marked synchronized.
+        # Record durable sync intent before writing so a crash or transient
+        # failure leaves a recoverable outbox row; clear on completion.
+        from backend.storage import memory_sync_outbox
         from backend.vector_memory import index_session_memory
-        await index_session_memory(
-            session_id=operation_id,
-            topic=topic,
-            summary=session_summary,
-            weak_points=weak_points,
-            strong_points=strong_points,
-            insight_text="",
-            user_id=user_id,
-            require_complete=True,
+
+        outbox_hash = memory_sync_outbox.mark_pending(
+            user_id,
+            operation_id,
+            {
+                "topic": topic,
+                "summary": session_summary,
+                "weak_points": weak_points,
+                "strong_points": strong_points,
+                "insight_text": "",
+            },
+            operation_id=operation_id,
+            topic=topic or "",
         )
+        try:
+            await index_session_memory(
+                session_id=operation_id,
+                topic=topic,
+                summary=session_summary,
+                weak_points=weak_points,
+                strong_points=strong_points,
+                insight_text="",
+                user_id=user_id,
+                require_complete=True,
+            )
+        except Exception as exc:
+            if outbox_hash:
+                memory_sync_outbox.record_failure(
+                    user_id,
+                    operation_id,
+                    f"{type(exc).__name__}: {exc}",
+                    expected_hash=outbox_hash,
+                )
+            raise
+        if outbox_hash:
+            memory_sync_outbox.clear_pending(user_id, operation_id, expected_hash=outbox_hash)
         return
 
     from backend.embedding_tasks import schedule_session_memory_index

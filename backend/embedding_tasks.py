@@ -397,12 +397,32 @@ class EmbeddingTaskQueue:
 
     @staticmethod
     def _record_durable_failure(task: "EmbeddingTask", error: str) -> None:
-        """Count terminal queue failures for rebuilds in the durable ledger.
+        """Count terminal queue failures for rebuilds and memory syncs in durable ledgers.
 
-        A rebuild can fail before its callable starts (bounded queue, shutdown,
+        A task can fail before its callable starts (bounded queue, shutdown,
         or an open circuit). Those paths must consume the same durable retry
         budget as callable failures, otherwise every restart retries them forever.
         """
+        if task.task_id.startswith("memory:") and task.user_id:
+            session_id = task.args[0] if task.args else None
+            sid = str(session_id or "").strip()
+            if not sid:
+                return
+            try:
+                from backend.storage.memory_sync_outbox import record_failure
+                record_failure(
+                    task.user_id,
+                    sid,
+                    error,
+                    expected_hash=task.kwargs.get("outbox_hash"),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Could not record durable memory sync failure %s/%s: %s",
+                    task.user_id, sid, exc,
+                )
+            return
+
         if not task.task_id.startswith("rebuild:") or not task.user_id or not task.topic:
             return
         try:
@@ -1248,11 +1268,36 @@ def schedule_session_memory_index(
     user_id: str,
     strong_points: list[dict] | None = None,
     insight_text: str = "",
-):
-    """Schedule session memory indexing in background."""
-    task_id = f"memory:{user_id}:{session_id or 'none'}:{time.time():.0f}"
+    *,
+    operation_id: str = "",
+    outbox_hash: str | None = None,
+) -> bool:
+    """Schedule session memory indexing in background with crash-safe outbox intent."""
+    uid = str(user_id or "").strip()
+    sid = str(session_id or "").strip()
+    resolved_hash = outbox_hash
+    if sid and uid and resolved_hash is None:
+        try:
+            from backend.storage import memory_sync_outbox
+            resolved_hash = memory_sync_outbox.mark_pending(
+                uid,
+                sid,
+                {
+                    "topic": topic,
+                    "summary": summary,
+                    "weak_points": weak_points,
+                    "strong_points": strong_points,
+                    "insight_text": insight_text,
+                },
+                operation_id=operation_id,
+                topic=topic or "",
+            ) or None
+        except Exception as exc:
+            logger.warning("Could not persist memory sync intent for %s/%s: %s", uid, sid, exc)
+
+    task_id = f"memory:{uid}:{sid}" if sid else f"memory:{uid}:none:{time.time():.0f}"
     with _ensure_request_id():
-        _task_queue.submit(
+        return _task_queue.submit(
             task_id,
             _do_session_memory_index,
             session_id, topic, summary, weak_points, user_id, strong_points, insight_text,
@@ -1260,7 +1305,13 @@ def schedule_session_memory_index(
             max_retries=3,
             user_id=user_id,
             topic=topic or "",
+            coalesce=bool(sid),
+            outbox_hash=resolved_hash,
         )
+
+
+_ORIG_SCHEDULE_SESSION_MEMORY_INDEX = schedule_session_memory_index
+schedule_memory_indexing = schedule_session_memory_index
 
 
 # ── Task implementations ──
@@ -1344,7 +1395,15 @@ def _do_profile_vector_rebuild(user_id: str):
 
 
 async def _do_session_memory_index(
-    session_id, topic, summary, weak_points, user_id, strong_points, insight_text,
+    session_id,
+    topic,
+    summary,
+    weak_points,
+    user_id,
+    strong_points,
+    insight_text,
+    *,
+    outbox_hash: str | None = None,
 ):
     """Async session memory indexing."""
     from backend.vector_memory import index_session_memory
@@ -1357,3 +1416,11 @@ async def _do_session_memory_index(
         strong_points=strong_points,
         insight_text=insight_text,
     )
+    uid = str(user_id or "").strip()
+    sid = str(session_id or "").strip()
+    if uid and sid:
+        from backend.storage.memory_sync_outbox import clear_pending
+        clear_pending(uid, sid, expected_hash=outbox_hash)
+
+
+_do_memory_index = _do_session_memory_index

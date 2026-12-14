@@ -87,12 +87,15 @@ CREATE TABLE IF NOT EXISTS assistant_actions (
 );
 
 CREATE TABLE IF NOT EXISTS assistant_turns (
-    turn_id     text PRIMARY KEY,
-    user_id     text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-    status      text NOT NULL DEFAULT 'running',
-    created_at  timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    finished_at timestamptz
+    turn_id       text PRIMARY KEY,
+    user_id       text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    status        text NOT NULL DEFAULT 'running',
+    created_at    timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished_at   timestamptz,
+    context_loads jsonb NOT NULL DEFAULT '{}'::jsonb
 );
+
+ALTER TABLE assistant_turns ADD COLUMN IF NOT EXISTS context_loads jsonb NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE TABLE IF NOT EXISTS assistant_steps (
     turn_id     text NOT NULL REFERENCES assistant_turns(turn_id) ON DELETE RESTRICT,
@@ -413,6 +416,24 @@ CREATE TABLE IF NOT EXISTS pending_index_rebuilds (
 
 ALTER TABLE pending_index_rebuilds ADD COLUMN IF NOT EXISTS generation text NOT NULL DEFAULT 'legacy';
 ALTER TABLE pending_index_rebuilds ADD COLUMN IF NOT EXISTS force_invalidate integer NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS pending_memory_sync (
+    user_id      text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    session_id   text NOT NULL,
+    operation_id text NOT NULL DEFAULT '',
+    topic        text NOT NULL DEFAULT '',
+    payload_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+    payload_hash text NOT NULL DEFAULT '',
+    status       text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'failed')),
+    attempts     integer NOT NULL DEFAULT 0,
+    last_error   text NOT NULL DEFAULT '',
+    created_at   double precision NOT NULL,
+    updated_at   double precision NOT NULL,
+    PRIMARY KEY (user_id, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_memory_sync_status
+    ON pending_memory_sync(status, updated_at);
 
 CREATE TABLE IF NOT EXISTS checkpoint_orphan_watch (
     thread_id     text PRIMARY KEY,

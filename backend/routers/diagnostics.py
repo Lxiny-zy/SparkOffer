@@ -336,6 +336,28 @@ def _embedding_runtime_state() -> dict:
     }
 
 
+def _memory_sync_outbox_state() -> dict:
+    from backend.storage import memory_sync_outbox
+
+    stats = memory_sync_outbox.summary()
+    return {
+        **stats,
+        "recent": memory_sync_outbox.list_pending(include_failed=True, limit=20),
+    }
+
+
+def _assistant_context_loads_state() -> dict:
+    from backend.storage import assistant_turns
+
+    summarizer = getattr(assistant_turns, "summarize_context_loads", None)
+    if not callable(summarizer):
+        return {"available": False}
+    result = summarizer()
+    if isinstance(result, dict):
+        return {"available": True, **result}
+    return {"available": True, "data": result}
+
+
 @router.get("/summary")
 def diagnostics_summary(_owner: str = Depends(require_owner)):
     """One aggregated snapshot. Every section is independently fault-isolated so a
@@ -403,6 +425,8 @@ def diagnostics_summary(_owner: str = Depends(require_owner)):
     _collect("lexical_cache", _lexical_cache_state)
     _collect("embedding_runtime", _embedding_runtime_state)
     _collect("rebuilds", rebuild_queue.stats)
+    _collect("memory_sync_outbox", _memory_sync_outbox_state)
+    _collect("assistant_context_loads", _assistant_context_loads_state)
     _collect("errors", lambda: get_error_store().stats())
     return sections
 

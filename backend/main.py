@@ -133,6 +133,14 @@ async def lifespan(app: FastAPI):
     if recovered["found"]:
         logger.info("Rebuild recovery: %s", recovered)
 
+    try:
+        from backend.storage.memory_sync_outbox import requeue_pending as requeue_memory_sync
+        recovered_memory = requeue_memory_sync()
+        if recovered_memory.get("found"):
+            logger.info("Memory sync recovery: %s", recovered_memory)
+    except Exception as exc:
+        logger.warning("Memory sync outbox recovery failed on startup: %s", exc)
+
     # Long-term memory rows from another embedding space (model switched while
     # the process was down, or rows written before spaces were recorded) are
     # excluded from recall until re-embedded. Queued LOW like the rebuilds

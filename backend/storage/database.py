@@ -744,10 +744,12 @@ def init_all_tables():
     from backend.storage.maintenance import ensure_maintenance_tables
     from backend.storage.rebuild_queue import ensure_tables as ensure_rebuild_tables
     from backend.storage.index_build_logs import ensure_tables as ensure_index_build_log_tables
+    from backend.storage.memory_sync_outbox import ensure_tables as ensure_memory_sync_outbox_tables
 
     ensure_rebuild_tables()
     ensure_maintenance_tables()
     ensure_index_build_log_tables()
+    ensure_memory_sync_outbox_tables()
 
     from backend.storage.workspace import ensure_tables as ensure_workspace_tables
     ensure_workspace_tables()

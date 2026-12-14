@@ -65,6 +65,7 @@ TABLE_ORDER = (
     "auth_rate_limit_state",
     "user_id_qdrant_cleanup",
     "pending_index_rebuilds",
+    "pending_memory_sync",
     "checkpoint_orphan_watch",
     "checkpoint_compaction_cursor",
 )
@@ -78,6 +79,7 @@ JSON_COLUMNS = {
     "favorites": {"tags"},
     "algorithm_cards": {"tags", "conversation_history"},
     "live_sessions": {"data"},
+    "assistant_turns": {"context_loads"},
     "assistant_steps": {"arguments", "result"},
     "ai_runs": {"payload", "result", "snapshot"},
     "ai_run_events": {"data"},
@@ -92,6 +94,7 @@ JSON_COLUMNS = {
     "knowledge_cards": {"tags", "source_refs", "sr_state"},
     "profile_history_archive": {"payload"},
     "audit_logs": {"detail"},
+    "pending_memory_sync": {"payload_json"},
 }
 
 JSON_DEFAULTS = {
@@ -106,6 +109,7 @@ JSON_DEFAULTS = {
     ("algorithm_cards", "tags"): [],
     ("algorithm_cards", "conversation_history"): [],
     ("live_sessions", "data"): {},
+    ("assistant_turns", "context_loads"): {},
     ("assistant_steps", "arguments"): {},
     ("ai_runs", "payload"): {},
     ("ai_runs", "snapshot"): {},
@@ -124,6 +128,7 @@ JSON_DEFAULTS = {
     ("knowledge_cards", "sr_state"): {},
     ("profile_history_archive", "payload"): {},
     ("audit_logs", "detail"): {},
+    ("pending_memory_sync", "payload_json"): {},
 }
 
 IDENTITY_COLUMNS = {
@@ -186,7 +191,7 @@ REQUIRED_USER_TABLES = {
     "job_targets", "training_plans", "training_tasks",
     "qa_sessions", "qa_messages", "qa_ingest_requests",
     "rag_metrics", "rag_eval_runs", "rag_eval_start_requests",
-    "knowledge_cards", "pending_index_rebuilds", "resume_card_indexes",
+    "knowledge_cards", "pending_index_rebuilds", "pending_memory_sync", "resume_card_indexes",
     "profile_history_archive_batches", "profile_history_archive",
 }
 
@@ -237,6 +242,7 @@ TARGET_NOT_NULL = {
     "auth_rate_limit_state": {"singleton_id", "active_events"},
     "user_id_qdrant_cleanup": {"old_user_id", "new_user_id", "memory_collection", "created_at", "updated_at"},
     "pending_index_rebuilds": {"user_id", "topic", "reason", "status", "attempts", "last_error", "created_at", "updated_at", "generation", "force_invalidate"},
+    "pending_memory_sync": {"user_id", "session_id", "operation_id", "topic", "payload_json", "payload_hash", "status", "attempts", "last_error", "created_at", "updated_at"},
     "checkpoint_orphan_watch": {"thread_id", "first_seen_at"},
     "checkpoint_compaction_cursor": {"id", "after_id"},
 }
@@ -277,6 +283,7 @@ TARGET_UNIQUE_KEYS = {
     "auth_rate_limit_state": (("singleton_id",),),
     "user_id_qdrant_cleanup": (("old_user_id",),),
     "pending_index_rebuilds": (("user_id", "topic"),),
+    "pending_memory_sync": (("user_id", "session_id"),),
     "checkpoint_orphan_watch": (("thread_id",),),
     "checkpoint_compaction_cursor": (("id",),),
 }
@@ -285,6 +292,7 @@ TARGET_CHECKS = {
     "job_targets": {"status": {"active", "archived"}},
     "qa_ingest_requests": {"status": {"pending", "complete"}},
     "pending_index_rebuilds": {"status": {"pending", "failed"}},
+    "pending_memory_sync": {"status": {"pending", "failed"}},
     "resume_card_indexes": {"build_status": {"idle", "building", "succeeded", "failed"}},
     "profile_history_archive_batches": {"status": {"staged", "published"}},
     "profile_history_archive": {
@@ -344,6 +352,7 @@ TARGET_REQUIRED_COLUMNS = {
     "auth_rate_limit_state": {"singleton_id", "active_events"},
     "user_id_qdrant_cleanup": {"old_user_id", "new_user_id", "memory_collection"},
     "pending_index_rebuilds": {"user_id", "topic", "created_at", "updated_at"},
+    "pending_memory_sync": {"user_id", "session_id", "payload_json", "created_at", "updated_at"},
     "checkpoint_orphan_watch": {"thread_id", "first_seen_at"},
     "checkpoint_compaction_cursor": {"id", "after_id"},
 }
@@ -512,6 +521,7 @@ def _source_key(table: str, row: sqlite3.Row) -> str:
         "auth_rate_limit_state": ("singleton_id",),
         "user_id_qdrant_cleanup": ("old_user_id",),
         "pending_index_rebuilds": ("user_id", "topic"),
+        "pending_memory_sync": ("user_id", "session_id"),
         "checkpoint_orphan_watch": ("thread_id",),
         "checkpoint_compaction_cursor": ("id",),
     }.get(table, tuple(row.keys()))
