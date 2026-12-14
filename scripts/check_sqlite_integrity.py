@@ -34,16 +34,17 @@ def _load_checker():
 def run(db_path: Path) -> dict:
     uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
+    conn.row_factory = sqlite3.Row
     try:
         table_rows = conn.execute(
             "SELECT name FROM sqlite_master "
             "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
         ).fetchall()
         counts = {
-            name: int(conn.execute(
-                'SELECT COUNT(*) FROM "' + name.replace('"', '""') + '"'
+            str(row[0]): int(conn.execute(
+                'SELECT COUNT(*) FROM "' + str(row[0]).replace('"', '""') + '"'
             ).fetchone()[0])
-            for (name,) in table_rows
+            for row in table_rows
         }
         integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
         fk_violations = [dict(row) for row in conn.execute("PRAGMA foreign_key_check")]

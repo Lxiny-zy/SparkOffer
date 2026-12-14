@@ -63,15 +63,131 @@ CREATE TABLE IF NOT EXISTS algorithm_cards (
     updated_at           timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Algorithm solver live sessions exist only in live_sessions (and
+-- algorithm_cards when saved), never in sessions, so live_sessions cannot
+-- hold an unconditional foreign key to sessions.
 CREATE TABLE IF NOT EXISTS live_sessions (
     session_id   text PRIMARY KEY,
     session_type text NOT NULL,
-    user_id      text NOT NULL,
+    user_id      text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     data         jsonb NOT NULL,
     created_at   timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at   timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (session_id, user_id)
-        REFERENCES sessions(session_id, user_id) ON DELETE RESTRICT
+    updated_at   timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS assistant_actions (
+    action_id    text PRIMARY KEY,
+    user_id      text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    mode         text NOT NULL,
+    topic        text,
+    status       text NOT NULL DEFAULT 'pending',
+    session_id   text,
+    created_at   timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    completed_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS assistant_turns (
+    turn_id     text PRIMARY KEY,
+    user_id     text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    status      text NOT NULL DEFAULT 'running',
+    created_at  timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS assistant_steps (
+    turn_id     text NOT NULL REFERENCES assistant_turns(turn_id) ON DELETE RESTRICT,
+    step_id     text NOT NULL,
+    tool        text NOT NULL,
+    effect      text NOT NULL,
+    arguments   jsonb NOT NULL,
+    status      text NOT NULL DEFAULT 'running',
+    result      jsonb,
+    started     double precision NOT NULL,
+    duration_ms double precision,
+    retry_of    text,
+    PRIMARY KEY (turn_id, step_id)
+);
+
+CREATE TABLE IF NOT EXISTS ai_runs (
+    run_id        text PRIMARY KEY,
+    user_id       text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    request_key   text NOT NULL,
+    kind          text NOT NULL,
+    payload       jsonb NOT NULL,
+    payload_hash  text NOT NULL,
+    status        text NOT NULL DEFAULT 'queued',
+    claim_token   text,
+    claim_until   double precision,
+    session_id    text,
+    result        jsonb,
+    error         text,
+    created_at    timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at    timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    event_seq     integer NOT NULL DEFAULT 0,
+    attempt       integer NOT NULL DEFAULT 1,
+    attempt_start integer NOT NULL DEFAULT 0,
+    snapshot      jsonb NOT NULL DEFAULT '{}'::jsonb,
+    UNIQUE (user_id, request_key)
+);
+
+CREATE TABLE IF NOT EXISTS ai_run_events (
+    run_id     text NOT NULL REFERENCES ai_runs(run_id) ON DELETE RESTRICT,
+    seq        integer NOT NULL,
+    data       jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (run_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS job_targets (
+    id         text PRIMARY KEY,
+    user_id    text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    data       jsonb NOT NULL,
+    version    integer NOT NULL DEFAULT 1,
+    status     text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+    is_current integer NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS training_plans (
+    id         text PRIMARY KEY,
+    user_id    text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    day        text NOT NULL,
+    scope      text NOT NULL,
+    minutes    integer NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (user_id, day, scope),
+    UNIQUE (id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS training_tasks (
+    id          text PRIMARY KEY,
+    plan_id     text NOT NULL,
+    user_id     text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    position    integer NOT NULL,
+    data        jsonb NOT NULL,
+    skipped     integer NOT NULL DEFAULT 0,
+    session_id  text REFERENCES sessions(session_id) ON DELETE SET NULL,
+    claim_token text,
+    claim_until double precision,
+    UNIQUE (plan_id, position),
+    FOREIGN KEY (plan_id, user_id)
+        REFERENCES training_plans(id, user_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS learning_activity (
+    session_id text NOT NULL REFERENCES sessions(session_id) ON DELETE RESTRICT,
+    phase      text NOT NULL,
+    bucket     integer NOT NULL,
+    active_ms  integer NOT NULL,
+    PRIMARY KEY (session_id, phase, bucket)
+);
+
+CREATE TABLE IF NOT EXISTS learning_reflections (
+    session_id   text PRIMARY KEY REFERENCES sessions(session_id) ON DELETE RESTRICT,
+    note         text NOT NULL DEFAULT '',
+    acknowledged integer NOT NULL DEFAULT 0,
+    updated_at   timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS assistant_chats (
@@ -235,7 +351,7 @@ CREATE TABLE IF NOT EXISTS knowledge_cards (
     depth            text NOT NULL DEFAULT 'understand',
     familiarity      text NOT NULL DEFAULT '',
     sr_state         jsonb NOT NULL DEFAULT '{}'::jsonb,
-    next_review      timestamptz,
+    next_review      date,
     review_count     integer NOT NULL DEFAULT 0,
     last_reviewed_at timestamptz,
     created_at       timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -303,6 +419,114 @@ CREATE TABLE IF NOT EXISTS checkpoint_orphan_watch (
     first_seen_at double precision NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS checkpoint_compaction_cursor (
+    id       integer PRIMARY KEY CHECK (id = 1),
+    after_id text NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS llm_usage (
+    id                bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    request_id        text DEFAULT '',
+    user_id           text DEFAULT '',
+    route             text DEFAULT '',
+    stage             text DEFAULT '',
+    channel           text DEFAULT '',
+    model             text DEFAULT '',
+    call_kind         text DEFAULT '',
+    input_tokens      integer,
+    cache_read_tokens integer,
+    output_tokens     integer,
+    reasoning_tokens  integer,
+    latency_ms        double precision,
+    created_at        timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS llm_attempts (
+    attempt_id             text PRIMARY KEY,
+    call_id                text NOT NULL,
+    run_id                 text NOT NULL,
+    request_id             text,
+    user_id                text,
+    session_id             text,
+    route                  text,
+    stage                  text,
+    channel                text,
+    model                  text,
+    call_kind              text,
+    attempt_number         integer,
+    status                 text NOT NULL DEFAULT 'running',
+    error_type             text,
+    queue_ms               double precision,
+    first_output_ms        double precision,
+    latency_ms             double precision,
+    input_tokens           integer,
+    output_tokens          integer,
+    cache_read_tokens      integer,
+    reasoning_tokens       integer,
+    created_at             timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished_at            timestamptz,
+    prompt_version         text,
+    schema_version         text,
+    retrieval_version      text,
+    channel_policy_version text
+);
+
+CREATE TABLE IF NOT EXISTS profile_history_archive_batches (
+    user_id    text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    batch_id   text NOT NULL,
+    status     text NOT NULL CHECK (status IN ('staged', 'published')),
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, batch_id)
+);
+
+CREATE TABLE IF NOT EXISTS profile_history_archive (
+    id            bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    user_id       text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    weak_point_id text NOT NULL,
+    field         text NOT NULL CHECK (field IN (
+        'evidence', 'user_reviews', 'lifecycle_history',
+        'disputed_point_observations'
+    )),
+    logical_key   text NOT NULL,
+    version_key   text NOT NULL,
+    payload       jsonb NOT NULL,
+    batch_id      text NOT NULL,
+    created_at    timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (user_id, weak_point_id, field, logical_key, version_key, batch_id),
+    FOREIGN KEY (user_id, batch_id)
+        REFERENCES profile_history_archive_batches(user_id, batch_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS auth_rate_limit_events (
+    bucket_hash text NOT NULL,
+    event_id    text NOT NULL,
+    created_at  double precision NOT NULL,
+    expires_at  double precision NOT NULL,
+    PRIMARY KEY (bucket_hash, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS auth_rate_limit_state (
+    singleton_id  integer PRIMARY KEY CHECK (singleton_id = 1),
+    active_events integer NOT NULL CHECK (active_events >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS index_build_logs (
+    id               bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    scope            text NOT NULL,
+    topic            text NOT NULL,
+    status           text NOT NULL DEFAULT 'completed',
+    chunks           integer NOT NULL DEFAULT 0,
+    batches          integer NOT NULL DEFAULT 0,
+    batch_size       integer NOT NULL DEFAULT 0,
+    workers          integer NOT NULL DEFAULT 1,
+    elapsed_ms       double precision NOT NULL DEFAULT 0.0,
+    retries          integer NOT NULL DEFAULT 0,
+    rate_limited_429 integer NOT NULL DEFAULT 0,
+    channel          text NOT NULL DEFAULT '',
+    error            text NOT NULL DEFAULT '',
+    created_at       timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS migration_quarantine (
     id           bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
     source_table text NOT NULL,
@@ -352,3 +576,36 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_logs(event, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pending_rebuilds_status
     ON pending_index_rebuilds(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_assistant_actions_user
+    ON assistant_actions(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_assistant_turns_owner
+    ON assistant_turns(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_runs_user
+    ON ai_runs(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_runs_active
+    ON ai_runs(status, user_id, claim_until)
+    WHERE status IN ('queued', 'running');
+CREATE INDEX IF NOT EXISTS idx_ai_runs_user_session
+    ON ai_runs(user_id, session_id)
+    WHERE session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_job_targets_user
+    ON job_targets(user_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_job_targets_current
+    ON job_targets(user_id) WHERE is_current = 1;
+CREATE INDEX IF NOT EXISTS idx_training_tasks_user
+    ON training_tasks(user_id, plan_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_training_tasks_session
+    ON training_tasks(session_id) WHERE session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_request ON llm_usage(request_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_stage ON llm_usage(stage, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_attempts_run ON llm_attempts(run_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_llm_attempts_created ON llm_attempts(created_at);
+CREATE INDEX IF NOT EXISTS idx_profile_history_archive_user_point
+    ON profile_history_archive(user_id, weak_point_id, field, id);
+CREATE INDEX IF NOT EXISTS idx_auth_rate_limit_events_expiry
+    ON auth_rate_limit_events(expires_at);
+CREATE INDEX IF NOT EXISTS idx_auth_rate_limit_events_bucket_expiry
+    ON auth_rate_limit_events(bucket_hash, expires_at);
+CREATE INDEX IF NOT EXISTS idx_index_build_logs_created
+    ON index_build_logs(id DESC);

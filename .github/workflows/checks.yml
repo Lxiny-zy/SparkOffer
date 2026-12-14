@@ -15,7 +15,19 @@ jobs:
           python-version: '3.11'
           cache: pip
       - run: pip install -r requirements.txt -r requirements-dev.txt -c constraints.runtime.txt
-      - run: python -m ruff check backend scripts --select F821,F822,F823
+      - run: python -m ruff check backend scripts tests --select E9,F --ignore F401,F811
+      - name: Validate Docker Compose configuration
+        run: |
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          cp docker-compose.yml "$tmp_dir/docker-compose.yml"
+          cp deploy/compose.release.override.example.yml "$tmp_dir/compose.release.override.example.yml"
+          printf 'QDRANT_API_KEY=ci-validate-only\n' > "$tmp_dir/.env"
+          docker compose --env-file "$tmp_dir/.env" -f "$tmp_dir/docker-compose.yml" config -q
+          SPARKOFFER_RELEASE_SHA=0123456789abcdef0123456789abcdef01234567 \
+            docker compose --env-file "$tmp_dir/.env" \
+              -f "$tmp_dir/docker-compose.yml" \
+              -f "$tmp_dir/compose.release.override.example.yml" config -q
       - run: python -m pytest tests/ -q --cov=backend --cov-report=term-missing --cov-report=xml:coverage.xml
         env:
           APP_ENV: development

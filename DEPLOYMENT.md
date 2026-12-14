@@ -113,13 +113,18 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Proto $scheme;
         # The inner proxy and ASGI enforce the lower per-route limits.
         client_max_body_size 64m;
         proxy_http_version 1.1;
+        proxy_set_header Connection '';
+        proxy_connect_timeout 30s;
+        proxy_read_timeout 720s;
+        proxy_send_timeout 720s;
         proxy_request_buffering off;
         proxy_buffering off;
-        proxy_read_timeout 300s;
+        proxy_cache off;
+        gzip off;
     }
 }
 ```
@@ -491,7 +496,7 @@ ss -tulnp | grep -E '9000'
 
 `docker-compose.yml` 已内置健康检查：
 
-- **backend**：每 30s 检查一次 `http://localhost:8000/health/ready` 是否可访问，最多重试 3 次，启动宽限期 30s
+- **backend**：每 30s 检查一次 `http://127.0.0.1:8000/health/ready` 是否可访问，最多重试 3 次，启动宽限期 30s
 - **frontend**：backend 健康后才启动，每 30s 检查一次 `http://localhost:80/`
 - **qdrant**：基于 distroless 镜像无 shell，未配 exec 健康检查；服务只在内部网络监听并启用 API key。backend 为 qdrant-only（不降级 numpy）：Qdrant 不可用时知识库检索降级为空上下文并委派后台重建，服务本身不崩
 

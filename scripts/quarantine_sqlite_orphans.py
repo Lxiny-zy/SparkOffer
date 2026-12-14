@@ -29,6 +29,8 @@ def run(db_path: Path, *, apply: bool = False) -> dict:
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
         return quarantine_orphans(conn, apply=apply)
     finally:
         conn.close()

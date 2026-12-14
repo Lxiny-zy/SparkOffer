@@ -37,7 +37,7 @@ from functools import partial
 from pathlib import Path
 
 from backend.config import settings
-from backend.storage.database import get_db
+from backend.storage.database import get_db, write_tx
 from backend.utils import request_context
 
 logger = logging.getLogger("uvicorn")
@@ -56,6 +56,12 @@ _RETENTION_TABLES: tuple[tuple[str, str, str], ...] = (
     ("qa_ingest_requests", "updated_at", "retention_days_idempotency"),
     ("rag_eval_start_requests", "updated_at", "retention_days_idempotency"),
 )
+
+_TERMINAL_AI_RUN_STATUSES = ("succeeded", "failed", "interrupted", "deleted")
+_PRUNABLE_AI_RUN_STATUSES = ("failed", "interrupted", "deleted")
+_TERMINAL_AI_RUN_RETENTION_DAYS = 30
+_ASSISTANT_TURN_RETENTION_DAYS = 30
+_ASSISTANT_MIN_RECENT_TURNS = 10
 
 # An orphaned checkpoint is only deleted after it has been *observed* orphaned
 # for this long. Session rows are written before the first graph invoke, so the
@@ -140,6 +146,128 @@ def ensure_maintenance_tables() -> None:
 # ── Retention ──
 
 
+def _prune_ai_runs_and_events(conn: sqlite3.Connection, deleted: dict[str, int]) -> None:
+    """Prune old ai_run_events for terminal runs and old failed/interrupted/deleted ai_runs."""
+    if not _table_exists(conn, "ai_runs"):
+        return
+    event_days_raw = getattr(settings, "retention_days_idempotency", None)
+    event_days = 14 if event_days_raw is None else int(event_days_raw)
+    if event_days > 0 and _table_exists(conn, "ai_run_events"):
+        try:
+            with write_tx(conn):
+                cursor = conn.execute(
+                    """
+                    DELETE FROM ai_run_events
+                    WHERE created_at IS NOT NULL
+                      AND julianday(created_at) IS NOT NULL
+                      AND julianday(created_at) < julianday('now', ?)
+                      AND EXISTS (
+                          SELECT 1 FROM ai_runs AS r
+                          WHERE r.run_id = ai_run_events.run_id
+                            AND r.status IN ('succeeded', 'failed', 'interrupted', 'deleted')
+                            AND COALESCE(r.updated_at, r.created_at) IS NOT NULL
+                            AND julianday(COALESCE(r.updated_at, r.created_at)) IS NOT NULL
+                            AND julianday(COALESCE(r.updated_at, r.created_at)) < julianday('now', ?)
+                      )
+                    """,
+                    (f"-{event_days} days", f"-{event_days} days"),
+                )
+            if cursor.rowcount and cursor.rowcount > 0:
+                deleted["ai_run_events"] = deleted.get("ai_run_events", 0) + cursor.rowcount
+        except sqlite3.Error as exc:
+            logger.warning("Retention sweep failed for ai_run_events: %s", exc)
+
+    try:
+        with write_tx(conn):
+            expired_runs = [
+                str(row[0])
+                for row in conn.execute(
+                    """
+                    SELECT run_id FROM ai_runs
+                    WHERE status IN ('failed', 'interrupted', 'deleted')
+                      AND COALESCE(updated_at, created_at) IS NOT NULL
+                      AND julianday(COALESCE(updated_at, created_at)) IS NOT NULL
+                      AND julianday(COALESCE(updated_at, created_at)) < julianday('now', ?)
+                    """,
+                    (f"-{_TERMINAL_AI_RUN_RETENTION_DAYS} days",),
+                ).fetchall()
+            ]
+            if expired_runs:
+                placeholders = ",".join("?" for _ in expired_runs)
+                if _table_exists(conn, "ai_run_events"):
+                    ev_cur = conn.execute(
+                        f"DELETE FROM ai_run_events WHERE run_id IN ({placeholders})",
+                        expired_runs,
+                    )
+                    if ev_cur.rowcount and ev_cur.rowcount > 0:
+                        deleted["ai_run_events"] = (
+                            deleted.get("ai_run_events", 0) + ev_cur.rowcount
+                        )
+                run_cur = conn.execute(
+                    f"DELETE FROM ai_runs WHERE run_id IN ({placeholders})",
+                    expired_runs,
+                )
+                if run_cur.rowcount and run_cur.rowcount > 0:
+                    deleted["ai_runs"] = deleted.get("ai_runs", 0) + run_cur.rowcount
+    except sqlite3.Error as exc:
+        logger.warning("Retention sweep failed for ai_runs: %s", exc)
+
+
+def _prune_assistant_turns_and_steps(
+    conn: sqlite3.Connection, deleted: dict[str, int],
+) -> None:
+    """Prune old non-running assistant turns/steps while keeping >= 10 recent turns per user."""
+    if not _table_exists(conn, "assistant_turns"):
+        return
+    try:
+        with write_tx(conn):
+            expired_turns = [
+                str(row[0])
+                for row in conn.execute(
+                    """
+                    WITH ranked AS (
+                        SELECT turn_id,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY user_id
+                                   ORDER BY created_at DESC, rowid DESC
+                               ) AS rn
+                        FROM assistant_turns
+                    )
+                    SELECT t.turn_id
+                    FROM assistant_turns AS t
+                    JOIN ranked AS r ON r.turn_id = t.turn_id
+                    WHERE t.status <> 'running'
+                      AND r.rn > ?
+                      AND COALESCE(t.finished_at, t.created_at) IS NOT NULL
+                      AND julianday(COALESCE(t.finished_at, t.created_at)) IS NOT NULL
+                      AND julianday(COALESCE(t.finished_at, t.created_at)) < julianday('now', ?)
+                    """,
+                    (_ASSISTANT_MIN_RECENT_TURNS, f"-{_ASSISTANT_TURN_RETENTION_DAYS} days"),
+                ).fetchall()
+            ]
+            if expired_turns:
+                placeholders = ",".join("?" for _ in expired_turns)
+                if _table_exists(conn, "assistant_steps"):
+                    step_cur = conn.execute(
+                        f"DELETE FROM assistant_steps WHERE turn_id IN ({placeholders})",
+                        expired_turns,
+                    )
+                    if step_cur.rowcount and step_cur.rowcount > 0:
+                        deleted["assistant_steps"] = (
+                            deleted.get("assistant_steps", 0) + step_cur.rowcount
+                        )
+                turn_cur = conn.execute(
+                    f"DELETE FROM assistant_turns WHERE turn_id IN ({placeholders})",
+                    expired_turns,
+                )
+                if turn_cur.rowcount and turn_cur.rowcount > 0:
+                    deleted["assistant_turns"] = (
+                        deleted.get("assistant_turns", 0) + turn_cur.rowcount
+                    )
+    except sqlite3.Error as exc:
+        logger.warning("Retention sweep failed for assistant_turns: %s", exc)
+
+
 def run_retention() -> dict[str, int]:
     """Expire telemetry rows past their configured age. ``0 days`` = keep forever."""
     conn = get_db()
@@ -149,20 +277,21 @@ def run_retention() -> dict[str, int]:
         if days <= 0 or not _table_exists(conn, table):
             continue
         try:
-            cursor = conn.execute(
-                f"DELETE FROM {table} "
-                f"WHERE {column} IS NOT NULL "
-                f"  AND julianday({column}) IS NOT NULL "
-                f"  AND julianday({column}) < julianday('now', ?)",
-                (f"-{days} days",),
-            )
-            conn.commit()
+            with write_tx(conn):
+                cursor = conn.execute(
+                    f"DELETE FROM {table} "
+                    f"WHERE {column} IS NOT NULL "
+                    f"  AND julianday({column}) IS NOT NULL "
+                    f"  AND julianday({column}) < julianday('now', ?)",
+                    (f"-{days} days",),
+                )
         except sqlite3.Error as exc:
-            conn.rollback()
             logger.warning("Retention sweep failed for %s: %s", table, exc)
             continue
         if cursor.rowcount and cursor.rowcount > 0:
             deleted[table] = cursor.rowcount
+    _prune_ai_runs_and_events(conn, deleted)
+    _prune_assistant_turns_and_steps(conn, deleted)
     return deleted
 
 
@@ -196,7 +325,7 @@ def checkpoint_wal(db_path: Path) -> bool:
 # ── Orphaned LangGraph checkpoints ──
 
 
-def _checkpoint_thread_ids(db_path: Path) -> set[str]:
+def _checkpoint_thread_ids(db_path: Path) -> set[str] | None:
     if not db_path.exists():
         return set()
     conn = sqlite3.connect(str(db_path), timeout=5.0)
@@ -223,7 +352,7 @@ def _checkpoint_thread_ids(db_path: Path) -> set[str]:
         return thread_ids
     except sqlite3.Error as exc:
         logger.warning("Could not enumerate checkpoint threads: %s", exc)
-        return set()
+        return None
     finally:
         conn.close()
 
@@ -236,12 +365,19 @@ def prune_orphan_checkpoints(report: MaintenanceReport) -> None:
     """
     checkpoint_path = settings.checkpoint_db_path
     thread_ids = _checkpoint_thread_ids(checkpoint_path)
+    if thread_ids is None:
+        # Read error on checkpoints.db — never clear existing watch markers, or
+        # the grace-period timer would reset on every transient busy/I/O error.
+        report.skipped.append(
+            "checkpoint_orphan_prune: could not read checkpoint database"
+        )
+        return
     conn = get_db()
     if not thread_ids:
         # Nothing to watch — clear stale markers so the table cannot grow after a
         # checkpoint database reset.
-        conn.execute("DELETE FROM checkpoint_orphan_watch")
-        conn.commit()
+        with write_tx(conn):
+            conn.execute("DELETE FROM checkpoint_orphan_watch")
         return
 
     session_count = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
@@ -278,36 +414,48 @@ def prune_orphan_checkpoints(report: MaintenanceReport) -> None:
 
     now = time.time()
     stale_markers = [tid for tid in watched if tid not in orphans]
-    for thread_id in stale_markers:
-        conn.execute(
-            "DELETE FROM checkpoint_orphan_watch WHERE thread_id = ?", (thread_id,)
-        )
+    new_orphans = [tid for tid in sorted(orphans) if tid not in watched]
+    due_to_prune = [
+        tid for tid in sorted(orphans)
+        if tid in watched and now - watched[tid] >= _ORPHAN_GRACE_SECONDS
+    ]
+
+    # Commit watch-list updates on interviews.db BEFORE touching checkpoints.db
+    # so we never hold interviews.db's writer lock across cross-DB checkpoint I/O.
+    if stale_markers or new_orphans:
+        with write_tx(conn):
+            for thread_id in stale_markers:
+                conn.execute(
+                    "DELETE FROM checkpoint_orphan_watch WHERE thread_id = ?",
+                    (thread_id,),
+                )
+            for thread_id in new_orphans:
+                conn.execute(
+                    "INSERT OR REPLACE INTO checkpoint_orphan_watch "
+                    "(thread_id, first_seen_at) VALUES (?, ?)",
+                    (thread_id, now),
+                )
 
     from backend.graphs.checkpointer import delete_thread_checkpoints
 
-    pruned = 0
-    for thread_id in sorted(orphans):
-        first_seen = watched.get(thread_id)
-        if first_seen is None:
-            conn.execute(
-                "INSERT OR REPLACE INTO checkpoint_orphan_watch (thread_id, first_seen_at) "
-                "VALUES (?, ?)",
-                (thread_id, now),
-            )
-            continue
-        if now - first_seen < _ORPHAN_GRACE_SECONDS:
-            continue
+    pruned_ids: list[str] = []
+    for thread_id in due_to_prune:
         try:
             delete_thread_checkpoints(thread_id)
         except Exception as exc:
             report.errors.append(f"checkpoint prune {thread_id}: {exc}")
             continue
-        conn.execute(
-            "DELETE FROM checkpoint_orphan_watch WHERE thread_id = ?", (thread_id,)
-        )
-        pruned += 1
-    conn.commit()
+        pruned_ids.append(thread_id)
 
+    if pruned_ids:
+        with write_tx(conn):
+            for thread_id in pruned_ids:
+                conn.execute(
+                    "DELETE FROM checkpoint_orphan_watch WHERE thread_id = ?",
+                    (thread_id,),
+                )
+
+    pruned = len(pruned_ids)
     report.checkpoints_pruned = pruned
     report.orphans_watched = len(orphans) - pruned
 
@@ -595,7 +743,10 @@ def run_scheduled_maintenance() -> MaintenanceReport:
     try:
         compact_resume_history(report)
     except sqlite3.OperationalError as exc:
-        if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        if ((getattr(exc, "sqlite_errorcode", 0) or 0) & 255) in (
+            sqlite3.SQLITE_BUSY,
+            sqlite3.SQLITE_LOCKED,
+        ):
             report.skipped.append("resume_compaction_database_busy")
         else:
             report.errors.append(f"resume_compaction: {exc}")

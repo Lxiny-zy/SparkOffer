@@ -1,6 +1,11 @@
 node_modules
 dist
 .DS_Store
+.playwright-cli
+.tmp-ui-check
+test-results
+tests
+playwright.config.ts
 # A stale source archive checked in under src/ — it is not imported by anything,
 # but `COPY . .` would ship it into the build stage on every rebuild.
 src/src.zip

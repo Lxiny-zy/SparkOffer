@@ -28,10 +28,21 @@ _RELATION_CHECKS: tuple[tuple[str, str, str, str, str | None, str | None], ...] 
         "user_id", "COALESCE(c.session_type, '') <> 'algorithm'",
     ),
     ("rag_metrics", "session_id", "sessions", "session_id", "user_id", None),
+    ("learning_activity", "session_id", "sessions", "session_id", None, None),
+    ("learning_reflections", "session_id", "sessions", "session_id", None, None),
+    ("training_tasks", "plan_id", "training_plans", "id", "user_id", None),
+    (
+        "training_tasks", "session_id", "sessions", "session_id",
+        "user_id", "c.session_id IS NOT NULL AND c.session_id <> ''",
+    ),
     ("qa_messages", "session_id", "qa_sessions", "id", "user_id", None),
     ("qa_ingest_requests", "session_id", "qa_sessions", "id", "user_id", None),
     ("assistant_steps", "turn_id", "assistant_turns", "turn_id", None, None),
     ("ai_run_events", "run_id", "ai_runs", "run_id", None, None),
+    (
+        "profile_history_archive", "batch_id",
+        "profile_history_archive_batches", "batch_id", "user_id", None,
+    ),
 )
 
 _USER_SCOPED_TABLES = (
@@ -66,18 +77,51 @@ _PRIMARY_KEY_FALLBACKS = {
     "live_sessions": ("session_id",),
     "assistant_actions": ("action_id",),
     "assistant_turns": ("turn_id",),
-    "assistant_steps": ("turn_id", "step_index"),
+    "assistant_steps": ("turn_id", "step_id"),
     "ai_runs": ("run_id",),
-    "ai_run_events": ("id",),
+    "ai_run_events": ("run_id", "seq"),
     "job_targets": ("id",),
     "training_plans": ("id",),
     "training_tasks": ("id",),
+    "learning_activity": ("session_id", "phase", "bucket"),
+    "learning_reflections": ("session_id",),
     "qa_sessions": ("id",),
     "qa_messages": ("id",),
     "qa_ingest_requests": ("user_id", "session_id", "idempotency_key"),
     "pending_index_rebuilds": ("user_id", "topic"),
     "resume_card_indexes": ("user_id",),
+    "profile_history_archive": ("id",),
+    "profile_history_archive_batches": ("user_id", "batch_id"),
 }
+
+
+def _table_delete_ranks() -> dict[str, int]:
+    """Return topological deletion ranks where every child sorts before its parent."""
+    children_of: dict[str, set[str]] = {}
+    for child, _ck, parent, _pk, _owner, _filt in _RELATION_CHECKS:
+        if child != parent:
+            children_of.setdefault(parent, set()).add(child)
+
+    ranks: dict[str, int] = {}
+
+    def rank(table: str, visiting: set[str]) -> int:
+        if table in ranks:
+            return ranks[table]
+        if table in visiting:
+            return 0
+        visiting.add(table)
+        children = children_of.get(table, set())
+        value = 0 if not children else 1 + max(rank(c, visiting) for c in children)
+        visiting.remove(table)
+        ranks[table] = value
+        return value
+
+    for parent in list(children_of):
+        rank(parent, set())
+    return ranks
+
+
+_DELETE_RANKS = _table_delete_ranks()
 
 
 def find_orphans(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -203,16 +247,19 @@ def collect_orphan_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     }
     rows: list[dict[str, Any]] = []
 
-    def add(table: str, row: sqlite3.Row, reason: str) -> None:
+    def add(table: str, row: sqlite3.Row, reason: str) -> bool:
         raw_payload = _row_payload(conn, table, row)
         key_columns = _row_key_columns(conn, table)
+        source_key = _row_key(conn, table, row)
         rows.append({
             "table": table,
-            "source_key": _row_key(conn, table, row),
+            "source_key": source_key,
             "reason": reason,
             "payload": _json_safe(raw_payload),
+            "_raw_payload": raw_payload,
             "_delete_values": [raw_payload.get(column) for column in key_columns],
         })
+        return True
 
     for child, child_key, parent, parent_key, owner, child_filter in _RELATION_CHECKS:
         if child not in existing_tables or parent not in existing_tables:
@@ -246,6 +293,71 @@ def collect_orphan_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                 "AND child.user_id <> '' AND owner.id IS NULL"
             ):
                 add(table, row, "missing_user:users")
+
+    # Collect dependent child rows of quarantined parents beforehand so they are
+    # archived in integrity_quarantine and deleted strictly before their parent
+    # when PRAGMA foreign_keys = ON or RESTRICT triggers are active.
+    known_identities: set[tuple[str, str]] = {
+        (item["table"], item["source_key"]) for item in rows
+    }
+    changed = True
+    while changed:
+        changed = False
+        rows_by_table: dict[str, list[dict[str, Any]]] = {}
+        for item in rows:
+            rows_by_table.setdefault(item["table"], []).append(item)
+
+        for child, child_key, parent, parent_key, owner, _child_filter in _RELATION_CHECKS:
+            if child not in existing_tables or parent not in existing_tables:
+                continue
+            parent_items = rows_by_table.get(parent)
+            if not parent_items:
+                continue
+            child_q = _quote_identifier(child)
+            key_q = _quote_identifier(child_key)
+            # Match by composite (parent_key, owner) only for composite-PK parents
+            # like profile_history_archive_batches; SQLite RESTRICT triggers and
+            # ON DELETE CASCADE/SET NULL foreign keys match on the referenced key.
+            use_owner = parent == "profile_history_archive_batches" and owner is not None
+            if use_owner:
+                owner_q = _quote_identifier(owner)
+                parent_pairs = {
+                    (item["_raw_payload"].get(parent_key), item["_raw_payload"].get(owner))
+                    for item in parent_items
+                    if item["_raw_payload"].get(parent_key) is not None
+                    and item["_raw_payload"].get(owner) is not None
+                }
+                for key_val, owner_val in sorted(parent_pairs, key=lambda p: (str(p[0]), str(p[1]))):
+                    for child_row in conn.execute(
+                        f"SELECT * FROM {child_q} WHERE {key_q} = ? AND {owner_q} = ?",
+                        (key_val, owner_val),
+                    ):
+                        identity = (child, _row_key(conn, child, child_row))
+                        if identity in known_identities:
+                            continue
+                        known_identities.add(identity)
+                        add(child, child_row, f"cascaded_parent:{parent}")
+                        changed = True
+            else:
+                parent_vals = {
+                    item["_raw_payload"].get(parent_key)
+                    for item in parent_items
+                    if item["_raw_payload"].get(parent_key) is not None
+                }
+                for key_val in sorted(parent_vals, key=str):
+                    for child_row in conn.execute(
+                        f"SELECT * FROM {child_q} WHERE {key_q} = ?",
+                        (key_val,),
+                    ):
+                        identity = (child, _row_key(conn, child, child_row))
+                        if identity in known_identities:
+                            continue
+                        known_identities.add(identity)
+                        add(child, child_row, f"cascaded_parent:{parent}")
+                        changed = True
+
+    for item in rows:
+        item.pop("_raw_payload", None)
     return rows
 
 
@@ -257,19 +369,21 @@ def quarantine_orphans(
     """Preview or atomically quarantine concrete orphan rows.
 
     ``apply=False`` never changes business data.  With ``apply=True`` every
-    affected row is copied as JSON (including binary values) before deletion;
-    any failure rolls back both the copy and deletion.
+    affected row (including dependent child rows of quarantined parents) is
+    copied as JSON (including binary values) before deletion in strict
+    topological child-before-parent order; any failure rolls back both the
+    copy and deletion.
     """
-    candidates = collect_orphan_rows(conn)
-    result: dict[str, Any] = {
-        "candidates": len(candidates),
-        "by_table": {},
-        "applied": bool(apply),
-    }
-    for item in candidates:
-        table = item["table"]
-        result["by_table"][table] = result["by_table"].get(table, 0) + 1
-    if not apply or not candidates:
+    if not apply:
+        candidates = collect_orphan_rows(conn)
+        result: dict[str, Any] = {
+            "candidates": len(candidates),
+            "by_table": {},
+            "applied": False,
+        }
+        for item in candidates:
+            table = item["table"]
+            result["by_table"][table] = result["by_table"].get(table, 0) + 1
         return result
 
     if conn.in_transaction:
@@ -277,6 +391,18 @@ def quarantine_orphans(
     ensure_quarantine_table(conn)
     try:
         conn.execute("BEGIN IMMEDIATE")
+        candidates = collect_orphan_rows(conn)
+        result = {
+            "candidates": len(candidates),
+            "by_table": {},
+            "applied": True,
+        }
+        for item in candidates:
+            table = item["table"]
+            result["by_table"][table] = result["by_table"].get(table, 0) + 1
+        if not candidates:
+            conn.rollback()
+            return result
         for item in candidates:
             conn.execute(
                 "INSERT OR IGNORE INTO integrity_quarantine "
@@ -286,13 +412,22 @@ def quarantine_orphans(
                     json.dumps(item["payload"], ensure_ascii=False, sort_keys=True),
                 ),
             )
-        # Delete each physical row once even when it has multiple findings.
-        seen: set[tuple[str, str]] = set()
+        # Delete each physical row once even when it has multiple findings,
+        # strictly in topological child-before-parent order.
+        unique_items: dict[tuple[str, str], dict[str, Any]] = {}
         for item in candidates:
             identity = (item["table"], item["source_key"])
-            if identity in seen:
-                continue
-            seen.add(identity)
+            if identity not in unique_items:
+                unique_items[identity] = item
+        ordered_items = sorted(
+            unique_items.values(),
+            key=lambda item: (
+                _DELETE_RANKS.get(item["table"], 1),
+                item["table"],
+                item["source_key"],
+            ),
+        )
+        for item in ordered_items:
             table = item["table"]
             columns = _row_key_columns(conn, table)
             predicates: list[str] = []

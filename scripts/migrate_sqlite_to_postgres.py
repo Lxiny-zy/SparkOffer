@@ -17,7 +17,7 @@ import ipaddress
 import json
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,10 +32,21 @@ TABLE_ORDER = (
     "users",
     "sessions",
     "qa_sessions",
+    "assistant_turns",
+    "ai_runs",
+    "training_plans",
+    "profile_history_archive_batches",
     "favorites",
     "algorithm_cards",
     "live_sessions",
+    "assistant_actions",
     "assistant_chats",
+    "assistant_steps",
+    "ai_run_events",
+    "job_targets",
+    "training_tasks",
+    "learning_activity",
+    "learning_reflections",
     "memory_vectors",
     "question_embeddings",
     "qa_messages",
@@ -45,17 +56,33 @@ TABLE_ORDER = (
     "rag_eval_start_requests",
     "knowledge_cards",
     "resume_card_indexes",
+    "profile_history_archive",
     "audit_logs",
+    "llm_usage",
+    "llm_attempts",
+    "index_build_logs",
+    "auth_rate_limit_events",
+    "auth_rate_limit_state",
     "user_id_qdrant_cleanup",
     "pending_index_rebuilds",
     "checkpoint_orphan_watch",
+    "checkpoint_compaction_cursor",
 )
+
+# SQLite-local quarantine archive is intentionally not migrated into active
+# PostgreSQL business tables.
+_IGNORED_SOURCE_TABLES = frozenset({"integrity_quarantine"})
 
 JSON_COLUMNS = {
     "sessions": {"meta", "questions", "transcript", "scores", "weak_points", "overall", "reference_answers"},
     "favorites": {"tags"},
     "algorithm_cards": {"tags", "conversation_history"},
     "live_sessions": {"data"},
+    "assistant_steps": {"arguments", "result"},
+    "ai_runs": {"payload", "result", "snapshot"},
+    "ai_run_events": {"data"},
+    "job_targets": {"data"},
+    "training_tasks": {"data"},
     "memory_vectors": {"metadata"},
     "qa_messages": {"images"},
     "qa_ingest_requests": {"response_json"},
@@ -63,6 +90,7 @@ JSON_COLUMNS = {
     "rag_eval_runs": {"detail_json", "manifest_json"},
     "rag_eval_start_requests": {"response_json"},
     "knowledge_cards": {"tags", "source_refs", "sr_state"},
+    "profile_history_archive": {"payload"},
     "audit_logs": {"detail"},
 }
 
@@ -78,6 +106,12 @@ JSON_DEFAULTS = {
     ("algorithm_cards", "tags"): [],
     ("algorithm_cards", "conversation_history"): [],
     ("live_sessions", "data"): {},
+    ("assistant_steps", "arguments"): {},
+    ("ai_runs", "payload"): {},
+    ("ai_runs", "snapshot"): {},
+    ("ai_run_events", "data"): {},
+    ("job_targets", "data"): {},
+    ("training_tasks", "data"): {},
     ("memory_vectors", "metadata"): {},
     ("qa_messages", "images"): [],
     ("qa_ingest_requests", "response_json"): {},
@@ -88,6 +122,7 @@ JSON_DEFAULTS = {
     ("knowledge_cards", "tags"): [],
     ("knowledge_cards", "source_refs"): [],
     ("knowledge_cards", "sr_state"): {},
+    ("profile_history_archive", "payload"): {},
     ("audit_logs", "detail"): {},
 }
 
@@ -97,7 +132,14 @@ IDENTITY_COLUMNS = {
     "qa_messages": "id",
     "rag_metrics": "id",
     "rag_eval_runs": "id",
+    "profile_history_archive": "id",
     "audit_logs": "id",
+    "llm_usage": "id",
+    "index_build_logs": "id",
+}
+
+DATE_COLUMNS = {
+    "knowledge_cards": {"next_review"},
 }
 
 TIMESTAMP_COLUMNS = {
@@ -106,7 +148,14 @@ TIMESTAMP_COLUMNS = {
     "favorites": {"created_at"},
     "algorithm_cards": {"created_at", "updated_at"},
     "live_sessions": {"created_at", "updated_at"},
+    "assistant_actions": {"created_at", "completed_at"},
     "assistant_chats": {"created_at"},
+    "assistant_turns": {"created_at", "finished_at"},
+    "ai_runs": {"created_at", "updated_at"},
+    "ai_run_events": {"created_at"},
+    "job_targets": {"created_at", "updated_at"},
+    "training_plans": {"created_at"},
+    "learning_reflections": {"updated_at"},
     "memory_vectors": {"created_at"},
     "question_embeddings": {"created_at"},
     "qa_sessions": {"created_at", "updated_at"},
@@ -115,9 +164,14 @@ TIMESTAMP_COLUMNS = {
     "rag_metrics": {"created_at"},
     "rag_eval_runs": {"created_at"},
     "rag_eval_start_requests": {"lease_expires_at", "created_at", "updated_at"},
-    "knowledge_cards": {"next_review", "last_reviewed_at", "created_at", "updated_at"},
+    "knowledge_cards": {"last_reviewed_at", "created_at", "updated_at"},
     "resume_card_indexes": {"build_started_at", "built_at", "updated_at"},
+    "profile_history_archive_batches": {"created_at"},
+    "profile_history_archive": {"created_at"},
     "audit_logs": {"created_at"},
+    "llm_usage": {"created_at"},
+    "llm_attempts": {"created_at", "finished_at"},
+    "index_build_logs": {"created_at"},
     "user_id_qdrant_cleanup": {"created_at", "updated_at"},
 }
 
@@ -128,9 +182,12 @@ BYTES_COLUMNS = {
 
 REQUIRED_USER_TABLES = {
     "sessions", "favorites", "algorithm_cards", "live_sessions",
-    "assistant_chats", "qa_sessions", "qa_messages", "qa_ingest_requests",
+    "assistant_actions", "assistant_chats", "assistant_turns", "ai_runs",
+    "job_targets", "training_plans", "training_tasks",
+    "qa_sessions", "qa_messages", "qa_ingest_requests",
     "rag_metrics", "rag_eval_runs", "rag_eval_start_requests",
     "knowledge_cards", "pending_index_rebuilds", "resume_card_indexes",
+    "profile_history_archive_batches", "profile_history_archive",
 }
 
 # Constraints that are enforced by ``deploy/postgres/001_initial_schema.sql``.
@@ -140,7 +197,7 @@ REQUIRED_USER_TABLES = {
 # intentionally ignored (the target default will fill them); an explicitly
 # stored NULL is never silently replaced by a default.
 TARGET_NOT_NULL = {
-    "users": {"id", "email", "password", "created_at", "token_version", "is_synthetic"},
+    "users": {"id", "email", "password", "name", "created_at", "token_version", "is_synthetic"},
     "sessions": {
         "session_id", "mode", "meta", "questions", "transcript", "scores",
         "weak_points", "overall", "user_id", "created_at", "updated_at",
@@ -149,7 +206,17 @@ TARGET_NOT_NULL = {
     "favorites": {"id", "user_id", "question", "user_answer", "reference_answer", "assessment", "topic", "difficulty", "tags", "note", "created_at"},
     "algorithm_cards": {"id", "user_id", "title", "problem_text", "difficulty", "tags", "solution", "conversation_history", "source_url", "language", "note", "created_at", "updated_at"},
     "live_sessions": {"session_id", "session_type", "user_id", "data", "created_at", "updated_at"},
+    "assistant_actions": {"action_id", "user_id", "mode", "status", "created_at"},
     "assistant_chats": {"id", "user_id", "role", "content", "created_at"},
+    "assistant_turns": {"turn_id", "user_id", "status", "created_at"},
+    "assistant_steps": {"turn_id", "step_id", "tool", "effect", "arguments", "status", "started"},
+    "ai_runs": {"run_id", "user_id", "request_key", "kind", "payload", "payload_hash", "status", "created_at", "updated_at", "event_seq", "attempt", "attempt_start", "snapshot"},
+    "ai_run_events": {"run_id", "seq", "data", "created_at"},
+    "job_targets": {"id", "user_id", "data", "version", "status", "is_current", "created_at", "updated_at"},
+    "training_plans": {"id", "user_id", "day", "scope", "minutes", "created_at"},
+    "training_tasks": {"id", "plan_id", "user_id", "position", "data", "skipped"},
+    "learning_activity": {"session_id", "phase", "bucket", "active_ms"},
+    "learning_reflections": {"session_id", "note", "acknowledged", "updated_at"},
     "memory_vectors": {"id", "chunk_type", "content", "metadata", "embedding", "created_at"},
     "question_embeddings": {"question_hash", "embedding", "created_at"},
     "qa_sessions": {"id", "user_id", "title", "created_at", "updated_at", "summary_msg_count", "message_version"},
@@ -160,10 +227,18 @@ TARGET_NOT_NULL = {
     "rag_eval_start_requests": {"user_id", "idempotency_key", "request_hash", "job_id", "response_json", "claim_token", "lease_expires_at", "created_at", "updated_at"},
     "knowledge_cards": {"id", "user_id", "topic", "title", "knowledge", "example", "question", "answer", "mnemonic", "tags", "source_refs", "source_file", "source_header", "depth", "familiarity", "sr_state", "review_count", "created_at", "updated_at", "resume_point_id", "resume_link"},
     "resume_card_indexes": {"user_id", "build_status", "build_error", "payload", "resume_sha256", "resume_filename", "kb_signature", "updated_at"},
+    "profile_history_archive_batches": {"user_id", "batch_id", "status", "created_at"},
+    "profile_history_archive": {"id", "user_id", "weak_point_id", "field", "logical_key", "version_key", "payload", "batch_id", "created_at"},
     "audit_logs": {"id", "event", "detail", "created_at", "is_synthetic"},
+    "llm_usage": {"id", "created_at"},
+    "llm_attempts": {"attempt_id", "call_id", "run_id", "status", "created_at"},
+    "index_build_logs": {"id", "scope", "topic", "status", "chunks", "batches", "batch_size", "workers", "elapsed_ms", "retries", "rate_limited_429", "channel", "error", "created_at"},
+    "auth_rate_limit_events": {"bucket_hash", "event_id", "created_at", "expires_at"},
+    "auth_rate_limit_state": {"singleton_id", "active_events"},
     "user_id_qdrant_cleanup": {"old_user_id", "new_user_id", "memory_collection", "created_at", "updated_at"},
     "pending_index_rebuilds": {"user_id", "topic", "reason", "status", "attempts", "last_error", "created_at", "updated_at", "generation", "force_invalidate"},
     "checkpoint_orphan_watch": {"thread_id", "first_seen_at"},
+    "checkpoint_compaction_cursor": {"id", "after_id"},
 }
 
 TARGET_UNIQUE_KEYS = {
@@ -172,7 +247,17 @@ TARGET_UNIQUE_KEYS = {
     "favorites": (("id",),),
     "algorithm_cards": (("id",),),
     "live_sessions": (("session_id",),),
+    "assistant_actions": (("action_id",),),
     "assistant_chats": (("id",),),
+    "assistant_turns": (("turn_id",),),
+    "assistant_steps": (("turn_id", "step_id"),),
+    "ai_runs": (("run_id",), ("user_id", "request_key")),
+    "ai_run_events": (("run_id", "seq"),),
+    "job_targets": (("id",),),
+    "training_plans": (("id",), ("user_id", "day", "scope"), ("id", "user_id")),
+    "training_tasks": (("id",), ("plan_id", "position"), ("session_id",)),
+    "learning_activity": (("session_id", "phase", "bucket"),),
+    "learning_reflections": (("session_id",),),
     "memory_vectors": (("id",),),
     "question_embeddings": (("question_hash",),),
     "qa_sessions": (("id",), ("id", "user_id")),
@@ -182,16 +267,32 @@ TARGET_UNIQUE_KEYS = {
     "rag_eval_start_requests": (("user_id", "idempotency_key"),),
     "knowledge_cards": (("user_id", "id"),),
     "resume_card_indexes": (("user_id",),),
+    "profile_history_archive_batches": (("user_id", "batch_id"),),
+    "profile_history_archive": (("id",), ("user_id", "weak_point_id", "field", "logical_key", "version_key", "batch_id")),
     "audit_logs": (("id",),),
+    "llm_usage": (("id",),),
+    "llm_attempts": (("attempt_id",),),
+    "index_build_logs": (("id",),),
+    "auth_rate_limit_events": (("bucket_hash", "event_id"),),
+    "auth_rate_limit_state": (("singleton_id",),),
     "user_id_qdrant_cleanup": (("old_user_id",),),
     "pending_index_rebuilds": (("user_id", "topic"),),
     "checkpoint_orphan_watch": (("thread_id",),),
+    "checkpoint_compaction_cursor": (("id",),),
 }
 
 TARGET_CHECKS = {
+    "job_targets": {"status": {"active", "archived"}},
     "qa_ingest_requests": {"status": {"pending", "complete"}},
     "pending_index_rebuilds": {"status": {"pending", "failed"}},
     "resume_card_indexes": {"build_status": {"idle", "building", "succeeded", "failed"}},
+    "profile_history_archive_batches": {"status": {"staged", "published"}},
+    "profile_history_archive": {
+        "field": {
+            "evidence", "user_reviews", "lifecycle_history",
+            "disputed_point_observations",
+        },
+    },
 }
 
 # Required target columns that do not have a PostgreSQL default.  If a legacy
@@ -204,7 +305,17 @@ TARGET_REQUIRED_COLUMNS = {
     "favorites": {"id", "user_id", "question"},
     "algorithm_cards": {"id", "user_id", "title", "problem_text"},
     "live_sessions": {"session_id", "session_type", "user_id", "data"},
+    "assistant_actions": {"action_id", "user_id", "mode"},
     "assistant_chats": {"user_id", "role", "content"},
+    "assistant_turns": {"turn_id", "user_id"},
+    "assistant_steps": {"turn_id", "step_id", "tool", "effect", "arguments", "started"},
+    "ai_runs": {"run_id", "user_id", "request_key", "kind", "payload", "payload_hash"},
+    "ai_run_events": {"run_id", "seq", "data"},
+    "job_targets": {"id", "user_id", "data"},
+    "training_plans": {"id", "user_id", "day", "scope", "minutes"},
+    "training_tasks": {"id", "plan_id", "user_id", "position", "data"},
+    "learning_activity": {"session_id", "phase", "bucket", "active_ms"},
+    "learning_reflections": {"session_id"},
     "memory_vectors": {"chunk_type", "content", "embedding"},
     "question_embeddings": {"question_hash", "embedding"},
     "qa_sessions": {"id", "user_id"},
@@ -221,10 +332,20 @@ TARGET_REQUIRED_COLUMNS = {
     },
     "knowledge_cards": {"id", "user_id", "topic", "title", "knowledge"},
     "resume_card_indexes": {"user_id"},
+    "profile_history_archive_batches": {"user_id", "batch_id", "status"},
+    "profile_history_archive": {
+        "user_id", "weak_point_id", "field", "logical_key",
+        "version_key", "payload", "batch_id",
+    },
     "audit_logs": {"event"},
+    "llm_attempts": {"attempt_id", "call_id", "run_id"},
+    "index_build_logs": {"scope", "topic"},
+    "auth_rate_limit_events": {"bucket_hash", "event_id", "created_at", "expires_at"},
+    "auth_rate_limit_state": {"singleton_id", "active_events"},
     "user_id_qdrant_cleanup": {"old_user_id", "new_user_id", "memory_collection"},
     "pending_index_rebuilds": {"user_id", "topic", "created_at", "updated_at"},
     "checkpoint_orphan_watch": {"thread_id", "first_seen_at"},
+    "checkpoint_compaction_cursor": {"id", "after_id"},
 }
 
 
@@ -271,6 +392,43 @@ def _json_value(table: str, column: str, value: Any) -> Any:
         raise MigrationConversionError(
             f"invalid_json:{table}.{column}"
         ) from None
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    quoted = table.replace('"', '""')
+    return {str(row[1]) for row in conn.execute(f'PRAGMA table_info("{quoted}")')}
+
+
+def _unmapped_nonempty_tables(conn: sqlite3.Connection) -> dict[str, int]:
+    """Return non-empty SQLite user tables absent from TABLE_ORDER."""
+    mapped = set(TABLE_ORDER) | _IGNORED_SOURCE_TABLES
+    unmapped: dict[str, int] = {}
+    for table in sorted(_table_names(conn)):
+        if table in mapped:
+            continue
+        quoted = table.replace('"', '""')
+        count = int(conn.execute(f'SELECT COUNT(*) FROM "{quoted}"').fetchone()[0])
+        if count > 0:
+            unmapped[table] = count
+    return unmapped
+
+
+def _date(value: Any) -> date | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        # Also accept ISO timestamps stored in legacy rows by taking their UTC date.
+        try:
+            return _timestamp(text).date()
+        except MigrationConversionError:
+            raise MigrationConversionError("invalid_date") from None
 
 
 def _timestamp(value: Any) -> datetime | None:
@@ -333,16 +491,29 @@ def _source_key(table: str, row: sqlite3.Row) -> str:
     keys = {
         "users": ("id",), "sessions": ("session_id",), "qa_sessions": ("id",),
         "favorites": ("id",), "algorithm_cards": ("id",), "live_sessions": ("session_id",),
-        "assistant_chats": ("id",), "memory_vectors": ("id",),
+        "assistant_actions": ("action_id",), "assistant_chats": ("id",),
+        "assistant_turns": ("turn_id",), "assistant_steps": ("turn_id", "step_id"),
+        "ai_runs": ("run_id",), "ai_run_events": ("run_id", "seq"),
+        "job_targets": ("id",), "training_plans": ("id",), "training_tasks": ("id",),
+        "learning_activity": ("session_id", "phase", "bucket"),
+        "learning_reflections": ("session_id",),
+        "memory_vectors": ("id",),
         "question_embeddings": ("question_hash",), "qa_messages": ("id",),
         "qa_ingest_requests": ("user_id", "session_id", "idempotency_key"),
         "rag_metrics": ("id",), "rag_eval_runs": ("id",),
         "rag_eval_start_requests": ("user_id", "idempotency_key"),
         "knowledge_cards": ("user_id", "id"), "audit_logs": ("id",),
         "resume_card_indexes": ("user_id",),
+        "profile_history_archive_batches": ("user_id", "batch_id"),
+        "profile_history_archive": ("id",),
+        "llm_usage": ("id",), "llm_attempts": ("attempt_id",),
+        "index_build_logs": ("id",),
+        "auth_rate_limit_events": ("bucket_hash", "event_id"),
+        "auth_rate_limit_state": ("singleton_id",),
         "user_id_qdrant_cleanup": ("old_user_id",),
         "pending_index_rebuilds": ("user_id", "topic"),
         "checkpoint_orphan_watch": ("thread_id",),
+        "checkpoint_compaction_cursor": ("id",),
     }.get(table, tuple(row.keys()))
     return "|".join(str(row[key]) for key in keys if key in row.keys())
 
@@ -353,6 +524,8 @@ def _row_value(table: str, column: str, value: Any, Jsonb):
         return None if parsed is None else Jsonb(parsed)
     if column in BYTES_COLUMNS.get(table, set()) and value is not None:
         return bytes(value)
+    if column in DATE_COLUMNS.get(table, set()):
+        return _date(value)
     if column in TIMESTAMP_COLUMNS.get(table, set()):
         return _timestamp(value)
     if table == "audit_logs" and column == "ip":
@@ -387,12 +560,19 @@ def _source_orphans(conn: sqlite3.Connection) -> dict[str, set[str]]:
         ):
             add("rag_metrics", row, "missing_session")
     if "live_sessions" in tables and "sessions" in tables:
+        # Algorithm solver live sessions never have a parent row in sessions.
+        live_cols = _table_columns(conn, "live_sessions")
+        algo_filter = (
+            " AND COALESCE(l.session_type, '') <> 'algorithm'"
+            if "session_type" in live_cols
+            else ""
+        )
         for row in conn.execute(
-            """SELECT l.* FROM live_sessions l
+            f"""SELECT l.* FROM live_sessions l
                WHERE NOT EXISTS (
                  SELECT 1 FROM sessions s
                  WHERE s.session_id = l.session_id AND s.user_id = l.user_id
-               )"""
+               ){algo_filter}"""
         ):
             add("live_sessions", row, "missing_session")
     if "qa_messages" in tables and "qa_sessions" in tables:
@@ -413,6 +593,65 @@ def _source_orphans(conn: sqlite3.Connection) -> dict[str, set[str]]:
                )"""
         ):
             add("qa_ingest_requests", row, "missing_qa_session")
+    if "assistant_steps" in tables and "assistant_turns" in tables:
+        for row in conn.execute(
+            """SELECT s.* FROM assistant_steps s
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM assistant_turns t WHERE t.turn_id = s.turn_id
+               )"""
+        ):
+            add("assistant_steps", row, "missing_assistant_turn")
+    if "ai_run_events" in tables and "ai_runs" in tables:
+        for row in conn.execute(
+            """SELECT e.* FROM ai_run_events e
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM ai_runs r WHERE r.run_id = e.run_id
+               )"""
+        ):
+            add("ai_run_events", row, "missing_ai_run")
+    if "learning_activity" in tables and "sessions" in tables:
+        for row in conn.execute(
+            """SELECT a.* FROM learning_activity a
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM sessions s WHERE s.session_id = a.session_id
+               )"""
+        ):
+            add("learning_activity", row, "missing_session")
+    if "learning_reflections" in tables and "sessions" in tables:
+        for row in conn.execute(
+            """SELECT r.* FROM learning_reflections r
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM sessions s WHERE s.session_id = r.session_id
+               )"""
+        ):
+            add("learning_reflections", row, "missing_session")
+    if "training_tasks" in tables and "training_plans" in tables:
+        for row in conn.execute(
+            """SELECT t.* FROM training_tasks t
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM training_plans p
+                 WHERE p.id = t.plan_id AND p.user_id = t.user_id
+               )"""
+        ):
+            add("training_tasks", row, "missing_training_plan")
+    if "training_tasks" in tables and "sessions" in tables:
+        for row in conn.execute(
+            """SELECT t.* FROM training_tasks t
+               WHERE t.session_id IS NOT NULL AND t.session_id <> ''
+                 AND NOT EXISTS (
+                   SELECT 1 FROM sessions s WHERE s.session_id = t.session_id
+                 )"""
+        ):
+            add("training_tasks", row, "missing_session")
+    if "profile_history_archive" in tables and "profile_history_archive_batches" in tables:
+        for row in conn.execute(
+            """SELECT a.* FROM profile_history_archive a
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM profile_history_archive_batches b
+                 WHERE b.user_id = a.user_id AND b.batch_id = a.batch_id
+               )"""
+        ):
+            add("profile_history_archive", row, "missing_archive_batch")
     return result
 
 
@@ -541,38 +780,10 @@ def _augment_orphans_for_quarantined_parents(
     dry-run reported success.
     """
     tables = _table_names(conn)
-    for child, child_key, parent, parent_key, owner in (
-        ("live_sessions", "session_id", "sessions", "session_id", "user_id"),
-        ("rag_metrics", "session_id", "sessions", "session_id", "user_id"),
-        ("qa_messages", "session_id", "qa_sessions", "id", "user_id"),
-        ("qa_ingest_requests", "session_id", "qa_sessions", "id", "user_id"),
-    ):
-        if child not in tables or parent not in tables:
-            continue
-        parent_markers = orphan_map.get(parent, set())
-        if not parent_markers:
-            continue
-        quarantined_parent_keys = set()
-        for row in conn.execute(
-            f'SELECT * FROM "{parent.replace(chr(34), chr(34) * 2)}"'
-        ):
-            source_key = _source_key(parent, row)
-            if any(marker.startswith(f"{source_key}\0") for marker in parent_markers):
-                quarantined_parent_keys.add((str(row[parent_key]), str(row[owner])))
-        if not quarantined_parent_keys:
-            continue
-        for row in conn.execute(
-            f'SELECT * FROM "{child.replace(chr(34), chr(34) * 2)}"'
-        ):
-            edge = (str(row[child_key]), str(row[owner]))
-            if edge in quarantined_parent_keys:
-                orphan_map.setdefault(child, set()).add(
-                    f"{_source_key(child, row)}\0missing_{parent}_after_quarantine"
-                )
 
-    # User-owned rows must also follow a quarantined user (for example a
-    # duplicate email or NULL password).  PostgreSQL would otherwise reject a
-    # child FK after the dry-run had already reported the parent quarantine.
+    # User-owned rows must first follow a quarantined user (for example a
+    # duplicate email or NULL password), before child tables propagate from
+    # those newly-quarantined parents.
     quarantined_users: set[str] = set()
     for row in conn.execute('SELECT * FROM "users"') if "users" in tables else ():
         source_key = _source_key("users", row)
@@ -590,6 +801,60 @@ def _augment_orphans_for_quarantined_parents(
                         f"{_source_key(child, row)}\0missing_users_after_quarantine"
                     )
 
+    edges: tuple[tuple[str, str, str, str, str | None], ...] = (
+        ("live_sessions", "session_id", "sessions", "session_id", "user_id"),
+        ("rag_metrics", "session_id", "sessions", "session_id", "user_id"),
+        ("learning_activity", "session_id", "sessions", "session_id", None),
+        ("learning_reflections", "session_id", "sessions", "session_id", None),
+        ("training_tasks", "plan_id", "training_plans", "id", "user_id"),
+        ("training_tasks", "session_id", "sessions", "session_id", None),
+        ("qa_messages", "session_id", "qa_sessions", "id", "user_id"),
+        ("qa_ingest_requests", "session_id", "qa_sessions", "id", "user_id"),
+        ("assistant_steps", "turn_id", "assistant_turns", "turn_id", None),
+        ("ai_run_events", "run_id", "ai_runs", "run_id", None),
+        ("profile_history_archive", "batch_id", "profile_history_archive_batches", "batch_id", "user_id"),
+    )
+    changed = True
+    while changed:
+        changed = False
+        for child, child_key, parent, parent_key, owner in edges:
+            if child not in tables or parent not in tables:
+                continue
+            parent_markers = orphan_map.get(parent, set())
+            if not parent_markers:
+                continue
+            quarantined_parent_keys = set()
+            for row in conn.execute(
+                f'SELECT * FROM "{parent.replace(chr(34), chr(34) * 2)}"'
+            ):
+                source_key = _source_key(parent, row)
+                if any(marker.startswith(f"{source_key}\0") for marker in parent_markers):
+                    if owner is not None:
+                        quarantined_parent_keys.add((str(row[parent_key]), str(row[owner])))
+                    else:
+                        quarantined_parent_keys.add(str(row[parent_key]))
+            if not quarantined_parent_keys:
+                continue
+            for row in conn.execute(
+                f'SELECT * FROM "{child.replace(chr(34), chr(34) * 2)}"'
+            ):
+                if child == "live_sessions" and "session_type" in row.keys():
+                    if str(row["session_type"] or "") == "algorithm":
+                        continue
+                if row[child_key] is None or row[child_key] == "":
+                    continue
+                edge = (
+                    (str(row[child_key]), str(row[owner]))
+                    if owner is not None
+                    else str(row[child_key])
+                )
+                if edge in quarantined_parent_keys:
+                    marker = f"{_source_key(child, row)}\0missing_{parent}_after_quarantine"
+                    bucket = orphan_map.setdefault(child, set())
+                    if marker not in bucket:
+                        bucket.add(marker)
+                        changed = True
+
 
 def _quarantine_key(table: str, row: sqlite3.Row, reason: str) -> str:
     return f"{_source_key(table, row)}:{reason}"
@@ -601,7 +866,10 @@ def _quarantine_row_count(markers: set[str]) -> int:
 
 
 def _target_nonempty(pg_conn, sql) -> list[str]:
-    tables = [t for t in TABLE_ORDER if t not in {"checkpoint_orphan_watch"}]
+    tables = [
+        t for t in TABLE_ORDER
+        if t not in {"checkpoint_orphan_watch", "checkpoint_compaction_cursor"}
+    ]
     nonempty: list[str] = []
     for table in tables:
         ident = sql.Identifier(table)
@@ -655,6 +923,7 @@ def run(source: Path, dsn: str | None, dry_run: bool = False) -> dict[str, Any]:
     try:
         integrity = str(source_conn.execute("PRAGMA integrity_check").fetchone()[0])
         fk_violations = [tuple(row) for row in source_conn.execute("PRAGMA foreign_key_check")]
+        unmapped_tables = _unmapped_nonempty_tables(source_conn)
         orphan_map = _source_orphans(source_conn)
         conversion_orphans = _source_conversion_orphans(source_conn)
         for table, markers in conversion_orphans.items():
@@ -667,6 +936,7 @@ def run(source: Path, dsn: str | None, dry_run: bool = False) -> dict[str, Any]:
             "source": str(source),
             "integrity_check": integrity,
             "foreign_key_violations": len(fk_violations),
+            "unmapped_nonempty_tables": unmapped_tables,
             "quarantine_by_table": {
                 k: _quarantine_row_count(v) for k, v in sorted(orphan_map.items())
             },
@@ -674,6 +944,11 @@ def run(source: Path, dsn: str | None, dry_run: bool = False) -> dict[str, Any]:
         }
         if integrity != "ok" or fk_violations:
             raise RuntimeError("source SQLite integrity check failed")
+        if unmapped_tables:
+            summary = ", ".join(f"{t}({c})" for t, c in sorted(unmapped_tables.items()))
+            raise RuntimeError(
+                f"unmapped non-empty SQLite tables would be skipped during migration: {summary}"
+            )
         if dry_run:
             return report
         if not dsn:
@@ -689,8 +964,14 @@ def run(source: Path, dsn: str | None, dry_run: bool = False) -> dict[str, Any]:
                     "refusing to migrate into a non-empty PostgreSQL target: "
                     + ", ".join(nonempty)
                 )
+            quarantined_user_keys = {
+                marker.split("\0", 1)[0]
+                for marker in orphan_map.get("users", set())
+            }
             users = {
-                str(row[0]) for row in source_conn.execute("SELECT id FROM users")
+                str(row[0])
+                for row in source_conn.execute("SELECT id FROM users")
+                if str(row[0]) not in quarantined_user_keys
             }
             stats = {"migrated": {}, "quarantined": {}}
             for table in TABLE_ORDER:
