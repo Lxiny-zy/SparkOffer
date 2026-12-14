@@ -12,10 +12,17 @@ RESOURCE_CHAR_LIMIT = 8000
 TURN_RESOURCE_CHAR_BUDGET = 24000
 MAX_LEDGER_LOADS = 64
 
+SKILL_MAX_DESCRIPTION_CHARS = 300
+SKILL_MAX_LINES = 60
+SKILL_MAX_CHARS = 4000
+
 DEFAULT_SKILLS_ROOT = Path(__file__).resolve().parent / "assistant_skills"
 
 _SKILL_NAME_RE = re.compile(r"^[a-z0-9-]+$")
 _FRONT_MATTER_LINE_RE = re.compile(r"^([a-zA-Z0-9_-]+)\s*:\s*(.*)$")
+_UTF8_BOM = b"\xef\xbb\xbf"
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+_INLINE_REF_RE = re.compile(r"(?<![A-Za-z0-9_./\\-])(references[/\\][A-Za-z0-9_./\\-]+)")
 
 _CACHE_LOCK = threading.Lock()
 _SKILL_CACHE: dict[Path, dict[str, SkillMeta]] = {}
@@ -126,9 +133,9 @@ def discover_skills(
     discovered: dict[str, SkillMeta] = {}
     if resolved_root.exists() and resolved_root.is_dir():
         for entry in sorted(resolved_root.iterdir(), key=lambda p: p.name):
-            if not _SKILL_NAME_RE.fullmatch(entry.name):
-                continue
             if not entry.is_dir():
+                continue
+            if not _SKILL_NAME_RE.fullmatch(entry.name):
                 continue
             try:
                 entry_resolved = entry.resolve()
@@ -188,6 +195,320 @@ def render_skill_catalog(root: Path | None = None) -> str:
         meta = skills[name]
         lines.append(f"- `{meta.name}`: {meta.description}")
     return "\n".join(lines)
+
+
+def _parse_front_matter_strict(text: str) -> tuple[dict[str, str], list[str]]:
+    """Strictly validate and parse YAML front-matter for catalog validation."""
+    normalized = text.replace("\r\n", "\n")
+    if not normalized.startswith("---\n"):
+        return {}, ["missing YAML front-matter opening '---'"]
+    lines = normalized.split("\n")
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return {}, ["unterminated YAML front-matter (missing closing '---')"]
+
+    meta: dict[str, str] = {}
+    errors: list[str] = []
+    for line_no, raw_line in enumerate(lines[1:end_idx], start=2):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _FRONT_MATTER_LINE_RE.match(line)
+        if not match:
+            errors.append(f"invalid front-matter line {line_no}: {line!r}")
+            continue
+        key = match.group(1).strip().lower()
+        val = match.group(2).strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1].strip()
+        if key in meta:
+            errors.append(f"duplicate front-matter key '{key}' on line {line_no}")
+        meta[key] = val
+    return meta, errors
+
+
+def _extract_reference_targets(text: str) -> list[tuple[str, bool]]:
+    """Extract markdown reference links and inline ``references/...`` paths from SKILL.md."""
+    targets: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+
+    for raw_match in _MD_LINK_RE.findall(text):
+        cleaned = re.split(r'\s+(?=["\'])', raw_match.strip(), maxsplit=1)[0].strip()
+        if cleaned.startswith("<") and cleaned.endswith(">"):
+            cleaned = cleaned[1:-1].strip()
+        lower = cleaned.lower()
+        if (
+            not cleaned
+            or lower.startswith(("http://", "https://", "mailto:"))
+            or cleaned.startswith("#")
+        ):
+            continue
+        target = cleaned.split("#", 1)[0].strip()
+        if not target:
+            continue
+        if (
+            "references" in target.lower()
+            or target.startswith("..")
+            or target.lower().endswith(".md")
+        ):
+            if target not in seen:
+                seen.add(target)
+                targets.append((target, True))
+
+    for raw_inline in _INLINE_REF_RE.findall(text):
+        candidate = raw_inline
+        if candidate.endswith(".") and not candidate.endswith(".."):
+            candidate = candidate[:-1]
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            targets.append((candidate, False))
+
+    return targets
+
+
+def validate_skills_catalog(root: Path | None = None) -> list[str]:
+    """Deterministically validate all coach skills under ``root`` without LLM calls.
+
+    Returns a list of human-readable violation strings; an empty list indicates a valid
+    catalog. Non-directory files at ``root`` (such as ``NOTICE.md``) are skipped.
+    """
+    resolved_root = _resolve_root(root)
+    violations: list[str] = []
+    if not resolved_root.exists() or not resolved_root.is_dir():
+        return [f"skills root does not exist or is not a directory: {resolved_root}"]
+
+    seen_descriptions: dict[str, str] = {}
+
+    for entry in sorted(resolved_root.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+
+        skill_label = entry.name
+        if not _SKILL_NAME_RE.fullmatch(skill_label):
+            violations.append(
+                f"{skill_label}: invalid skill directory name (must match ^[a-z0-9-]+$)"
+            )
+
+        try:
+            entry_resolved = entry.resolve()
+        except OSError as exc:
+            violations.append(f"{skill_label}: failed to resolve skill directory ({exc})")
+            continue
+        if entry_resolved == resolved_root or not entry_resolved.is_relative_to(resolved_root):
+            violations.append(f"{skill_label}: skill directory escapes skills root")
+            continue
+
+        skill_md = entry_resolved / "SKILL.md"
+        if not skill_md.exists() or not skill_md.is_file():
+            violations.append(f"{skill_label}: missing required SKILL.md")
+            continue
+
+        try:
+            skill_md_resolved = skill_md.resolve()
+        except OSError as exc:
+            violations.append(f"{skill_label}: failed to resolve SKILL.md ({exc})")
+            continue
+        if not skill_md_resolved.is_relative_to(entry_resolved):
+            violations.append(f"{skill_label}: SKILL.md resolves outside skill directory")
+            continue
+
+        try:
+            raw_bytes = skill_md_resolved.read_bytes()
+        except OSError as exc:
+            violations.append(f"{skill_label}: failed to read SKILL.md ({exc})")
+            continue
+
+        has_bom = raw_bytes.startswith(_UTF8_BOM)
+        if has_bom:
+            violations.append(f"{skill_label}: SKILL.md must not contain a UTF-8 BOM")
+        if b"\r\n" in raw_bytes or b"\r" in raw_bytes:
+            violations.append(f"{skill_label}: SKILL.md must use LF-only line endings")
+
+        decode_bytes = raw_bytes[len(_UTF8_BOM):] if has_bom else raw_bytes
+        try:
+            text = decode_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            violations.append(f"{skill_label}: SKILL.md is not valid UTF-8 ({exc})")
+            continue
+
+        text_lf = text.replace("\r\n", "\n").replace("\r", "\n")
+        line_count = len(text_lf.splitlines())
+        if line_count > SKILL_MAX_LINES:
+            violations.append(
+                f"{skill_label}: SKILL.md has {line_count} lines (limit {SKILL_MAX_LINES})"
+            )
+        if len(text_lf) > SKILL_MAX_CHARS:
+            violations.append(
+                f"{skill_label}: SKILL.md has {len(text_lf)} chars (limit {SKILL_MAX_CHARS})"
+            )
+
+        front_matter, fm_errors = _parse_front_matter_strict(text_lf)
+        for err in fm_errors:
+            violations.append(f"{skill_label}: SKILL.md {err}")
+
+        name = front_matter.get("name", "")
+        description = front_matter.get("description", "")
+        if not name:
+            violations.append(f"{skill_label}: SKILL.md front-matter missing non-empty 'name'")
+        else:
+            if not _SKILL_NAME_RE.fullmatch(name):
+                violations.append(
+                    f"{skill_label}: SKILL.md front-matter name '{name}' must match ^[a-z0-9-]+$"
+                )
+            if name != skill_label:
+                violations.append(
+                    f"{skill_label}: SKILL.md front-matter name '{name}' does not match "
+                    f"directory name '{skill_label}'"
+                )
+
+        if not description:
+            violations.append(
+                f"{skill_label}: SKILL.md front-matter missing non-empty 'description'"
+            )
+        else:
+            if len(description) > SKILL_MAX_DESCRIPTION_CHARS:
+                violations.append(
+                    f"{skill_label}: SKILL.md description has {len(description)} chars "
+                    f"(limit {SKILL_MAX_DESCRIPTION_CHARS})"
+                )
+            desc_key = description.strip()
+            prev_skill = seen_descriptions.get(desc_key)
+            if prev_skill is not None:
+                violations.append(
+                    f"{skill_label}: duplicate description also used by '{prev_skill}'"
+                )
+            else:
+                seen_descriptions[desc_key] = skill_label
+
+        refs_dir = entry_resolved / "references"
+        refs_resolved: Path | None = None
+        if refs_dir.exists():
+            if not refs_dir.is_dir():
+                violations.append(f"{skill_label}: 'references' exists but is not a directory")
+            else:
+                try:
+                    candidate_refs = refs_dir.resolve()
+                except OSError as exc:
+                    violations.append(f"{skill_label}: failed to resolve references/ ({exc})")
+                else:
+                    if (
+                        candidate_refs == entry_resolved
+                        or not candidate_refs.is_relative_to(entry_resolved)
+                    ):
+                        violations.append(
+                            f"{skill_label}: references/ resolves outside skill directory"
+                        )
+                    else:
+                        refs_resolved = candidate_refs
+
+        referenced_files: set[str] = set()
+        for target, is_md_link in _extract_reference_targets(text_lf):
+            if is_md_link and not target.startswith("references/"):
+                violations.append(
+                    f"{skill_label}: invalid reference link '{target}' "
+                    f"(must point inside references/)"
+                )
+                continue
+            try:
+                sub_rel = _normalize_reference_subpath(target)
+            except SkillGuideError as exc:
+                violations.append(
+                    f"{skill_label}: invalid reference link '{target}' ({exc.message})"
+                )
+                continue
+
+            if refs_resolved is None:
+                violations.append(
+                    f"{skill_label}: broken reference link '{target}' "
+                    f"(references/ directory missing)"
+                )
+                continue
+
+            candidate = refs_resolved / sub_rel
+            try:
+                resolved_target = candidate.resolve()
+            except OSError as exc:
+                violations.append(f"{skill_label}: invalid reference link '{target}' ({exc})")
+                continue
+
+            if (
+                resolved_target == refs_resolved
+                or not resolved_target.is_relative_to(refs_resolved)
+            ):
+                violations.append(
+                    f"{skill_label}: reference link '{target}' escapes references/ directory"
+                )
+                continue
+            if resolved_target.suffix != ".md":
+                violations.append(
+                    f"{skill_label}: reference link '{target}' must point to a .md file"
+                )
+                continue
+            if not resolved_target.exists() or not resolved_target.is_file():
+                violations.append(
+                    f"{skill_label}: broken reference link '{target}' (file not found)"
+                )
+                continue
+
+            canonical_rel = (
+                f"references/{resolved_target.relative_to(refs_resolved).as_posix()}"
+            )
+            referenced_files.add(canonical_rel)
+
+        if refs_resolved is not None:
+            for ref_file in sorted(refs_resolved.rglob("*.md"), key=lambda p: p.as_posix()):
+                try:
+                    ref_resolved = ref_file.resolve()
+                except OSError as exc:
+                    violations.append(
+                        f"{skill_label}: failed to resolve reference '{ref_file.name}' ({exc})"
+                    )
+                    continue
+                if (
+                    ref_resolved == refs_resolved
+                    or not ref_resolved.is_relative_to(refs_resolved)
+                ):
+                    violations.append(
+                        f"{skill_label}: reference "
+                        f"'{ref_file.relative_to(refs_resolved).as_posix()}' "
+                        f"escapes references/ directory"
+                    )
+                    continue
+                if not ref_resolved.exists() or not ref_resolved.is_file():
+                    violations.append(
+                        f"{skill_label}: reference "
+                        f"'{ref_file.relative_to(refs_resolved).as_posix()}' is not a valid file"
+                    )
+                    continue
+
+                rel_key = f"references/{ref_resolved.relative_to(refs_resolved).as_posix()}"
+                try:
+                    ref_bytes = ref_resolved.read_bytes()
+                except OSError as exc:
+                    violations.append(f"{skill_label}: failed to read '{rel_key}' ({exc})")
+                    continue
+
+                ref_has_bom = ref_bytes.startswith(_UTF8_BOM)
+                if ref_has_bom:
+                    violations.append(f"{skill_label}: '{rel_key}' must not contain a UTF-8 BOM")
+                if b"\r\n" in ref_bytes or b"\r" in ref_bytes:
+                    violations.append(f"{skill_label}: '{rel_key}' must use LF-only line endings")
+                try:
+                    (ref_bytes[len(_UTF8_BOM):] if ref_has_bom else ref_bytes).decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    violations.append(f"{skill_label}: '{rel_key}' is not valid UTF-8 ({exc})")
+
+                if rel_key not in referenced_files:
+                    violations.append(
+                        f"{skill_label}: orphaned reference file '{rel_key}' "
+                        f"is not referenced by SKILL.md"
+                    )
+
+    return violations
 
 
 def _normalize_reference_subpath(resource: str) -> str:

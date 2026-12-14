@@ -1,0 +1,101 @@
+# Deterministic routing benchmark dataset for SparkOffer built-in assistant skills.
+# Pure data fixture — no LLM calls in CI. Used to verify catalog coverage and boundary clarity.
+
+cases:
+  # ── study-plan ──────────────────────────────────────────────────────────────
+  - prompt: 帮我制定一份接下来 7 天的复习计划，把 SM-2 到期复习和薄弱点攻克排清楚
+    expected: study-plan
+    note: 典型 7 天复习排期，直接对齐 SM-2 到期复习与薄弱点均衡安排
+  - prompt: 后天就要一面了，每天只有 1 小时，帮我把考前冲刺安排压缩成 3 天版
+    expected: study-plan
+    note: 3 天极限考前冲刺压缩排期
+  - prompt: 我已经知道自己 Redis 和并发弱，现在别分析错因了，直接给我排一周每日学习日程表
+    expected: study-plan
+    note: 边界区分（vs weak-point-diagnosis）：明确只要排期而非根因诊断
+  - prompt: 下周五有大厂面试，结合我最近的训练进度和到期复习项安排一下每天练什么
+    expected: study-plan
+    note: 边界区分（vs resume-drill-prep）：以多日复习节奏和到期复习排期为核心
+
+  # ── weak-point-diagnosis ────────────────────────────────────────────────────
+  - prompt: 为什么我系统设计连续三次分数都卡在 5 到 6 分上不去？帮我查历史记录看看到底错在哪
+    expected: weak-point-diagnosis
+    note: 典型瓶颈追问与历史失分根因穿透分析
+  - prompt: 穿透我最近几场低分面试和薄弱点记录，诊断一下反复丢分的根本原因是什么
+    expected: weak-point-diagnosis
+    note: 跨会话历史记录复盘与失分根因分型
+  - prompt: 先别帮我排复习计划，先查我过去几次数据库专项为什么分数越练越低
+    expected: weak-point-diagnosis
+    note: 边界区分（vs study-plan）：明确要求诊断失分原因而非排学习计划
+  - prompt: 我并发专题总在追问后崩盘，结合历史对话和收藏错题帮我判断是概念盲区还是表达散乱
+    expected: weak-point-diagnosis
+    note: 边界区分（vs resume-claim-grill）：分析历史薄弱点根因分型而非现场压力追问
+
+  # ── resume-drill-prep ───────────────────────────────────────────────────────
+  - prompt: 我刚上传完简历，帮我排查简历项目里哪些知识缺口最需要先补写到简历补充知识
+    expected: resume-drill-prep
+    note: 典型简历知识缺口排查与 resume_gaps 补写准备
+  - prompt: 结合我的简历训练历史和知识库启用状态，整理一份简历深挖准备方案和缺口优先级
+    expected: resume-drill-prep
+    note: 简历深挖整体演练顺序与 P0/P1/P2 缺口分级
+  - prompt: 我还没打算改简历文案，先帮我盘点简历技术栈里哪些底层原理缺笔记、该去知识卡片补洞
+    expected: resume-drill-prep
+    note: 边界区分（vs resume-evidence-audit）：不改简历措辞，聚焦知识缺口补写与专项准备
+  - prompt: 先别现场压力面考我，先帮我按轻重缓急排一下简历深挖准备顺序和要补的 resume_gaps 主题
+    expected: resume-drill-prep
+    note: 边界区分（vs resume-claim-grill）：聚焦前置准备方案而非逐条 Claim 压力追问
+
+  # ── resume-claim-grill ──────────────────────────────────────────────────────
+  - prompt: 把我简历上这段 RAG 混合检索优化经历当成真面试官问穿，专挑数字和选型漏洞压力追问我
+    expected: resume-claim-grill
+    note: 典型简历 Claim 压力追问（把简历问穿）
+  - prompt: 帮我预测一下简历里这个分布式任务调度项目最容易被追问的面试题，然后一次一问考考我
+    expected: resume-claim-grill
+    note: 面试预测与一次一问动态追问
+  - prompt: 我怀疑简历里写的“主导架构重构、延迟降 40%”写强了，先按压力面问我一轮看看能不能讲透
+    expected: resume-claim-grill
+    note: 边界区分（vs resume-evidence-audit）：先通过追问核验真实掌握度与是否写强
+  - prompt: 上次简历模拟面我在缓存一致性那个 Claim 上没讲清，拉一下原对话记录带我复练过关
+    expected: resume-claim-grill
+    note: 边界区分（vs weak-point-diagnosis）：拉取原会话记录定向复练单个未讲清 Claim
+
+  # ── jd-evidence-match ───────────────────────────────────────────────────────
+  - prompt: 这是目标公司的 AI Agent 后端 JD，对照我的简历和画像做一份要求—证据矩阵，看看值不值得投
+    expected: jd-evidence-match
+    note: 典型目标 JD 要求—证据匹配分析与投递结论
+  - prompt: 帮我核一下这条高级后端 JD 的硬性门槛我过不过关，哪些是真实缺口、哪些只是表达缺口
+    expected: jd-evidence-match
+    note: 硬性门槛独立审核与五档证据差距区分
+  - prompt: 先别急着改简历 bullet，拿这份大模型应用岗 JD 逐条比对我的经历，告诉我建议投还是暂不建议投
+    expected: jd-evidence-match
+    note: 边界区分（vs resume-evidence-audit）：先做投递前 JD 匹配评估而非直接改简历
+  - prompt: 我还没投这家公司，贴一下他们的岗位描述，帮我评估下匹配度和投递前最该补哪块真实缺口
+    expected: jd-evidence-match
+    note: 边界区分（vs offer-decision）：投递前岗位适配评估而非拿到 Offer 后的选择
+
+  # ── resume-evidence-audit ───────────────────────────────────────────────────
+  - prompt: 帮我把“参与内部 PhoenixGateway 开发，性能大幅提升”改写成外部面试官能懂的简历 bullet
+    expected: resume-evidence-audit
+    note: 典型简历 bullet 改写与内部黑话转译
+  - prompt: 我用 AI 编程做了个内部灰度工具，帮我按九段交付证据链复盘清楚原型和落地的边界，再写个 HR 开场白
+    expected: resume-evidence-audit
+    note: 九段交付证据链复盘、交付阶段区分与 HR 开场白
+  - prompt: 不用模拟面试追问，直接帮我审计这三条项目经历有没有夸大强主张，划清个人与团队边界后出改写稿
+    expected: resume-evidence-audit
+    note: 边界区分（vs resume-claim-grill）：聚焦强主张审计、边界划分与文案改写而非模拟追问
+  - prompt: 已经确定要投这个后端岗了，帮我把这段缓存和异步队列经历里的私有函数名转译成通用架构术语重写
+    expected: resume-evidence-audit
+    note: 边界区分（vs jd-evidence-match）：已决定投递，聚焦内部黑话转译与简历表达优化
+
+  # ── offer-decision ──────────────────────────────────────────────────────────
+  - prompt: 手头有 A 厂核心部门和 B 厂新业务的 Offer，B 厂有期权但没给年终中位数，帮我五维加权对比选哪个
+    expected: offer-decision
+    note: 典型多 Offer 五维加权决策与缺失字段处理
+  - prompt: 帮我拆解一下这两个 Offer 的薪资结构，列出选 A 放弃什么、选 B 放弃什么，再准备一套谈薪要点
+    expected: offer-decision
+    note: 薪资结构拆解、机会成本对照与谈薪策略
+  - prompt: 两家都已经发正式录用通知了，不用再分析 JD 匹配度，直接帮我做多 Offer 权衡和谈薪顺序
+    expected: offer-decision
+    note: 边界区分（vs jd-evidence-match）：已拿多份 Offer，聚焦选择与谈薪而非投递前匹配
+  - prompt: 在实习转正 Offer 和另一家社招小厂之间纠结，帮我列出待确认盲区，不要瞎猜转正概率，给个决策框架
+    expected: offer-decision
+    note: 缺失字段不按 0 分拉低且不编造转正概率的决策场景

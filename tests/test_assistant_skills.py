@@ -72,12 +72,20 @@ def test_discover_builtin_skills_and_render_catalog():
         "study-plan",
         "weak-point-diagnosis",
         "resume-drill-prep",
+        "resume-claim-grill",
+        "jd-evidence-match",
+        "resume-evidence-audit",
+        "offer-decision",
     }
 
     expected_refs = {
         "study-plan": ("references/schedule-heuristics.md",),
         "weak-point-diagnosis": ("references/root-cause-checklist.md",),
         "resume-drill-prep": ("references/gap-priority.md",),
+        "resume-claim-grill": ("references/claim-question-contract.md",),
+        "jd-evidence-match": ("references/evidence-matrix.md",),
+        "resume-evidence-audit": ("references/delivery-evidence-chain.md",),
+        "offer-decision": ("references/offer-comparison-rubric.md",),
     }
 
     for name, refs in expected_refs.items():
@@ -417,6 +425,10 @@ def test_stream_assistant_chat_calls_read_coach_guide_and_records_context_loads(
     assert "`study-plan`:" in guide_desc
     assert "`weak-point-diagnosis`:" in guide_desc
     assert "`resume-drill-prep`:" in guide_desc
+    assert "`resume-claim-grill`:" in guide_desc
+    assert "`jd-evidence-match`:" in guide_desc
+    assert "`resume-evidence-audit`:" in guide_desc
+    assert "`offer-decision`:" in guide_desc
 
     # Tool responses passed back to the model contain the guide content and metadata.
     tool_msgs = [m for m in model.inputs[2] if m.get("role") == "tool"]
