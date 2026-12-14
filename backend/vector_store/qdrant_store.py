@@ -27,9 +27,12 @@
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import threading
 import uuid
+from pathlib import Path
 
 import numpy as np
 from qdrant_client import QdrantClient
@@ -64,10 +67,16 @@ _NAMESPACE = uuid.UUID("a3f1e2d4-5b6c-7890-abcd-ef0123456789")
 _SCROLL_BATCH = 256
 
 
+def _user_metadata(payload: dict | None) -> dict:
+    """Return user metadata from a Qdrant payload with reserved keys stripped."""
+    if not isinstance(payload, dict):
+        return {}
+    return {k: v for k, v in payload.items() if k not in RESERVED_METADATA_KEYS}
+
+
 def make_point_id(user_id: str, session_id: str | None, chunk_type: str, content: str, *, topic=None, metadata=None) -> str:
     """确定性 point id。迁移脚本与运行时写入必须用同一函数以保持幂等。"""
     if chunk_type == "weak_point" and (topic or metadata and (metadata.get("weak_point_id") or metadata.get("weak_point_binding"))):
-        import json
         meta = metadata or {}
         key = [user_id, session_id or "", chunk_type, topic or "", meta.get("weak_point_id"), meta.get("weak_point_binding"), None if meta.get("weak_point_id") else content]
         return str(uuid.uuid5(_NAMESPACE, json.dumps(key, ensure_ascii=True)))
@@ -88,7 +97,7 @@ class QdrantVectorStore(AbstractVectorStore):
         self._dim: int | None = None     # collection 的向量维度（确认存在后缓存）
         self._space_index_ensured = False  # embedding_space 索引本进程是否已确认
         self._reembed_needed = False     # 维度自愈后是否存在待后台重嵌入的存量记录
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def consume_reembed_needed(self) -> bool:
         with self._lock:
@@ -162,6 +171,31 @@ class QdrantVectorStore(AbstractVectorStore):
                 return
             self._create_collection_unlocked(dim)
 
+    def _self_heal_backup_path(self) -> Path:
+        from backend.config import settings
+
+        safe_name = "".join(
+            ch if (ch.isalnum() or ch in ("_", "-")) else "_"
+            for ch in self.collection_name
+        ) or "memory"
+        return settings.base_dir / "data" / ".qdrant_self_heal_backup" / f"{safe_name}.json"
+
+    def _write_self_heal_backup(
+        self, preserved: list[tuple[str, dict]], *, old_dim: int, new_dim: int,
+    ) -> Path:
+        path = self._self_heal_backup_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "collection": self.collection_name,
+            "old_dim": old_dim,
+            "new_dim": new_dim,
+            "points": [{"id": pid, "payload": pl} for pid, pl in preserved],
+        }
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+        return path
+
     def _self_heal_dimension_mismatch(
         self, old_dim: int, new_dim: int, incoming_ids: set[str],
     ) -> int:
@@ -175,7 +209,13 @@ class QdrantVectorStore(AbstractVectorStore):
                 return 0
             if current_dim == new_dim:
                 return 0
+            expected_count = self.client.count(self.collection_name, exact=True).count
             existing_points = self._scroll_all(Filter(must=[]), True)
+            if len(existing_points) < expected_count:
+                raise RuntimeError(
+                    f"Qdrant self-heal aborted before delete: scrolled {len(existing_points)} "
+                    f"of {expected_count} point(s) from '{self.collection_name}'"
+                )
             preserved: list[tuple[str, dict]] = []
             for p in existing_points:
                 pid = str(p.id)
@@ -189,24 +229,46 @@ class QdrantVectorStore(AbstractVectorStore):
                 pl.pop(EMBEDDING_SPACE_KEY, None)
                 preserved.append((pid, pl))
 
-            self.client.delete_collection(self.collection_name)
-            self._exists_cached = False
-            self._dim = None
-            self._space_index_ensured = False
-            self._create_collection_unlocked(new_dim)
-
+            backup_path: Path | None = None
             if preserved:
-                placeholder = [1.0] + [0.0] * (new_dim - 1)
-                for start in range(0, len(preserved), _SCROLL_BATCH):
-                    chunk = preserved[start:start + _SCROLL_BATCH]
-                    self.client.upsert(
-                        self.collection_name,
-                        points=[
-                            PointStruct(id=pid, vector=placeholder, payload=pl)
-                            for pid, pl in chunk
-                        ],
+                backup_path = self._write_self_heal_backup(
+                    preserved, old_dim=old_dim, new_dim=new_dim,
+                )
+
+            try:
+                self.client.delete_collection(self.collection_name)
+                self._exists_cached = False
+                self._dim = None
+                self._space_index_ensured = False
+                self._create_collection_unlocked(new_dim)
+
+                if preserved:
+                    placeholder = [1.0] + [0.0] * (new_dim - 1)
+                    for start in range(0, len(preserved), _SCROLL_BATCH):
+                        chunk = preserved[start:start + _SCROLL_BATCH]
+                        self.client.upsert(
+                            self.collection_name,
+                            points=[
+                                PointStruct(id=pid, vector=placeholder, payload=pl)
+                                for pid, pl in chunk
+                            ],
+                            wait=True,
+                        )
+                    self._reembed_needed = True
+            except Exception:
+                if backup_path is not None:
+                    logger.error(
+                        "Qdrant self-heal failed after backup; %d historical payload(s) "
+                        "preserved on disk at %s",
+                        len(preserved), backup_path,
                     )
-                self._reembed_needed = True
+                raise
+
+            if backup_path is not None:
+                try:
+                    backup_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.debug("Failed to remove self-heal backup %s: %s", backup_path, exc)
 
             logger.warning(
                 "Qdrant collection '%s' self-healed dimension mismatch (%d -> %d); "
@@ -268,21 +330,24 @@ class QdrantVectorStore(AbstractVectorStore):
         if not records:
             return
         dim = len(records[0].embedding)
-        self._ensure_collection(dim)
-        points = [
-            PointStruct(
-                id=make_point_id(user_id, r.session_id, r.chunk_type, r.content, topic=r.topic, metadata=r.metadata),
-                vector=r.embedding.astype(np.float32).tolist(),
-                payload=self._payload(user_id, r),
-            )
-            for r in records
-        ]
-        existing = self._collection_dim()
-        if existing is not None and existing != dim:
-            self._self_heal_dimension_mismatch(
-                existing, dim, {str(p.id) for p in points},
-            )
-        self.client.upsert(self.collection_name, points=points)
+        if any(len(r.embedding) != dim for r in records):
+            raise ValueError("QdrantVectorStore.add received records with mixed embedding dimensions")
+        with self._lock:
+            self._ensure_collection(dim)
+            points = [
+                PointStruct(
+                    id=make_point_id(user_id, r.session_id, r.chunk_type, r.content, topic=r.topic, metadata=r.metadata),
+                    vector=r.embedding.astype(np.float32).tolist(),
+                    payload=self._payload(user_id, r),
+                )
+                for r in records
+            ]
+            existing = self._collection_dim()
+            if existing is not None and existing != dim:
+                self._self_heal_dimension_mismatch(
+                    existing, dim, {str(p.id) for p in points},
+                )
+            self.client.upsert(self.collection_name, points=points, wait=True)
 
     @staticmethod
     def _payload(user_id: str, r: MemoryRecord) -> dict:
@@ -318,25 +383,26 @@ class QdrantVectorStore(AbstractVectorStore):
         # 这是 embedding 已降级时的合理行为。
         if not np.any(query_vec):
             return []
-        dim = self._collection_dim()
-        if dim is None:
-            return []  # collection 还不存在 → 该用户尚无记忆
-        if dim != len(query_vec):
-            # 维度不符（换过 embedding 模型）：降级为「本回合无记忆」而非崩溃。
-            logger.warning(
-                "Qdrant '%s' 维度=%d 与查询向量维度=%d 不一致（embedding 模型变更?），返回空。",
-                self.collection_name, dim, len(query_vec),
+        with self._lock:
+            dim = self._collection_dim()
+            if dim is None:
+                return []  # collection 还不存在 → 该用户尚无记忆
+            if dim != len(query_vec):
+                # 维度不符（换过 embedding 模型）：降级为「本回合无记忆」而非崩溃。
+                logger.warning(
+                    "Qdrant '%s' 维度=%d 与查询向量维度=%d 不一致（embedding 模型变更?），返回空。",
+                    self.collection_name, dim, len(query_vec),
+                )
+                return []
+            resp = self.client.query_points(
+                self.collection_name,
+                query=query_vec.astype(np.float32).tolist(),
+                query_filter=self._user_filter(
+                    user_id, chunk_types=chunk_types, topic=topic, embedding_space=embedding_space,
+                ),
+                limit=limit,
+                with_payload=True,
             )
-            return []
-        resp = self.client.query_points(
-            self.collection_name,
-            query=query_vec.astype(np.float32).tolist(),
-            query_filter=self._user_filter(
-                user_id, chunk_types=chunk_types, topic=topic, embedding_space=embedding_space,
-            ),
-            limit=limit,
-            with_payload=True,
-        )
         hits: list[SearchHit] = []
         for p in resp.points:
             pl = p.payload or {}
@@ -347,41 +413,43 @@ class QdrantVectorStore(AbstractVectorStore):
                 session_id=pl.get("session_id"),
                 score=float(p.score),
                 created_at=pl.get("created_at", ""),
-                metadata={k: pl[k] for k in ("weak_point_id", "weak_point_binding") if k in pl},
+                metadata=_user_metadata(pl),
             ))
         return hits
 
     def iter_embeddings(
         self, user_id: str, chunk_type: str, *, embedding_space: str | None = None,
     ) -> dict[str, np.ndarray]:
-        if not self._exists():
-            return {}
-        out: dict[str, np.ndarray] = {}
-        offset = None
-        flt = self._user_filter(user_id, chunk_type=chunk_type, embedding_space=embedding_space)
-        while True:
-            batch, offset = self.client.scroll(
-                self.collection_name,
-                scroll_filter=flt,
-                limit=_SCROLL_BATCH,
-                offset=offset,
-                with_payload=["content"],
-                with_vectors=True,
-            )
-            for p in batch:
-                content = (p.payload or {}).get("content")
-                if content is not None and p.vector is not None:
-                    out[content] = np.array(p.vector, dtype=np.float32)
-            if offset is None:
-                break
-        return out
+        with self._lock:
+            if not self._exists():
+                return {}
+            out: dict[str, np.ndarray] = {}
+            offset = None
+            flt = self._user_filter(user_id, chunk_type=chunk_type, embedding_space=embedding_space)
+            while True:
+                batch, offset = self.client.scroll(
+                    self.collection_name,
+                    scroll_filter=flt,
+                    limit=_SCROLL_BATCH,
+                    offset=offset,
+                    with_payload=["content"],
+                    with_vectors=True,
+                )
+                for p in batch:
+                    content = (p.payload or {}).get("content")
+                    if content is not None and p.vector is not None:
+                        out[content] = np.array(p.vector, dtype=np.float32)
+                if offset is None:
+                    break
+            return out
 
     def stale_records(
         self, user_id: str, embedding_space: str, limit: int = MAX_VECTORS_PER_USER,
     ) -> list[MemoryRecord]:
-        if not self._exists():
-            return []
-        points = self._scroll_all(self._stale_filter(embedding_space, user_id), True)
+        with self._lock:
+            if not self._exists():
+                return []
+            points = self._scroll_all(self._stale_filter(embedding_space, user_id), True)
         # created_at 升序；point id 作确定性 tie-break（同 cleanup_oldest）。
         points.sort(key=lambda p: ((p.payload or {}).get("created_at", ""), str(p.id)))
         records = []
@@ -394,67 +462,73 @@ class QdrantVectorStore(AbstractVectorStore):
                 session_id=pl.get("session_id"),
                 embedding=np.zeros(0, dtype=np.float32),
                 created_at=pl.get("created_at", ""),
-                metadata={k: v for k, v in pl.items() if k not in RESERVED_METADATA_KEYS},
+                metadata=_user_metadata(pl),
                 embedding_space=pl.get(EMBEDDING_SPACE_KEY),
             ))
         return records
 
     def users_with_stale_records(self, embedding_space: str) -> list[str]:
-        if not self._exists():
-            return []
-        points = self._scroll_all(self._stale_filter(embedding_space), ["user_id"])
+        with self._lock:
+            if not self._exists():
+                return []
+            points = self._scroll_all(self._stale_filter(embedding_space), ["user_id"])
         return sorted({
             uid for p in points
             if isinstance(uid := (p.payload or {}).get("user_id"), str) and uid
         })
 
     def count(self, user_id: str) -> int:
-        if not self._exists():
-            return 0
-        return self.client.count(
-            self.collection_name,
-            count_filter=self._user_filter(user_id),
-            exact=True,
-        ).count
+        with self._lock:
+            if not self._exists():
+                return 0
+            return self.client.count(
+                self.collection_name,
+                count_filter=self._user_filter(user_id),
+                exact=True,
+            ).count
 
     # ── Maintenance ──
 
     def delete_by_type(self, user_id: str, chunk_type: str) -> None:
-        if not self._exists():
-            return
-        self.client.delete(
-            self.collection_name,
-            points_selector=FilterSelector(filter=self._user_filter(user_id, chunk_type=chunk_type)),
-        )
+        with self._lock:
+            if not self._exists():
+                return
+            self.client.delete(
+                self.collection_name,
+                points_selector=FilterSelector(filter=self._user_filter(user_id, chunk_type=chunk_type)),
+                wait=True,
+            )
 
     def cleanup_oldest(self, user_id: str, max_count: int) -> None:
         # Qdrant 无「按字段排序删除」的原生 API：scroll 出该用户全部点的 created_at，
         # 在客户端排序后删掉最旧的多余项（与 numpy 后端按 id 删最旧语义一致）。
-        if not self._exists():
-            return
-        points = []
-        offset = None
-        flt = self._user_filter(user_id)
-        while True:
-            batch, offset = self.client.scroll(
-                self.collection_name,
-                scroll_filter=flt,
-                limit=_SCROLL_BATCH,
-                offset=offset,
-                with_payload=["created_at"],
-                with_vectors=False,
-            )
-            points.extend(batch)
-            if offset is None:
-                break
-        if len(points) <= max_count:
-            return
-        # 按 created_at 升序删最旧（与 NumpyVectorStore 一致）；point id 作确定性
-        # tie-break，避免 created_at 相同（同批写入）时 scroll 顺序导致的不确定淘汰。
-        points.sort(key=lambda p: ((p.payload or {}).get("created_at", ""), str(p.id)))
-        to_delete = [p.id for p in points[: len(points) - max_count]]
-        if to_delete:
-            self.client.delete(
-                self.collection_name,
-                points_selector=PointIdsList(points=to_delete),
-            )
+        with self._lock:
+            if not self._exists():
+                return
+            points = []
+            offset = None
+            flt = self._user_filter(user_id)
+            while True:
+                batch, offset = self.client.scroll(
+                    self.collection_name,
+                    scroll_filter=flt,
+                    limit=_SCROLL_BATCH,
+                    offset=offset,
+                    with_payload=["created_at"],
+                    with_vectors=False,
+                )
+                points.extend(batch)
+                if offset is None:
+                    break
+            if len(points) <= max_count:
+                return
+            # 按 created_at 升序删最旧（与 NumpyVectorStore 一致）；point id 作确定性
+            # tie-break，避免 created_at 相同（同批写入）时 scroll 顺序导致的不确定淘汰。
+            points.sort(key=lambda p: ((p.payload or {}).get("created_at", ""), str(p.id)))
+            to_delete = [p.id for p in points[: len(points) - max_count]]
+            if to_delete:
+                self.client.delete(
+                    self.collection_name,
+                    points_selector=PointIdsList(points=to_delete),
+                    wait=True,
+                )

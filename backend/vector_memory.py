@@ -9,6 +9,7 @@
 import asyncio
 import contextvars
 import logging
+from collections.abc import Sequence
 from datetime import datetime, timezone
 
 import numpy as np
@@ -58,11 +59,37 @@ def _zero_vec() -> np.ndarray:
     return np.zeros(dimension or 1536, dtype=np.float32)
 
 
+_MIN_REMEMBERED_EMBED_DIM = 8
+
+
 def _remember_vector_dimension(vector) -> None:
-    """Persist the successfully observed model dimension in indexer state."""
+    """Persist the successfully observed model dimension in indexer state.
+
+    Rejects non-vectors (e.g. accidental `(vec, space)` tuples, strings,
+    dicts, multi-dimensional arrays, or tiny synthetic/malformed vectors with
+    dim < 8) so `indexer._embed_dim_cache` cannot be poisoned.
+    """
+    if isinstance(vector, (tuple, str, bytes, bytearray, memoryview, dict)):
+        return
+    if isinstance(vector, np.ndarray):
+        if vector.ndim != 1 or not np.issubdtype(vector.dtype, np.number):
+            return
+        dim = int(vector.shape[0])
+    elif isinstance(vector, Sequence):
+        dim = len(vector)
+        if (
+            dim == 0
+            or isinstance(vector[0], bool)
+            or not isinstance(vector[0], (int, float, np.floating, np.integer))
+        ):
+            return
+    else:
+        return
+    if dim < _MIN_REMEMBERED_EMBED_DIM:
+        return
     try:
         from backend.indexer import remember_embedding_dimension
-        remember_embedding_dimension(len(vector))
+        remember_embedding_dimension(dim)
     except ImportError:
         # Keep vector embedding independent of indexer import availability.
         pass
@@ -207,7 +234,7 @@ async def _embed_batch_chunk(texts: list[str], cb) -> list[tuple[np.ndarray, str
             converted = [(np.array(v, dtype=np.float32), space) for v in vecs]
             cb.record_success(permit)
             if converted:
-                _remember_vector_dimension(converted[0])
+                _remember_vector_dimension(converted[0][0])
             return converted
         except asyncio.CancelledError:
             cb.release_probe(permit)
@@ -424,20 +451,41 @@ async def index_session_memory(
         usable.append((chunk, vec, space))
 
     dimensions = {vec.size for _, vec, _ in usable}
+    spaces = {space for _, _, space in usable}
     if require_complete and (
         invalid_count
         or len(usable) != len(chunks)
         or len(dimensions) != 1
+        or len(spaces) != 1
     ):
-        reason = (
-            f"{invalid_count} invalid/missing vectors"
-            if invalid_count
-            else f"mixed embedding dimensions: {sorted(dimensions)}"
-        )
+        if invalid_count:
+            reason = f"{invalid_count} invalid/missing vectors"
+        elif len(dimensions) != 1:
+            reason = f"mixed embedding dimensions: {sorted(dimensions)}"
+        else:
+            reason = "mixed embedding spaces"
         raise IncompleteMemoryIndexError(
             "Durable session memory index is incomplete: "
             f"{reason} for {len(chunks)} chunks"
         )
+
+    if usable and (len(dimensions) > 1 or len(spaces) > 1):
+        # Keep only records matching the latest valid (embedding_space, dim)
+        # so a mid-batch model switch never sends mixed dimensions/spaces to store.add.
+        target_space = usable[-1][2]
+        target_dim = usable[-1][1].size
+        filtered = [
+            item for item in usable
+            if item[2] == target_space and item[1].size == target_dim
+        ]
+        dropped = len(usable) - len(filtered)
+        if dropped:
+            logger.warning(
+                "index_session_memory: dropped %d/%d chunk(s) with mismatched "
+                "embedding space/dimension (keeping dim=%d, space=%s).",
+                dropped, len(usable), target_dim, target_space,
+            )
+        usable = filtered
 
     now = datetime.now(timezone.utc).isoformat()
     # embedding 失败/熔断时 _embed_batch 会返回全零兜底向量；这些零向量不能当正常
@@ -454,16 +502,17 @@ async def index_session_memory(
         logger.warning("index_session_memory: 所有向量均为兜底零向量，跳过写库。")
         return
 
-    # Backend write + cleanup are sync — wrap in to_thread so the event loop
-    # isn't blocked (the old inline conn.execute path did block).
-    store = get_vector_store()
-    await asyncio.to_thread(store.add, user_id, records)
-    if getattr(store, "consume_reembed_needed", lambda: False)():
-        try:
-            from backend.memory_reembed import schedule_memory_reembed
-            schedule_memory_reembed("qdrant_dim_self_heal")
-        except Exception as exc:
-            logger.warning("Failed to schedule memory re-embed after dim self-heal: %s", exc)
+    # Backend init (Qdrant probe), write, and cleanup are sync — wrap them in
+    # to_thread so the event loop is never blocked.
+    def _write_records() -> tuple[object, bool]:
+        store = get_vector_store()
+        store.add(user_id, records)
+        reembed_needed = bool(getattr(store, "consume_reembed_needed", lambda: False)())
+        return store, reembed_needed
+
+    store, reembed_needed = await asyncio.to_thread(_write_records)
+    if reembed_needed:
+        _schedule_dim_self_heal_reembed()
     logger.info(f"Indexed {len(records)} memory chunks for session {session_id or 'unknown'}.")
 
     # Auto-cleanup oldest beyond the per-user cap.
@@ -573,11 +622,21 @@ async def find_similar_weak_point(
         return None
 
     # Pull cached weak_point embeddings from the store (content → embedding).
-    # Sync backend call → to_thread so the event loop isn't blocked.
-    store = get_vector_store()
-    cached = await asyncio.to_thread(
-        store.iter_embeddings, user_id, "weak_point", embedding_space=space,
-    )
+    # Both get_vector_store() (Qdrant connectivity probe) and iter_embeddings()
+    # are sync I/O → run off the event loop and fall back to cache-miss on error
+    # so transient Qdrant outages never crash weak-point deduplication.
+    def _load_cached_embeddings() -> dict[str, np.ndarray]:
+        store = get_vector_store()
+        return store.iter_embeddings(user_id, "weak_point", embedding_space=space)
+
+    try:
+        cached = await asyncio.to_thread(_load_cached_embeddings)
+    except Exception as exc:
+        logger.warning(
+            "find_similar_weak_point cache lookup degraded to empty (vector backend unavailable): %s",
+            exc,
+        )
+        cached = {}
     # Resolve a vector for every existing weak point — cache hits plus a single
     # batch embed for the misses — then do ONE matrix cosine + argmax, instead of
     # N reshape(1,-1) calls each recomputing new_vec's norm (cf. search_memory).
@@ -641,29 +700,103 @@ async def find_similar_weak_point(
 
 # ── Maintenance ──
 
+
+def _schedule_dim_self_heal_reembed() -> None:
+    """Schedule background memory re-embed after a Qdrant dimension self-heal.
+
+    Works from both the asyncio event loop thread (e.g. index_session_memory)
+    and synchronous worker threads (e.g. rebuild_index_from_profile).
+    """
+    try:
+        from backend.memory_reembed import schedule_memory_reembed
+        from backend.utils.request_context import get_request_id
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            from backend.embedding_tasks import get_task_queue
+
+            queue = get_task_queue()
+            workers = getattr(queue, "_workers", None) or []
+            loop = workers[0].get_loop() if workers else None
+            if loop is not None and loop.is_running():
+                rid = get_request_id() or None
+                loop.call_soon_threadsafe(
+                    lambda: schedule_memory_reembed("qdrant_dim_self_heal", request_id=rid),
+                )
+                return
+        schedule_memory_reembed("qdrant_dim_self_heal")
+    except Exception as exc:
+        logger.warning("Failed to schedule memory re-embed after dim self-heal: %s", exc)
+
+
+def _embed_batch_sync_chunked(texts: list[str]) -> tuple[list[np.ndarray], str]:
+    """Synchronously embed texts in chunks of 10 and validate every vector."""
+    CHUNK_SIZE = 10
+    vectors: list[np.ndarray] = []
+    spaces: set[str] = set()
+    dimensions: set[int] = set()
+
+    for i in range(0, len(texts), CHUNK_SIZE):
+        chunk = texts[i:i + CHUNK_SIZE]
+        raw_vecs, space = _embed_batch_sync_with_space(chunk)
+        raw_vecs = list(raw_vecs)
+        if len(raw_vecs) != len(chunk):
+            raise IncompleteMemoryIndexError(
+                "rebuild_index_from_profile: embedding batch returned "
+                f"{len(raw_vecs)} vectors for {len(chunk)} texts"
+            )
+        for raw in raw_vecs:
+            vec = np.asarray(raw, dtype=np.float32)
+            if (
+                vec.ndim != 1
+                or vec.size == 0
+                or not np.all(np.isfinite(vec))
+                or not np.any(vec)
+            ):
+                raise IncompleteMemoryIndexError(
+                    "rebuild_index_from_profile: invalid or zero embedding vector"
+                )
+            vectors.append(vec)
+            dimensions.add(int(vec.size))
+        spaces.add(space)
+
+    if len(dimensions) != 1:
+        raise IncompleteMemoryIndexError(
+            f"rebuild_index_from_profile: mixed embedding dimensions {sorted(dimensions)}"
+        )
+    if len(spaces) != 1:
+        raise IncompleteMemoryIndexError(
+            "rebuild_index_from_profile: embedding space changed mid-rebuild"
+        )
+    if vectors:
+        _remember_vector_dimension(vectors[0])
+    return vectors, next(iter(spaces))
+
+
 def rebuild_index_from_profile(user_id: str):
     """Rebuild weak_point vectors from current profile.json."""
     from backend.memory import _load_profile
 
-    store = get_vector_store()
-    store.delete_by_type(user_id, "weak_point")
-
     profile = _load_profile(user_id)
     weak_points = profile.get("weak_points", [])
-    if not weak_points:
-        return
 
     # Filter the wp dicts FIRST, then derive texts — zipping filtered texts
     # against the unfiltered weak_points list misaligns topic/created_at/
     # metadata for every record after a skipped (empty-point) entry.
-    valid_wps = [wp for wp in weak_points if isinstance(wp, dict) and wp.get("id") and wp.get("point") and active_weak_point(wp)]
+    valid_wps = [
+        wp for wp in weak_points
+        if isinstance(wp, dict) and wp.get("id") and wp.get("point") and active_weak_point(wp)
+    ]
     if not valid_wps:
+        store = get_vector_store()
+        store.delete_by_type(user_id, "weak_point")
         return
-    texts = [wp["point"] for wp in valid_wps]
 
-    embed_model = get_embedding()
-    space = _space_of(embed_model)
-    vectors = embed_model.get_text_embedding_batch(texts)
+    texts = [wp["point"] for wp in valid_wps]
+    # Embed and validate all texts BEFORE deleting existing vectors so an
+    # embedding outage or invalid response never wipes the user's index.
+    vectors, space = _embed_batch_sync_chunked(texts)
     now = datetime.now(timezone.utc).isoformat()
 
     records = [
@@ -672,13 +805,17 @@ def rebuild_index_from_profile(user_id: str):
             chunk_type="weak_point",
             topic=wp.get("topic"),
             session_id=None,
-            embedding=np.array(vec, dtype=np.float32),
+            embedding=vec,
             created_at=wp.get("first_seen") or now,
             metadata={"weak_point_id": wp["id"], "times_seen": wp.get("times_seen", 1)},
             embedding_space=space,
         )
         for text, vec, wp in zip(texts, vectors, valid_wps)
     ]
+    store = get_vector_store()
+    store.delete_by_type(user_id, "weak_point")
     store.add(user_id, records)
+    if getattr(store, "consume_reembed_needed", lambda: False)():
+        _schedule_dim_self_heal_reembed()
     store.cleanup_oldest(user_id, MAX_VECTORS_PER_USER)
     logger.info(f"Rebuilt {len(records)} weak_point vectors for user {user_id}.")

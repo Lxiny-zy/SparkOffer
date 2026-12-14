@@ -48,13 +48,15 @@ def _metadata_json(r: MemoryRecord) -> str:
     return json.dumps(meta, ensure_ascii=False)
 
 
-def _user_metadata(raw: str | None) -> dict:
+def _user_metadata(raw: str | None, *, corrupt_fallback: dict | None = None) -> dict:
+    if not raw:
+        return {}
     try:
-        meta = json.loads(raw) if raw else {}
-    except (json.JSONDecodeError, TypeError):
-        return {}
+        meta = json.loads(raw)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return dict(corrupt_fallback) if corrupt_fallback is not None else {}
     if not isinstance(meta, dict):
-        return {}
+        return dict(corrupt_fallback) if corrupt_fallback is not None else {}
     return {k: v for k, v in meta.items() if k not in RESERVED_METADATA_KEYS}
 
 
@@ -236,10 +238,4 @@ class NumpyVectorStore(AbstractVectorStore):
 
 
 def _read_metadata(raw):
-    if not raw:
-        return {}
-    try:
-        value = json.loads(raw)
-    except (ValueError, TypeError):
-        value = None
-    return value if isinstance(value, dict) else {"weak_point_binding": "unresolved"}
+    return _user_metadata(raw, corrupt_fallback={"weak_point_binding": "unresolved"})

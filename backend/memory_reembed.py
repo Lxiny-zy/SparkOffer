@@ -38,13 +38,21 @@ def _usable(vec: np.ndarray) -> bool:
     return vec.ndim == 1 and vec.size > 0 and bool(np.all(np.isfinite(vec))) and bool(np.any(vec))
 
 
-async def reembed_stale_memories(*, reason: str) -> dict:
+async def reembed_stale_memories(
+    *, reason: str, raise_on_failure: bool = False,
+) -> dict:
     """Re-embed every user's rows whose space differs from the current one.
 
     Returns counts: users touched, rows re-embedded, rows skipped (fetched but
     left stale because the run stopped), rows failed (no usable vector this
     time), and the target space. A call arriving while a run is active is
     coalesced: the active run makes one more pass after it finishes.
+
+    When ``raise_on_failure`` is True (used by ``schedule_memory_reembed``), a
+    pass that finishes with transient embedding failures (``counts["failed"] > 0``
+    and not aborted due to ``space_changed`` / ``store_rejected``) raises a
+    retryable ``RuntimeError`` so ``EmbeddingTaskQueue`` retries the job instead
+    of marking it completed while historical rows remain unsearchable.
     """
     global _running, _rerun_requested
     if _running:
@@ -55,7 +63,11 @@ async def reembed_stale_memories(*, reason: str) -> dict:
     try:
         while True:
             _rerun_requested = False
-            result = await _reembed_pass(reason)
+            result = (
+                await _reembed_pass(reason, raise_on_failure=True)
+                if raise_on_failure
+                else await _reembed_pass(reason)
+            )
             if not _rerun_requested:
                 return result
             reason = "rerun"
@@ -63,7 +75,7 @@ async def reembed_stale_memories(*, reason: str) -> dict:
         _running = False
 
 
-async def _reembed_pass(reason: str) -> dict:
+async def _reembed_pass(reason: str, *, raise_on_failure: bool = False) -> dict:
     target = await asyncio.to_thread(current_embedding_space)
     store = await asyncio.to_thread(get_vector_store)
     users = await asyncio.to_thread(store.users_with_stale_records, target)
@@ -133,6 +145,11 @@ async def _reembed_pass(reason: str) -> dict:
 
     level = logging.WARNING if counts["failed"] else logging.INFO
     logger.log(level, "Memory re-embed (%s) finished: %s", reason, counts)
+    if raise_on_failure and counts["failed"] > 0:
+        raise RuntimeError(
+            f"Memory re-embed ({reason}) failed to embed {counts['failed']} stale row(s) "
+            f"(reembedded={counts['reembedded']}, target={target[:12]}); retryable"
+        )
     return counts
 
 
@@ -153,10 +170,11 @@ def schedule_memory_reembed(reason: str, *, request_id: str | None = None) -> bo
             TASK_ID,
             reembed_stale_memories,
             priority=TaskPriority.LOW,
-            max_retries=1,
+            max_retries=2,
             label="重新嵌入长期记忆向量",
             coalesce=True,
             reason=reason,
+            raise_on_failure=True,
         )
     finally:
         request_context.unbind(tokens)
