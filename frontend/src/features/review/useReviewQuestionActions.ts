@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { addFavorite, getReferenceAnswer } from "../../api/interview";
 import type { Question, Score } from "../../types/api";
@@ -23,7 +23,19 @@ export function useReviewQuestionActions({
   const [scopedFavorited, setScopedFavorited] = useState<Record<string, Record<string | number, boolean>>>({});
   const [favLoading, setFavLoading] = useState<Record<string | number, boolean>>({});
   const refInFlightRef = useRef<Set<string>>(new Set());
+  const refControllersRef = useRef<Map<string, AbortController>>(new Map());
   const favInFlightRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const controllers = refControllersRef.current;
+    return () => {
+      mountedRef.current = false;
+      controllers.forEach((ctrl) => ctrl.abort());
+      controllers.clear();
+    };
+  }, []);
 
   const localRefAnswers = scopedRefAnswers[scopeKey] || {};
   const refErrors = scopedRefErrors[scopeKey] || {};
@@ -37,6 +49,9 @@ export function useReviewQuestionActions({
     const lockKey = `${scopeKey}:${qId}`;
     if (!sessionId || refInFlightRef.current.has(lockKey) || (refAnswers[qId] && !force)) return;
     refInFlightRef.current.add(lockKey);
+    refControllersRef.current.get(lockKey)?.abort();
+    const controller = new AbortController();
+    refControllersRef.current.set(lockKey, controller);
     setRefLoading((p) => ({ ...p, [qId]: true }));
     setScopedRefErrors((p) => {
       const current = p[scopeKey];
@@ -46,12 +61,29 @@ export function useReviewQuestionActions({
       return { ...p, [scopeKey]: next };
     });
     try {
-      const data = await getReferenceAnswer(topic || "", questionText, sessionId, qId, force);
+      const data = await getReferenceAnswer(
+        topic || "",
+        questionText,
+        sessionId,
+        qId,
+        force,
+        "full",
+        undefined,
+        controller.signal,
+      );
+      if (!mountedRef.current || controller.signal.aborted) return;
       setScopedRefAnswers((p) => ({
         ...p,
         [scopeKey]: { ...(p[scopeKey] || {}), [qId]: data.reference_answer },
       }));
     } catch (e: unknown) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        (e as { name?: string })?.name === "AbortError"
+      ) {
+        return;
+      }
       const message = e instanceof Error ? e.message : "请求失败";
       setScopedRefErrors((p) => ({
         ...p,
@@ -59,8 +91,11 @@ export function useReviewQuestionActions({
       }));
       toast.error("参考答案生成失败: " + message);
     } finally {
+      if (refControllersRef.current.get(lockKey) === controller) {
+        refControllersRef.current.delete(lockKey);
+      }
       refInFlightRef.current.delete(lockKey);
-      setRefLoading((p) => ({ ...p, [qId]: false }));
+      if (mountedRef.current) setRefLoading((p) => ({ ...p, [qId]: false }));
     }
   };
 

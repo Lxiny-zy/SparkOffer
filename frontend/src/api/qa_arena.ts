@@ -1,4 +1,4 @@
-import { API_BASE, authFetch, iterSSEFrames, readApiError } from "./client";
+import { API_BASE, authFetch, iterSSEFrames, readApiError, requestIdOf } from "./client";
 import { SSETerminalError, withSSETimeout, withSSETimeoutGen } from "./sse";
 
 export interface QASession {
@@ -113,7 +113,9 @@ export async function* streamQAChat(sessionId: string, message: string, images: 
 
     let sawDone = false;
     let errorMessage: string | null = null;
+    let streamRequestId = "";
     for await (const event of iterSSEFrames(res)) {
+      if (!streamRequestId && typeof event.request_id === "string") streamRequestId = event.request_id;
       if (event.type === "error") {
         errorMessage = event.message || "问答生成失败，请稍后重试";
         continue;
@@ -125,8 +127,9 @@ export async function* streamQAChat(sessionId: string, message: string, images: 
       }
       yield event;
     }
-    if (errorMessage) throw new SSETerminalError(errorMessage, "error");
-    if (!sawDone) throw new SSETerminalError("问答连接提前关闭，未收到完成事件，请重试");
+    const requestId = streamRequestId || requestIdOf(res);
+    if (errorMessage) throw new SSETerminalError(errorMessage, "error", requestId);
+    if (!sawDone) throw new SSETerminalError("问答连接提前关闭，未收到完成事件，请重试", "incomplete", requestId);
   }, undefined, signal);
 }
 
@@ -144,7 +147,9 @@ export async function* regenerateQAChat(sessionId: string, signal?: AbortSignal)
 
     let sawDone = false;
     let errorMessage: string | null = null;
+    let streamRequestId = "";
     for await (const event of iterSSEFrames(res)) {
+      if (!streamRequestId && typeof event.request_id === "string") streamRequestId = event.request_id;
       if (event.type === "error") {
         errorMessage = event.message || "重新生成失败，请稍后重试";
         continue;
@@ -156,8 +161,9 @@ export async function* regenerateQAChat(sessionId: string, signal?: AbortSignal)
       }
       yield event;
     }
-    if (errorMessage) throw new SSETerminalError(errorMessage, "error");
-    if (!sawDone) throw new SSETerminalError("问答连接提前关闭，未收到完成事件，请重试");
+    const requestId = streamRequestId || requestIdOf(res);
+    if (errorMessage) throw new SSETerminalError(errorMessage, "error", requestId);
+    if (!sawDone) throw new SSETerminalError("问答连接提前关闭，未收到完成事件，请重试", "incomplete", requestId);
   }, undefined, signal);
 }
 
@@ -185,8 +191,10 @@ export async function generateQASummary(
     let result: QASummaryResult | null = null;
     let sawDone = false;
     let errorMessage: string | null = null;
+    let streamRequestId = "";
 
     for await (const event of iterSSEFrames(res)) {
+      if (!streamRequestId && typeof event.request_id === "string") streamRequestId = event.request_id;
       if (event.type === "progress" && onProgress) {
         onProgress(event.message);
       } else if (event.type === "error") {
@@ -199,9 +207,10 @@ export async function generateQASummary(
       }
     }
 
-    if (errorMessage) throw new SSETerminalError(errorMessage, "error");
-    if (!sawDone) throw new SSETerminalError("总结连接提前关闭，未收到完成事件，请重试");
-    if (result === null) throw new Error("生成失败：未收到结果");
+    const requestId = streamRequestId || requestIdOf(res);
+    if (errorMessage) throw new SSETerminalError(errorMessage, "error", requestId);
+    if (!sawDone) throw new SSETerminalError("总结连接提前关闭，未收到完成事件，请重试", "incomplete", requestId);
+    if (result === null) throw new SSETerminalError("生成失败：未收到结果", "error", requestId);
     return result;
   }, undefined, signal);
 }

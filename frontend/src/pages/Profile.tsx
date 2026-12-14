@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import { ChevronRight, TrendingUp, Download, BarChart3, Target, Brain, Loader2 } from "lucide-react";
+import { ChevronRight, TrendingUp, Download, BarChart3, Target, Brain, Loader2, AlertTriangle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { getProfile, exportProfile } from "../api/interview";
 import { Button } from "@/components/ui/button";
@@ -60,15 +60,33 @@ function CollapsibleList({ items, limit, renderItem }: CollapsibleListProps) {
 export default function Profile() {
   const [profile, setProfile] = useState<ProfileType | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const exportingRef = useRef(false);
+  const loadGenRef = useRef(0);
+  const hasLoadedRef = useRef(false);
   const navigate = useNavigate();
 
   const loadProfile = useCallback(() => {
+    const gen = ++loadGenRef.current;
     getProfile()
-      .then(setProfile)
-      .catch(() => setProfile(null))
-      .finally(() => setLoading(false));
+      .then((data) => {
+        if (loadGenRef.current !== gen) return;
+        hasLoadedRef.current = true;
+        setProfile(data);
+        setLoadError(null);
+      })
+      .catch((err: unknown) => {
+        if (loadGenRef.current !== gen) return;
+        const msg = err instanceof Error && err.message ? err.message : "成长报告加载失败";
+        setLoadError(msg);
+        if (hasLoadedRef.current) {
+          toast.error(`成长报告刷新失败: ${msg}`);
+        }
+      })
+      .finally(() => {
+        if (loadGenRef.current === gen) setLoading(false);
+      });
   }, []);
 
   useEffect(() => {
@@ -91,6 +109,35 @@ export default function Profile() {
         <Skeleton className="h-4 w-64" />
         <div className="grid grid-cols-2 gap-3"><Skeleton className="h-24" /><Skeleton className="h-24" /></div>
         <Skeleton className="h-48" />
+      </div>
+    );
+  }
+
+  if (!profile && loadError) {
+    return (
+      <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-5xl mx-auto w-full">
+        <h1 className="sig-display text-2xl md:text-[28px] mb-4 animate-fade-in">成长报告<span className="sig-accent-c">.</span></h1>
+        <Card interactive={false} className="max-w-lg mx-auto mt-8">
+          <CardContent className="p-6 text-center space-y-3">
+            <div className="flex items-center justify-center gap-2 text-base font-medium" style={{ color: "var(--sig-danger)" }}>
+              <AlertTriangle size={18} />
+              <span>成长报告加载失败</span>
+            </div>
+            <p className="text-sm text-dim break-words">{loadError}</p>
+            <Button
+              variant="default"
+              size="sm"
+              className="gap-1.5"
+              onClick={() => {
+                setLoading(true);
+                setLoadError(null);
+                loadProfile();
+              }}
+            >
+              <RefreshCw size={14} /> 重新加载
+            </Button>
+          </CardContent>
+        </Card>
       </div>
     );
   }
@@ -170,6 +217,25 @@ export default function Profile() {
       <div className="text-sm text-dim mb-8 animate-fade-in-up">
         {stats.total_answers || 0} 次回答分析{stats.total_sessions ? ` | ${stats.total_sessions} 次完整面试` : ""} | 上次更新: {profile!.updated_at?.slice(0, 16)}
       </div>
+
+      {loadError && (
+        <div
+          role="alert"
+          className="mb-6 flex items-start justify-between gap-3 rounded-md border border-border px-3.5 py-2.5 text-xs"
+          style={{
+            color: "var(--sig-danger)",
+            background: "color-mix(in srgb, var(--sig-danger) 8%, transparent)",
+          }}
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+            <span className="break-words">最新数据刷新失败（已保留当前展示）：{loadError}</span>
+          </div>
+          <Button variant="outline" size="sm" className="h-7 gap-1.5 shrink-0" onClick={loadProfile}>
+            <RefreshCw size={12} /> 重试
+          </Button>
+        </div>
+      )}
 
       <LearningProgress />
       <div className="mb-7 animate-fade-in-up">
@@ -330,11 +396,11 @@ export default function Profile() {
                   tabIndex={0}
                   aria-label={`查看「${topicLabel}」掌握详情`}
                   className="group cursor-pointer transition-all"
-                  onClick={() => navigate(`/profile/topic/${topic}`)}
+                  onClick={() => navigate(`/profile/topic/${encodeURIComponent(topic)}`)}
                   onKeyDown={(e: React.KeyboardEvent<HTMLDivElement>) => {
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      navigate(`/profile/topic/${topic}`);
+                      navigate(`/profile/topic/${encodeURIComponent(topic)}`);
                     }
                   }}
                 >

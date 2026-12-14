@@ -28,21 +28,39 @@ import { SoloRecordingReviewSection } from "../features/review/SoloRecordingRevi
 
 function inferAnswers(
   questions: Question[],
-  transcript: { role: string; content: string }[]
-): { question_id: number | string; answer: string }[] {
+  transcript: { role: string; content: string; question_id?: string | number | null }[]
+): { question_id: number | string; answer: string; inferred?: boolean }[] {
   if (!questions?.length || !transcript?.length) return [];
-  return questions.map((q) => {
-    const qText = (q.question || "").trim();
-    let qIdx = transcript.findIndex((m) => m.role === "assistant" && m.content.trim() === qText);
-    if (qIdx < 0 && qText) {
-      qIdx = transcript.findIndex((m) => {
-        if (m.role !== "assistant") return false;
-        const t = m.content.trim();
-        return !!t && (t.includes(qText) || qText.includes(t));
-      });
+  const answerByQuestionId = new Map<string, string>();
+  const legacyPairs: { question: string; answer: string }[] = [];
+  for (let i = 0; i < transcript.length; i += 1) {
+    const question = transcript[i];
+    if (question.role !== "assistant") continue;
+    const next = transcript[i + 1];
+    const answer = next?.role === "user" ? next.content : "";
+    if (next?.role === "user") i += 1;
+    if (question.question_id !== null && question.question_id !== undefined) {
+      answerByQuestionId.set(String(question.question_id), answer);
+    } else {
+      legacyPairs.push({ question: (question.content || "").trim(), answer });
     }
-    const next = qIdx >= 0 ? transcript[qIdx + 1] : null;
-    return { question_id: q.id, answer: next?.role === "user" ? next.content : "" };
+  }
+
+  return questions.map((question) => {
+    const id = String(question.id);
+    if (answerByQuestionId.has(id)) {
+      return { question_id: question.id, answer: answerByQuestionId.get(id) || "" };
+    }
+
+    // Older transcripts predate question IDs. Exact, one-to-one text matches
+    // are a labeled compatibility fallback; substring matches are ambiguous.
+    const questionText = (question.question || "").trim();
+    const matchingQuestions = questions.filter((item) => (item.question || "").trim() === questionText);
+    const matchingLegacyPairs = legacyPairs.filter((item) => item.question === questionText);
+    if (questionText && matchingQuestions.length === 1 && matchingLegacyPairs.length === 1) {
+      return { question_id: question.id, answer: matchingLegacyPairs[0].answer, inferred: true };
+    }
+    return { question_id: question.id, answer: "" };
   });
 }
 
@@ -57,7 +75,7 @@ export default function Review() {
   const [scores, setScores] = useState<Score[] | null>(stateData.scores || null);
   const [overall, setOverall] = useState<Overall | null>(stateData.overall || null);
   const [questions, setQuestions] = useState<Question[]>(stateData.questions || []);
-  const [answers, setAnswers] = useState<{ question_id: number | string; answer: string }[]>(stateData.answers || []);
+  const [answers, setAnswers] = useState<{ question_id: number | string; answer: string; inferred?: boolean }[]>(stateData.answers || []);
   const [messages, setMessages] = useState<{ role: string; content: string }[]>(stateData.messages || []);
   const [mode, setMode] = useState<string | null>(stateData.mode || null);
   const [topic, setTopic] = useState<string | null>(stateData.topic || null);

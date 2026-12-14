@@ -1,4 +1,4 @@
-import { API_BASE, authFetch, iterSSEFrames, readApiError } from "./client";
+import { API_BASE, authFetch, iterSSEFrames, readApiError, requestIdOf } from "./client";
 import { SSETerminalError, withSSETimeout } from "./sse";
 
 export type KnowledgeTrainingMode = "random" | "high_freq";
@@ -217,7 +217,9 @@ async function streamCardGeneration(
     let result: KnowledgeTrainingCardsResult | null = null;
     let sawDone = false;
     let errorMessage: string | null = null;
+    let streamRequestId = "";
     for await (const event of iterSSEFrames(res)) {
+      if (!streamRequestId && typeof event.request_id === "string") streamRequestId = event.request_id;
       if (event.type === "progress") callbacks?.onProgress?.(event.message);
       else if (event.type === "card") {
         streamedCards.push(event.data);
@@ -232,13 +234,14 @@ async function streamCardGeneration(
       }
     }
 
-    if (errorMessage) throw new SSETerminalError(errorMessage, "error");
-    if (!sawDone) throw new SSETerminalError("训练卡片连接提前关闭，未收到完成事件，请重试");
+    const requestId = streamRequestId || requestIdOf(res);
+    if (errorMessage) throw new SSETerminalError(errorMessage, "error", requestId);
+    if (!sawDone) throw new SSETerminalError("训练卡片连接提前关闭，未收到完成事件，请重试", "incomplete", requestId);
     if (result) return result;
     if (streamedCards.length > 0) {
       return { cards: streamedCards, total: streamedCards.length, seed: seed || "" };
     }
-    throw new Error("训练卡片生成失败：未收到结果");
+    throw new SSETerminalError("训练卡片生成失败：未收到结果", "error", requestId);
   }, undefined, externalSignal);
 }
 
@@ -305,15 +308,18 @@ async function followResumeIndexJob<T = unknown>(
     let completed = false;
     let result: T | null = null;
     let errorMessage: string | null = null;
+    let streamRequestId = "";
     for await (const event of iterSSEFrames(res)) {
+      if (!streamRequestId && typeof event.request_id === "string") streamRequestId = event.request_id;
       if (event.type === "progress") callbacks?.onProgress?.(event.message);
       else if (event.type === "complete") {
         completed = true;
         result = (event.data ?? null) as T | null;
       } else if (event.type === "error") errorMessage = event.message || failure;
     }
-    if (errorMessage) throw new SSETerminalError(errorMessage, "error");
-    if (!completed) throw new SSETerminalError("进度连接已断开，任务仍在后台进行，请稍后刷新查看");
+    const requestId = streamRequestId || requestIdOf(res);
+    if (errorMessage) throw new SSETerminalError(errorMessage, "error", requestId);
+    if (!completed) throw new SSETerminalError("进度连接已断开，任务仍在后台进行，请稍后刷新查看", "incomplete", requestId);
     return result;
   }, undefined, externalSignal);
 }

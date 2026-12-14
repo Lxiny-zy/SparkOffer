@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowLeft,
@@ -253,9 +253,16 @@ export function KnowledgeTopicWorkspace({
       (activeFile.content === undefined || activeLoadedBytes < (activeFile.size ?? 0)),
   );
 
+  const windowAbortRef = useRef<AbortController | null>(null);
+  const windowGenRef = useRef(0);
+
   const loadWindowSlice = useCallback(
     async (topicKey: string, filename: string, nextOffset: number) => {
       const sliceKey = `${topicKey}:${filename}`;
+      windowAbortRef.current?.abort();
+      const controller = new AbortController();
+      windowAbortRef.current = controller;
+      const gen = ++windowGenRef.current;
       setWindowPreview((prev) => ({
         key: sliceKey,
         offset: nextOffset,
@@ -265,15 +272,21 @@ export function KnowledgeTopicWorkspace({
         error: null,
       }));
       try {
-        const data = await getCoreKnowledgeFile(topicKey, filename, {
-          offset: nextOffset,
-          limit: DEFAULT_CORE_PREVIEW_LIMIT,
-        });
+        const data = await getCoreKnowledgeFile(
+          topicKey,
+          filename,
+          {
+            offset: nextOffset,
+            limit: DEFAULT_CORE_PREVIEW_LIMIT,
+          },
+          controller.signal,
+        );
+        if (windowGenRef.current !== gen || controller.signal.aborted) return;
         const text = typeof data?.content === "string" ? data.content : "";
         const hasMore =
-          typeof data?.has_more === "boolean"
-            ? data.has_more
-            : text.length >= DEFAULT_CORE_PREVIEW_LIMIT;
+          typeof data?.total_chars === "number"
+            ? (data.offset ?? nextOffset) + text.length < data.total_chars
+            : Boolean(data?.truncated);
         setWindowPreview({
           key: sliceKey,
           offset: nextOffset,
@@ -283,6 +296,13 @@ export function KnowledgeTopicWorkspace({
           error: null,
         });
       } catch (err: unknown) {
+        if (
+          windowGenRef.current !== gen ||
+          controller.signal.aborted ||
+          (err as { name?: string })?.name === "AbortError"
+        ) {
+          return;
+        }
         setWindowPreview((prev) => ({
           key: sliceKey,
           offset: nextOffset,
@@ -291,10 +311,20 @@ export function KnowledgeTopicWorkspace({
           loading: false,
           error: err instanceof Error ? err.message : "加载预览片段失败",
         }));
+      } finally {
+        if (windowAbortRef.current === controller) windowAbortRef.current = null;
       }
     },
     [],
   );
+
+  useEffect(() => {
+    return () => {
+      windowGenRef.current += 1;
+      windowAbortRef.current?.abort();
+      windowAbortRef.current = null;
+    };
+  }, [activeFileKey]);
 
   useEffect(() => {
     if (!activeFile || !isLargeReadOnlyFile) return;

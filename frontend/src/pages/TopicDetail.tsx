@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { Markdown } from "../components/ChatBubble";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, AlertTriangle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { getTopicIcon } from "../utils/topicIcons";
 import { getScoreBand } from "@/lib/badge-presets";
@@ -23,6 +23,8 @@ export default function TopicDetail() {
   const [generating, setGenerating] = useState(false);
   const [retroProgress, setRetroProgress] = useState("");
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const loadGenRef = useRef(0);
   const retroGenRef = useRef(0);
   const retroAbortRef = useRef<AbortController | null>(null);
@@ -33,6 +35,7 @@ export default function TopicDetail() {
     retroAbortRef.current?.abort();
     retroAbortRef.current = null;
     setLoading(true);
+    setLoadError(null);
     setProfile(null);
     setTopicInfo(null);
     setSessions([]);
@@ -52,7 +55,10 @@ export default function TopicDetail() {
         const cached = prof?.topic_mastery?.[topic]?.retrospective;
         setRetrospective(cached || null);
       })
-      .catch(() => {})
+      .catch((err: unknown) => {
+        if (loadGenRef.current !== gen) return;
+        setLoadError(err instanceof Error && err.message ? err.message : "加载领域详情失败");
+      })
       .finally(() => {
         if (loadGenRef.current === gen) setLoading(false);
       });
@@ -61,7 +67,7 @@ export default function TopicDetail() {
       retroGenRef.current += 1;
       retroAbortRef.current?.abort();
     };
-  }, [topic]);
+  }, [topic, reloadNonce]);
 
   const handleGenerate = async () => {
     if (!topic || generating || retroAbortRef.current) return;
@@ -108,7 +114,32 @@ export default function TopicDetail() {
     );
   }
 
-  const mastery = profile?.topic_mastery?.[topic] || {};
+  if (loadError) {
+    return (
+      <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-3xl mx-auto w-full">
+        <button
+          className="text-sm text-dim hover:text-text cursor-pointer mb-4 inline-flex items-center gap-1 transition-colors"
+          onClick={() => navigate("/profile")}
+        >
+          <ArrowLeft size={16} /> 返回画像
+        </button>
+        <Card interactive={false} className="mt-4">
+          <CardContent className="p-6 text-center space-y-3">
+            <div className="flex items-center justify-center gap-2 text-base font-medium" style={{ color: "var(--sig-danger)" }}>
+              <AlertTriangle size={18} />
+              <span>领域详情加载失败</span>
+            </div>
+            <p className="text-sm text-dim break-words">{loadError}</p>
+            <Button variant="default" size="sm" className="gap-1.5" onClick={() => setReloadNonce((n) => n + 1)}>
+              <RefreshCw size={14} /> 重新加载
+            </Button>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
+  const mastery = (topic ? profile?.topic_mastery?.[topic] : undefined) || {};
   const masteryScore = mastery.score ?? (mastery.level ? mastery.level * 20 : 0);
 
   return (

@@ -2,11 +2,11 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useNavigate } from "react-router-dom";
 import { AlertTriangle, BarChart3, RefreshCw } from "lucide-react";
 import { useAuth } from "../contexts/AuthContext";
+import { ApiError } from "../api/client";
 import { getRAGMetrics, getTopics, type RAGMetricsRecord } from "../api/interview";
 import {
   getRagEvalStatus,
   listRagEvalRuns,
-  RagEvalHttpError,
   startRagEval,
   type RagEvalKind,
   type RagEvalRun,
@@ -181,7 +181,7 @@ export default function RAGDashboard() {
           generation !== pollGenerationRef.current
           || !isSameRagEvalStorageScope(evalStorageScopeRef.current, scope)
         ) return;
-        const status = error instanceof RagEvalHttpError ? error.status : null;
+        const status = error instanceof ApiError ? error.status : null;
         const terminalClientError = status !== null
           && status >= 400
           && status < 500
@@ -324,7 +324,7 @@ export default function RAGDashboard() {
         return;
       }
       if (isCurrentRequest) {
-        const status = error instanceof RagEvalHttpError ? error.status : null;
+        const status = error instanceof ApiError ? error.status : null;
         const terminalClientError = status !== null
           && status >= 400
           && status < 500

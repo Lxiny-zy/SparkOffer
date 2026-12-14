@@ -27,6 +27,17 @@ const LANGUAGES = [
   { value: "typescript", label: "TypeScript" },
 ];
 
+function safeHttpUrl(raw?: string | null): string | null {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function AlgorithmSolver() {
   const { user } = useAuth();
   const navigate = useNavigate();
@@ -128,6 +139,11 @@ export default function AlgorithmSolver() {
 
   const handleSolve = async () => {
     if (!problemText.trim() || solving) return;
+    const trimmedUrl = sourceUrl.trim();
+    if (trimmedUrl && !safeHttpUrl(trimmedUrl)) {
+      toast.error("题目链接仅支持 http:// 或 https:// 开头的有效网址");
+      return;
+    }
     setSolving(true);
     setSolveProgress("");
     setSolveError(null);
@@ -297,8 +313,9 @@ export default function AlgorithmSolver() {
           <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3">
             <Input
               id="algorithm-source-url"
+              type="url"
               aria-label="题目链接"
-              placeholder="题目链接 (可选)"
+              placeholder="题目链接 (可选，http:// 或 https://)"
               className="w-full sm:flex-1 sm:min-w-0 h-10 sm:h-9 text-sm"
               value={sourceUrl}
               onChange={(e) => setSourceUrl(e.target.value)}

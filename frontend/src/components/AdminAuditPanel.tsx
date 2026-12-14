@@ -31,15 +31,19 @@ const EVENT_LABEL: Record<string, string> = {
   register_rate_limited: "注册限流",
   password_changed: "修改密码",
   password_change_failed: "改密失败",
+  password_change_rate_limited: "改密限流",
   profile_updated: "更新资料",
+  profile_email_rate_limited: "改邮限流",
   ai_config_updated: "AI 配置变更",
   channels_updated: "渠道变更",
+  channel_section_updated: "渠道分组变更",
   tuning_updated: "调参变更",
 };
 
 const RISK_EVENTS = new Set([
   "login_failed", "login_rate_limited", "register_blocked",
   "register_rate_limited", "password_change_failed",
+  "password_change_rate_limited", "profile_email_rate_limited",
 ]);
 
 const PAGE_SIZE = 50;

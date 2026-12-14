@@ -1,6 +1,6 @@
 import { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef, ReactNode } from "react";
 import { User } from "../types/api";
-import { setMemoryAuthToken } from "../api/client";
+import { resetSessionExpired, setMemoryAuthToken } from "../api/client";
 import { clearUserDrafts } from "../lib/userDrafts";
 
 interface AuthContextValue {
@@ -47,6 +47,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(() => {
     clearUserDrafts(ownerId.current);
+    resetSessionExpired();
     try {
       localStorage.removeItem("token");
       localStorage.removeItem("user");
@@ -64,6 +65,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (event.key !== "token" && event.key !== null) return;
       const next = readStoredToken();
       if (next === token) return;
+      resetSessionExpired();
       // Unmount the old owner's pages before the new /me bootstrap exposes
       // any user-scoped data. Never adopt a new token in an old editor.
       setMemoryAuthToken(null);
@@ -131,6 +133,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [logout, token]);
 
   const login = useCallback((tokenStr: string, userData: User) => {
+    resetSessionExpired();
     try {
       localStorage.setItem("token", tokenStr);
       localStorage.setItem("user", JSON.stringify(userData));
@@ -143,6 +146,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const replaceToken = useCallback((tokenStr: string) => {
+    resetSessionExpired();
     try { localStorage.setItem("token", tokenStr); } catch { /* storage unavailable */ }
     setToken(tokenStr);
     setMemoryAuthToken(tokenStr);

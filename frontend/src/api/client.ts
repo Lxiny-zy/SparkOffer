@@ -210,6 +210,12 @@ export async function readApiError(res: Response, fallback?: string): Promise<Ap
   return new ApiError(detail, res.status, requestId);
 }
 
+/** Keep the auth-expiry message stable while retaining the response correlation id. */
+export async function readUnauthorizedError(res: Response, message = "Session expired"): Promise<ApiError> {
+  const parsed = await readApiError(res, message);
+  return new ApiError(message, 401, parsed.requestId);
+}
+
 // Session expired event — components can listen to this to show re-login UI
 type SessionExpiredListener = () => void;
 const _sessionExpiredListeners: SessionExpiredListener[] = [];
@@ -255,7 +261,7 @@ export async function authFetch(url: string, options: RequestInit = {}): Promise
     // Fire session expired event instead of hard redirect
     // This allows the UI to show a re-login modal without losing page state
     _fireSessionExpired();
-    throw new Error("Session expired");
+    throw await readUnauthorizedError(res);
   }
   if (res.status >= 500) {
     // ApiError rather than a bare Error: a 5xx is precisely the case worth looking
@@ -292,11 +298,24 @@ export async function* iterSSEFrames(res: Response): AsyncGenerator<any> {
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        buffer += decoder.decode();
+        for (const rawLine of buffer.split("\n")) {
+          const line = rawLine.replace(/\r$/, "");
+          if (!line.startsWith("data: ")) continue;
+          try {
+            yield JSON.parse(line.slice(6));
+          } catch {
+            // skip malformed SSE frame
+          }
+        }
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
       buffer = lines.pop() || "";
-      for (const line of lines) {
+      for (const rawLine of lines) {
+        const line = rawLine.replace(/\r$/, "");
         if (!line.startsWith("data: ")) continue;
         try {
           yield JSON.parse(line.slice(6));

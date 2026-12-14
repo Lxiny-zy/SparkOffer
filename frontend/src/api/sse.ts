@@ -1,4 +1,4 @@
-import { authHeaders, handleStreamUnauthorized, iterSSEFrames, readApiError } from "./client";
+import { authHeaders, handleStreamUnauthorized, iterSSEFrames, readApiError, readUnauthorizedError, requestIdOf } from "./client";
 import { dispatchGenerationEvent, type GenerationCallbacks } from "../types/generation";
 
 export interface SSECallbacks extends GenerationCallbacks {
@@ -12,11 +12,17 @@ export type SSETerminal = "success" | "error";
 /** Error raised when an SSE response closes without a valid terminal pair. */
 export class SSETerminalError extends Error {
   readonly terminal: SSETerminal | "incomplete";
+  readonly requestId: string;
 
-  constructor(message: string, terminal: SSETerminal | "incomplete" = "incomplete") {
-    super(message);
+  constructor(
+    message: string,
+    terminal: SSETerminal | "incomplete" = "incomplete",
+    requestId = "",
+  ) {
+    super(requestId && !message.includes(requestId) ? `${message}（诊断号 ${requestId}）` : message);
     this.name = "SSETerminalError";
     this.terminal = terminal;
+    this.requestId = requestId;
   }
 }
 
@@ -141,9 +147,7 @@ export async function fetchSSE<T>(
       },
     });
 
-    if (handleStreamUnauthorized(res)) {
-      throw new Error("Unauthorized");
-    }
+    if (handleStreamUnauthorized(res)) throw await readUnauthorizedError(res);
 
     if (!res.ok) {
       throw await readApiError(res);
@@ -157,8 +161,12 @@ export async function fetchSSE<T>(
     let result: T | null = null;
     let sawDone = false;
     let errorMessage: string | null = null;
+    let streamRequestId = "";
 
     for await (const event of iterSSEFrames(res)) {
+      if (!streamRequestId && typeof event.request_id === "string" && event.request_id) {
+        streamRequestId = event.request_id;
+      }
       dispatchGenerationEvent(event, callbacks);
       switch (event.type) {
         case "progress":
@@ -182,11 +190,12 @@ export async function fetchSSE<T>(
       }
     }
 
-    if (errorMessage) throw new SSETerminalError(errorMessage, "error");
+    const requestId = streamRequestId || requestIdOf(res);
+    if (errorMessage) throw new SSETerminalError(errorMessage, "error", requestId);
     if (!sawDone) {
-      throw new SSETerminalError("连接提前关闭，未收到完成事件，请重试");
+      throw new SSETerminalError("连接提前关闭，未收到完成事件，请重试", "incomplete", requestId);
     }
-    if (result === null) throw new Error("请求失败：未收到结果");
+    if (result === null) throw new SSETerminalError("请求失败：未收到结果", "error", requestId);
     return result;
   }, SSE_TIMEOUT_MS, externalSignal);
 }

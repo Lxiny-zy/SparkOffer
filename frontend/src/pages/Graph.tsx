@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
-import { RefreshCw, ArrowRight } from "lucide-react";
+import { RefreshCw, ArrowRight, AlertTriangle } from "lucide-react";
 import ForceGraph2D from "react-force-graph-2d";
 import { getTopics, getGraphData } from "../api/interview";
 import { getTopicIcon } from "../utils/topicIcons";
@@ -69,8 +69,10 @@ function scoreToCanvasColor(score: number | null | undefined, palette: GraphPale
 export default function Graph() {
   const navigate = useNavigate();
   const [topics, setTopics] = useState<Record<string, TopicInfo>>({});
+  const [topicsError, setTopicsError] = useState<string | null>(null);
   const [selectedTopic, setSelectedTopic] = useState<string | null>(null);
   const [graphData, setGraphData] = useState<any>(null);
+  const [graphError, setGraphError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [hoveredNode, setHoveredNode] = useState<any>(null);
   // Touch devices have no hover: first tap pins the detail card, second tap
@@ -116,9 +118,21 @@ export default function Graph() {
     };
   }, [repaintCanvas]);
 
-  useEffect(() => {
-    getTopics().then(setTopics).catch(() => {});
+  const loadTopics = useCallback(() => {
+    setTopicsError(null);
+    getTopics()
+      .then((data) => {
+        setTopics(data);
+        setTopicsError(null);
+      })
+      .catch((err: unknown) => {
+        setTopicsError(err instanceof Error && err.message ? err.message : "加载知识领域失败");
+      });
   }, []);
+
+  useEffect(() => {
+    loadTopics();
+  }, [loadTopics]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -135,6 +149,7 @@ export default function Graph() {
     const generation = ++loadGenerationRef.current;
     setSelectedTopic(key);
     setGraphData(null);
+    setGraphError(null);
     setTappedNode(null);
     setLoading(true);
     try {
@@ -158,9 +173,10 @@ export default function Graph() {
           clampTimerRef.current = window.setTimeout(clampZoom, duration + 30);
         }
       }, 300);
-    } catch {
+    } catch (err: unknown) {
       if (generation !== loadGenerationRef.current) return;
-      setGraphData({ nodes: [], links: [] });
+      setGraphData(null);
+      setGraphError(err instanceof Error && err.message ? err.message : "能力星图加载失败");
     } finally {
       if (generation === loadGenerationRef.current) setLoading(false);
     }
@@ -262,6 +278,25 @@ export default function Graph() {
         <h1 className="sig-display text-2xl md:text-[28px]">能力星图<span className="sig-accent-c">.</span></h1>
       </div>
 
+      {topicsError && (
+        <div
+          role="alert"
+          className="mb-4 flex items-start justify-between gap-3 rounded-md border border-border px-3.5 py-2.5 text-xs"
+          style={{
+            color: "var(--sig-danger)",
+            background: "color-mix(in srgb, var(--sig-danger) 8%, transparent)",
+          }}
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+            <span className="break-words">加载知识领域失败：{topicsError}</span>
+          </div>
+          <Button variant="outline" size="sm" className="h-7 gap-1.5 shrink-0" onClick={loadTopics}>
+            <RefreshCw size={12} /> 重试
+          </Button>
+        </div>
+      )}
+
       <div className="flex flex-wrap gap-2 mb-6 animate-fade-in-up items-center">
         {topicEntries.map(([key, info]) => {
           const isDisabled = info.enabled === false;
@@ -314,7 +349,20 @@ export default function Graph() {
             </div>
           )}
 
-          {selectedTopic && !loading && graphData && graphData.nodes.length === 0 && (
+          {selectedTopic && !loading && graphError && (
+            <div role="alert" className="flex flex-col items-center justify-center h-[280px] text-sm gap-3 px-4 text-center">
+              <div className="flex items-center gap-2 font-medium" style={{ color: "var(--sig-danger)" }}>
+                <AlertTriangle size={16} />
+                <span>能力星图加载失败</span>
+              </div>
+              <p className="text-xs text-dim max-w-md break-words">{graphError}</p>
+              <Button variant="outline" size="sm" className="gap-1.5" onClick={() => void handleSelectTopic(selectedTopic)}>
+                <RefreshCw size={13} /> 重试
+              </Button>
+            </div>
+          )}
+
+          {selectedTopic && !loading && !graphError && graphData && graphData.nodes.length === 0 && (
             <div className="flex flex-col items-center justify-center h-[280px] text-dim text-sm gap-2 px-4 text-center">
               <div>该领域暂无已评分的训练记录</div>
               {graphData.meta && (

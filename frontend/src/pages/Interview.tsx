@@ -18,6 +18,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { safeStorageGet, safeStorageRemove, safeStorageSet } from "@/lib/utils";
+import { useAuth } from "../contexts/AuthContext";
+import { userDraftKey } from "../lib/userDrafts";
 import type { Question, ChatMessage } from "../types/api";
 import { useLearningActivity } from "../hooks/useLearningActivity";
 import {
@@ -95,6 +97,7 @@ export default function Interview() {
 }
 
 function InterviewSession({ sessionId }: { sessionId: string }) {
+  const { user } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
   const resumeRequestRef = useRef<AbortController | null>(null);
@@ -194,9 +197,9 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [showEndConfirm, reviewing, submitting]);
 
-  const draftKey = sessionId ? `drill:draft:${sessionId}` : null;
-  const resumePendingKey = sessionId ? `resume:pending:${sessionId}` : null;
-  const resumeDraftKey = sessionId ? `resume:draft:${sessionId}` : null;
+  const draftKey = sessionId ? userDraftKey(user?.id, `drill:draft:${sessionId}`) : null;
+  const resumePendingKey = sessionId ? userDraftKey(user?.id, `resume:pending:${sessionId}`) : null;
+  const resumeDraftKey = sessionId ? userDraftKey(user?.id, `resume:draft:${sessionId}`) : null;
 
   const { saveStatus, lastSavedAt, persistNow, disableAndClearDraft, acceptRestored } = useBatchDraftSync({
     enabled: isBatchMode && batchReconciled && !finished && !restoredMeta?.hasReview && !initialAutoEval,
@@ -525,7 +528,9 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
       }));
     } catch (err: any) {
       if (mounted.current && !controller.signal.aborted && err?.name !== "AbortError") {
-        toast.error(nextMode === "hint" ? "提示获取失败，请重试" : "参考答案获取失败，请重试");
+        const prefix = nextMode === "hint" ? "提示获取失败" : "参考答案获取失败";
+        const detail = err instanceof Error && err.message ? err.message : "请重试";
+        toast.error(`${prefix}: ${detail}`);
       }
     } finally {
       hintInFlightRef.current.delete(qid);

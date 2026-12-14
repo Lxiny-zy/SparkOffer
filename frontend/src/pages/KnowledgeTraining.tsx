@@ -143,6 +143,7 @@ export default function KnowledgeTraining() {
   const buildAbort = useRef<AbortController | null>(null);
   const cardAbortRef = useRef<AbortController | null>(null);
   const cardGenRef = useRef(0);
+  const deckGenRef = useRef(0);
   const generatingRef = useRef(false);
   const scrollContainerRef = useRef<HTMLElement | null>(null);
 
@@ -287,6 +288,7 @@ export default function KnowledgeTraining() {
   // Stop observing index jobs and abort any in-flight card stream when leaving the page.
   useEffect(() => () => {
     cardGenRef.current += 1;
+    deckGenRef.current += 1;
     cardAbortRef.current?.abort();
     buildAbort.current?.abort();
   }, []);
@@ -363,7 +365,9 @@ export default function KnowledgeTraining() {
   // On topic / mode switch: reset, and in "new" mode restore the last generated
   // session (survives refresh / nav away, avoiding a wasted LLM regeneration).
   useEffect(() => {
+    deckGenRef.current += 1;
     cancelCardStream();
+    setReviewingCardId(null);
     setRevealedAnswers({});
     setRevealedHints({});
     setSessionRatedIds({});
@@ -618,6 +622,7 @@ export default function KnowledgeTraining() {
     if (!currentCard) return;
     const cardId = currentCard.id;
     if (reviewRequests.current.has(cardId)) return;
+    const gen = deckGenRef.current;
     reviewRequests.current.add(cardId);
     setReviewingCardId(cardId);
     const prevValue = familiarity[cardId];
@@ -646,6 +651,7 @@ export default function KnowledgeTraining() {
     }
     try {
       const res = await reviewKnowledgeCard(cardId, value);
+      if (deckGenRef.current !== gen) return;
       const updated = res?.card;
       const stampedAt = updated?.last_reviewed_at || new Date().toISOString();
       if (updated && updated.id) {
@@ -680,6 +686,7 @@ export default function KnowledgeTraining() {
         }
       }
     } catch (e: any) {
+      if (deckGenRef.current !== gen) return;
       setFamiliarity((prev) => {
         const next = { ...prev };
         if (prevValue) next[cardId] = prevValue;
@@ -703,7 +710,9 @@ export default function KnowledgeTraining() {
       toast.error(e?.message || "保存熟悉度失败");
     } finally {
       reviewRequests.current.delete(cardId);
-      setReviewingCardId((current) => current === cardId ? null : current);
+      if (deckGenRef.current === gen) {
+        setReviewingCardId((current) => current === cardId ? null : current);
+      }
     }
   }, [
     autoAdvance,

@@ -170,9 +170,10 @@ function AppShell({ children }: { children: ReactNode }) {
           </div>
         </div>
         <div className="sig-app-content relative z-[1] flex-1 flex flex-col min-h-0">
-          {/* Consuming an interview's one-shot navigation state is a replace on
-              the same URL, not a new session. Keep its in-flight evaluation. */}
-          <div key={`${user?.id ?? ""}:${location.pathname.startsWith("/interview/") ? location.pathname : location.key}`} className="sig-page-enter flex-1 flex flex-col min-h-0">
+          {/* Key on user + pathname rather than location.key so query-param updates
+              (JobTargets, Knowledge, Diagnostics) and one-shot state replacements
+              preserve page state and active polling. */}
+          <div key={`${user?.id ?? ""}:${location.pathname}`} className="sig-page-enter flex-1 flex flex-col min-h-0">
             <Suspense
               fallback={
                 <div className="flex-1 flex items-center justify-center">

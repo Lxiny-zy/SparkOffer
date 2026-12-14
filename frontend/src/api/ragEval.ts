@@ -1,4 +1,4 @@
-import { API_BASE, authFetch } from "./client";
+import { API_BASE, authFetch, readApiError } from "./client";
 
 // RAG eval client. The backend exposes two intentionally different suites:
 // frozen retrieval regression and synthetic end-to-end judging. Keep their
@@ -214,27 +214,6 @@ export interface RagEvalRunFilters {
   offset?: number;
 }
 
-export class RagEvalHttpError extends Error {
-  readonly status: number;
-
-  constructor(message: string, status: number) {
-    super(message);
-    this.name = "RagEvalHttpError";
-    this.status = status;
-  }
-}
-
-async function _detailError(res: Response, fallback: string): Promise<never> {
-  let msg = `${fallback} (${res.status})`;
-  try {
-    const j = await res.json();
-    if (j?.detail) msg = j.detail;
-  } catch {
-    // non-JSON error body — keep fallback
-  }
-  throw new RagEvalHttpError(msg, res.status);
-}
-
 export async function startRagEval(
   opts: StartRagEvalOpts,
   options: { idempotencyKey?: string } = {},
@@ -247,13 +226,13 @@ export async function startRagEval(
     },
     body: JSON.stringify(opts),
   });
-  if (!res.ok) return _detailError(res, "启动评测失败");
+  if (!res.ok) throw await readApiError(res, "启动评测失败");
   return res.json();
 }
 
 export async function getRagEvalStatus(jobId: string): Promise<RagEvalStatus> {
   const res = await authFetch(`${API_BASE}/rag-eval/status/${jobId}`);
-  if (!res.ok) return _detailError(res, "查询进度失败");
+  if (!res.ok) throw await readApiError(res, "查询进度失败");
   return res.json();
 }
 
@@ -269,12 +248,12 @@ export async function listRagEvalRuns(
   qs.set("limit", String(limit));
   if (filters.offset != null) qs.set("offset", String(filters.offset));
   const res = await authFetch(`${API_BASE}/rag-eval/runs?${qs.toString()}`);
-  if (!res.ok) return _detailError(res, "加载评测历史失败");
+  if (!res.ok) throw await readApiError(res, "加载评测历史失败");
   return res.json();
 }
 
 export async function getRagEvalRun(runId: number): Promise<RagEvalRun> {
   const res = await authFetch(`${API_BASE}/rag-eval/runs/${runId}`);
-  if (!res.ok) return _detailError(res, "加载评测详情失败");
+  if (!res.ok) throw await readApiError(res, "加载评测详情失败");
   return res.json();
 }

@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { BriefcaseBusiness, ChevronDown, Loader2, Pencil, Sparkles, FileText, Target, ShieldAlert, ArrowRight, Save, Play } from "lucide-react";
+import { ApiError } from "../api/client";
 import { getResumeStatus, previewJobPrep, startJobPrep } from "../api/interview";
 import { saveTarget, type JobTarget } from "../api/workspace";
 import { useAuth } from "../contexts/AuthContext";
+import { userDraftKey } from "../lib/userDrafts";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -29,6 +31,7 @@ function isRetrievalProgressNotice(msg: string): boolean {
 // is an LLM call the user paid for — losing it to an accidental refresh forces
 // a full re-analysis.
 const JOB_PREP_DRAFT_KEY = "job-prep:draft";
+const JOB_PREP_START_REQUEST_PREFIX = "job-prep:start-request:v1:";
 
 interface JobPrepDraft {
   company: string;
@@ -51,6 +54,40 @@ function priorityVariant(priority: string): "destructive" | "blue" | "secondary"
 interface ResumeFile {
   filename: string;
   size: number;
+}
+
+interface PendingJobPrepStart {
+  signature: string;
+  requestKey: string;
+  target: JobTarget;
+}
+
+function readPendingJobPrepStart(storageKey: string | null): PendingJobPrepStart | null {
+  if (!storageKey) return null;
+  try {
+    const parsed: unknown = JSON.parse(sessionStorage.getItem(storageKey) || "null");
+    if (parsed && typeof parsed === "object") {
+      const record = parsed as Partial<PendingJobPrepStart>;
+      if (typeof record.signature === "string" && typeof record.requestKey === "string" && record.target?.id) {
+        return record as PendingJobPrepStart;
+      }
+    }
+  } catch { /* sessionStorage may be unavailable */ }
+  return null;
+}
+
+function writePendingJobPrepStart(storageKey: string | null, value: PendingJobPrepStart | null) {
+  if (!storageKey) return;
+  try {
+    if (value) sessionStorage.setItem(storageKey, JSON.stringify(value));
+    else sessionStorage.removeItem(storageKey);
+  } catch { /* keep the in-memory retry key if browser storage is blocked */ }
+}
+
+function isTerminalStartError(err: unknown): boolean {
+  if (err instanceof ApiError && [400, 404, 409, 422].includes(err.status)) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return msg.includes("已删除");
 }
 
 export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: JobTarget; onSaved: (target: JobTarget) => void }) {
@@ -80,6 +117,12 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   // is released instead of lingering and firing setState on an unmounted page.
   const previewAbortRef = useRef<AbortController | null>(null);
   const startAbortRef = useRef<AbortController | null>(null);
+  const startRequestRef = useRef<{ signature: string; requestKey: string; target: JobTarget } | null>(null);
+  const startRequestStorageKey = user?.id ? `${JOB_PREP_START_REQUEST_PREFIX}${user.id}` : null;
+  useEffect(() => {
+    if (!startRequestStorageKey) return;
+    startRequestRef.current = readPendingJobPrepStart(startRequestStorageKey);
+  }, [startRequestStorageKey]);
   const busyRef = useRef(false);
   const savedTargetRef = useRef(initialTarget);
   savedTargetRef.current = savedTarget;
@@ -95,7 +138,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   }, []);
 
   const { clear: clearJobPrepDraft } = useDraftPersist<JobPrepDraft>({
-    key: user ? `${JOB_PREP_DRAFT_KEY}:${user.id}:${initialTarget?.id ?? "new"}` : null,
+    key: userDraftKey(user?.id, `${JOB_PREP_DRAFT_KEY}:${initialTarget?.id ?? "new"}`),
     value: { company, position, jdText, preview, previewSignature, interviewDate, dailyMinutes, useResume, targetVersion: savedTarget?.version },
     onRestore: (d) => {
       if (initialTarget && d.targetVersion !== initialTarget.version) return;
@@ -156,6 +199,8 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
     setSaving(true);
     try {
       const result = await persistTarget();
+      startRequestRef.current = null;
+      writePendingJobPrepStart(startRequestStorageKey, null);
       clearJobPrepDraft();
       if (mountedRef.current) { toast.success("目标岗位已保存"); onSaved(result); }
     } catch (err) {
@@ -223,12 +268,45 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
     const controller = new AbortController();
     startAbortRef.current = controller;
     let persisted: JobTarget | null = null;
+    const requestInputs = {
+      payload,
+      preview,
+      previewSignature,
+      interviewDate: interviewDate || null,
+      dailyMinutes,
+    };
+    const requestSignature = (targetId: string | null) => JSON.stringify({ ...requestInputs, targetId });
+    const memoryRequest = startRequestRef.current;
+    const currentSignature = requestSignature(savedTargetRef.current?.id ?? initialTarget?.id ?? null);
+    let previousRequest = memoryRequest?.signature === currentSignature
+      ? memoryRequest
+      : readPendingJobPrepStart(startRequestStorageKey);
+    if (
+      savedTargetRef.current &&
+      previousRequest &&
+      savedTargetRef.current.version !== previousRequest.target.version
+    ) {
+      previousRequest = null;
+      startRequestRef.current = null;
+      writePendingJobPrepStart(startRequestStorageKey, null);
+    }
+    const requestKey = previousRequest?.signature === currentSignature
+      ? previousRequest.requestKey
+      : crypto.randomUUID();
     try {
-      persisted = await persistTarget();
+      // Reuse the exact target version sent with a previous failed/dropped
+      // request. Saving it again would bump its version and make a safe retry
+      // look like a different idempotency payload to the server.
+      persisted = previousRequest?.signature === currentSignature
+        ? previousRequest.target
+        : await persistTarget();
       if (!mountedRef.current || controller.signal.aborted) {
         clearJobPrepDraft();
         return;
       }
+      const pendingRequest = { signature: requestSignature(persisted.id), requestKey, target: persisted };
+      startRequestRef.current = pendingRequest;
+      writePendingJobPrepStart(startRequestStorageKey, pendingRequest);
       const data = await startJobPrep({ ...payload, preview_data: preview, job_target_id: persisted.id, job_target_version: persisted.version }, {
         onProgress: (msg) => {
           if (mountedRef.current && startAbortRef.current === controller) {
@@ -241,14 +319,22 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
             setPipelineStages((prev) => applyStageEvent(prev, evt));
           }
         },
-      }, controller.signal);
+      }, controller.signal, requestKey);
       if (!mountedRef.current || controller.signal.aborted || startAbortRef.current !== controller) return;
+      startRequestRef.current = null;
+      if (readPendingJobPrepStart(startRequestStorageKey)?.requestKey === requestKey) {
+        writePendingJobPrepStart(startRequestStorageKey, null);
+      }
       // The session is created — this form's job is done. Clear the draft so
       // returning to the page starts fresh instead of resurrecting a used JD.
       clearJobPrepDraft();
       navigate(`/interview/${data.session_id}`, { state: data });
     } catch (err: any) {
       if (controller.signal.aborted || !mountedRef.current || startAbortRef.current !== controller) return;
+      if (isTerminalStartError(err)) {
+        startRequestRef.current = null;
+        writePendingJobPrepStart(startRequestStorageKey, null);
+      }
       const msg = "启动失败: " + err.message;
       setError(msg);
       // If persistTarget already created/updated the target on the server, sync

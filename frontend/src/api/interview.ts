@@ -1,4 +1,4 @@
-import { API_BASE, authFetch, iterSSEFrames, readApiError } from "./client";
+import { API_BASE, authFetch, iterSSEFrames, readApiError, requestIdOf } from "./client";
 import { dispatchGenerationEvent, type GenerationCallbacks, type GenerationResult, type QuestionQuality } from "../types/generation";
 export type { PipelineStageEvent, RAGRetrievalMetrics } from "../types/generation";
 import { fetchSSE, withSSETimeout, SSETerminalError, type SSECallbacks } from "./sse";
@@ -118,11 +118,12 @@ export async function startInterview(
   callbacks?: SSECallbacks,
   actionId?: string,
   externalSignal?: AbortSignal,
+  requestKey?: string,
 ): Promise<InterviewStartResponse> {
   return fetchSSE<InterviewStartResponse>(`${API_BASE}/interview/start`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mode, topic, request_key: crypto.randomUUID(), action_id: actionId }),
+    body: JSON.stringify({ mode, topic, request_key: requestKey ?? crypto.randomUUID(), action_id: actionId }),
   }, callbacks, externalSignal);
 }
 
@@ -131,13 +132,21 @@ interface StreamCallbacks extends GenerationCallbacks {
   onError?: (message: string) => void;
 }
 
-export async function startInterviewStream(mode: string, topic: string | null, callbacks: StreamCallbacks, externalSignal?: AbortSignal, questionCount = 10, target?: { weak_point_id: string }): Promise<void> {
+export async function startInterviewStream(
+  mode: string,
+  topic: string | null,
+  callbacks: StreamCallbacks,
+  externalSignal?: AbortSignal,
+  questionCount = 10,
+  target?: { weak_point_id: string },
+  requestKey?: string,
+): Promise<void> {
   const { onDone, onError } = callbacks;
   await withSSETimeout(async (signal) => {
     const res = await authFetch(`${API_BASE}/interview/start-stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode, topic, request_key: crypto.randomUUID(), question_count: questionCount, ...target }),
+      body: JSON.stringify({ mode, topic, request_key: requestKey ?? crypto.randomUUID(), question_count: questionCount, ...target }),
       signal,
     });
     if (!res.ok) throw await readApiError(res);
@@ -146,7 +155,11 @@ export async function startInterviewStream(mode: string, topic: string | null, c
     let quality: QuestionQuality | undefined;
     let sawDone = false;
     let errorMessage: string | null = null;
+    let streamRequestId = "";
     for await (const event of iterSSEFrames(res)) {
+      if (!streamRequestId && typeof event.request_id === "string" && event.request_id) {
+        streamRequestId = event.request_id;
+      }
       dispatchGenerationEvent(event, callbacks);
       if (event.type === "quality") quality = event.data;
       else if (event.type === "complete") result = event.data;
@@ -156,19 +169,24 @@ export async function startInterviewStream(mode: string, topic: string | null, c
       }
       else if (event.type === "error") {
         errorMessage = event.message || "出题失败，请稍后重试";
-        if (onError) onError(errorMessage);
       }
     }
 
     if (errorMessage) {
-      const error = new SSETerminalError(errorMessage, "error");
+      const requestId = streamRequestId || requestIdOf(res);
+      const error = new SSETerminalError(errorMessage, "error", requestId);
       // Home already surfaced the callback error; mark it so its catch block
       // does not show the same toast a second time.
+      onError?.(error.message);
       (error as Error & { handled?: boolean }).handled = !!onError;
       throw error;
     }
     if (!sawDone || !result?.session_id) {
-      throw new SSETerminalError("出题连接提前关闭，未收到完成事件，请重试");
+      throw new SSETerminalError(
+        "出题连接提前关闭，未收到完成事件，请重试",
+        "incomplete",
+        streamRequestId || requestIdOf(res),
+      );
     }
     onDone?.({ ...result, quality: result.quality ?? quality });
   }, undefined, externalSignal);
@@ -182,11 +200,11 @@ export async function previewJobPrep(payload: any, callbacks?: SSECallbacks, sig
   }, callbacks, signal);
 }
 
-export async function startJobPrep(payload: any, callbacks?: SSECallbacks, signal?: AbortSignal): Promise<any> {
+export async function startJobPrep(payload: any, callbacks?: SSECallbacks, signal?: AbortSignal, requestKey?: string): Promise<any> {
   return fetchSSE(`${API_BASE}/job-prep/start`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...payload, request_key: crypto.randomUUID() }),
+    body: JSON.stringify({ ...payload, request_key: requestKey ?? crypto.randomUUID() }),
   }, callbacks, signal);
 }
 
@@ -276,8 +294,10 @@ export async function endInterview(
     let result: EndInterviewResponse | null = null;
     let sawDone = false;
     let errorMessage: string | null = null;
+    let streamRequestId = "";
 
     for await (const event of iterSSEFrames(res)) {
+      if (!streamRequestId && typeof event.request_id === "string") streamRequestId = event.request_id;
       if (event.type === "eval_progress" && callbacks?.onProgress) {
         callbacks.onProgress(event.message);
       } else if (event.type === "rag_eval_metrics" && callbacks?.onRAGMetrics) {
@@ -294,9 +314,10 @@ export async function endInterview(
       }
     }
 
-    if (errorMessage) throw new SSETerminalError(errorMessage, "error");
-    if (!sawDone) throw new SSETerminalError("评估连接提前关闭，未收到完成事件，请重试");
-    if (result === null) throw new Error("评估流结束但未收到结果");
+    const requestId = streamRequestId || requestIdOf(res);
+    if (errorMessage) throw new SSETerminalError(errorMessage, "error", requestId);
+    if (!sawDone) throw new SSETerminalError("评估连接提前关闭，未收到完成事件，请重试", "incomplete", requestId);
+    if (result === null) throw new SSETerminalError("评估流结束但未收到结果", "error", requestId);
     return result;
   }, undefined, externalSignal);
 }
@@ -411,7 +432,7 @@ export async function getInterviewTopics(): Promise<any> {
 // ── Graph ──
 
 export async function getGraphData(topic: string): Promise<any> {
-  const res = await authFetch(`${API_BASE}/graph/${topic}`);
+  const res = await authFetch(`${API_BASE}/graph/${encodeURIComponent(topic)}`);
   if (!res.ok) throw await readApiError(res);
   return res.json();
 }
@@ -456,13 +477,13 @@ export async function exportProfile(): Promise<any> {
 }
 
 export async function getTopicRetrospective(topic: string, callbacks?: SSECallbacks, signal?: AbortSignal): Promise<any> {
-  return fetchSSE(`${API_BASE}/profile/topic/${topic}/retrospective`, {
+  return fetchSSE(`${API_BASE}/profile/topic/${encodeURIComponent(topic)}/retrospective`, {
     method: "POST",
   }, callbacks, signal);
 }
 
 export async function getTopicHistory(topic: string): Promise<any> {
-  const res = await authFetch(`${API_BASE}/profile/topic/${topic}/history`);
+  const res = await authFetch(`${API_BASE}/profile/topic/${encodeURIComponent(topic)}/history`);
   if (!res.ok) throw await readApiError(res);
   return res.json();
 }
@@ -517,15 +538,16 @@ export async function getCoreKnowledgeFile(
   topic: string,
   filename: string,
   range?: { offset?: number; limit?: number },
+  signal?: AbortSignal,
 ): Promise<any> {
   const baseUrl = `${API_BASE}/knowledge/${encodeURIComponent(topic)}/core/${encodeKnowledgeRelPath(filename)}`;
   const qs = new URLSearchParams();
   if (range?.offset != null) qs.set("offset", String(range.offset));
   if (range?.limit != null) qs.set("limit", String(range.limit));
   const url = qs.toString() ? `${baseUrl}?${qs.toString()}` : baseUrl;
-  const res = await authFetch(url);
+  const res = await authFetch(url, { signal });
   if (!range && res.status === 413) {
-    const previewRes = await authFetch(`${baseUrl}?offset=0&limit=${DEFAULT_CORE_PREVIEW_LIMIT}`);
+    const previewRes = await authFetch(`${baseUrl}?offset=0&limit=${DEFAULT_CORE_PREVIEW_LIMIT}`, { signal });
     if (!previewRes.ok) throw await readApiError(previewRes);
     const previewData = await previewRes.json();
     return { ...previewData, truncated: true };

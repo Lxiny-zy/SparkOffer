@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import { X, Clock, MessageSquare, RotateCcw, ChevronRight, History as HistoryIcon, ArrowRight } from "lucide-react";
+import { X, Clock, MessageSquare, RotateCcw, ChevronRight, History as HistoryIcon, ArrowRight, AlertTriangle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { getHistory, deleteSession, getInterviewTopics } from "../api/interview";
 import { cn } from "@/lib/utils";
@@ -35,6 +35,7 @@ export default function History() {
   const [sessions, setSessions] = useState<any[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [modeFilter, setModeFilter] = useState("all");
   const [topicFilter, setTopicFilter] = useState("all");
@@ -53,15 +54,25 @@ export default function History() {
     const offset = reset ? 0 : currentLen;
     const setter = reset ? setLoading : setLoadingMore;
     setter(true);
+    if (reset) setLoadError(null);
     const mode = modeFilter === "all" ? null : modeFilter;
     const topic = topicFilter === "all" ? null : topicFilter;
     getHistory(PAGE_SIZE, offset, mode, topic, statusFilter)
       .then((data: any) => {
         if (generation !== filterGenerationRef.current) return;
+        setLoadError(null);
         setSessions((prev) => (reset ? data.items : [...prev, ...data.items]));
         setTotal(data.total);
       })
-      .catch(() => {})
+      .catch((err: unknown) => {
+        if (generation !== filterGenerationRef.current) return;
+        const msg = err instanceof Error && err.message ? err.message : "加载训练历史失败";
+        if (reset) {
+          setLoadError(msg);
+        } else {
+          toast.error(`加载更多失败: ${msg}`);
+        }
+      })
       .finally(() => {
         if (generation === filterGenerationRef.current) setter(false);
       });
@@ -183,6 +194,19 @@ export default function History() {
         <div className="flex flex-col gap-2.5" aria-busy="true" aria-label="正在加载训练历史">
           {[...Array(5)].map((_, i) => <Skeleton key={i} className="h-[74px] w-full rounded-[6px]" />)}
         </div>
+      ) : loadError && sessions.length === 0 ? (
+        <Card interactive={false} className="animate-fade-in">
+          <CardContent className="py-10 px-6 text-center flex flex-col items-center gap-3">
+            <div className="flex items-center gap-2 text-sm font-medium" style={{ color: "var(--sig-danger)" }}>
+              <AlertTriangle size={16} />
+              <span>训练历史加载失败</span>
+            </div>
+            <p className="text-xs text-dim max-w-md break-words">{loadError}</p>
+            <Button variant="outline" size="sm" className="gap-1.5" onClick={() => fetchSessions(true)}>
+              <RefreshCw size={13} /> 重试
+            </Button>
+          </CardContent>
+        </Card>
       ) : sessions.length === 0 ? (
         <Card interactive={false} className="border-dashed animate-fade-in">
           <CardContent className="py-12 px-6 text-center flex flex-col items-center gap-3">
@@ -217,6 +241,24 @@ export default function History() {
         </Card>
       ) : (
         <>
+          {loadError && (
+            <div
+              role="alert"
+              className="mb-4 flex items-start justify-between gap-3 rounded-md border border-border px-3.5 py-2.5 text-xs"
+              style={{
+                color: "var(--sig-danger)",
+                background: "color-mix(in srgb, var(--sig-danger) 8%, transparent)",
+              }}
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <span className="break-words">刷新训练历史失败：{loadError}</span>
+              </div>
+              <Button variant="outline" size="sm" className="h-7 gap-1.5 shrink-0" onClick={() => fetchSessions(true)}>
+                <RefreshCw size={12} /> 重试
+              </Button>
+            </div>
+          )}
           <div className="flex flex-col gap-2.5 stagger-children">
             {sessions.map((s) => {
               const badge = getModeBadge(s.mode);

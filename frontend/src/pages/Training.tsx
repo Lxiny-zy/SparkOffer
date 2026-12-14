@@ -3,6 +3,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { FileText, ArrowRight, ArrowUpRight, Target, Zap, BriefcaseBusiness, CheckCircle2, Brain, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 import TopicCard from "../components/TopicCard";
+import { ApiError } from "../api/client";
 import { getTopics, getProfile, getDueReviews, getKnowledgeOverview, startInterview, startInterviewStream, getResumeStatus, uploadResume } from "../api/interview";
 import { cn } from "@/lib/utils";
 import { formatQuestionLabel } from "@/lib/question";
@@ -15,6 +16,7 @@ import { RAGMetricsPanel } from "@/components/RAGMetricsPanel";
 import type { Question, TopicInfo, Profile, DueReview } from "../types/api";
 import { mergeQuestion, type QuestionQuality } from "../types/generation";
 import { QuestionQualityNotice } from "../components/QuestionQualityNotice";
+import { useAuth } from "../contexts/AuthContext";
 
 interface ModeCard {
   mode: string;
@@ -59,6 +61,38 @@ const MODE_CARDS: ModeCard[] = [
 ];
 
 const MAX_RESUME_SIZE_BYTES = 30 * 1024 * 1024;
+const START_REQUEST_STORAGE_PREFIX = "training:start-request:v1:";
+
+interface PendingStartRequest {
+  signature: string;
+  requestKey: string;
+}
+
+function readPendingStartRequest(storageKey: string | null): PendingStartRequest | null {
+  if (!storageKey) return null;
+  try {
+    const parsed: unknown = JSON.parse(sessionStorage.getItem(storageKey) || "null");
+    if (parsed && typeof parsed === "object") {
+      const record = parsed as Partial<PendingStartRequest>;
+      if (typeof record.signature === "string" && typeof record.requestKey === "string") return record as PendingStartRequest;
+    }
+  } catch { /* sessionStorage may be unavailable */ }
+  return null;
+}
+
+function writePendingStartRequest(storageKey: string | null, value: PendingStartRequest | null) {
+  if (!storageKey) return;
+  try {
+    if (value) sessionStorage.setItem(storageKey, JSON.stringify(value));
+    else sessionStorage.removeItem(storageKey);
+  } catch { /* continue with the in-memory key when storage is unavailable */ }
+}
+
+function isTerminalStartError(err: unknown): boolean {
+  if (err instanceof ApiError && [400, 404, 409, 422].includes(err.status)) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return msg.includes("已删除");
+}
 
 type TopicIndexState = "ready" | "building" | "queued" | "failed";
 
@@ -88,6 +122,7 @@ const INDEX_STATE_META: Record<TopicIndexState, { label: string; className: stri
 
 export default function Training() {
   const navigate = useNavigate();
+  const { user } = useAuth();
   const [searchParams] = useSearchParams();
   const [mode, setMode] = useState<string | null>(() => searchParams.get("mode") || "topic_drill");
   const [topics, setTopics] = useState<Record<string, TopicInfo>>({});
@@ -121,6 +156,32 @@ export default function Training() {
   const streamGenRef = useRef(0);
   const streamAbortRef = useRef<AbortController | null>(null);
   const startingRef = useRef(false);
+  const startRequestRef = useRef<PendingStartRequest | null>(null);
+  const startRequestStorageKey = user?.id ? `${START_REQUEST_STORAGE_PREFIX}${user.id}` : null;
+
+  const getStartRequest = (signature: string): PendingStartRequest => {
+    const saved = startRequestRef.current?.signature === signature
+      ? startRequestRef.current
+      : readPendingStartRequest(startRequestStorageKey);
+    const next = saved?.signature === signature
+      ? saved
+      : { signature, requestKey: crypto.randomUUID() };
+    startRequestRef.current = next;
+    writePendingStartRequest(startRequestStorageKey, next);
+    return next;
+  };
+
+  const clearStartRequest = (request: PendingStartRequest) => {
+    if (startRequestRef.current?.requestKey === request.requestKey) startRequestRef.current = null;
+    if (readPendingStartRequest(startRequestStorageKey)?.requestKey === request.requestKey) {
+      writePendingStartRequest(startRequestStorageKey, null);
+    }
+  };
+
+  useEffect(() => {
+    if (!startRequestStorageKey) return;
+    startRequestRef.current = readPendingStartRequest(startRequestStorageKey);
+  }, [startRequestStorageKey]);
   const resumeInputRef = useRef<HTMLInputElement>(null);
   const warnedDeepLinkTopicRef = useRef<string | null>(null);
 
@@ -132,6 +193,7 @@ export default function Training() {
     setIsStreaming(false);
     setLoading(false);
     setStartProgress("");
+    setRunId(null);
     setReadyToStart(null);
     setPipelineStages({});
     setStreamingQuestions([]);
@@ -153,6 +215,8 @@ export default function Training() {
       navigate("/job-prep", { replace: true });
     } else if (requestedMode === "knowledge_training") {
       navigate("/knowledge-training", { replace: true });
+    } else if (requestedMode === "resume" || requestedMode === "topic_drill") {
+      setMode(requestedMode);
     }
   }, [navigate, searchParams]);
 
@@ -176,6 +240,9 @@ export default function Training() {
         }
       }
       setSelectedTopic((prev) => {
+        if (deepLinkedTopic && t[deepLinkedTopic] && t[deepLinkedTopic].enabled !== false) {
+          return deepLinkedTopic;
+        }
         if (prev && t[prev] && t[prev].enabled !== false) return prev;
         return firstEnabled;
       });
@@ -244,6 +311,7 @@ export default function Training() {
       startingRef.current = true;
       setLoading(true);
       setIsStreaming(true);
+      setRunId(null);
       streamedQuestionsRef.current = [];
       setStreamingQuestions([]);
       setPipelineStages({});
@@ -251,6 +319,8 @@ export default function Training() {
       // Tag this stream with a generation; any callback from a stream that has
       // been superseded (mode/topic switch, unmount) is dropped.
       const gen = ++streamGenRef.current;
+      const startRequest = getStartRequest(JSON.stringify({ mode, topic: selectedTopic, questionCount,
+        weak_point_id: selectedTopic === searchParams.get("topic") ? searchParams.get("weak_point_id") : null }));
       streamAbortRef.current?.abort();
       const controller = new AbortController();
       streamAbortRef.current = controller;
@@ -291,6 +361,7 @@ export default function Training() {
           onDone: (event: any) => {
             if (!isCurrent()) return;
             startingRef.current = false;
+            clearStartRequest(startRequest);
             setIsStreaming(false);
             setLoading(false);
             // Stash the timing breakdown so the Interview page (or future
@@ -318,15 +389,19 @@ export default function Training() {
           onError: (msg: string) => {
             if (!isCurrent()) return;
             startingRef.current = false;
+            if (msg.includes("已删除")) clearStartRequest(startRequest);
             setIsStreaming(false);
             setLoading(false);
+            setRunId(null);
             setReadyToStart(null);
             toast.error("出题失败: " + msg);
           },
-        }, controller.signal, questionCount, selectedTopic === searchParams.get("topic") && searchParams.get("weak_point_id") ? { weak_point_id: searchParams.get("weak_point_id")! } : undefined);
+        }, controller.signal, questionCount, selectedTopic === searchParams.get("topic") && searchParams.get("weak_point_id") ? { weak_point_id: searchParams.get("weak_point_id")! } : undefined, startRequest.requestKey);
       } catch (err: any) {
         // A superseded / aborted stream is not a user-facing failure.
         if (!isCurrent() || err?.name === "AbortError") return;
+        if (isTerminalStartError(err)) clearStartRequest(startRequest);
+        setRunId(null);
         if (err?.handled) return;
         startingRef.current = false;
         setIsStreaming(false);
@@ -342,7 +417,15 @@ export default function Training() {
     startingRef.current = true;
     setLoading(true);
     setStartProgress("");
+    setRunId(null);
     const gen = ++streamGenRef.current;
+    const startRequest = getStartRequest(JSON.stringify({
+      mode,
+      topic: selectedTopic,
+      ...(mode === "resume"
+        ? { resume: resumeFile ? { filename: resumeFile.filename, size: resumeFile.size } : null }
+        : {}),
+    }));
     streamAbortRef.current?.abort();
     const controller = new AbortController();
     streamAbortRef.current = controller;
@@ -352,11 +435,14 @@ export default function Training() {
         onProgress: (msg) => {
           if (isCurrent()) setStartProgress(msg);
         },
-      }, undefined, controller.signal);
+      }, undefined, controller.signal, startRequest.requestKey);
       if (!isCurrent()) return;
+      clearStartRequest(startRequest);
       navigate(`/interview/${data.session_id}`, { state: data });
     } catch (err: any) {
       if (!isCurrent() || err?.name === "AbortError") return;
+      if (isTerminalStartError(err)) clearStartRequest(startRequest);
+      setRunId(null);
       toast.error("启动失败: " + err.message);
     } finally {
       if (streamAbortRef.current === controller) streamAbortRef.current = null;

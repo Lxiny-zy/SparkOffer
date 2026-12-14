@@ -24,6 +24,17 @@ const DIFFICULTY_MAP: Record<string, { label: string; color: string }> = {
   hard: { label: "Hard", color: "var(--red)" },
 };
 
+function safeHttpUrl(raw?: string | null): string | null {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function DifficultyBadge({ difficulty }: { difficulty: string }) {
   const d = DIFFICULTY_MAP[difficulty];
   if (!d) return null;
@@ -318,12 +329,15 @@ export default function AlgorithmCollection() {
                     <div className="flex items-center gap-2 mb-1.5 flex-wrap">
                       <DifficultyBadge difficulty={item.difficulty} />
                       <Badge variant="secondary" className="text-xs">{item.language || "python"}</Badge>
-                      {item.source_url && (
-                        <a href={item.source_url} target="_blank" rel="noopener noreferrer"
-                           className="text-dim hover:text-primary transition-colors">
-                          <ExternalLink size={12} />
-                        </a>
-                      )}
+                      {(() => {
+                        const safeUrl = safeHttpUrl(item.source_url);
+                        return safeUrl ? (
+                          <a href={safeUrl} target="_blank" rel="noopener noreferrer"
+                             className="text-dim hover:text-primary transition-colors">
+                            <ExternalLink size={12} />
+                          </a>
+                        ) : null;
+                      })()}
                     </div>
                     <div
                       className="text-[15px] font-medium leading-relaxed cursor-pointer hover:text-primary transition-colors"

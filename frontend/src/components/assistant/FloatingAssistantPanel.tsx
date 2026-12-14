@@ -56,6 +56,7 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
   const actionAbortRef = useRef<AbortController | null>(null);
   const clearingRef = useRef(false);
   const historyLoadedRef = useRef(false);
+  const historyLoadingRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const rafRef = useRef<number | null>(null);
@@ -84,8 +85,8 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
   }, []);
 
   useEffect(() => {
-    if (!isOpen || historyLoadedRef.current) return;
-    historyLoadedRef.current = true;
+    if (!isOpen || historyLoadedRef.current || historyLoadingRef.current) return;
+    historyLoadingRef.current = true;
     (async () => {
       try {
         const history = await fetchAssistantHistory();
@@ -98,8 +99,11 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
             setMessages([{ role: "assistant", content: welcome }]);
           }
         }
+        historyLoadedRef.current = true;
       } catch (err) {
         console.warn("Failed to load assistant history:", err);
+      } finally {
+        historyLoadingRef.current = false;
       }
     })();
   }, [isOpen]);

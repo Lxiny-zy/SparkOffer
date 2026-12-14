@@ -1,4 +1,4 @@
-import { API_BASE, authFetch, authHeaders, handleStreamUnauthorized, iterSSEFrames, readApiError } from "./client";
+import { API_BASE, authFetch, authHeaders, handleStreamUnauthorized, iterSSEFrames, readApiError, readUnauthorizedError, requestIdOf } from "./client";
 import { SSETerminalError, withSSETimeoutGen } from "./sse";
 import type { ChatMessage } from "../types/api";
 
@@ -32,7 +32,7 @@ export async function reportAssistantAction(actionId: string, succeeded: boolean
  */
 export async function fetchAssistantHistory(): Promise<ChatMessage[]> {
   const res = await authFetch(`${API_BASE}/assistant/history`);
-  if (!res.ok) return [];
+  if (!res.ok) throw await readApiError(res);
   const data = await res.json();
   return data.messages || [];
 }
@@ -71,7 +71,7 @@ export function streamAssistantChat(message: string, signal?: AbortSignal): Asyn
     });
 
     if (handleStreamUnauthorized(res)) {
-      throw new Error("登录已过期，请重新登录");
+      throw await readUnauthorizedError(res, "登录已过期，请重新登录");
     }
 
     if (!res.ok) {
@@ -81,7 +81,9 @@ export function streamAssistantChat(message: string, signal?: AbortSignal): Asyn
     let sawDone = false;
     let terminal: Extract<AssistantEvent, { type: "done" }> | null = null;
     let errorMessage: string | null = null;
+    let streamRequestId = "";
     for await (const event of iterSSEFrames(res)) {
+      if (!streamRequestId && typeof event.request_id === "string") streamRequestId = event.request_id;
       if (event.type === "error") {
         errorMessage = event.message || "AI 服务暂时不可用，请稍后重试";
         continue;
@@ -99,9 +101,10 @@ export function streamAssistantChat(message: string, signal?: AbortSignal): Asyn
     }
     // A business terminal is forwarded only after the complete transport was read.
     if (terminal) yield terminal;
-    if (errorMessage) throw new SSETerminalError(errorMessage, "error");
+    const requestId = streamRequestId || requestIdOf(res);
+    if (errorMessage) throw new SSETerminalError(errorMessage, "error", requestId);
     if (!sawDone) {
-      throw new SSETerminalError("连接提前关闭，未收到完成事件，请重试");
+      throw new SSETerminalError("连接提前关闭，未收到完成事件，请重试", "incomplete", requestId);
     }
   }, undefined, signal);
 }

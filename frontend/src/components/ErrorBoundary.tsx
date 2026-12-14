@@ -77,9 +77,19 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
         </div>
 
         <div className="flex items-center gap-4 text-sm">
-          <Link to="/" className="text-primary hover:underline">返回首页</Link>
+          <Link
+            to="/"
+            className="text-primary hover:underline"
+            onClick={() => this.setState({ error: null, copied: false })}
+          >
+            返回首页
+          </Link>
           {requestId && (
-            <Link to="/diagnostics" className="text-primary hover:underline">
+            <Link
+              to={`/diagnostics?request_id=${encodeURIComponent(requestId)}`}
+              className="text-primary hover:underline"
+              onClick={() => this.setState({ error: null, copied: false })}
+            >
               查看后端堆栈
             </Link>
           )}

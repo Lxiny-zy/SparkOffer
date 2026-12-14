@@ -3,6 +3,8 @@ import { Eraser, FileText, Loader2, PanelLeftOpen } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import useDraftPersist from "../hooks/useDraftPersist";
+import { useAuth } from "../contexts/AuthContext";
+import { userDraftKey } from "../lib/userDrafts";
 import {
   createQASession,
   listQASessions,
@@ -35,6 +37,7 @@ import {
 import { ArenaComposer, ArenaSummaryDrawer } from "../features/qa-arena/ArenaComposerAndDrawer";
 
 export default function QAArena() {
+  const { user } = useAuth();
   const [sessions, setSessions] = useState<QASession[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<QAMessage[]>([]);
@@ -168,7 +171,7 @@ export default function QAArena() {
   }, [activeId]);
 
   const { clear: clearDraft } = useDraftPersist({
-    key: activeId ? `qa:draft:${activeId}` : null,
+    key: activeId ? userDraftKey(user?.id, `qa:draft:${activeId}`) : null,
     value: input,
     onRestore: (restored) => setInput(restored),
     isEmpty: (text) => !text.trim(),

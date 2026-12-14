@@ -21,7 +21,7 @@ export interface DrillReviewProps {
   scores: Score[] | null | undefined;
   overall: Overall | null | undefined;
   questions: Question[] | null | undefined;
-  answers: { question_id: number | string; answer: string }[] | null | undefined;
+  answers: { question_id: number | string; answer: string; inferred?: boolean }[] | null | undefined;
   topic: string | null | undefined;
   topicName?: string | null;
   sessionId: string | undefined;
@@ -74,6 +74,7 @@ export function DrillReviewSection({
 }: DrillReviewProps) {
   const answerMap: Record<string | number, string> = {};
   for (const a of answers || []) answerMap[a.question_id] = a.answer;
+  const inferredAnswerIds = new Set((answers || []).filter(a => a.inferred).map(a => String(a.question_id)));
   const scoreMap: Record<string | number, Score> = {};
   for (const s of scores || []) scoreMap[s.question_id] = s;
 
@@ -126,6 +127,7 @@ export function DrillReviewSection({
           const s: Partial<Score> & { key_missing?: string[] } = scoreMap[q.id] || {};
           const hasScore = s.score != null || (s.assessment && s.assessment !== "未作答");
           const answer = answerMap[q.id] || (hasScore ? "（答案未能恢复）" : "");
+          const inferredAnswer = inferredAnswerIds.has(String(q.id));
           const isSkipped = !answer;
           const isLast = idx === (questions?.length || 0) - 1;
 
@@ -150,7 +152,10 @@ export function DrillReviewSection({
                     </div>
 
                     <div className="bg-secondary/60 rounded-md px-3.5 py-3 mb-3 border-l-2 border-primary/40">
-                      <div className="sig-kicker mb-1.5">YOUR ANSWER</div>
+                      <div className="sig-kicker mb-1.5 flex items-center gap-2">
+                        <span>YOUR ANSWER</span>
+                        {inferredAnswer && <span className="normal-case tracking-normal text-warning">旧记录：按题干匹配</span>}
+                      </div>
                       <div className="md-content text-sm leading-relaxed text-text/90">
                         <Markdown>{answer}</Markdown>
                       </div>

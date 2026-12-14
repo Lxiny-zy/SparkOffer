@@ -168,6 +168,165 @@ test("训练按最终 complete 进入会话，更新题目且保持降级提示"
   expect(errors).toEqual([]);
 });
 
+test("训练启动丢线重载复用同一 request_key，输入变化后创建新幂等键", async ({ page }) => {
+  const requests: any[] = [];
+  const errors = await mock(page, async (route, path) => {
+    if (path !== "/api/interview/start-stream") return false;
+    const payload = route.request().postDataJSON();
+    requests.push(payload);
+    if (requests.length < 3) {
+      await sse(route, [{ type: "question", data: question }]); // server commits run; client loses terminal frame
+    } else {
+      await sse(route, [
+        { type: "complete", data: { ...result, questions: [question] } },
+        { type: "done", terminal: "success" },
+      ]);
+    }
+    return true;
+  });
+
+  await page.goto("/training");
+  await page.getByRole("button", { name: "选择领域 Agent 工程" }).click();
+  await page.getByRole("button", { name: "开始面试", exact: true }).click();
+  await expect(page.getByText(/连接提前关闭/)).toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: "选择领域 Agent 工程" }).click();
+  await page.getByRole("button", { name: "开始面试", exact: true }).click();
+  await expect(page.getByText(/连接提前关闭/)).toBeVisible();
+
+  await page.getByRole("button", { name: /短自测.*5 题/ }).click();
+  await page.getByRole("button", { name: "开始面试", exact: true }).click();
+  await expect(page.getByText(/1 道题已准备就绪/)).toBeVisible();
+
+  expect(requests).toHaveLength(3);
+  expect(requests[0]).toEqual(requests[1]);
+  expect(requests[0].request_key).toBe(requests[1].request_key);
+  expect(requests[2].request_key).not.toBe(requests[1].request_key);
+  expect(requests[2].question_count).toBe(5);
+  expect(errors).toEqual([]);
+});
+
+test("岗位训练重载后复用 pending request key 与已提交的 target version", async ({ page }) => {
+  const jd = "负责 LLM Agent 平台、RAG 混合检索优化、FastAPI 微服务设计与线上可观测性建设，要求熟悉 Python 与 Qdrant。";
+  let target: any = null;
+  const startRequests: any[] = [];
+  const errors = await mock(page, async (route, path) => {
+    if (path === "/api/job-targets" && route.request().method() === "POST") {
+      target = { ...route.request().postDataJSON(), id: "target-retry", version: 7, status: "active", is_current: 0, updated_at: "2026-12-12T00:00:00Z" };
+      await json(route, target);
+      return true;
+    }
+    if (path === "/api/job-targets" && route.request().method() === "GET") {
+      await json(route, { items: target ? [target] : [] });
+      return true;
+    }
+    if (path === "/api/job-targets/target-retry") { await json(route, target); return true; }
+    if (path === "/api/job-prep/preview") {
+      await sse(route, [
+        { type: "complete", data: { preview: { company: null, position: "AI 后端工程师", role_summary: "负责 Agent 平台", focus_areas: [], likely_question_groups: [] } } },
+        { type: "done", terminal: "success" },
+      ]);
+      return true;
+    }
+    if (path === "/api/job-prep/start") {
+      startRequests.push(route.request().postDataJSON());
+      if (startRequests.length === 1) {
+        await sse(route, [{ type: "error", message: "模拟连接中断" }, { type: "done", terminal: "error" }]);
+      } else {
+        await sse(route, [
+          { type: "complete", data: { ...result, mode: "jd_prep", session_id: "jd-retry-session" } },
+          { type: "done", terminal: "success" },
+        ]);
+      }
+      return true;
+    }
+    return false;
+  });
+
+  await page.goto("/job-prep?new=1");
+  await page.getByRole("textbox", { name: "岗位", exact: true }).fill("AI 后端工程师");
+  await page.getByRole("textbox", { name: "岗位 JD", exact: true }).fill(jd);
+  await page.getByRole("button", { name: "分析岗位" }).click();
+  await expect(page.getByText("负责 Agent 平台")).toBeVisible();
+  await page.getByRole("button", { name: "开始定向训练" }).click();
+  await expect(page.getByRole("button", { name: "开始定向训练" })).toBeVisible();
+  await expect(page).toHaveURL(/target=target-retry/);
+  await page.reload();
+  await expect(page.getByRole("button", { name: "开始定向训练" })).toBeEnabled();
+  await page.getByRole("button", { name: "开始定向训练" }).click();
+  await expect(page).toHaveURL(/interview\/jd-retry-session/);
+
+  expect(startRequests).toHaveLength(2);
+  expect(startRequests[0]).toEqual(startRequests[1]);
+  expect(startRequests[0].request_key).toBe(startRequests[1].request_key);
+  expect(startRequests[0].job_target_version).toBe(7);
+  expect(errors).toEqual([]);
+});
+
+test("SSE 终态和 HTTP 4xx 保留响应/事件诊断号", async ({ page }) => {
+  let startStatus: number | null = null;
+  const errors = await mock(page, async (route, path) => {
+    if (path === "/api/interview/start-stream") {
+      if (startStatus !== null) {
+        await route.fulfill({
+          status: startStatus,
+          headers: { "x-request-id": `header-${startStatus}` },
+          json: { detail: "invalid start", request_id: `body-${startStatus}` },
+        });
+        return true;
+      }
+      await route.fulfill({
+        status: 200,
+        headers: { "content-type": "text/event-stream", "x-request-id": "header-stream-id" },
+        body: [
+          { type: "error", message: "模拟 SSE 错误", request_id: "event-stream-id" },
+          { type: "done", terminal: "error" },
+        ].map(event => `data: ${JSON.stringify(event)}\n\n`).join(""),
+      });
+      return true;
+    }
+    return false;
+  });
+  await page.goto("/training");
+  await page.getByRole("button", { name: "选择领域 Agent 工程" }).click();
+  await page.getByRole("button", { name: "开始面试", exact: true }).click();
+  await expect(page.getByText(/诊断号 event-stream-id/)).toBeVisible();
+  expect(errors).toEqual([]);
+
+  startStatus = 422;
+  await page.getByRole("button", { name: "开始面试", exact: true }).click();
+  await expect(page.getByText(/诊断号 body-422/)).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("training:start-request:v1:contract-user"))).toBeNull();
+});
+
+test("复盘用 question_id 配答案；仅旧记录唯一题干精确匹配且标注推断", async ({ page }) => {
+  const q1 = { id: "q1", question: "解释 Promise" };
+  const q2 = { id: "q2", question: "解释 Promise 并发控制" };
+  const q3 = { id: "q3", question: "说明旧记录兼容方式" };
+  await mock(page, async (route, path) => {
+    if (path !== "/api/interview/review/review-id") return false;
+    await json(route, {
+      mode: "topic_drill", topic: "agent", topic_name: "Agent 工程",
+      review: "复盘报告", questions: [q1, q2, q3],
+      scores: [q1, q2, q3].map((q, index) => ({ question_id: q.id, score: 6 + index, assessment: "已核对" })),
+      transcript: [
+        { role: "assistant", content: q2.question, question_id: "q2" },
+        { role: "user", content: "ID q2 answer", question_id: "q2" },
+        { role: "assistant", content: q1.question, question_id: "q1" },
+        { role: "user", content: "ID q1 answer", question_id: "q1" },
+        { role: "assistant", content: q3.question },
+        { role: "user", content: "Legacy exact answer" },
+      ],
+    });
+    return true;
+  });
+  await page.goto("/review/review-id");
+  await expect(page.getByText("ID q1 answer", { exact: true })).toBeVisible();
+  await expect(page.getByText("ID q2 answer", { exact: true })).toBeVisible();
+  await expect(page.getByText("Legacy exact answer", { exact: true })).toBeVisible();
+  await expect(page.getByText("旧记录：按题干匹配")).toBeVisible();
+});
+
 test("收到部分题目但缺少完成终态时不可进入训练", async ({ page }) => {
   await mock(page, async (route, path) => {
     if (path !== "/api/interview/start-stream") return false;
@@ -519,17 +678,17 @@ test("重新打开练习时合并离线草稿并同步到服务端", async ({ pa
     return false;
   });
   await page.goto("/");
-  await page.evaluate(() => localStorage.setItem("drill:draft:contract-session", JSON.stringify({
+  await page.evaluate(() => localStorage.setItem("draft:v2:contract-user:drill:draft:contract-session", JSON.stringify({
       current_index: 0,
       partial_answers: { "1": "newer offline answer" },
       hints: {},
       savedAt: Date.now(),
     })));
-  expect(await page.evaluate(() => localStorage.getItem("drill:draft:contract-session"))).toContain("newer offline answer");
+  expect(await page.evaluate(() => localStorage.getItem("draft:v2:contract-user:drill:draft:contract-session"))).toContain("newer offline answer");
   await page.goto("/interview/contract-session");
   await expect(page.locator("textarea").first()).toHaveValue("newer offline answer");
   await expect.poll(() => synced?.partial_answers?.["1"]).toBe("newer offline answer");
-  await expect.poll(() => page.evaluate(() => localStorage.getItem("drill:draft:contract-session"))).toBeNull();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("draft:v2:contract-user:drill:draft:contract-session"))).toBeNull();
 });
 
 // BrowserRouter keeps this state on a history entry across reload and Back.
@@ -558,7 +717,7 @@ test("练习恢复失败不启用保存、离开写入或自动评估；离线�
   });
   await page.goto("/training");
   await expect(page.getByRole("button", { name: /开始面试/ })).toBeVisible();
-  await page.evaluate(() => localStorage.setItem("drill:draft:contract-session", JSON.stringify({ partial_answers: { "1": "离线答案" } })));
+  await page.evaluate(() => localStorage.setItem("draft:v2:contract-user:drill:draft:contract-session", JSON.stringify({ partial_answers: { "1": "离线答案" } })));
   await enterSession(page, "contract-session", { ...session, autoEvaluate: true });
   await expect(page.getByText("面试会话加载失败")).toBeVisible();
   await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
@@ -570,7 +729,7 @@ test("练习恢复失败不启用保存、离开写入或自动评估；离线�
   await page.getByRole("button", { name: "返回首页" }).click();
   expect(writes).toEqual([{ current_index: 0, partial_answers: { "1": "离线答案", "2": "服务端答案" }, hints: {} }]);
   expect(evaluations).toBe(0);
-  expect(await page.evaluate(() => localStorage.getItem("drill:draft:contract-session"))).toContain("离线答案");
+  expect(await page.evaluate(() => localStorage.getItem("draft:v2:contract-user:drill:draft:contract-session"))).toContain("离线答案");
 });
 
 test("同路由切换会话不应用迟到的旧响应，也不把旧进度写给新会话", async ({ page }) => {
@@ -617,7 +776,7 @@ test("历史页自动评估只执行一次，刷新或返回不重复生成；�
   await expect(page).toHaveURL(/\/review\/contract-session$/);
   await page.reload(); await page.goBack();
   await expect(page).toHaveURL(/\/training$/);
-  await page.evaluate(() => localStorage.setItem("drill:draft:contract-session", JSON.stringify({partial_answers: { "1": "旧的本地答案" }})));
+  await page.evaluate(() => localStorage.setItem("draft:v2:contract-user:drill:draft:contract-session", JSON.stringify({partial_answers: { "1": "旧的本地答案" }})));
   await enterSession(page, "contract-session", { autoEvaluate: true });
   await expect(page).toHaveURL(/\/review\/contract-session$/);
   expect(evaluations).toBe(1); expect(writes).toBe(0);
