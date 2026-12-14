@@ -21,7 +21,8 @@ def ensure_tables():
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS assistant_turns (
       turn_id TEXT PRIMARY KEY,user_id TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'running',
-      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,finished_at TEXT);
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,finished_at TEXT,
+      context_loads TEXT DEFAULT '{}');
     CREATE INDEX IF NOT EXISTS idx_assistant_turns_owner ON assistant_turns(user_id,created_at DESC);
     CREATE TABLE IF NOT EXISTS assistant_steps (
       turn_id TEXT NOT NULL,step_id TEXT NOT NULL,tool TEXT NOT NULL,effect TEXT NOT NULL,
@@ -29,6 +30,135 @@ def ensure_tables():
       started REAL NOT NULL,duration_ms REAL,retry_of TEXT,
       PRIMARY KEY(turn_id,step_id));
     """)
+    cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(assistant_turns)").fetchall()
+    }
+    if "context_loads" not in cols:
+        with write_tx(conn):
+            conn.execute(
+                "ALTER TABLE assistant_turns ADD COLUMN context_loads TEXT DEFAULT '{}'"
+            )
+
+
+def _parse_context_loads(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except (ValueError, TypeError):
+            pass
+    return {}
+
+
+def record_context_loads(turn_id: str, user_id: str, summary: dict) -> None:
+    """Persist metadata-only context load statistics for a turn."""
+    payload = json.dumps(
+        summary if isinstance(summary, dict) else {},
+        ensure_ascii=False,
+    )
+    with write_tx(get_db()) as conn:
+        conn.execute(
+            "UPDATE assistant_turns SET context_loads=? WHERE turn_id=? AND user_id=?",
+            (payload, turn_id, user_id),
+        )
+
+
+def summarize_context_loads(days: int = 7) -> dict:
+    """Aggregate pure-metadata context load stats across recent assistant turns."""
+    window_days = max(1, int(days))
+    cutoff = f"-{window_days} days"
+    rows = get_db().execute(
+        """SELECT context_loads FROM assistant_turns
+           WHERE julianday(created_at) >= julianday('now', ?)""",
+        (cutoff,),
+    ).fetchall()
+
+    turns_total = len(rows)
+    turns_with_loads = 0
+    budget_exceeded_turns = 0
+    total_loads = 0
+    total_characters = 0
+    by_kind: dict[str, dict[str, int]] = {}
+    by_skill: dict[str, dict[str, int]] = {}
+
+    for row in rows:
+        parsed = _parse_context_loads(row["context_loads"])
+        if not parsed:
+            continue
+
+        if parsed.get("budget_exceeded"):
+            budget_exceeded_turns += 1
+
+        turn_loads = 0
+        turn_chars = 0
+
+        raw_by_kind = parsed.get("by_kind")
+        if isinstance(raw_by_kind, dict) and raw_by_kind:
+            for kind, stats in raw_by_kind.items():
+                if not isinstance(kind, str) or not isinstance(stats, dict):
+                    continue
+                k_loads = max(0, int(stats.get("loads") or 0))
+                k_chars = max(0, int(stats.get("characters") or 0))
+                bucket = by_kind.setdefault(kind, {"loads": 0, "characters": 0})
+                bucket["loads"] += k_loads
+                bucket["characters"] += k_chars
+                turn_loads += k_loads
+                turn_chars += k_chars
+
+        raw_by_name = parsed.get("by_name")
+        if isinstance(raw_by_name, dict) and raw_by_name:
+            for skill_name, stats in raw_by_name.items():
+                if not isinstance(skill_name, str) or not isinstance(stats, dict):
+                    continue
+                s_loads = max(0, int(stats.get("loads") or 0))
+                s_chars = max(0, int(stats.get("characters") or 0))
+                bucket = by_skill.setdefault(skill_name, {"loads": 0, "characters": 0})
+                bucket["loads"] += s_loads
+                bucket["characters"] += s_chars
+        else:
+            raw_loads = parsed.get("loads")
+            if isinstance(raw_loads, list):
+                for item in raw_loads:
+                    if not isinstance(item, dict):
+                        continue
+                    item_chars = max(0, int(item.get("characters") or 0))
+                    item_kind = item.get("kind")
+                    item_name = item.get("name")
+                    if not raw_by_kind and isinstance(item_kind, str) and item_kind:
+                        kb = by_kind.setdefault(item_kind, {"loads": 0, "characters": 0})
+                        kb["loads"] += 1
+                        kb["characters"] += item_chars
+                        turn_loads += 1
+                        turn_chars += item_chars
+                    if isinstance(item_name, str) and item_name:
+                        sb = by_skill.setdefault(item_name, {"loads": 0, "characters": 0})
+                        sb["loads"] += 1
+                        sb["characters"] += item_chars
+
+        if "total_loads" in parsed and isinstance(parsed["total_loads"], (int, float)):
+            turn_loads = max(0, int(parsed["total_loads"]))
+        if "total_characters" in parsed and isinstance(parsed["total_characters"], (int, float)):
+            turn_chars = max(0, int(parsed["total_characters"]))
+
+        if turn_loads > 0 or turn_chars > 0:
+            turns_with_loads += 1
+        total_loads += turn_loads
+        total_characters += turn_chars
+
+    return {
+        "window_days": window_days,
+        "turns_total": turns_total,
+        "turns_with_loads": turns_with_loads,
+        "budget_exceeded_turns": budget_exceeded_turns,
+        "total_loads": total_loads,
+        "total_characters": total_characters,
+        "by_kind": by_kind,
+        "by_skill": by_skill,
+    }
 
 
 def create(user_id):
@@ -103,6 +233,7 @@ def detail(turn_id, user_id):
         if row is None:
             return None
         out = dict(row)
+        out["context_loads"] = _parse_context_loads(out.get("context_loads"))
         out["steps"] = []
         for item in conn.execute(
             "SELECT * FROM assistant_steps WHERE turn_id=? ORDER BY started,step_id",

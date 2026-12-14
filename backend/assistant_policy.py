@@ -18,13 +18,13 @@ POLICY_ERROR_CODES: frozenset[str] = frozenset({
 MAX_EVIDENCE_BYTES = 1024
 MAX_POLICY_RECORDS = 32
 
-# Canonical classification for all 18 assistant tools declared in backend/assistant.py:TOOLS.
+# Canonical classification for all 19 assistant tools declared in backend/assistant.py:TOOLS.
 TOOL_CATEGORIES: dict[str, ToolCategory] = {
     # Navigation
     "navigate": "navigate",
     # Side-effect actions
     "start_interview": "action",
-    # Read-only query tools (16)
+    # Read-only query tools (17)
     "check_profile": "read",
     "search_history": "read",
     "list_topics": "read",
@@ -41,6 +41,7 @@ TOOL_CATEGORIES: dict[str, ToolCategory] = {
     "get_session_transcript": "read",
     "get_weak_points_detail": "read",
     "query_knowledge_base": "read",
+    "read_coach_guide": "read",
 }
 
 _RESULT_ONLY_EVIDENCE_FIELDS = ("action", "action_id", "state", "run_id", "session_id")

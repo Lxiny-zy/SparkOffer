@@ -63,13 +63,14 @@ class _BoundProxy:
 
 def test_all_assistant_tools_are_registered_in_tool_categories():
     tool_names = [t["function"]["name"] for t in assistant.TOOLS]
-    assert len(tool_names) == 18
+    assert len(tool_names) == 19
     assert set(tool_names) == set(TOOL_CATEGORIES)
 
     reads = [n for n in tool_names if TOOL_CATEGORIES[n] == "read"]
     navs = [n for n in tool_names if TOOL_CATEGORIES[n] == "navigate"]
     actions = [n for n in tool_names if TOOL_CATEGORIES[n] == "action"]
-    assert len(reads) == 16
+    assert len(reads) == 17
+    assert "read_coach_guide" in reads
     assert navs == ["navigate"]
     assert actions == ["start_interview"]
 
@@ -528,10 +529,11 @@ def test_stream_assistant_chat_review_only_projects_tools_and_blocks_write(
 
     events = asyncio.run(collect())
 
-    # Schema projection only exposed the 16 read-only tools.
+    # Schema projection only exposed the 17 read-only tools.
     assert len(model.bound_tools) == 1
     bound_names = [t["function"]["name"] for t in model.bound_tools[0]]
-    assert len(bound_names) == 16
+    assert len(bound_names) == 17
+    assert "read_coach_guide" in bound_names
     assert "start_interview" not in bound_names
     assert "navigate" not in bound_names
 
