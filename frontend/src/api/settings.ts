@@ -55,6 +55,34 @@ export async function testChannel(section: string, channel: any): Promise<any> {
   return res.json();
 }
 
+export interface ReasoningProbeResult {
+  status: "supported" | "unsupported" | "unknown" | "failed";
+  values: string[];
+  requests: number;
+  detail: string;
+}
+
+export interface ProbeReasoningPayload {
+  section?: "llm";
+  channel_id?: string;
+  api_base: string;
+  api_key: string;
+  api_model: string;
+  proxy?: string;
+}
+
+export async function probeChannelReasoning(
+  payload: ProbeReasoningPayload,
+): Promise<ReasoningProbeResult> {
+  const res = await authFetch(`${API_BASE}/settings/ai/channels/probe-reasoning`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ section: "llm", ...payload }),
+  });
+  if (!res.ok) throw await readApiError(res);
+  return res.json();
+}
+
 export async function getChannelsHealth(): Promise<any> {
   const res = await authFetch(`${API_BASE}/settings/ai/channels/health`);
   if (!res.ok) throw await readApiError(res);

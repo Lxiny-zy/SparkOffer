@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import {
   Plus, Trash2, ChevronDown, ChevronRight, FlaskConical,
   ArrowUp, ArrowDown, Eye, EyeOff, Loader2, CheckCircle2,
-  XCircle, Lock, AlertTriangle, KeyRound,
+  XCircle, Lock, AlertTriangle, KeyRound, Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
 import { cn, safeStorageGet, safeStorageSet } from "@/lib/utils";
@@ -12,7 +12,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { getChannels, saveChannelSection, testChannel } from "@/api/settings";
+import {
+  getChannels,
+  probeChannelReasoning,
+  saveChannelSection,
+  testChannel,
+  type ReasoningProbeResult,
+} from "@/api/settings";
 import type { ChannelHealth } from "@/types/channels";
 
 type ChannelData = Record<string, any>;
@@ -74,12 +80,40 @@ function HealthDot({ health }: { health?: ChannelHealth }) {
   return <span className="w-2.5 h-2.5 rounded-full bg-green" title="Healthy" />;
 }
 
+function getReasoningProbeDisplay(result: ReasoningProbeResult): { label: string; className: string } {
+  switch (result.status) {
+    case "supported":
+      return {
+        label: `支持: ${result.values.join(" / ")}`,
+        className: "border-green/40 bg-green/10 text-green",
+      };
+    case "unsupported":
+      return {
+        label: "不支持",
+        className: "border-border bg-muted/40 text-dim",
+      };
+    case "unknown":
+      return {
+        label: "静默忽略/无法识别",
+        className: "border-orange/40 bg-orange/10 text-orange",
+      };
+    case "failed":
+    default:
+      return {
+        label: "探测失败",
+        className: "border-red/40 bg-red/10 text-red",
+      };
+  }
+}
+
 export default function ChannelManager({ section, onDirty }: ChannelManagerProps) {
   const [channels, setChannels] = useState<ChannelData[]>([]);
   const modelDefaults = useRef<ChannelData>({ context_window: 1000000, max_output_tokens: 128000 });
   const [healthMap, setHealthMap] = useState<Record<string, ChannelHealth>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [testing, setTesting] = useState<Record<string, "loading" | "ok" | "error" | null>>({});
+  const [probingReasoning, setProbingReasoning] = useState<Record<string, boolean>>({});
+  const [reasoningProbes, setReasoningProbes] = useState<Record<string, ReasoningProbeResult | null>>({});
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -90,6 +124,8 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
   const testTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const testGenRef = useRef<Record<string, number>>({});
   const testInFlightRef = useRef<Set<string>>(new Set());
+  const probeGenRef = useRef<Record<string, number>>({});
+  const probeInFlightRef = useRef<Set<string>>(new Set());
   const editGenerationRef = useRef(0);
   const loadGenerationRef = useRef(0);
   const lastEditedKey = `channels:lastEdited:${section}`;
@@ -147,6 +183,15 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
   const updateChannel = (idx: number, patch: Partial<ChannelData>) => {
     setChannels((prev) => prev.map((ch, i) => i === idx ? { ...ch, ...patch } : ch));
     const ch = channels[idx];
+    const chId = ch?.id || `idx-${idx}`;
+    if (section === "llm" && ("api_base" in patch || "model" in patch || "proxy" in patch)) {
+      setReasoningProbes((prev) => {
+        if (!(chId in prev)) return prev;
+        const next = { ...prev };
+        delete next[chId];
+        return next;
+      });
+    }
     if (ch?.id) {
       lastEditedRef.current = ch.id;
       safeStorageSet(lastEditedKey, ch.id);
@@ -173,14 +218,32 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
   const removeChannel = (idx: number) => {
     const ch = channels[idx];
     const chId = ch?.id || `idx-${idx}`;
-    if (testInFlightRef.current.has(chId) || testing[chId] === "loading") return;
+    if (
+      testInFlightRef.current.has(chId) ||
+      testing[chId] === "loading" ||
+      probeInFlightRef.current.has(chId) ||
+      probingReasoning[chId]
+    ) return;
     const prevTimer = testTimersRef.current.get(chId);
     if (prevTimer) {
       clearTimeout(prevTimer);
       testTimersRef.current.delete(chId);
     }
     testGenRef.current[chId] = (testGenRef.current[chId] || 0) + 1;
+    probeGenRef.current[chId] = (probeGenRef.current[chId] || 0) + 1;
     setTesting((prev) => {
+      if (!(chId in prev)) return prev;
+      const next = { ...prev };
+      delete next[chId];
+      return next;
+    });
+    setProbingReasoning((prev) => {
+      if (!(chId in prev)) return prev;
+      const next = { ...prev };
+      delete next[chId];
+      return next;
+    });
+    setReasoningProbes((prev) => {
       if (!(chId in prev)) return prev;
       const next = { ...prev };
       delete next[chId];
@@ -220,6 +283,45 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
   };
 
   const anyTesting = Object.values(testing).some((s) => s === "loading");
+  const anyProbing = Object.values(probingReasoning).some(Boolean);
+
+  const handleProbeReasoning = async (idx: number) => {
+    const ch = channels[idx];
+    if (!ch || section !== "llm") return;
+    const chId = ch.id || `idx-${idx}`;
+    if (probeInFlightRef.current.has(chId)) return;
+    const gen = (probeGenRef.current[chId] || 0) + 1;
+    probeGenRef.current[chId] = gen;
+    probeInFlightRef.current.add(chId);
+    setProbingReasoning((prev) => ({ ...prev, [chId]: true }));
+    try {
+      const testKeys = (ch.keys || []).map((k: string) => k.trim()).filter(Boolean);
+      const testKey = testKeys[0] || "";
+      const res = await probeChannelReasoning({
+        section: "llm",
+        channel_id: ch.id || "",
+        api_base: ch.api_base || "",
+        api_key: testKey,
+        api_model: ch.model || "",
+        proxy: ch.proxy || "",
+      });
+      if (!mountedRef.current || probeGenRef.current[chId] !== gen) return;
+      setReasoningProbes((prev) => ({ ...prev, [chId]: res }));
+    } catch (e: any) {
+      if (!mountedRef.current || probeGenRef.current[chId] !== gen) return;
+      const detail = e?.message || "思考强度探测失败";
+      setReasoningProbes((prev) => ({
+        ...prev,
+        [chId]: { status: "failed", values: [], requests: 0, detail },
+      }));
+      toast.error(detail);
+    } finally {
+      probeInFlightRef.current.delete(chId);
+      if (mountedRef.current && probeGenRef.current[chId] === gen) {
+        setProbingReasoning((prev) => ({ ...prev, [chId]: false }));
+      }
+    }
+  };
 
   const handleTest = async (idx: number) => {
     const ch = channels[idx];
@@ -306,7 +408,15 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
   };
 
   const handleSave = async () => {
-    if (loadError || saving || savingRef.current || anyTesting || testInFlightRef.current.size > 0) return;
+    if (
+      loadError ||
+      saving ||
+      savingRef.current ||
+      anyTesting ||
+      anyProbing ||
+      testInFlightRef.current.size > 0 ||
+      probeInFlightRef.current.size > 0
+    ) return;
     const saveGeneration = editGenerationRef.current;
     const snapshot = channels;
     const embeddingIdentityChanged =
@@ -355,6 +465,9 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
         const autoOpen = channels.length === 1 || isUnhealthy || isLastEdited;
         const isOpen = expanded[chId] ?? autoOpen;
         const testState = testing[chId];
+        const isProbingReasoning = !!probingReasoning[chId];
+        const probeResult = reasoningProbes[chId] ?? null;
+        const probeDisplay = probeResult ? getReasoningProbeDisplay(probeResult) : null;
         const fieldId = (name: string, keyIndex?: number) =>
           `channel-${section}-${idx}-${name}${keyIndex == null ? "" : `-${keyIndex}`}`;
 
@@ -555,28 +668,61 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
 
                 <div className="flex items-center justify-between pt-2 border-t border-border/50">
                   <Button
+                    type="button"
                     variant="ghost"
                     size="sm"
                     className="text-xs text-red hover:bg-red/10"
                     onClick={() => removeChannel(idx)}
-                    disabled={testState === "loading"}
+                    disabled={testState === "loading" || isProbingReasoning}
                   >
                     <Trash2 size={13} className="mr-1" /> Remove
                   </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="text-xs h-7"
-                    onClick={() => handleTest(idx)}
-                    disabled={testState === "loading"}
-                  >
-                    {testState === "loading" ? <Loader2 size={13} className="mr-1 animate-spin" /> :
-                     testState === "ok" ? <CheckCircle2 size={13} className="mr-1 text-green" /> :
-                     testState === "error" ? <XCircle size={13} className="mr-1 text-red" /> :
-                     <FlaskConical size={13} className="mr-1" />}
-                    Test
-                  </Button>
+                  <div className="flex items-center gap-1.5">
+                    {section === "llm" && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="text-xs h-7"
+                        onClick={() => handleProbeReasoning(idx)}
+                        disabled={isProbingReasoning}
+                        title="通过负对照探测网关是否真实支持 reasoning_effort"
+                      >
+                        {isProbingReasoning ? (
+                          <Loader2 size={13} className="mr-1 animate-spin" />
+                        ) : (
+                          <Sparkles size={13} className="mr-1" />
+                        )}
+                        探测思考
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="text-xs h-7"
+                      onClick={() => handleTest(idx)}
+                      disabled={testState === "loading"}
+                    >
+                      {testState === "loading" ? <Loader2 size={13} className="mr-1 animate-spin" /> :
+                       testState === "ok" ? <CheckCircle2 size={13} className="mr-1 text-green" /> :
+                       testState === "error" ? <XCircle size={13} className="mr-1 text-red" /> :
+                       <FlaskConical size={13} className="mr-1" />}
+                      Test
+                    </Button>
+                  </div>
                 </div>
+                {section === "llm" && probeResult && probeDisplay && (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] pt-1">
+                    <Badge variant="outline" className={cn("text-[10px] font-medium", probeDisplay.className)}>
+                      {probeDisplay.label}
+                    </Badge>
+                    <span className="text-dim break-all">
+                      {probeResult.detail}
+                      {probeResult.requests > 0 ? `（${probeResult.requests} 次请求）` : ""}
+                    </span>
+                  </div>
+                )}
               </CardContent>
             )}
           </Card>
@@ -587,7 +733,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
         <Button variant="outline" size="sm" className="text-xs" onClick={addChannel}>
           <Plus size={14} className="mr-1" /> Add Channel
         </Button>
-        <Button size="sm" className="text-xs" onClick={handleSave} disabled={saving || anyTesting}>
+        <Button size="sm" className="text-xs" onClick={handleSave} disabled={saving || anyTesting || anyProbing}>
           {saving ? <Loader2 size={13} className="mr-1 animate-spin" /> : null}
           Save {section.toUpperCase()} Channels
         </Button>

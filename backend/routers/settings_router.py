@@ -5,7 +5,7 @@ import httpx as _httpx
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from backend.models import (
     LLMChannelConfig, EmbeddingChannelConfig, RerankerChannelConfig,
@@ -563,6 +563,66 @@ async def test_channel(req: TestChannelRequest, user_id: str = Depends(require_o
             return {"ok": False, "error": _redact_probe_error(e, test_api_key, proxy, *(ch.get("keys") or []))}
 
     return {"ok": False, "error": f"Unsupported section: {section}"}
+
+
+class ProbeReasoningRequest(BaseModel):
+    section: str = "llm"
+    channel_id: str = ""
+    api_base: str = ""
+    api_key: str = ""
+    api_model: str = ""
+    proxy: str = ""
+    keys: list[str] = Field(default_factory=list)
+    channel: dict | None = None
+
+
+@router.post("/settings/ai/channels/probe-reasoning")
+async def probe_channel_reasoning(
+    req: ProbeReasoningRequest,
+    user_id: str = Depends(require_owner),
+):
+    from backend.reasoning_probe import probe_reasoning_effort
+
+    section = (req.section or "llm").strip().lower()
+    if section != "llm":
+        raise HTTPException(400, "Reasoning effort probe is only supported for llm channels")
+
+    ch = dict(req.channel) if isinstance(req.channel, dict) else {}
+    if req.channel_id:
+        ch["id"] = req.channel_id
+    if req.api_base:
+        ch["api_base"] = req.api_base
+    if req.api_key:
+        ch["api_key"] = req.api_key
+    if req.keys:
+        ch["keys"] = list(req.keys)
+    if req.api_model:
+        ch["model"] = req.api_model
+        ch["api_model"] = req.api_model
+    if req.proxy:
+        ch["proxy"] = req.proxy
+    ch.setdefault("id", req.channel_id)
+    ch.setdefault("api_base", req.api_base)
+    ch.setdefault("api_key", req.api_key)
+    ch.setdefault("proxy", req.proxy)
+
+    ch = _restore_masked_test_target_urls("llm", ch)
+    try:
+        probe_api_key = _resolve_test_api_key("llm", ch)
+    except _MaskedTestCredentialTargetChange as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    api_base = str(ch.get("api_base") or "").strip()
+    api_model = str(ch.get("model") or ch.get("api_model") or "").strip()
+    proxy = str(ch.get("proxy") or "").strip()
+
+    return await probe_reasoning_effort(
+        api_base=api_base,
+        api_key=probe_api_key,
+        api_model=api_model,
+        proxy=proxy,
+        client_factory=_probe_client,
+    )
 
 
 @router.get("/settings/ai/channels/health")
