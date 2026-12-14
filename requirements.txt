@@ -1,5 +1,5 @@
 # LLM Frameworks
-langchain>=0.3.0
+langchain-core>=0.3.0
 langchain-openai>=0.2.0
 langgraph>=0.2.0
 # Persistent LangGraph checkpointer (resume-interview state survives restarts /

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from enum import Enum
 from typing import Annotated, Any, Literal, TypedDict
+from urllib.parse import urlsplit
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 from backend.model_limits import DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS
 from langgraph.graph import add_messages
@@ -222,6 +223,17 @@ class AlgorithmSolveRequest(BaseModel):
     problem_text: str = Field(min_length=1, max_length=200_000)
     language: str = Field(default="python", min_length=1, max_length=64)
     source_url: str = Field(default="", max_length=2048)
+
+    @field_validator("source_url")
+    @classmethod
+    def validate_source_url(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        parsed = urlsplit(value)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("source_url must use http or https with a valid host")
+        return value
 
 
 class AlgorithmChatRequest(BaseModel):

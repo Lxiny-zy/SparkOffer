@@ -5,6 +5,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from backend.auth import get_current_user, require_owner
+from backend.models import AlgorithmSolveRequest
 from backend.routers import (
     algorithm,
     assistant,
@@ -139,3 +140,41 @@ def test_unfiltered_export_refuses_unbounded_result(
         endpoint(export_request, user_id="validation-user")
 
     assert exc_info.value.status_code == 413
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "javascript:alert(1)",
+        "  JAVASCRIPT:alert(1)  ",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        "file:///etc/passwd",
+        "//evil.example/problem",
+        "https://",
+        "https:///missing-host",
+        "leetcode.cn/problems/two-sum",
+    ],
+)
+def test_algorithm_solve_rejects_unsafe_source_url(client, bad_url):
+    response = client.post(
+        "/api/algorithm/solve",
+        json={"problem_text": "Two Sum", "language": "python", "source_url": bad_url},
+    )
+
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        ("", ""),
+        ("   ", ""),
+        ("  https://leetcode.cn/problems/two-sum/  ", "https://leetcode.cn/problems/two-sum/"),
+        ("HTTP://example.com/problem?id=1", "HTTP://example.com/problem?id=1"),
+    ],
+)
+def test_algorithm_solve_accepts_empty_or_http_source_url(raw_url, expected):
+    req = AlgorithmSolveRequest(problem_text="Two Sum", source_url=raw_url)
+
+    assert req.source_url == expected

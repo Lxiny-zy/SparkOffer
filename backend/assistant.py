@@ -60,6 +60,11 @@ def _get_assistant_turn_lock(user_id: str) -> asyncio.Lock:
         return lock
 
 IDLE_HEARTBEAT_SECONDS = 30
+# Keep the persisted history intact, but bound the history sent to the model.
+# The HTTP history endpoint exposes the same window; loading ``limit=None``
+# here made every old turn part of every prompt and eventually made all later
+# turns fail once the context window was exceeded.
+ASSISTANT_HISTORY_LIMIT = 50
 
 from backend.prompts.assistant import ASSISTANT_SYSTEM_PROMPT as SYSTEM_PROMPT, ASSISTANT_SUMMARY_PROMPT
 
@@ -824,7 +829,7 @@ async def _stream_assistant_chat_unlocked(
 
 **重要：** 你已经了解这位同学的情况，回复时要体现你对 ta 的了解。比如知道 ta 的薄弱点可以主动关心进展，知道 ta 的强项可以适时肯定。不要重复告诉用户你知道他们的画像，自然地融入对话即可。"""
 
-    history = load_history(user_id, limit=None)
+    history = load_history(user_id, limit=ASSISTANT_HISTORY_LIMIT)
     lc_messages = [{"role": "system", "content": dynamic_prompt}]
     lc_messages.extend({"role": m["role"], "content": m["content"]} for m in history)
     lc_messages.append({"role": "user", "content": message})
@@ -864,7 +869,8 @@ async def _stream_assistant_chat_unlocked(
                 full_response = chunk if full_response is None else full_response + chunk
                 if getattr(chunk, "tool_call_chunks", None):
                     has_tool_chunks = True
-                if chunk_reasoning(chunk) and time.monotonic() - last_beat >= 2.0:
+                reasoning = chunk_reasoning(chunk)
+                if reasoning and time.monotonic() - last_beat >= 2.0:
                     last_beat = time.monotonic()
                     yield sse_event({"type": "ping"})
                 token = chunk_text(chunk)
@@ -872,6 +878,12 @@ async def _stream_assistant_chat_unlocked(
                     streamed_content += token
                     last_beat = time.monotonic()
                     yield sse_event({"type": "token", "content": token})
+                elif not reasoning and time.monotonic() - last_beat >= IDLE_HEARTBEAT_SECONDS:
+                    # Some OpenAI-compatible gateways emit transport keepalive chunks
+                    # with neither visible text nor recognized reasoning fields, keeping
+                    # the upstream socket active so iter_chunks_with_idle never fires.
+                    last_beat = time.monotonic()
+                    yield sse_event({"type": "ping"})
         except (ContextBudgetExceeded, AIDeadlineExceeded, asyncio.CancelledError):
             raise
         except Exception as exc:
@@ -901,6 +913,19 @@ async def _stream_assistant_chat_unlocked(
         if len(tool_calls) > MAX_TOOLS_PER_ROUND:
             exhausted = True
             final_content = "本轮请求的工具过多，尚未执行。请缩小查询范围后重试。"
+            yield sse_event({"type": "token", "content": final_content})
+            break
+        # A few OpenAI-compatible gateways have emitted a missing or reused
+        # provider call id.  Do not let that malformed response turn into a
+        # KeyError (or overwrite a sibling result in ``ordered``); tool-call
+        # ids are the protocol key used to pair every tool result.
+        tool_call_ids = [tc.get("id") for tc in tool_calls]
+        if (
+            any(not isinstance(call_id, str) or not call_id.strip() for call_id in tool_call_ids)
+            or len(set(tool_call_ids)) != len(tool_call_ids)
+        ):
+            failures.add("invalid_tool_call")
+            final_content = "模型返回了无效的工具调用，请重试。"
             yield sse_event({"type": "token", "content": final_content})
             break
         lc_messages.append({
@@ -1053,8 +1078,43 @@ _PREF_PATTERNS = [
     (re.compile(r"(温柔|鼓励|委婉).{0,4}(反馈|说|指出)", re.I), "feedback_style", "鼓励型"),
 ]
 
+_PREF_NEGATION_OR_COMPLAINT = re.compile(
+    r"(?:不要|别|不想|不希望|不喜欢|不需要|不必|不能|不该|不太|不够|"
+    r"无需|无须|没必要|并非|并不|不是|不用(?=(?:太|很|这么|那么|"
+    r"简洁|简短|精炼|详细|多说|展开|具体|高|难|困难|提高|加大|"
+    r"低|简单|容易|降低|快|加快|慢|放慢|温柔|鼓励|委婉|直接|直白|"
+    r"重点|专注|集中|多练))|"
+    r"太|过于|过分|过头|这么|那么|老是|总是|每次(?:都)?|一直)"
+)
+_PREF_CLAUSE_BOUNDARY = re.compile(r"[，,。！？!?；;\r\n]")
+
+
+def _is_preference_complaint(text: str, match: re.Match) -> bool:
+    """Keep complaints and explicitly negated requests out of saved preferences.
+
+    These patterns are intentionally conservative: a negative mention is not
+    inverted into the opposite preference because the user may simply be
+    correcting the assistant or describing a one-off response.
+    """
+    start, end = match.span()
+    clause_start = max(
+        (boundary.end() for boundary in _PREF_CLAUSE_BOUNDARY.finditer(text, 0, start)),
+        default=0,
+    )
+    next_boundary = _PREF_CLAUSE_BOUNDARY.search(text, end)
+    clause_end = next_boundary.start() if next_boundary else len(text)
+    clause = text[clause_start:clause_end]
+    local_start = start - clause_start
+    local_end = end - clause_start
+
+    # A short surrounding window catches negation before the trigger (for
+    # example, "太直接地指出") as well as markers between trigger and value
+    # ("回复不要太详细") without letting a separate request clause suppress it.
+    context = clause[max(0, local_start - 8):min(len(clause), local_end + 8)]
+    return bool(_PREF_NEGATION_OR_COMPLAINT.search(context))
+
 _FOCUS_PATTERN = re.compile(
-    r"(?:重点|专注|集中|多练).{0,4}(?:练习|训练|学习|复习|搞定|攻克)\s*(.{2,15})",
+    r"(?:重点|专注|集中|多练)[^，,。！？!?；;\r\n]{0,4}(?:练习|训练|学习|复习|搞定|攻克)\s*([^，,。！？!?；;\r\n]{2,15})",
     re.I,
 )
 
@@ -1070,16 +1130,27 @@ def _extract_and_update_preferences(text: str, user_id: str):
 
         changed = False
 
-        # Simple pattern matching
+        # Only persist a preference when the matching phrase is not negated or
+        # framed as a complaint. Do not translate "don't be so detailed" into
+        # a durable preference for detail; the direction is ambiguous without
+        # an explicit affirmative request.
         for pattern, key, value in _PREF_PATTERNS:
-            if pattern.search(text):
-                if prefs.get(key) != value:
-                    prefs[key] = value
-                    changed = True
-                    logger.info(f"Preference updated: {key}={value} for user {user_id}")
+            match = next(
+                (candidate for candidate in pattern.finditer(text)
+                 if not _is_preference_complaint(text, candidate)),
+                None,
+            )
+            if match and prefs.get(key) != value:
+                prefs[key] = value
+                changed = True
+                logger.info(f"Preference updated: {key}={value} for user {user_id}")
 
         # Focus topic extraction
-        match = _FOCUS_PATTERN.search(text)
+        match = next(
+            (candidate for candidate in _FOCUS_PATTERN.finditer(text)
+             if not _is_preference_complaint(text, candidate)),
+            None,
+        )
         if match:
             topic = match.group(1).strip().rstrip("的吧呢呀哦嘛吗了")
             if topic and topic not in prefs.get("focus_topics", []):

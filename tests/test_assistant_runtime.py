@@ -91,6 +91,31 @@ def test_excessive_fanout_executes_nothing(monkeypatch, isolated_assistant):
     assert collect()[-1]["status"] == "budget_exhausted"
 
 
+@pytest.mark.parametrize(
+    "tool_call_chunks",
+    [
+        [{"name": "check_profile", "args": "{}", "id": None, "index": 0}],
+        [
+            {"name": "check_profile", "args": "{}", "id": "same", "index": 0},
+            {"name": "check_profile", "args": "{}", "id": "same", "index": 1},
+        ],
+    ],
+)
+def test_malformed_provider_tool_ids_fail_cleanly(
+    monkeypatch, isolated_assistant, tool_call_chunks
+):
+    model = Model([AIMessageChunk(content="", tool_call_chunks=tool_call_chunks)])
+    monkeypatch.setattr(assistant, "get_langchain_llm", lambda: model)
+    async def forbidden(*_args):
+        pytest.fail("malformed provider calls must not execute")
+    monkeypatch.setattr(assistant, "_execute_tool", forbidden)
+
+    events = collect()
+
+    assert events[-1]["status"] == "failed"
+    assert any("无效的工具调用" in event.get("content", "") for event in events)
+
+
 def test_final_summary_cannot_restart_the_tool_loop(monkeypatch, isolated_assistant):
     model = Model([calls(), calls(), calls(), calls()])
     monkeypatch.setattr(assistant, "get_langchain_llm", lambda: model)
@@ -172,3 +197,18 @@ def test_output_reserve_never_creates_a_fictitious_input_budget(monkeypatch):
     assert ca.resolve_input_budget(reserve_output=2500) == 500
     with pytest.raises(ca.ContextBudgetExceeded):
         ca.resolve_input_budget(reserve_output=4000)
+
+
+def test_assistant_model_history_uses_bounded_window(monkeypatch, isolated_assistant):
+    seen = []
+
+    def load_history(user_id, *, limit):
+        seen.append((user_id, limit))
+        return []
+
+    model = Model([AIMessageChunk(content="done")])
+    monkeypatch.setattr("backend.storage.assistant_chats.load_history", load_history)
+    monkeypatch.setattr(assistant, "get_langchain_llm", lambda: model)
+
+    assert collect()[-1]["status"] == "completed"
+    assert seen == [("u1", assistant.ASSISTANT_HISTORY_LIMIT)]
