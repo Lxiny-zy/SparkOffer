@@ -885,7 +885,8 @@ async def _rerank_if_available(
             return chunks, "off"
         return chunks, "degraded"
 
-    if len(rankings) < len(effective):
+    partial_failure = len(rankings) < len(effective)
+    if partial_failure:
         logger.warning(
             "Reranker fused %d/%d sub-queries; the rest failed or were unavailable",
             len(rankings), len(effective),
@@ -896,4 +897,4 @@ async def _rerank_if_available(
     # pre-rerank position at the tail rather than being silently discarded.
     seen = set(fused)
     fused.extend(c for c in chunks if c not in seen)
-    return fused, "applied"
+    return fused, ("degraded" if partial_failure else "applied")

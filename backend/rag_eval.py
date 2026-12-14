@@ -33,7 +33,7 @@ from langchain_core.messages import HumanMessage
 from backend.vector_store.base import _cosine_similarity
 from backend.rag_metrics import _average_precision, _embed_unique
 from backend.indexer import (
-    get_topic_map, _build_nodes,
+    get_topic_map, _build_nodes, _extract_node_lineage,
 )
 from backend.rag_ids import stable_chunk_id
 from backend.rag_eval_retrievers import (
@@ -224,10 +224,10 @@ class EvalSummary:
 # ── small helpers ──
 
 def _normalize_header(meta: dict) -> str:
-    """Mirror indexer.retrieve_topic_context_with_scores header normalization so
+    """Mirror indexer._extract_node_lineage header normalization so
     gold-node identity matches retrieved-chunk identity exactly."""
-    raw = (meta.get("header_path") or "").strip("/")
-    return raw.replace("/", " > ") if raw else ""
+    _, header_path = _extract_node_lineage(type("_MetaNode", (), {"metadata": meta or {}})())
+    return header_path
 
 
 def _cos(a: np.ndarray | None, b: np.ndarray | None) -> float:

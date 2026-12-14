@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -11,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from backend.eval.lexical import BM25
+from backend.eval.lexical import BM25, tokens as lexical_tokens
 
 # A corpus larger than these bounds falls back to dense retrieval rather than
 # risking unbounded transient or resident memory on the shared 2C2G deployment.
@@ -93,23 +94,88 @@ class SharedOverlayLexicalIndex:
     ) -> list[tuple[int, str, float]]:
         if top_k <= 0:
             return []
-        hits: list[tuple[int, str, float]] = []
+        query_tokens = set(lexical_tokens(query))
+        if not query_tokens:
+            return []
+
+        seed_bm25 = (
+            self.seed.bm25
+            if self.seed is not None and self.seed.chunks
+            else None
+        )
+        overlay_bm25 = (
+            self.overlay.bm25
+            if self.overlay.bm25 is not None and self.overlay.chunks
+            else None
+        )
         seed_len = len(self.seed.chunks) if self.seed is not None else 0
-        if self.seed is not None and self.seed.chunks:
-            for index, score in self.seed.bm25.search(
-                query,
-                top_k=top_k,
-                min_score=min_score,
-                excluded_indices=self.excluded_seed_indices,
+        valid_excluded = (
+            frozenset(i for i in self.excluded_seed_indices if 0 <= i < seed_len)
+            if seed_bm25 is not None
+            else frozenset()
+        )
+        visible_seed_count = (
+            len(seed_bm25.documents) - len(valid_excluded)
+            if seed_bm25 is not None
+            else 0
+        )
+        overlay_count = len(overlay_bm25.documents) if overlay_bm25 is not None else 0
+        total_n = visible_seed_count + overlay_count
+        if total_n <= 0:
+            return []
+
+        seed_total_length = (
+            sum(seed_bm25.lengths) - sum(seed_bm25.lengths[i] for i in valid_excluded)
+            if seed_bm25 is not None
+            else 0
+        )
+        overlay_total_length = (
+            sum(overlay_bm25.lengths) if overlay_bm25 is not None else 0
+        )
+        avg_length = (seed_total_length + overlay_total_length) / max(1, total_n)
+        avg_denom = max(1, avg_length)
+
+        idf: dict[str, float] = {}
+        for token in query_tokens:
+            seed_df = seed_bm25.df.get(token, 0) if seed_bm25 is not None else 0
+            if valid_excluded and seed_df:
+                excluded_df = sum(
+                    1 for i in valid_excluded if token in seed_bm25.documents[i]
+                )
+                seed_df = max(0, seed_df - excluded_df)
+            overlay_df = overlay_bm25.df.get(token, 0) if overlay_bm25 is not None else 0
+            combined_df = seed_df + overlay_df
+            idf[token] = math.log(
+                1 + (total_n - combined_df + 0.5) / (combined_df + 0.5)
+            )
+
+        hits: list[tuple[int, str, float]] = []
+        if seed_bm25 is not None:
+            for index, (document, length) in enumerate(
+                zip(seed_bm25.documents, seed_bm25.lengths)
             ):
-                hits.append((index, self.seed.chunk_keys[index], score))
-        if self.overlay.bm25 is not None and self.overlay.chunks:
-            for index, score in self.overlay.bm25.search(
-                query,
-                top_k=top_k,
-                min_score=min_score,
+                if index in valid_excluded:
+                    continue
+                score = 0.0
+                norm = 1.2 * (0.25 + 0.75 * length / avg_denom)
+                for token in query_tokens:
+                    frequency = document.get(token, 0)
+                    if frequency:
+                        score += idf[token] * frequency * 2.2 / (frequency + norm)
+                if score > 0 and score >= min_score:
+                    hits.append((index, self.seed.chunk_keys[index], score))
+        if overlay_bm25 is not None:
+            for index, (document, length) in enumerate(
+                zip(overlay_bm25.documents, overlay_bm25.lengths)
             ):
-                hits.append((seed_len + index, self.overlay.chunk_keys[index], score))
+                score = 0.0
+                norm = 1.2 * (0.25 + 0.75 * length / avg_denom)
+                for token in query_tokens:
+                    frequency = document.get(token, 0)
+                    if frequency:
+                        score += idf[token] * frequency * 2.2 / (frequency + norm)
+                if score > 0 and score >= min_score:
+                    hits.append((seed_len + index, self.overlay.chunk_keys[index], score))
         hits.sort(key=lambda item: (-item[2], item[0]))
         return hits[:top_k]
 
@@ -422,6 +488,8 @@ def _build_shared_view(
 def _store_seed_entry(dir_name: str, seed_id: str, seed_entry: _SeedLexicalEntry, now: float) -> None:
     key = (dir_name, seed_id)
     with _cache_lock:
+        for stale_key in [k for k in _seed_cache if k[0] == dir_name and k[1] != seed_id]:
+            _seed_cache.pop(stale_key, None)
         _seed_cache[key] = (now + BM25_CACHE_TTL_SECONDS, seed_entry)
         _seed_cache.move_to_end(key)
         cached_chars = sum(item[1].text_chars for item in _seed_cache.values())

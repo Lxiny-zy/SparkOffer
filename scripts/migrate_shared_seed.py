@@ -538,6 +538,9 @@ def materialize_shared_user(user_id: str) -> dict:
             if d.is_dir() and not d.is_symlink() and not d.name.startswith(".")
         )
 
+    backup_dir = user_root / f"knowledge.pre_materialize_{stamp}"
+    moved_aside = False
+    swapped = False
     copied_files = 0
     try:
         for dir_name in sorted(dir_names):
@@ -552,15 +555,26 @@ def materialize_shared_user(user_id: str) -> dict:
                 shutil.copy2(src_path, dst)
                 copied_files += 1
 
-        # Remove marker before swapping staging into knowledge/.
-        seed_knowledge._marker_path(user_id).unlink(missing_ok=True)
-        if user_knowledge.is_dir():
-            shutil.rmtree(user_knowledge)
+        # Move existing knowledge/ aside, swap staging into place first, and only
+        # unlink the shared-seed marker after the swap succeeds.
+        if user_knowledge.exists():
+            os.replace(user_knowledge, backup_dir)
+            moved_aside = True
         os.replace(staging, user_knowledge)
+        swapped = True
+        seed_knowledge._marker_path(user_id).unlink(missing_ok=True)
     except Exception:
+        if swapped:
+            if moved_aside and backup_dir.exists():
+                shutil.rmtree(user_knowledge, ignore_errors=True)
+                os.replace(backup_dir, user_knowledge)
+        elif moved_aside and backup_dir.exists() and not user_knowledge.exists():
+            os.replace(backup_dir, user_knowledge)
         shutil.rmtree(staging, ignore_errors=True)
         raise
 
+    if moved_aside:
+        shutil.rmtree(backup_dir, ignore_errors=True)
     shutil.rmtree(overlay_root, ignore_errors=True)
     shutil.rmtree(user_root / seed_knowledge._STATE_DIR, ignore_errors=True)
 

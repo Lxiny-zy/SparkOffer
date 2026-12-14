@@ -84,7 +84,7 @@ def test_partial_failure_still_fuses_what_succeeded(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         ranked, status = _run(["good", "boom"], ["a", "b", "c"], concurrency=2)
 
-    assert status == "applied"
+    assert status == "degraded"
     assert ranked == ["c", "b", "a"]
     assert any("fused 1/2" in r.getMessage() for r in caplog.records)
 

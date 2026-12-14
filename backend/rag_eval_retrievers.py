@@ -172,7 +172,7 @@ async def retrieve_for_evaluation(
                 fallback_query=fallback_query,
                 per_query_top_k=retrieval_config["per_query_top_k"],
                 sparse_top_k=retrieval_config.get("sparse_top_k"),
-                final_top_n=retrieval_config["final_top_n"],
+                final_top_n=max(int(retrieval_config["final_top_n"]), int(k)),
                 timeout=retrieval_config["per_query_timeout"],
                 embed_concurrency=retrieval_config["embed_concurrency"],
                 dedup_threshold=retrieval_config["dedup_threshold"],

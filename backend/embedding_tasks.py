@@ -369,6 +369,8 @@ class EmbeddingTaskQueue:
 
     def __init__(self, max_workers: int = 2, max_queue_size: int = 100):
         self._queue: asyncio.PriorityQueue = None  # Initialized lazily
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._state_lock = threading.RLock()
         self._active_tasks: set[str] = set()
         self._pending_ids: set[str] = set()
         # Latest coalesced rerun per task id. Rebuild requests arriving while a
@@ -418,12 +420,14 @@ class EmbeddingTaskQueue:
 
     async def start(self):
         """Start background workers."""
-        if self._started:
-            return
-        if self._stopping:
-            raise RuntimeError("Embedding task queue is still stopping")
-        self._queue = asyncio.PriorityQueue(maxsize=self._max_queue_size)
-        self._started = True
+        with self._state_lock:
+            if self._started:
+                return
+            if self._stopping:
+                raise RuntimeError("Embedding task queue is still stopping")
+            self._loop = asyncio.get_running_loop()
+            self._queue = asyncio.PriorityQueue(maxsize=self._max_queue_size)
+            self._started = True
         for i in range(self._max_workers):
             worker = asyncio.create_task(self._worker(f"embed-worker-{i}"))
             self._workers.append(worker)
@@ -431,17 +435,19 @@ class EmbeddingTaskQueue:
 
     async def stop(self):
         """Gracefully stop workers."""
-        if self._stopping:
-            return
-        self._stopping = True
+        with self._state_lock:
+            if self._stopping:
+                return
+            self._stopping = True
         completed = False
         try:
-            abandoned_ids = (
-                set(self._pending_ids)
-                | set(self._active_tasks)
-                | set(self._followup_tasks)
-            )
-            self._started = False
+            with self._state_lock:
+                abandoned_ids = (
+                    set(self._pending_ids)
+                    | set(self._active_tasks)
+                    | set(self._followup_tasks)
+                )
+                self._started = False
             workers = list(self._workers)
             background = list(self._bg_tasks)
             for worker in workers:
@@ -473,16 +479,19 @@ class EmbeddingTaskQueue:
 
             for task_id in abandoned_ids:
                 self._mark_abandoned(task_id, "Embedding task queue stopped")
-            self._pending_ids.clear()
-            self._active_tasks.clear()
-            self._followup_tasks.clear()
-            self._queue = None
+            with self._state_lock:
+                self._pending_ids.clear()
+                self._active_tasks.clear()
+                self._followup_tasks.clear()
+                self._queue = None
+                self._loop = None
             completed = True
         finally:
             # If stop itself is cancelled, keep start blocked: detached sync
             # executions may still be running and cannot safely overlap a restart.
             if completed:
-                self._stopping = False
+                with self._state_lock:
+                    self._stopping = False
 
     @property
     def is_stopping(self) -> bool:
@@ -507,10 +516,10 @@ class EmbeddingTaskQueue:
         Optional metadata (user_id / topic / label / file_count) is surfaced via
         get_status() / list_statuses() so UI can poll progress.
         """
-        if self._stopping:
-            self._stats["dropped"] += 1
-            logger.warning("Embedding task queue is stopping, rejecting: %s", task_id)
-            return False
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
 
         task = EmbeddingTask(
             priority=priority.value,
@@ -527,64 +536,158 @@ class EmbeddingTaskQueue:
             # the worker would be too late — that context belongs to startup.
             origin_request_id=request_context.get_request_id(),
         )
-        if task_id in self._pending_ids or task_id in self._active_tasks:
-            if not coalesce:
-                logger.debug(f"Embedding task deduplicated: {task_id}")
-                return False
-            previous = self._followup_tasks.get(task_id)
-            if previous is not None:
-                # A force request is sticky; a later ordinary edit must not
-                # downgrade the already-requested full rebuild.
-                if (
-                    "force_invalidate" in task.kwargs
-                    or "force_invalidate" in previous.kwargs
-                ):
-                    task.kwargs["force_invalidate"] = bool(
-                        task.kwargs.get("force_invalidate")
-                        or previous.kwargs.get("force_invalidate")
-                    )
-            self._followup_tasks[task_id] = task
-            logger.info("Embedding task follow-up coalesced: %s", task_id)
-            return True
+        queue_full_dropped = False
+        marshal_loop: asyncio.AbstractEventLoop | None = None
+        should_auto_start = False
 
-        queue_full = self._queue.full() if self._started else (
-            self._max_queue_size > 0
-            and len(self._pending_ids) >= self._max_queue_size
-        )
-        if queue_full:
-            self._stats["dropped"] += 1
+        with self._state_lock:
+            if self._stopping:
+                self._stats["dropped"] += 1
+                logger.warning("Embedding task queue is stopping, rejecting: %s", task_id)
+                return False
+
+            if task_id in self._pending_ids or task_id in self._active_tasks:
+                if not coalesce:
+                    logger.debug(f"Embedding task deduplicated: {task_id}")
+                    return False
+                previous = self._followup_tasks.get(task_id)
+                if previous is not None:
+                    # A force request is sticky; a later ordinary edit must not
+                    # downgrade the already-requested full rebuild.
+                    if (
+                        "force_invalidate" in task.kwargs
+                        or "force_invalidate" in previous.kwargs
+                    ):
+                        task.kwargs["force_invalidate"] = bool(
+                            task.kwargs.get("force_invalidate")
+                            or previous.kwargs.get("force_invalidate")
+                        )
+                self._followup_tasks[task_id] = task
+                logger.info("Embedding task follow-up coalesced: %s", task_id)
+                return True
+
+            if not self._started and running_loop is None:
+                self._stats["dropped"] += 1
+                logger.warning(
+                    "Embedding task queue not started and no running event loop, rejecting: %s",
+                    task_id,
+                )
+                return False
+
+            target_loop = self._loop
+            on_queue_loop = (
+                self._started
+                and self._queue is not None
+                and (target_loop is None or running_loop is target_loop)
+            )
+            if on_queue_loop and self._queue is not None:
+                queue_full = self._queue.full()
+            else:
+                queue_full = (
+                    self._max_queue_size > 0
+                    and len(self._pending_ids) >= self._max_queue_size
+                )
+            if queue_full:
+                self._stats["dropped"] += 1
+                queue_full_dropped = True
+            else:
+                # Reserve dedup id + publish a pending status synchronously, even when the
+                # loop isn't up yet — otherwise concurrent submits in the startup window
+                # would each enqueue a duplicate and get_status() would return None.
+                self._pending_ids.add(task_id)
+                self._statuses[task_id] = TaskStatus(
+                    task_id=task_id, user_id=user_id, topic=topic, label=label,
+                    state="pending", submitted_at=time.time(),
+                    file_count=file_count, message="队列中，等待执行",
+                )
+                self._gc_statuses()
+
+                if self._started:
+                    if on_queue_loop and self._queue is not None:
+                        try:
+                            self._queue.put_nowait(task)
+                        except asyncio.QueueFull:
+                            self._pending_ids.discard(task_id)
+                            self._statuses.pop(task_id, None)
+                            self._stats["dropped"] += 1
+                            queue_full_dropped = True
+                    elif target_loop is not None and not target_loop.is_closed():
+                        marshal_loop = target_loop
+                    else:
+                        self._pending_ids.discard(task_id)
+                        self._statuses.pop(task_id, None)
+                        self._stats["dropped"] += 1
+                        logger.warning(
+                            "Embedding task queue loop unavailable, rejecting: %s",
+                            task_id,
+                        )
+                        return False
+                else:
+                    should_auto_start = True
+
+        if queue_full_dropped:
             logger.warning(f"Embedding task queue full, dropping: {task_id}")
             self._record_durable_failure(task, "队列已满，重建任务未入队")
             return False
-        # Reserve dedup id + publish a pending status synchronously, even when the
-        # loop isn't up yet — otherwise concurrent submits in the startup window
-        # would each enqueue a duplicate and get_status() would return None.
-        self._pending_ids.add(task_id)
-        self._statuses[task_id] = TaskStatus(
-            task_id=task_id, user_id=user_id, topic=topic, label=label,
-            state="pending", submitted_at=time.time(),
-            file_count=file_count, message="队列中，等待执行",
-        )
-        self._gc_statuses()
 
-        if self._started:
-            self._queue.put_nowait(task)
-        else:
+        if marshal_loop is not None:
+            try:
+                marshal_loop.call_soon_threadsafe(self._enqueue_on_loop, task)
+            except RuntimeError:
+                with self._state_lock:
+                    self._pending_ids.discard(task_id)
+                    self._statuses.pop(task_id, None)
+                    self._stats["dropped"] += 1
+                logger.warning(
+                    "Embedding task queue loop closed while marshaling: %s",
+                    task_id,
+                )
+                return False
+        elif should_auto_start:
             # Loop not started yet: start it, then enqueue this exact task.
             self._track(self._auto_start_and_enqueue(task))
         return True
+
+    def _enqueue_on_loop(self, task: "EmbeddingTask") -> None:
+        """Enqueue a cross-thread submitted task on the queue's owning event loop."""
+        queue_full = False
+        stopped = False
+        with self._state_lock:
+            if not self._started or self._queue is None:
+                self._pending_ids.discard(task.task_id)
+                stopped = True
+            else:
+                try:
+                    self._queue.put_nowait(task)
+                except asyncio.QueueFull:
+                    self._pending_ids.discard(task.task_id)
+                    self._stats["dropped"] += 1
+                    self._update_status(
+                        task.task_id, state="failed",
+                        finished_at=time.time(), error="队列已满",
+                    )
+                    queue_full = True
+        if stopped:
+            self._mark_abandoned(task.task_id, "Embedding task queue stopped")
+        elif queue_full:
+            logger.warning("Embedding task queue full, dropping: %s", task.task_id)
+            self._record_durable_failure(task, "队列已满，重建任务未入队")
+            if task.task_id.startswith("insert:"):
+                _recover_lost_insert(task.topic, task.user_id)
 
     async def _auto_start_and_enqueue(self, task: "EmbeddingTask"):
         try:
             await self.start()
             self._queue.put_nowait(task)
         except asyncio.CancelledError:
-            self._pending_ids.discard(task.task_id)
+            with self._state_lock:
+                self._pending_ids.discard(task.task_id)
             self._mark_abandoned(task.task_id, "Embedding task enqueue cancelled")
             raise
         except asyncio.QueueFull:
-            self._pending_ids.discard(task.task_id)
-            self._stats["dropped"] += 1
+            with self._state_lock:
+                self._pending_ids.discard(task.task_id)
+                self._stats["dropped"] += 1
             logger.warning(f"Embedding task queue full, dropping: {task.task_id}")
             self._record_durable_failure(task, "队列已满，重建任务未入队")
             if task.task_id.startswith("insert:"):
@@ -592,7 +695,8 @@ class EmbeddingTaskQueue:
             self._update_status(task.task_id, state="failed",
                                 finished_at=time.time(), error="队列已满")
         except Exception:
-            self._pending_ids.discard(task.task_id)
+            with self._state_lock:
+                self._pending_ids.discard(task.task_id)
             self._mark_abandoned(task.task_id, "Embedding task enqueue failed")
             raise
 
@@ -601,32 +705,35 @@ class EmbeddingTaskQueue:
         try:
             await self._queue.put(task)
         except asyncio.CancelledError:
-            self._pending_ids.discard(task.task_id)
+            with self._state_lock:
+                self._pending_ids.discard(task.task_id)
             self._mark_abandoned(task.task_id, "Follow-up enqueue cancelled")
             raise
         except Exception:
-            self._pending_ids.discard(task.task_id)
+            with self._state_lock:
+                self._pending_ids.discard(task.task_id)
             self._mark_abandoned(task.task_id, "Follow-up enqueue failed")
             raise
 
     def _promote_followup(self, task_id: str) -> None:
         """Move a coalesced rerun into the queue after a terminal attempt."""
-        if not self._started:
-            return
-        followup = self._followup_tasks.pop(task_id, None)
-        if followup is None:
-            return
-        self._pending_ids.add(task_id)
-        self._statuses[task_id] = TaskStatus(
-            task_id=task_id,
-            user_id=followup.user_id,
-            topic=followup.topic,
-            label=followup.label,
-            state="pending",
-            submitted_at=time.time(),
-            file_count=followup.file_count,
-            message="Source changed; follow-up rebuild queued",
-        )
+        with self._state_lock:
+            if not self._started:
+                return
+            followup = self._followup_tasks.pop(task_id, None)
+            if followup is None:
+                return
+            self._pending_ids.add(task_id)
+            self._statuses[task_id] = TaskStatus(
+                task_id=task_id,
+                user_id=followup.user_id,
+                topic=followup.topic,
+                label=followup.label,
+                state="pending",
+                submitted_at=time.time(),
+                file_count=followup.file_count,
+                message="Source changed; follow-up rebuild queued",
+            )
         self._track(self._enqueue_when_space(followup))
 
     def _track(self, coro) -> asyncio.Task:
@@ -658,22 +765,27 @@ class EmbeddingTaskQueue:
             task.exception()
 
     def _mark_abandoned(self, task_id: str, error: str) -> None:
-        status = self._statuses.get(task_id)
-        if status is None or status.state not in {"pending", "running"}:
-            return
-        self._update_status(
-            task_id,
-            state="failed",
-            finished_at=time.time(),
-            error=error,
-            message=error,
-        )
-        if task_id.startswith("insert:") and status.user_id and status.topic:
-            _recover_lost_insert(status.topic, status.user_id, enqueue=False)
+        recover_args: tuple[str, str] | None = None
+        with self._state_lock:
+            status = self._statuses.get(task_id)
+            if status is None or status.state not in {"pending", "running"}:
+                return
+            self._update_status(
+                task_id,
+                state="failed",
+                finished_at=time.time(),
+                error=error,
+                message=error,
+            )
+            if task_id.startswith("insert:") and status.user_id and status.topic:
+                recover_args = (status.topic, status.user_id)
+        if recover_args is not None:
+            _recover_lost_insert(recover_args[0], recover_args[1], enqueue=False)
 
     def _spawn_retry(self, task: EmbeddingTask, delay: float):
         """Reserve the dedup id and schedule a delayed re-enqueue off the worker."""
-        self._pending_ids.add(task.task_id)
+        with self._state_lock:
+            self._pending_ids.add(task.task_id)
         self._track(self._schedule_retry(task, delay))
 
     async def _schedule_retry(self, task: EmbeddingTask, delay: float):
@@ -687,17 +799,20 @@ class EmbeddingTaskQueue:
         try:
             await asyncio.sleep(delay)
         except asyncio.CancelledError:
-            self._pending_ids.discard(task.task_id)
+            with self._state_lock:
+                self._pending_ids.discard(task.task_id)
             raise
         if not self._started:
-            self._pending_ids.discard(task.task_id)
+            with self._state_lock:
+                self._pending_ids.discard(task.task_id)
             self._mark_abandoned(task.task_id, "Embedding task queue stopped")
             return
         try:
             self._queue.put_nowait(task)
         except asyncio.QueueFull:
-            self._pending_ids.discard(task.task_id)
-            self._stats["dropped"] += 1
+            with self._state_lock:
+                self._pending_ids.discard(task.task_id)
+                self._stats["dropped"] += 1
             logger.warning(f"Embedding task queue full, dropping retry: {task.task_id}")
             self._record_durable_failure(task, "队列已满，重建重试已丢弃")
             if task.task_id.startswith("insert:"):
@@ -718,11 +833,12 @@ class EmbeddingTaskQueue:
             except asyncio.CancelledError:
                 break
 
-            self._pending_ids.discard(task.task_id)
-            self._active_tasks.add(task.task_id)
-            self._update_status(task.task_id,
-                                state="running", started_at=time.time(),
-                                message="正在执行")
+            with self._state_lock:
+                self._pending_ids.discard(task.task_id)
+                self._active_tasks.add(task.task_id)
+                self._update_status(task.task_id,
+                                    state="running", started_at=time.time(),
+                                    message="正在执行")
 
             # Re-bind the queueing request's correlation context for the whole
             # attempt. Everything downstream inherits it: _execute_task's retry /
@@ -745,12 +861,14 @@ class EmbeddingTaskQueue:
                                     finished_at=time.time(), error=_public_task_error(e))
             finally:
                 request_context.unbind(tokens)
-                self._active_tasks.discard(task.task_id)
+                with self._state_lock:
+                    self._active_tasks.discard(task.task_id)
+                    still_pending = task.task_id in self._pending_ids
                 self._queue.task_done()
                 # A retry reserves pending_ids. Only promote a dirty rerun once
                 # the current attempt is terminal; otherwise it would run in
                 # parallel with its retry under the same id.
-                if task.task_id not in self._pending_ids:
+                if not still_pending:
                     self._promote_followup(task.task_id)
                 self._gc_statuses()
 
@@ -773,7 +891,8 @@ class EmbeddingTaskQueue:
                                     message=f"嵌入任务队列熔断中（近期连续失败），{backoff:.0f}s 后重试")
                 self._spawn_retry(task, backoff)
             else:
-                self._stats["failed"] += 1
+                with self._state_lock:
+                    self._stats["failed"] += 1
                 logger.warning(f"Task {task.task_id} exhausted retries (circuit open)")
                 self._record_durable_failure(
                     task, "嵌入任务连续失败触发队列熔断，重建任务已耗尽重试"
@@ -796,7 +915,8 @@ class EmbeddingTaskQueue:
                 await asyncio.shield(execution)
 
             cb.record_success(permit)
-            self._stats["completed"] += 1
+            with self._state_lock:
+                self._stats["completed"] += 1
             logger.debug(f"Embedding task completed: {task.task_id}")
             self._update_status(task.task_id, state="completed",
                                 finished_at=time.time(), message="完成")
@@ -806,10 +926,10 @@ class EmbeddingTaskQueue:
             raise
         except Exception as e:
             from backend.embedding_router import InvalidEmbedding
-            from backend.indexer import IndexSnapshotChanged
+            from backend.indexer import IndexNotReady, IndexSnapshotChanged
 
             is_local_state_error = (
-                isinstance(e, (ValueError, FileNotFoundError, IndexSnapshotChanged))
+                isinstance(e, (ValueError, FileNotFoundError, IndexSnapshotChanged, IndexNotReady))
                 and not isinstance(e, InvalidEmbedding)
             )
             if is_local_state_error:
@@ -817,7 +937,23 @@ class EmbeddingTaskQueue:
             else:
                 cb.record_failure(permit)
 
-            if isinstance(e, IndexSnapshotChanged) and task.task_id in self._followup_tasks:
+            if isinstance(e, IndexNotReady) and task.task_id.startswith("insert:"):
+                logger.info(
+                    "Embedding task %s index not ready (%s); recovering via rebuild without retries",
+                    task.task_id, _redact_task_error(e),
+                )
+                _recover_lost_insert(task.topic, task.user_id)
+                self._update_status(
+                    task.task_id,
+                    state="completed",
+                    finished_at=time.time(),
+                    message="基础索引未就绪，已转为后台重建",
+                )
+                return
+
+            with self._state_lock:
+                has_followup = task.task_id in self._followup_tasks
+            if isinstance(e, IndexSnapshotChanged) and has_followup:
                 logger.info(
                     "Embedding task %s snapshot changed with follow-up pending; skipping stale retry",
                     task.task_id,
@@ -827,7 +963,8 @@ class EmbeddingTaskQueue:
             redacted_err = _redact_task_error(e)
             if task.retry_count < task.max_retries:
                 task.retry_count += 1
-                self._stats["retried"] += 1
+                with self._state_lock:
+                    self._stats["retried"] += 1
                 # Exponential backoff: 2s, 4s, 8s. Computed from retry_count-1
                 # because retry_count was just incremented above (so the first
                 # retry waits 2s, not 4s).
@@ -844,7 +981,8 @@ class EmbeddingTaskQueue:
                 )
                 self._spawn_retry(task, backoff)
             else:
-                self._stats["failed"] += 1
+                with self._state_lock:
+                    self._stats["failed"] += 1
                 logger.error(
                     "Embedding task %s permanently failed after %d retries: %s",
                     task.task_id, task.max_retries, redacted_err,
@@ -856,10 +994,14 @@ class EmbeddingTaskQueue:
                                     finished_at=time.time(), error=_public_task_error(e))
 
     def get_stats(self) -> dict:
+        with self._state_lock:
+            q = self._queue
+            stats_copy = dict(self._stats)
+            active_count = len(self._active_tasks)
         return {
-            **self._stats,
-            "queue_size": self._queue.qsize() if self._queue else 0,
-            "active": len(self._active_tasks),
+            **stats_copy,
+            "queue_size": q.qsize() if q else 0,
+            "active": active_count,
             "circuit_state": _circuit_breaker.state.value,
             "queue_circuit_state": _queue_circuit_breaker.state.value,
         }
@@ -868,12 +1010,13 @@ class EmbeddingTaskQueue:
 
     def _update_status(self, task_id: str, **patch):
         """Apply attribute updates to a TaskStatus entry if present."""
-        st = self._statuses.get(task_id)
-        if st is None:
-            return
-        for k, v in patch.items():
-            if hasattr(st, k):
-                setattr(st, k, v)
+        with self._state_lock:
+            st = self._statuses.get(task_id)
+            if st is None:
+                return
+            for k, v in patch.items():
+                if hasattr(st, k):
+                    setattr(st, k, v)
 
     def set_progress(self, task_id: str, done: int, total: int):
         """Report embedding progress for a running task (called from the build thread).
@@ -882,13 +1025,14 @@ class EmbeddingTaskQueue:
         progress bar instead of just an elapsed timer. Also refreshes `message`
         so even a text-only client shows forward movement.
         """
-        st = self._statuses.get(task_id)
-        if st is None:
-            return
-        st.progress_done = done
-        st.progress_total = total
-        if total > 0:
-            st.message = f"嵌入向量 {done}/{total}"
+        with self._state_lock:
+            st = self._statuses.get(task_id)
+            if st is None:
+                return
+            st.progress_done = done
+            st.progress_total = total
+            if total > 0:
+                st.message = f"嵌入向量 {done}/{total}"
 
     def _gc_statuses(self, *, force: bool = False):
         """Drop finished statuses older than retention window to bound memory.
@@ -897,26 +1041,29 @@ class EmbeddingTaskQueue:
         from submit() (new task arriving) and from worker (task completing) so
         long-idle queues don't permanently leak status entries.
         """
-        now = time.time()
-        if not force and now - self._last_gc_at < 60.0:
-            return
-        self._last_gc_at = now
-        cutoff = now - self._status_retention
-        stale = [
-            tid for tid, st in self._statuses.items()
-            if st.state in ("completed", "failed") and st.finished_at and st.finished_at < cutoff
-        ]
-        for tid in stale:
-            self._statuses.pop(tid, None)
+        with self._state_lock:
+            now = time.time()
+            if not force and now - self._last_gc_at < 60.0:
+                return
+            self._last_gc_at = now
+            cutoff = now - self._status_retention
+            stale = [
+                tid for tid, st in self._statuses.items()
+                if st.state in ("completed", "failed") and st.finished_at and st.finished_at < cutoff
+            ]
+            for tid in stale:
+                self._statuses.pop(tid, None)
 
     def get_status(self, task_id: str) -> "TaskStatus | None":
-        return self._statuses.get(task_id)
+        with self._state_lock:
+            return self._statuses.get(task_id)
 
     def list_statuses(self, user_id: str | None = None,
                       task_id_prefix: str | None = None,
                       limit: int = 50) -> list["TaskStatus"]:
         """Return statuses optionally filtered by user / id prefix, newest first."""
-        items = list(self._statuses.values())
+        with self._state_lock:
+            items = list(self._statuses.values())
         if user_id:
             items = [s for s in items if s.user_id == user_id]
         if task_id_prefix:
@@ -1130,7 +1277,7 @@ def _do_index_rebuild(topic: str, user_id: str, force_invalidate: bool = False, 
         _task_queue.set_progress(task_id, done, total)
 
     if not _topic_exists_for_user(topic, user_id):
-        invalidate_topic_index(topic, user_id)
+        invalidate_topic_index(topic, user_id, keep_revision=False)
         delete_pending(user_id, topic)
         clear_pending(user_id, topic, intent_generation)
         logger.info("Background index rebuild purged deleted topic: topic=%s, user=%s", topic, user_id)
@@ -1143,7 +1290,7 @@ def _do_index_rebuild(topic: str, user_id: str, force_invalidate: bool = False, 
     except (ValueError, FileNotFoundError) as exc:
         msg = str(exc)
         if msg.startswith("Unknown topic:"):
-            invalidate_topic_index(topic, user_id)
+            invalidate_topic_index(topic, user_id, keep_revision=False)
             delete_pending(user_id, topic)
             clear_pending(user_id, topic, intent_generation)
             logger.info("Background index rebuild cleared unknown topic: topic=%s, user=%s", topic, user_id)

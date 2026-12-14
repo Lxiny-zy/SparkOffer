@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import re
 import shutil
 import tempfile
@@ -33,6 +34,7 @@ from llama_index.core.node_parser import MarkdownNodeParser, SentenceSplitter
 from llama_index.core.schema import (
     MetadataMode,
     NodeRelationship,
+    QueryBundle,
     RelatedNodeInfo,
     TextNode,
 )
@@ -162,8 +164,37 @@ class SharedSeedIndex:
         raise RuntimeError("SharedSeedIndex is read-only")
 
 
+_SHARED_SEED_LOCAL_CACHE_MAX_SIZE = max(1, settings.index_cache_max_size)
+_SHARED_SEED_LOCAL_CACHE_TTL = _INDEX_CACHE_TTL
 _SHARED_SEED_LOCAL_CACHE_LOCK = threading.Lock()
-_SHARED_SEED_LOCAL_INDEX_CACHE: dict[tuple[str, str], SharedSeedIndex] = {}
+_SHARED_SEED_LOCAL_INDEX_CACHE: OrderedDict[tuple[str, str], tuple[float, SharedSeedIndex]] = OrderedDict()
+
+
+def _shared_seed_local_cache_get(key: tuple[str, str]) -> SharedSeedIndex | None:
+    now = time.monotonic()
+    with _SHARED_SEED_LOCAL_CACHE_LOCK:
+        entry = _SHARED_SEED_LOCAL_INDEX_CACHE.get(key)
+        if entry is None:
+            return None
+        expires_at, wrapped = entry
+        if now > expires_at:
+            _SHARED_SEED_LOCAL_INDEX_CACHE.pop(key, None)
+            return None
+        _SHARED_SEED_LOCAL_INDEX_CACHE[key] = (now + _SHARED_SEED_LOCAL_CACHE_TTL, wrapped)
+        _SHARED_SEED_LOCAL_INDEX_CACHE.move_to_end(key)
+        return wrapped
+
+
+def _shared_seed_local_cache_set(key: tuple[str, str], wrapped: SharedSeedIndex) -> None:
+    now = time.monotonic()
+    with _SHARED_SEED_LOCAL_CACHE_LOCK:
+        _SHARED_SEED_LOCAL_INDEX_CACHE[key] = (now + _SHARED_SEED_LOCAL_CACHE_TTL, wrapped)
+        _SHARED_SEED_LOCAL_INDEX_CACHE.move_to_end(key)
+        expired = [k for k, (exp, _) in _SHARED_SEED_LOCAL_INDEX_CACHE.items() if now > exp]
+        for k in expired:
+            _SHARED_SEED_LOCAL_INDEX_CACHE.pop(k, None)
+        while len(_SHARED_SEED_LOCAL_INDEX_CACHE) > _SHARED_SEED_LOCAL_CACHE_MAX_SIZE:
+            _SHARED_SEED_LOCAL_INDEX_CACHE.popitem(last=False)
 
 # Background rebuild lock — prevent concurrent rebuilds for the same (user, topic).
 # WeakValueDictionary so idle locks (no in-flight rebuild holding a reference) are
@@ -179,13 +210,17 @@ _build_locks_guard = threading.Lock()
 # topics.json is a per-user read/modify/write document. Keep the lock process
 # local (SQLite remains the source of cross-process coordination) and pair it
 # with atomic_write_text so a crash cannot leave truncated JSON.
-_topics_locks: dict[str, threading.RLock] = {}
+_topics_locks: "weakref.WeakValueDictionary[str, threading.RLock]" = weakref.WeakValueDictionary()
 _topics_locks_guard = threading.Lock()
 
 
 def _get_topics_lock(user_id: str) -> threading.RLock:
     with _topics_locks_guard:
-        return _topics_locks.setdefault(user_id, threading.RLock())
+        lock = _topics_locks.get(user_id)
+        if lock is None:
+            lock = threading.RLock()
+            _topics_locks[user_id] = lock
+        return lock
 
 
 @contextmanager
@@ -203,6 +238,8 @@ def topics_transaction(user_id: str):
 _reader_lock_guard = threading.Lock()
 _reader_lock_holders: dict[int, int] = {}
 _reader_lock_waiters: dict[int, int] = {}
+_writer_lock_holders: dict[int, int] = {}
+_writer_lock_owner_thread: dict[int, int] = {}
 
 
 def _get_build_lock(cache_key: tuple[str, str]) -> threading.RLock:
@@ -218,21 +255,44 @@ def _get_build_lock(cache_key: tuple[str, str]) -> threading.RLock:
 def _acquire_index_lock(
     lock: threading.RLock, *, blocking: bool, busy_msg: str,
 ):
+    lock_id = id(lock)
     if blocking:
-        with lock:
+        lock.acquire()
+        with _reader_lock_guard:
+            _writer_lock_holders[lock_id] = _writer_lock_holders.get(lock_id, 0) + 1
+            _writer_lock_owner_thread[lock_id] = threading.get_ident()
+        try:
             yield
+        finally:
+            with _reader_lock_guard:
+                rem = _writer_lock_holders.get(lock_id, 1) - 1
+                if rem <= 0:
+                    _writer_lock_holders.pop(lock_id, None)
+                    _writer_lock_owner_thread.pop(lock_id, None)
+                else:
+                    _writer_lock_holders[lock_id] = rem
+                lock.release()
         return
 
-    lock_id = id(lock)
     acquired = False
+    reentrant_writer = False
     with _reader_lock_guard:
-        if lock.acquire(blocking=False):
+        if _writer_lock_holders.get(lock_id, 0) > 0:
+            if threading.get_ident() == _writer_lock_owner_thread.get(lock_id):
+                reentrant_writer = True
+            else:
+                raise IndexBusy(busy_msg)
+        elif lock.acquire(blocking=False):
             _reader_lock_holders[lock_id] = _reader_lock_holders.get(lock_id, 0) + 1
             acquired = True
         elif _reader_lock_holders.get(lock_id, 0) > 0 or _reader_lock_waiters.get(lock_id, 0) > 0:
             _reader_lock_waiters[lock_id] = _reader_lock_waiters.get(lock_id, 0) + 1
         else:
             raise IndexBusy(busy_msg)
+
+    if reentrant_writer:
+        yield
+        return
 
     if not acquired:
         try:
@@ -263,14 +323,22 @@ def _acquire_index_lock(
 @contextmanager
 def index_mutation_lock(topic: str, user_id: str):
     """Serialize a topic's source mutation with all index writes."""
-    with _get_build_lock((user_id, _topic_index_id(topic))):
+    with _acquire_index_lock(
+        _get_build_lock((user_id, _topic_index_id(topic))),
+        blocking=True,
+        busy_msg=f"index mutation in progress: {topic}",
+    ):
         yield
 
 
 @contextmanager
 def resume_index_mutation_lock(user_id: str):
     """Serialize resume source replacement with resume index writes."""
-    with _get_build_lock((user_id, _RESUME_INDEX_ID)):
+    with _acquire_index_lock(
+        _get_build_lock((user_id, _RESUME_INDEX_ID)),
+        blocking=True,
+        busy_msg="resume index mutation in progress",
+    ):
         yield
 
 
@@ -566,6 +634,99 @@ def _shared_seed_cache_dir(dir_name: str, seed_identity: str) -> Path:
 _SHARED_SEED_RETIRED: dict[str, str] = {}
 _SHARED_SEED_RETIRED_LOCK = threading.Lock()
 
+# Active-reader refcounts for shared-seed collections / cache dirs so
+# superseded snapshots are not deleted out from under in-flight retrievals.
+_SHARED_SEED_READERS_LOCK = threading.Lock()
+_SHARED_SEED_READERS_COND = threading.Condition(_SHARED_SEED_READERS_LOCK)
+_SHARED_SEED_ACTIVE_READERS: dict[str, int] = {}
+_PENDING_RETIRE_COLLECTIONS: set[str] = set()
+_PENDING_RETIRE_DIRS: dict[str, Path] = {}
+
+
+def _retire_collection_now(collection: str) -> None:
+    try:
+        if _use_qdrant_kb():
+            client = _get_qdrant_client()
+            if client.collection_exists(collection):
+                logger.info("Retiring deferred shared seed collection %s", collection)
+                client.delete_collection(collection)
+    except Exception as exc:
+        logger.warning("Deferred retirement of shared seed collection %s failed: %s", collection, exc)
+
+
+def _retire_dir_now(path: Path) -> None:
+    try:
+        _clear_embed_stage(path)
+        if path.exists():
+            logger.info("Retiring deferred shared seed cache %s", path)
+            shutil.rmtree(path)
+    except OSError as exc:
+        logger.warning("Deferred retirement of shared seed cache %s failed: %s", path, exc)
+
+
+def _wait_for_collection_readers(collection: str, timeout: float = 5.0) -> None:
+    """Wait briefly for active readers of ``collection`` before in-place delete."""
+    key = f"col:{collection}"
+    deadline = time.monotonic() + max(0.0, timeout)
+    with _SHARED_SEED_READERS_COND:
+        while _SHARED_SEED_ACTIVE_READERS.get(key, 0) > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "Timed out waiting for %d active readers on %s before forced delete",
+                    _SHARED_SEED_ACTIVE_READERS.get(key, 0), collection,
+                )
+                break
+            _SHARED_SEED_READERS_COND.wait(timeout=remaining)
+
+
+@contextmanager
+def _shared_seed_read_guard(
+    seed_collection: str = "",
+    seed_cache_dir: Path | None = None,
+):
+    """Pin active shared-seed snapshot resources while a retrieval is in flight."""
+    col_key = f"col:{seed_collection}" if seed_collection else ""
+    dir_key = f"dir:{seed_cache_dir.resolve(strict=False)}" if seed_cache_dir is not None else ""
+    if not col_key and not dir_key:
+        yield
+        return
+
+    with _SHARED_SEED_READERS_COND:
+        if col_key:
+            _SHARED_SEED_ACTIVE_READERS[col_key] = _SHARED_SEED_ACTIVE_READERS.get(col_key, 0) + 1
+        if dir_key:
+            _SHARED_SEED_ACTIVE_READERS[dir_key] = _SHARED_SEED_ACTIVE_READERS.get(dir_key, 0) + 1
+
+    try:
+        yield
+    finally:
+        retire_col: str | None = None
+        retire_dir: Path | None = None
+        with _SHARED_SEED_READERS_COND:
+            if col_key:
+                rem = _SHARED_SEED_ACTIVE_READERS.get(col_key, 1) - 1
+                if rem <= 0:
+                    _SHARED_SEED_ACTIVE_READERS.pop(col_key, None)
+                    if seed_collection in _PENDING_RETIRE_COLLECTIONS:
+                        _PENDING_RETIRE_COLLECTIONS.discard(seed_collection)
+                        retire_col = seed_collection
+                    _SHARED_SEED_READERS_COND.notify_all()
+                else:
+                    _SHARED_SEED_ACTIVE_READERS[col_key] = rem
+            if dir_key:
+                rem = _SHARED_SEED_ACTIVE_READERS.get(dir_key, 1) - 1
+                if rem <= 0:
+                    _SHARED_SEED_ACTIVE_READERS.pop(dir_key, None)
+                    retire_dir = _PENDING_RETIRE_DIRS.pop(dir_key, None)
+                    _SHARED_SEED_READERS_COND.notify_all()
+                else:
+                    _SHARED_SEED_ACTIVE_READERS[dir_key] = rem
+        if retire_col is not None:
+            _retire_collection_now(retire_col)
+        if retire_dir is not None:
+            _retire_dir_now(retire_dir)
+
 
 @dataclass
 class _BuildTelemetry:
@@ -753,11 +914,30 @@ def _retire_superseded_shared_seed(
         keep_id = f"{_shared_seed_identity(dir_name)}:{_embedding_fingerprint()}"
         _evict_shared_seed_local_cache(seed_dir, keep_identity=keep_id)
     for name in stale_collections:
-        logger.info("Retiring superseded shared seed collection %s", name)
-        client.delete_collection(name)
+        col_key = f"col:{name}"
+        defer = False
+        with _SHARED_SEED_READERS_COND:
+            if _SHARED_SEED_ACTIVE_READERS.get(col_key, 0) > 0:
+                _PENDING_RETIRE_COLLECTIONS.add(name)
+                defer = True
+        if defer:
+            logger.info("Deferring retirement of superseded shared seed collection %s (active readers)", name)
+        else:
+            logger.info("Retiring superseded shared seed collection %s", name)
+            client.delete_collection(name)
     for path in stale_dirs:
-        logger.info("Retiring superseded shared seed cache %s", path)
-        shutil.rmtree(path)
+        dir_key = f"dir:{path.resolve(strict=False)}"
+        defer = False
+        with _SHARED_SEED_READERS_COND:
+            if _SHARED_SEED_ACTIVE_READERS.get(dir_key, 0) > 0:
+                _PENDING_RETIRE_DIRS[dir_key] = path
+                defer = True
+        if defer:
+            logger.info("Deferring retirement of superseded shared seed cache %s (active readers)", path)
+        else:
+            logger.info("Retiring superseded shared seed cache %s", path)
+            _clear_embed_stage(path)
+            shutil.rmtree(path)
     with _SHARED_SEED_RETIRED_LOCK:
         _SHARED_SEED_RETIRED[namespace] = current_collection
 
@@ -782,8 +962,7 @@ def _build_source_index(
             collection, source_dir, force_rebuild, **kwargs,
         )
     if shared_cache_key is not None and not force_rebuild:
-        with _SHARED_SEED_LOCAL_CACHE_LOCK:
-            cached_seed = _SHARED_SEED_LOCAL_INDEX_CACHE.get(shared_cache_key)
+        cached_seed = _shared_seed_local_cache_get(shared_cache_key)
         if cached_seed is not None and _embedding_fingerprint_matches(cache_dir):
             return cached_seed
     local_kwargs: dict = {
@@ -801,8 +980,7 @@ def _build_source_index(
         wrapped = SharedSeedIndex(
             index, seed_dir=shared_cache_key[0], identity=shared_cache_key[1],
         )
-        with _SHARED_SEED_LOCAL_CACHE_LOCK:
-            _SHARED_SEED_LOCAL_INDEX_CACHE[shared_cache_key] = wrapped
+        _shared_seed_local_cache_set(shared_cache_key, wrapped)
         return wrapped
     return index
 
@@ -983,6 +1161,7 @@ def _load_or_build_shared_seed_index(
                     if isinstance(cached, _SharedSeedOverlayIndex) and cached.seed_namespace == namespace:
                         _index_cache.pop(key, None)
             _evict_shared_seed_local_cache(seed_dir)
+            _clear_embed_stage(seed_cache)
             with _SHARED_SEED_RETIRED_LOCK:
                 _SHARED_SEED_RETIRED.pop(namespace, None)
 
@@ -1056,6 +1235,7 @@ def _build_shared_topic_index(
     seed_needs_index = False
     namespace = _shared_seed_namespace(dir_name)
     seed_collection = ""
+    seed_cache_dir: Path | None = None
     if seed_dir is not None:
         with _build_telemetry_scope("seed", dir_name):
             try:
@@ -1071,6 +1251,7 @@ def _build_shared_topic_index(
                         label_topic=topic,
                     )
                 )
+                seed_cache_dir = _shared_seed_cache_dir(dir_name, _shared_seed_identity(dir_name))
             except IndexNotReady:
                 if not build_if_missing:
                     _maybe_schedule_shared_seed_build(dir_name)
@@ -1080,7 +1261,9 @@ def _build_shared_topic_index(
     overlay_collection = _kb_collection_name(user_id, index_id)
     overlay_has_files = bool(_tree_stat_signature(overlay_dir, required_exts))
     if (
-        not build_if_missing
+        seed_dir is not None
+        and seed_queryable
+        and not build_if_missing
         and not force_rebuild
         and not overlay_has_files
         and not _dirty_path(overlay_cache).exists()
@@ -1099,8 +1282,9 @@ def _build_shared_topic_index(
                     overlay_queryable=False,
                     seed_namespace=namespace,
                     seed_collection=seed_collection,
+                    seed_cache_dir=seed_cache_dir,
                 )
-        elif not overlay_cache.exists():
+        elif not (overlay_cache / "docstore.json").exists():
             overlay_index = VectorStoreIndex([])
             return _SharedSeedOverlayIndex(
                 seed_index, overlay_index, seed_dir=seed_dir,
@@ -1109,6 +1293,7 @@ def _build_shared_topic_index(
                 overlay_queryable=False,
                 seed_namespace=namespace,
                 seed_collection=seed_collection,
+                seed_cache_dir=seed_cache_dir,
             )
 
     with _build_telemetry_scope("overlay", topic):
@@ -1128,6 +1313,7 @@ def _build_shared_topic_index(
         overlay_queryable=_queryable_source(overlay_collection),
         seed_namespace=namespace,
         seed_collection=seed_collection,
+        seed_cache_dir=seed_cache_dir,
     )
 
 
@@ -2432,13 +2618,30 @@ def _embed_stage_file(stage_dir: Path) -> Path:
     return settings.base_dir / "data" / ".index_cache" / "_embed_stage" / f"{digest}.jsonl"
 
 
-def _load_embed_stage(stage_dir: Path | None, stage_identity: str) -> dict[str, list]:
+def _validate_stage_vector(vec: object) -> list[float] | None:
+    if not isinstance(vec, list) or not vec:
+        return None
+    out: list[float] = []
+    for item in vec:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        val = float(item)
+        if not math.isfinite(val):
+            return None
+        out.append(val)
+    return out
+
+
+def _load_embed_stage(stage_dir: Path | None, stage_identity: str) -> dict[str, list[float]]:
     if stage_dir is None:
         return {}
     path = _embed_stage_file(stage_dir)
     if not path.is_file():
         return {}
-    staged: dict[str, list] = {}
+    staged: dict[str, list[float]] = {}
+    expected_dim: int | None = None
+    saw_foreign_identity = False
+    dim_mismatch = False
     try:
         with path.open("r", encoding="utf-8") as fh:
             for line in fh:
@@ -2449,16 +2652,69 @@ def _load_embed_stage(stage_dir: Path | None, stage_identity: str) -> dict[str, 
                     row = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                if not isinstance(row, dict) or row.get("id") != stage_identity:
+                if not isinstance(row, dict):
+                    continue
+                if row.get("id") != stage_identity:
+                    saw_foreign_identity = True
                     continue
                 text_hash = row.get("h")
-                vec = row.get("v")
-                if isinstance(text_hash, str) and isinstance(vec, list) and vec:
-                    staged[text_hash] = vec
+                vec = _validate_stage_vector(row.get("v"))
+                if not (isinstance(text_hash, str) and text_hash and vec is not None):
+                    continue
+                if expected_dim is None:
+                    expected_dim = len(vec)
+                elif len(vec) != expected_dim:
+                    dim_mismatch = True
+                    break
+                staged[text_hash] = vec
     except OSError as exc:
         logger.warning("Could not load staged embeddings from %s: %s", path, exc)
         return {}
+
+    if dim_mismatch:
+        logger.warning(
+            "Inconsistent vector dimensions in staged embeddings %s; discarding stage",
+            path,
+        )
+        _clear_embed_stage(stage_dir)
+        return {}
+
+    if saw_foreign_identity:
+        # Identity changed: truncate/overwrite stale rows so dead vectors never accumulate.
+        if not staged:
+            _clear_embed_stage(stage_dir)
+        else:
+            try:
+                content = "".join(
+                    json.dumps(
+                        {"id": stage_identity, "h": text_hash, "v": vec},
+                        separators=(",", ":"),
+                    ) + "\n"
+                    for text_hash, vec in staged.items()
+                )
+                atomic_write_text(path, content)
+            except OSError as exc:
+                logger.warning("Could not compact staged embeddings %s: %s", path, exc)
     return staged
+
+
+def _stage_file_matches_identity(path: Path, stage_identity: str) -> bool:
+    if not path.is_file():
+        return True
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except json.JSONDecodeError:
+                    return False
+                return isinstance(row, dict) and row.get("id") == stage_identity
+    except OSError:
+        return True
+    return True
 
 
 def _append_embed_stage(
@@ -2471,7 +2727,8 @@ def _append_embed_stage(
     path = _embed_stage_file(stage_dir)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
+        mode = "a" if _stage_file_matches_identity(path, stage_identity) else "w"
+        with path.open(mode, encoding="utf-8") as fh:
             for text_hash, vec in entries:
                 fh.write(
                     json.dumps(
@@ -2942,6 +3199,9 @@ def _build_or_load_qdrant_index(
     if not build_if_missing:
         raise IndexNotReady(f"qdrant collection missing: {collection}")
 
+    if manifest_dir and skip_incremental:
+        _clear_embed_stage(manifest_dir)
+
     build_fingerprint = _embedding_fingerprint()
     build_config_version = get_embedding_epoch()
     build_dirty_generation = (
@@ -2972,6 +3232,7 @@ def _build_or_load_qdrant_index(
         if manifest_dir:
             _discard_embedding_fingerprint(manifest_dir)
         if exists:
+            _wait_for_collection_readers(collection)
             client.delete_collection(collection)
             # The old adapter remembers collection_initialized even after a delete.
             vector_store = _new_kb_vector_store(client, collection)
@@ -3184,6 +3445,9 @@ def _build_or_load_local_index(
     if not build_if_missing:
         raise IndexNotReady(f"local index missing: {cache_dir}")
 
+    if skip_incremental:
+        _clear_embed_stage(cache_dir)
+
     build_fingerprint = _embedding_fingerprint()
     build_config_version = get_embedding_epoch()
     build_dirty_generation = _get_index_dirty_generation(cache_dir)
@@ -3225,7 +3489,11 @@ def build_resume_index(user_id: str, force_rebuild: bool = False) -> VectorStore
     cache_key = (user_id, _RESUME_INDEX_ID)
     _ensure_embed_dim_warm()
     build_lock = _get_build_lock(cache_key)
-    with build_lock:
+    with _acquire_index_lock(
+        build_lock,
+        blocking=True,
+        busy_msg="resume index build in progress",
+    ):
         if force_rebuild:
             with _index_cache_lock:
                 _index_cache.pop(cache_key, None)
@@ -3413,7 +3681,7 @@ def topic_index_exists(topic: str, user_id: str) -> bool:
                             _maybe_schedule_shared_seed_build(dir_name)
                     overlay_col = _kb_collection_name(user_id, index_id)
                     overlay_col_exists = client.collection_exists(overlay_col)
-                    if overlay_clean_empty and not overlay_col_exists:
+                    if overlay_clean_empty and seed_has_content and not overlay_col_exists:
                         overlay_ready = True
                     else:
                         overlay_ready = _embedding_fingerprint_matches(cache_dir) and (
@@ -3469,19 +3737,23 @@ def topic_chunk_count(topic: str, user_id: str) -> int:
             if not topic_index_exists(topic, user_id):
                 return 0
             seed_dir, overlay_dir, tombstones = sources
-            effective_mask = set(tombstones) | _overlay_relpaths(overlay_dir, [".md", ".txt", ".py"])
-            total = _stored_chunk_count(
-                _kb_collection_name(user_id, index_id),
-                settings.user_index_cache_path(user_id) / index_id,
-            )
-            if seed_dir is not None:
-                seed_identity = _shared_seed_identity(dir_name)
-                total += _stored_chunk_count(
-                    _shared_seed_collection(dir_name, seed_identity),
-                    _shared_seed_cache_dir(dir_name, seed_identity),
-                    masked=effective_mask,
+            try:
+                effective_mask = set(tombstones) | _overlay_relpaths(overlay_dir, [".md", ".txt", ".py"])
+                total = _stored_chunk_count(
+                    _kb_collection_name(user_id, index_id),
+                    settings.user_index_cache_path(user_id) / index_id,
                 )
-            return total
+                if seed_dir is not None:
+                    seed_identity = _shared_seed_identity(dir_name)
+                    total += _stored_chunk_count(
+                        _shared_seed_collection(dir_name, seed_identity),
+                        _shared_seed_cache_dir(dir_name, seed_identity),
+                        masked=effective_mask,
+                    )
+                return total
+            except (*_qdrant_read_exceptions(), json.JSONDecodeError, UnicodeError) as exc:
+                logger.warning("topic_chunk_count (shared) failed for %s/%s: %s", topic, user_id, exc)
+                return 0
     if _use_qdrant_kb():
         try:
             client = _get_qdrant_client()
@@ -3553,6 +3825,16 @@ def _stored_chunk_count(
     )
 
 
+_ORIG_BUILD_RESUME_INDEX = build_resume_index
+
+
+def _is_clean_empty_resume(user_id: str) -> bool:
+    """Return True when the user's resume index is a clean, current 0-document baseline."""
+    cache_dir = settings.user_index_cache_path(user_id) / _RESUME_INDEX_ID
+    collection = _kb_collection_name(user_id, _RESUME_INDEX_ID)
+    return _is_clean_empty_index(cache_dir, collection)
+
+
 def retrieve_resume_chunks(question: str, user_id: str, top_k: int = 5) -> list[str]:
     """Retrieve raw resume chunks (no LLM synthesis).
 
@@ -3567,6 +3849,8 @@ def retrieve_resume_chunks(question: str, user_id: str, top_k: int = 5) -> list[
     from "retrieval broke".
     """
     index = build_resume_index(user_id)
+    if build_resume_index is _ORIG_BUILD_RESUME_INDEX and _is_clean_empty_resume(user_id):
+        return []
     retriever = index.as_retriever(similarity_top_k=top_k)
     nodes = retriever.retrieve(question)
     return [content for node in nodes if (content := node.get_content().strip())]
@@ -3578,6 +3862,8 @@ def query_resume(question: str, user_id: str, top_k: int = 3) -> str:
     the job_prep / resume_interview callers)."""
     try:
         index = build_resume_index(user_id)
+        if build_resume_index is _ORIG_BUILD_RESUME_INDEX and _is_clean_empty_resume(user_id):
+            return ""
         engine = index.as_query_engine(similarity_top_k=top_k)
         response = engine.query(question)
         answer = str(response).strip()
@@ -3607,7 +3893,11 @@ def _invalidate_index(index_id: str, user_id: str, *, strict: bool) -> None:
     # Never delete persisted state underneath an active build. This lock also
     # covers resume builds, which share the same cache-key convention.
     build_lock = _get_build_lock(cache_key)
-    with build_lock:
+    with _acquire_index_lock(
+        build_lock,
+        blocking=True,
+        busy_msg=f"index invalidation in progress: {index_id}",
+    ):
         with _index_cache_lock:  # see lock comment: every access must hold it
             _index_cache.pop(cache_key, None)
 
@@ -3617,6 +3907,8 @@ def _invalidate_index(index_id: str, user_id: str, *, strict: bool) -> None:
             _discard_embedding_fingerprint(cache_dir)
         except OSError as exc:
             failures.append(("embedding fingerprint", exc))
+
+        _clear_embed_stage(cache_dir)
 
         if _use_qdrant_kb():
             try:
@@ -3646,15 +3938,20 @@ def _invalidate_index(index_id: str, user_id: str, *, strict: bool) -> None:
 
 
 def invalidate_topic_index(
-    topic: str, user_id: str, *, strict: bool = False,
+    topic: str, user_id: str, *, strict: bool = False, keep_revision: bool = True,
 ) -> None:
     """Remove a topic index so it gets rebuilt on next access.
 
     Prefer incremental_insert_to_index() for knowledge evolution. Full
     invalidation is intended for source deletion, renaming, or forced rebuilds.
+    Pass ``keep_revision=False`` when purging a deleted topic so its cache
+    directory is not recreated.
     """
-    _touch_context_revision(topic, user_id)
-    _invalidate_index(_topic_index_id(topic), user_id, strict=strict)
+    try:
+        _invalidate_index(_topic_index_id(topic), user_id, strict=strict)
+    finally:
+        if keep_revision:
+            _touch_context_revision(topic, user_id)
 
 
 def invalidate_resume_index(user_id: str, *, strict: bool = False) -> None:
@@ -3735,7 +4032,11 @@ def incremental_insert_to_index(topic: str, user_id: str, new_text: str, source:
     cache_key = (user_id, index_id)
     cache_dir = settings.user_index_cache_path(user_id) / index_id
     try:
-        with _get_build_lock(cache_key):
+        with _acquire_index_lock(
+            _get_build_lock(cache_key),
+            blocking=True,
+            busy_msg=f"incremental insert in progress: {topic}",
+        ):
             build_fingerprint = _embedding_fingerprint()
             build_dirty_generation = _get_index_dirty_generation(cache_dir)
             # This task only appends to an established baseline. A cold/missing
@@ -3782,6 +4083,12 @@ def incremental_insert_to_index(topic: str, user_id: str, new_text: str, source:
                 )
             _touch_context_revision(topic, user_id)
         logger.info(f"Incremental insert to index: topic={topic}, user={user_id}, text_len={len(new_text)}")
+    except IndexNotReady as e:
+        logger.info(
+            "Incremental insert deferred for %s/%s (index not ready): %s",
+            user_id, topic, e,
+        )
+        raise
     except Exception as e:
         # Preserve the existing index and let the bounded embedding queue retry.
         # Its terminal-failure path marks this index dirty and schedules a rebuild.
@@ -3858,6 +4165,8 @@ class _SharedSeedOverlayRetriever:
         tombstones,
         top_k: int,
         overlay_dir: Path | None = None,
+        seed_collection: str = "",
+        seed_cache_dir: Path | None = None,
     ):
         # ``None`` means "no store on that side" (absent seed dir or a clean
         # 0-document Qdrant baseline without a collection): skip, don't query.
@@ -3867,6 +4176,8 @@ class _SharedSeedOverlayRetriever:
         self.overlay_dir = overlay_dir
         self.tombstones = set(tombstones or ())
         self.top_k = max(1, int(top_k))
+        self.seed_collection = seed_collection
+        self.seed_cache_dir = seed_cache_dir
 
     def _effective_masked_paths(self) -> set[str]:
         return self.tombstones | _overlay_relpaths(self.overlay_dir)
@@ -3878,27 +4189,55 @@ class _SharedSeedOverlayRetriever:
             self.tombstones if masked is None else masked,
         )
 
+    def _resolve_query_embed_model(self):
+        for side in (self.seed_index, self.overlay_index):
+            if side is None:
+                continue
+            inner = side._index if isinstance(side, SharedSeedIndex) else side
+            model = getattr(inner, "_embed_model", None)
+            if model is not None and callable(getattr(model, "get_query_embedding", None)):
+                return model
+        return None
+
+    def _prepare_query_arg(self, query):
+        """Embed the query once so seed (including seed_k retries) and overlay share it."""
+        if isinstance(query, QueryBundle):
+            if query.embedding is not None:
+                return query
+            query_str = query.query_str
+        else:
+            query_str = str(query)
+        embed_model = self._resolve_query_embed_model()
+        if embed_model is None or (self.seed_index is None and self.overlay_index is None):
+            return query
+        return QueryBundle(
+            query_str=query_str,
+            embedding=embed_model.get_query_embedding(query_str),
+        )
+
     def retrieve(self, query: str):
         candidates: list[tuple[int, int, object]] = []
+        query_arg = self._prepare_query_arg(query)
         # Seed tombstones and same-path overlay files apply only to the shared
         # corpus. A same-path overlay is the tenant's replacement and stays visible.
         if self.seed_index is not None:
-            masked = self._effective_masked_paths()
-            seed_k = min(200, max(self.top_k * 2, self.top_k + min(len(masked), 32)))
-            seed_nodes = []
-            while True:
-                seed_nodes = self.seed_index.as_retriever(
-                    similarity_top_k=seed_k,
-                ).retrieve(query)
-                visible = [node for node in seed_nodes if not self._seed_node_is_masked(node, masked)]
-                if len(visible) >= self.top_k or len(seed_nodes) < seed_k or seed_k >= 200:
-                    break
-                seed_k = min(200, seed_k * 2)
-            for position, node in enumerate(visible):
-                candidates.append((1, position, node))
+            with _shared_seed_read_guard(self.seed_collection, self.seed_cache_dir):
+                masked = self._effective_masked_paths()
+                seed_k = min(200, max(self.top_k * 2, self.top_k + min(len(masked), 32)))
+                seed_nodes = []
+                while True:
+                    seed_nodes = self.seed_index.as_retriever(
+                        similarity_top_k=seed_k,
+                    ).retrieve(query_arg)
+                    visible = [node for node in seed_nodes if not self._seed_node_is_masked(node, masked)]
+                    if len(visible) >= self.top_k or len(seed_nodes) < seed_k or seed_k >= 200:
+                        break
+                    seed_k = min(200, seed_k * 2)
+                for position, node in enumerate(visible):
+                    candidates.append((1, position, node))
         if self.overlay_index is not None:
             for position, node in enumerate(
-                self.overlay_index.as_retriever(similarity_top_k=self.top_k).retrieve(query)
+                self.overlay_index.as_retriever(similarity_top_k=self.top_k).retrieve(query_arg)
             ):
                 candidates.append((0, position, node))
 
@@ -3938,6 +4277,7 @@ class _SharedSeedOverlayIndex:
         seed_queryable: bool = True, overlay_queryable: bool = True,
         seed_namespace: str = "", seed_collection: str = "",
         overlay_dir: Path | None = None,
+        seed_cache_dir: Path | None = None,
     ):
         self.seed_index = seed_index
         self.overlay_index = overlay_index
@@ -3948,6 +4288,7 @@ class _SharedSeedOverlayIndex:
         self.overlay_queryable = overlay_queryable
         self.seed_namespace = seed_namespace
         self.seed_collection = seed_collection
+        self.seed_cache_dir = seed_cache_dir
         self._source_revision = ""
 
     @property
@@ -3981,6 +4322,8 @@ class _SharedSeedOverlayIndex:
             overlay_dir=self.overlay_dir,
             tombstones=self.tombstones,
             top_k=similarity_top_k,
+            seed_collection=self.seed_collection if self.seed_queryable else "",
+            seed_cache_dir=self.seed_cache_dir if self.seed_queryable else None,
         )
 
     def as_query_engine(self, similarity_top_k: int = 5, **kwargs):
@@ -4198,8 +4541,11 @@ def retrieve_topic_context(topic: str, question: str, user_id: str, top_k: int =
     if build_topic_index is _ORIG_BUILD_TOPIC_INDEX and _is_published_empty_topic(topic, user_id):
         return []
     index = build_topic_index(topic, user_id, build_if_missing=build_if_missing)
-    retriever = index.as_retriever(similarity_top_k=top_k)
-    nodes = retriever.retrieve(question)
+    seed_col = index.seed_collection if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else ""
+    seed_dir_cache = index.seed_cache_dir if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else None
+    with _shared_seed_read_guard(seed_col, seed_dir_cache):
+        retriever = index.as_retriever(similarity_top_k=top_k)
+        nodes = retriever.retrieve(question)
     results: list[str] = []
     for node in nodes:
         raw_content = node.get_content()
@@ -4216,8 +4562,11 @@ def retrieve_topic_context_with_scores(
     if build_topic_index is _ORIG_BUILD_TOPIC_INDEX and _is_published_empty_topic(topic, user_id):
         return []
     index = build_topic_index(topic, user_id, build_if_missing=build_if_missing)
-    retriever = index.as_retriever(similarity_top_k=top_k)
-    nodes = retriever.retrieve(question)
+    seed_col = index.seed_collection if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else ""
+    seed_dir_cache = index.seed_cache_dir if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else None
+    with _shared_seed_read_guard(seed_col, seed_dir_cache):
+        retriever = index.as_retriever(similarity_top_k=top_k)
+        nodes = retriever.retrieve(question)
     results: list[ChunkWithMeta] = []
     from backend.rag_ids import stable_chunk_id
     for node in nodes:
