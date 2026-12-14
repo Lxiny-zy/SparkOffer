@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 
 def finite_number(value):
@@ -116,7 +116,96 @@ class ResumeAlignment(Artifact):
     fit_assessment: str = ""
     matching_evidence: list[str] = Field(default_factory=list)
     risk_gaps: list[str] = Field(default_factory=list)
+    expression_gaps: list[str] = Field(default_factory=list)
+    evidence_gaps: list[str] = Field(default_factory=list)
+    capability_gaps: list[str] = Field(default_factory=list)
+    hard_requirements: list[dict[str, str]] = Field(default_factory=list)
     recommended_stories: list[dict[str, str]] = Field(default_factory=list)
+
+    @field_validator("expression_gaps", "evidence_gaps", "capability_gaps", mode="before")
+    @classmethod
+    def _coerce_optional_gap_list(cls, value):
+        if value is None:
+            return []
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return [cleaned] if cleaned else []
+        if not isinstance(value, (list, tuple)):
+            return []
+        items: list[str] = []
+        for item in value:
+            if item is None or isinstance(item, bool):
+                continue
+            if isinstance(item, str):
+                cleaned = item.strip()
+            elif isinstance(item, dict):
+                raw = next(
+                    (
+                        item.get(key)
+                        for key in ("gap", "text", "description", "point", "detail", "item")
+                        if item.get(key) is not None and not isinstance(item.get(key), bool)
+                    ),
+                    None,
+                )
+                cleaned = str(raw).strip() if raw is not None else ""
+            else:
+                cleaned = str(item).strip()
+            if cleaned:
+                items.append(cleaned)
+        return items
+
+    @field_validator("hard_requirements", mode="before")
+    @classmethod
+    def _coerce_hard_requirements(cls, value):
+        if value is None:
+            return []
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return [{"requirement": cleaned, "status": "unconfirmed", "evidence": ""}] if cleaned else []
+        if isinstance(value, dict):
+            raw_items = [value]
+        elif isinstance(value, (list, tuple)):
+            raw_items = list(value)
+        else:
+            return []
+        items: list[dict[str, str]] = []
+        for item in raw_items:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned:
+                    items.append({"requirement": cleaned, "status": "unconfirmed", "evidence": ""})
+                continue
+            if not isinstance(item, dict):
+                continue
+            entry: dict[str, str] = {}
+            for key, raw_val in item.items():
+                if not isinstance(key, str) or not key.strip():
+                    continue
+                norm_key = key.strip()
+                if raw_val is None:
+                    entry[norm_key] = ""
+                elif isinstance(raw_val, str):
+                    entry[norm_key] = raw_val.strip()
+                elif isinstance(raw_val, (list, tuple)):
+                    entry[norm_key] = ", ".join(
+                        str(elem).strip() for elem in raw_val if elem is not None and str(elem).strip()
+                    )
+                else:
+                    entry[norm_key] = str(raw_val).strip()
+            requirement = (
+                entry.get("requirement")
+                or entry.get("name")
+                or entry.get("item")
+                or entry.get("text")
+                or ""
+            ).strip()
+            if not requirement:
+                continue
+            entry["requirement"] = requirement
+            entry["status"] = entry.get("status", "").strip() or "unconfirmed"
+            entry["evidence"] = entry.get("evidence", "").strip()
+            items.append(entry)
+        return items
 
 
 class JobPreview(Artifact):

@@ -194,6 +194,36 @@ export interface DueReview {
   topic?: string;
 }
 
+export interface HardRequirement {
+  requirement: string;
+  status: "met" | "unmet" | "unconfirmed" | string;
+  evidence?: string;
+}
+
+export interface ResumeAlignment {
+  resume_used?: boolean;
+  fit_assessment?: string;
+  matching_evidence?: string[];
+  risk_gaps?: string[];
+  expression_gaps?: string[];
+  evidence_gaps?: string[];
+  capability_gaps?: string[];
+  hard_requirements?: HardRequirement[];
+  recommended_stories?: { project: string; reason: string }[];
+}
+
+export interface JobPreview {
+  company?: string;
+  position?: string;
+  role_summary?: string;
+  focus_areas?: { area: string; priority?: string; reason?: string }[];
+  prep_priorities?: string[];
+  resume_alignment?: ResumeAlignment;
+  likely_question_groups?: { title: string; reason: string; sample_questions: string[] }[];
+  question_blueprint?: Record<string, unknown>[];
+  [key: string]: unknown;
+}
+
 export interface InterviewStartResponse {
   session_id: string;
   mode: string;
@@ -201,7 +231,7 @@ export interface InterviewStartResponse {
   questions?: Question[];
   quality?: QuestionQuality;
   message?: string;
-  preview?: Record<string, any>;
+  preview?: JobPreview;
   company?: string;
   position?: string;
   meta?: Record<string, any>;

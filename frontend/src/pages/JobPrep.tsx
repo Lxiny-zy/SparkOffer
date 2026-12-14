@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { BriefcaseBusiness, ChevronDown, Loader2, Pencil, Sparkles, FileText, Target, ShieldAlert, ArrowRight, Save, Play } from "lucide-react";
+import { BriefcaseBusiness, ChevronDown, ClipboardCheck, Loader2, Pencil, Sparkles, FileText, Target, ShieldAlert, ArrowRight, Save, Play } from "lucide-react";
 import { ApiError } from "../api/client";
 import { getResumeStatus, previewJobPrep, startJobPrep } from "../api/interview";
 import { saveTarget, type JobTarget } from "../api/workspace";
+import type { HardRequirement, JobPreview } from "../types/api";
 import { useAuth } from "../contexts/AuthContext";
 import { userDraftKey } from "../lib/userDrafts";
 import { toast } from "sonner";
@@ -37,7 +38,7 @@ interface JobPrepDraft {
   company: string;
   position: string;
   jdText: string;
-  preview: any;
+  preview: JobPreview | null;
   previewSignature: string;
   interviewDate?: string;
   dailyMinutes?: number;
@@ -49,6 +50,16 @@ function priorityVariant(priority: string): "destructive" | "blue" | "secondary"
   if (priority === "high") return "destructive";
   if (priority === "medium") return "blue";
   return "secondary";
+}
+
+function hardRequirementStatusMeta(status?: string): {
+  label: string;
+  variant: "success" | "destructive" | "warning";
+} {
+  const normalized = (status || "").trim().toLowerCase();
+  if (normalized === "met") return { label: "已满足", variant: "success" };
+  if (normalized === "unmet") return { label: "未满足", variant: "destructive" };
+  return { label: "待确认", variant: "warning" };
 }
 
 interface ResumeFile {
@@ -102,7 +113,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   const [saving, setSaving] = useState(false);
   const [resumeFile, setResumeFile] = useState<ResumeFile | null>(null);
   const [useResume, setUseResume] = useState(initialTarget?.use_resume ?? false);
-  const [preview, setPreview] = useState<any>(initialTarget?.preview ?? null);
+  const [preview, setPreview] = useState<JobPreview | null>((initialTarget?.preview as JobPreview | null) ?? null);
   const [formExpanded, setFormExpanded] = useState<boolean>(() => !initialTarget?.preview);
   const [previewSignature, setPreviewSignature] = useState(() => initialTarget?.preview ? JSON.stringify({ company: initialTarget.company || null, position: initialTarget.position || null, jd_text: initialTarget.jd_text, use_resume: initialTarget.use_resume }) : "");
   const [loadingResume, setLoadingResume] = useState<boolean>(true);
@@ -355,6 +366,14 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   };
 
   const showFormOpen = !preview || formExpanded;
+  const alignment = preview?.resume_alignment;
+  const expressionGaps = (alignment?.expression_gaps || []).filter((item): item is string => typeof item === "string" && !!item.trim());
+  const evidenceGaps = (alignment?.evidence_gaps || []).filter((item): item is string => typeof item === "string" && !!item.trim());
+  const capabilityGaps = (alignment?.capability_gaps || []).filter((item): item is string => typeof item === "string" && !!item.trim());
+  const hasCategorizedGaps = expressionGaps.length > 0 || evidenceGaps.length > 0 || capabilityGaps.length > 0;
+  const hardRequirements = (alignment?.hard_requirements || []).filter(
+    (item): item is HardRequirement => !!item && typeof item.requirement === "string" && !!item.requirement.trim(),
+  );
 
   const jdFormFields = (
     <fieldset disabled={busy || savedTarget?.status === "archived"} className="space-y-5 min-w-0">
@@ -466,10 +485,41 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                   </Badge>
                 </div>
 
-                {preview.resume_alignment?.fit_assessment && (
+                {alignment?.fit_assessment && (
                   <div className="rounded-xl bg-tertiary/8 border border-tertiary/15 px-4 py-3 text-sm leading-relaxed">
                     <div className="text-[13px] font-semibold text-tertiary mb-1.5">岗位匹配判断</div>
-                    {preview.resume_alignment.fit_assessment}
+                    {alignment.fit_assessment}
+                  </div>
+                )}
+
+                {hardRequirements.length > 0 && (
+                  <div className="mt-4 pt-4 border-t border-border">
+                    <div className="flex items-center gap-2 mb-2.5">
+                      <ClipboardCheck size={15} className="text-primary" />
+                      <span className="text-[13px] font-semibold">硬性门槛核对</span>
+                      <span className="text-xs text-dim">（{hardRequirements.length} 项）</span>
+                    </div>
+                    <div className="space-y-2">
+                      {hardRequirements.map((item, idx) => {
+                        const meta = hardRequirementStatusMeta(item.status);
+                        return (
+                          <div
+                            key={`${item.requirement}-${idx}`}
+                            className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-border bg-secondary/40 px-3.5 py-2.5"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="text-sm font-medium leading-snug">{item.requirement}</div>
+                              {item.evidence && (
+                                <div className="text-xs text-dim leading-relaxed mt-0.5">{item.evidence}</div>
+                              )}
+                            </div>
+                            <Badge variant={meta.variant} className="shrink-0">
+                              {meta.label}
+                            </Badge>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </CardContent>
@@ -483,11 +533,11 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                     <span className="font-semibold">核心考察点</span>
                   </div>
                   <div className="space-y-3">
-                    {(preview.focus_areas || []).map((item: any, idx: number) => (
+                    {(preview.focus_areas || []).map((item, idx) => (
                       <div key={`${item.area}-${idx}`} className="rounded-xl border border-border px-4 py-3">
                         <div className="flex items-center justify-between gap-3 mb-1.5">
                           <span className="font-medium text-sm">{item.area}</span>
-                          <Badge variant={priorityVariant(item.priority)}>{item.priority || "normal"}</Badge>
+                          <Badge variant={priorityVariant(item.priority || "")}>{item.priority || "normal"}</Badge>
                         </div>
                         <div className="text-[13px] text-dim leading-relaxed">{item.reason}</div>
                       </div>
@@ -502,17 +552,96 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                     <ShieldAlert size={17} className="text-red" />
                     <span className="font-semibold">面试前优先补强</span>
                   </div>
-                  <div className="space-y-2">
-                    {(preview.prep_priorities || []).map((item: string, idx: number) => (
-                      <div key={`${item}-${idx}`} className="rounded-xl bg-red/8 border border-red/15 px-4 py-3 text-sm leading-relaxed">
-                        {item}
+                  <div className="space-y-3">
+                    {(preview.prep_priorities || []).length > 0 && (
+                      <div className="space-y-2">
+                        {(preview.prep_priorities || []).map((item, idx) => (
+                          <div key={`${item}-${idx}`} className="rounded-xl bg-red/8 border border-red/15 px-4 py-3 text-sm leading-relaxed">
+                            {item}
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                    {preview.resume_alignment?.risk_gaps?.map((item: string, idx: number) => (
-                      <div key={`gap-${idx}`} className="rounded-xl bg-secondary px-4 py-3 text-sm text-dim leading-relaxed">
-                        {item}
+                    )}
+
+                    {hasCategorizedGaps ? (
+                      <div className="space-y-3 pt-1">
+                        {expressionGaps.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Badge variant="blue">表达缺口</Badge>
+                              <span className="text-xs text-dim">做过但简历未写清 · 建议优化简历表述</span>
+                            </div>
+                            {expressionGaps.map((item, idx) => (
+                              <div key={`expr-gap-${idx}`} className="rounded-xl bg-tertiary/8 border border-tertiary/15 px-3.5 py-2.5 text-sm leading-relaxed">
+                                {item}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {evidenceGaps.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Badge variant="warning">证据不足</Badge>
+                              <span className="text-xs text-dim">需补充指标口径、个人边界或故障案例</span>
+                            </div>
+                            {evidenceGaps.map((item, idx) => (
+                              <div key={`evid-gap-${idx}`} className="rounded-xl bg-warning/8 border border-warning/15 px-3.5 py-2.5 text-sm leading-relaxed">
+                                {item}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {capabilityGaps.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Badge variant="destructive">真实缺口</Badge>
+                                <span className="text-xs text-dim">建议通过专项训练或知识补齐</span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-7 px-2.5 text-xs"
+                                  onClick={() => navigate("/training")}
+                                >
+                                  专项训练
+                                  <ArrowRight size={12} />
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-7 px-2.5 text-xs"
+                                  onClick={() => navigate("/knowledge-training")}
+                                >
+                                  知识卡片
+                                  <ArrowRight size={12} />
+                                </Button>
+                              </div>
+                            </div>
+                            {capabilityGaps.map((item, idx) => (
+                              <div key={`cap-gap-${idx}`} className="rounded-xl bg-red/8 border border-red/15 px-3.5 py-2.5 text-sm leading-relaxed">
+                                {item}
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                    ))}
+                    ) : (
+                      (alignment?.risk_gaps || []).length > 0 && (
+                        <div className="space-y-2">
+                          {alignment?.risk_gaps?.map((item, idx) => (
+                            <div key={`gap-${idx}`} className="rounded-xl bg-secondary px-4 py-3 text-sm text-dim leading-relaxed">
+                              {item}
+                            </div>
+                          ))}
+                        </div>
+                      )
+                    )}
                   </div>
                 </CardContent>
               </Card>

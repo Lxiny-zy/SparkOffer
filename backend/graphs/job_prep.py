@@ -377,6 +377,72 @@ def _get_resume_context(user_id: str, use_resume: bool) -> tuple[str, bool]:
     return "\n\n---\n\n".join(resume_context), True
 
 
+_ALLOWED_HARD_REQUIREMENT_STATUSES = frozenset({"met", "unmet", "unconfirmed"})
+
+
+def _clean_str_list(items: object) -> list[str]:
+    if not items:
+        return []
+    if isinstance(items, str):
+        cleaned = items.strip()
+        return [cleaned] if cleaned else []
+    if not isinstance(items, (list, tuple)):
+        return []
+    result: list[str] = []
+    for item in items:
+        if item is None or isinstance(item, bool):
+            continue
+        cleaned = item.strip() if isinstance(item, str) else str(item).strip()
+        if cleaned:
+            result.append(cleaned)
+    return result
+
+
+def _normalize_hard_requirements(items: object) -> list[dict[str, str]]:
+    if not items:
+        return []
+    if isinstance(items, str):
+        cleaned = items.strip()
+        return [{"requirement": cleaned, "status": "unconfirmed", "evidence": ""}] if cleaned else []
+    if isinstance(items, dict):
+        raw_items = [items]
+    elif isinstance(items, (list, tuple)):
+        raw_items = list(items)
+    else:
+        return []
+
+    normalized: list[dict[str, str]] = []
+    for item in raw_items:
+        if isinstance(item, str):
+            req = item.strip()
+            if req:
+                normalized.append({"requirement": req, "status": "unconfirmed", "evidence": ""})
+            continue
+        if not isinstance(item, dict):
+            continue
+        raw_req = (
+            item.get("requirement")
+            or item.get("name")
+            or item.get("item")
+            or item.get("text")
+        )
+        req = str(raw_req).strip() if raw_req is not None else ""
+        if not req:
+            continue
+        raw_status = item.get("status")
+        status = str(raw_status).strip().lower() if raw_status is not None else ""
+        if status not in _ALLOWED_HARD_REQUIREMENT_STATUSES:
+            status = "unconfirmed"
+        raw_evidence = item.get("evidence")
+        evidence = str(raw_evidence).strip() if raw_evidence is not None else ""
+        normalized.append({
+            "requirement": req,
+            "status": status,
+            "evidence": evidence,
+        })
+    return normalized
+
+
 def _normalize_preview(
     data: dict,
     *,
@@ -385,19 +451,34 @@ def _normalize_preview(
     jd_text: str,
     resume_used: bool,
 ) -> dict:
-    resume_alignment = data.get("resume_alignment") or {}
+    resume_alignment = data.get("resume_alignment")
+    if not isinstance(resume_alignment, dict):
+        resume_alignment = {}
+
+    expression_gaps = _clean_str_list(resume_alignment.get("expression_gaps"))
+    evidence_gaps = _clean_str_list(resume_alignment.get("evidence_gaps"))
+    capability_gaps = _clean_str_list(resume_alignment.get("capability_gaps"))
+    hard_requirements = _normalize_hard_requirements(resume_alignment.get("hard_requirements"))
+
+    risk_gaps = _clean_str_list(resume_alignment.get("risk_gaps"))
+    if not risk_gaps:
+        risk_gaps = list(dict.fromkeys(expression_gaps + evidence_gaps + capability_gaps))
 
     preview = {
         "company": (company or data.get("company") or "").strip(),
         "position": (position or data.get("position") or "").strip(),
-        "role_summary": data.get("role_summary", "").strip(),
+        "role_summary": (data.get("role_summary") or "").strip(),
         "focus_areas": data.get("focus_areas") or [],
         "likely_question_groups": data.get("likely_question_groups") or [],
         "resume_alignment": {
             "resume_used": resume_used,
-            "fit_assessment": resume_alignment.get("fit_assessment", "").strip(),
-            "matching_evidence": resume_alignment.get("matching_evidence") or [],
-            "risk_gaps": resume_alignment.get("risk_gaps") or [],
+            "fit_assessment": (resume_alignment.get("fit_assessment") or "").strip(),
+            "matching_evidence": _clean_str_list(resume_alignment.get("matching_evidence")),
+            "risk_gaps": risk_gaps,
+            "expression_gaps": expression_gaps,
+            "evidence_gaps": evidence_gaps,
+            "capability_gaps": capability_gaps,
+            "hard_requirements": hard_requirements,
             "recommended_stories": resume_alignment.get("recommended_stories") or [],
         },
         "prep_priorities": data.get("prep_priorities") or [],

@@ -84,9 +84,15 @@ JOB_PREP_PREVIEW_PROMPT = get_role("jd_prep_analyst").identity + """
   ],
   "resume_alignment": {{
     "resume_used": true,
-    "fit_assessment": "岗位匹配度判断，1-2 句带具体匹配点",
+    "fit_assessment": "岗位匹配度判断，1-2 句带具体匹配点（禁止编造百分比匹配分）",
     "matching_evidence": ["和 JD 高相关的具体经历或技能点"],
-    "risk_gaps": ["可能被追问或不占优的点，带技术细节"],
+    "risk_gaps": ["可能被追问或不占优的要点汇总（兼容字段，带技术细节）"],
+    "expression_gaps": ["表达缺口：做过相关工作但简历未写清实现细节或证据呈现"],
+    "evidence_gaps": ["证据不足：提及技术/结果但缺指标口径、个人边界或故障案例"],
+    "capability_gaps": ["真实缺口：简历与画像尚未体现、需专项训练或知识补齐的能力"],
+    "hard_requirements": [
+      {{"requirement": "JD 明确写出的硬性门槛（学历/年限/必选技术栈/业务背景等）", "status": "met | unmet | unconfirmed", "evidence": "简历/画像中的核对依据，缺依据填待核实"}}
+    ],
     "recommended_stories": [
       {{"project": "项目/经历名称", "reason": "为什么值得在面试中重点讲"}}
     ]
@@ -110,7 +116,11 @@ JOB_PREP_PREVIEW_PROMPT = get_role("jd_prep_analyst").identity + """
 - `likely_question_groups` 控制 4-6 组，每组 2-3 个**场景化**示例问题（禁止"请解释 XX"句式）
 - `question_blueprint` 生成 8 个条目，覆盖开场 / 技术深挖 / 项目深挖 / 场景设计 / 协作 / 反问
 - `prep_priorities` 每条必须**动词开头**（"梳理..."、"复习..."、"准备..."、"练习..."等）
-- 所有 reason / matching_evidence / risk_gaps 字段必须**带具体技术细节**，禁止"基础不牢"、"理解不深"这种泛评
+- 所有 reason / matching_evidence / risk_gaps / 缺口字段必须**带具体技术细节**，禁止"基础不牢"、"理解不深"这种泛评
+- 缺口分类须严格区分：`expression_gaps`（表达缺口：做过但简历未写清或缺证据呈现）、`evidence_gaps`（证据不足：提及技术/结果但缺指标口径、个人边界或故障案例）、`capability_gaps`（真实缺口：简历与画像尚未体现、需专项训练或知识补齐），并保留 `risk_gaps` 作为上述缺口的简明汇总
+- `hard_requirements` 单独核对 JD 明确的硬性门槛，`status` 仅取 `met` / `unmet` / `unconfirmed` 并给出 `evidence`；JD 无明确门槛时返回 `[]`
+- **禁止**编造百分比匹配分（如"匹配度 82%"），**禁止**将团队成果当作候选人个人主导产出
+- 未提供简历时：`expression_gaps` 与 `evidence_gaps` 留空 `[]`，`capability_gaps` 与 `hard_requirements` 聚焦 JD 关键能力要求与待确认门槛
 """
 
 
