@@ -8,7 +8,9 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import uuid
+from collections import deque
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated
@@ -101,6 +103,41 @@ MAX_SINGLE_CORE_READ_BYTES = 960 * 1024
 MAX_INLINE_EDIT_BYTES = 768 * 1024
 DEFAULT_PREVIEW_WINDOW_CHARS = 200_000
 MAX_DOC_CHARS = MAX_SINGLE_CORE_READ_BYTES
+FORCE_REBUILD_RATE_LIMIT = 6
+FORCE_REBUILD_RATE_WINDOW_SECONDS = 60.0
+REBUILD_ALL_RATE_LIMIT = 3
+REBUILD_ALL_RATE_WINDOW_SECONDS = 60.0
+_force_rebuild_history: dict[str, deque[float]] = {}
+_rebuild_all_history: dict[str, deque[float]] = {}
+
+
+def _enforce_rebuild_rate_limit(
+    history: dict[str, deque[float]],
+    user_id: str,
+    *,
+    limit: int,
+    window_seconds: float,
+    detail: str,
+) -> None:
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    bucket = history.get(user_id)
+    if bucket is None:
+        bucket = deque()
+        history[user_id] = bucket
+    while bucket and bucket[0] <= cutoff:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        retry_after = max(1, int(bucket[0] + window_seconds - now) + 1)
+        raise HTTPException(429, detail, headers={"Retry-After": str(retry_after)})
+    bucket.append(now)
+    if len(history) > 1000:
+        stale_users = [
+            uid for uid, times in history.items()
+            if not times or times[-1] <= cutoff
+        ]
+        for uid in stale_users:
+            history.pop(uid, None)
 
 
 class KnowledgeContentRequest(BaseModel):
@@ -388,6 +425,7 @@ def _validate_filename(filename: object) -> str:
     if (
         not name
         or len(name) > 255
+        or name.startswith(".")
         or name in (".", "..")
         or name != Path(name).name
         or name.rstrip(" .") != name
@@ -512,20 +550,27 @@ def _check_knowledge_quota(
         if over_bytes or over_files:
             raise HTTPException(413, detail)
 
-    root = (
+    knowledge_root = (
         settings.user_data_dir(user_id) / "knowledge_overlay"
         if is_shared_seed_user(user_id)
         else settings.user_knowledge_path(user_id)
     )
-
-    def fail_scan(exc):
-        if isinstance(exc, FileNotFoundError) and Path(getattr(exc, "filename", "")) == root:
-            return
-        raise exc  # do not approve a write based on an incomplete directory scan
+    high_freq_root = settings.user_high_freq_path(user_id)
+    roots = [knowledge_root]
+    if high_freq_root != knowledge_root:
+        roots.append(high_freq_root)
 
     check()
-    if root.exists():
-        for directory, _, files in os.walk(root, onerror=fail_scan):
+    for scan_root in roots:
+        if not scan_root.exists():
+            continue
+
+        def fail_scan(exc, _root=scan_root):
+            if isinstance(exc, FileNotFoundError) and Path(getattr(exc, "filename", "")) == _root:
+                return
+            raise exc  # do not approve a write based on an incomplete directory scan
+
+        for directory, _, files in os.walk(scan_root, onerror=fail_scan):
             for filename in files:
                 path = Path(directory) / filename
                 if path.suffix.lower() not in KNOWLEDGE_EXTS or path.is_symlink():
@@ -750,14 +795,13 @@ def _resolve_topic_index_state(
         return "ready", None, None
 
     if shared_mode and seed_topic_dir(topic_dir_name) is not None:
-        for other in by_task_id.values():
-            if getattr(other, "topic", None) != topic:
-                continue
-            other_state = getattr(other, "state", "")
-            if other_state == "running":
+        shared_st = by_task_id.get(f"shared_seed:{topic_dir_name}")
+        if shared_st is not None:
+            shared_state = getattr(shared_st, "state", "")
+            if shared_state == "running":
                 return "building", None, None
-            if other_state == "pending":
-                return "queued", pending_positions.get(getattr(other, "task_id", "")), None
+            if shared_state == "pending":
+                return "queued", pending_positions.get(getattr(shared_st, "task_id", "")), None
 
     return "queued", None, None
 
@@ -1554,13 +1598,16 @@ async def update_high_freq(
     _check_doc_size(content)
     filepath = settings.user_high_freq_path(user_id) / f"{topic}.md"
     expected_version = _body_value(body, "expected_version", None)
+    user_lock = _get_user_knowledge_lock(user_id)
     try:
-        written = await asyncio.to_thread(
-            _write_versioned_text,
-            filepath,
-            content,
-            expected_version=expected_version,
-        )
+        async with user_lock:
+            written = await asyncio.to_thread(
+                _write_versioned_text,
+                filepath,
+                content,
+                expected_version=expected_version,
+                quota_user_id=user_id,
+            )
     except _KnowledgeVersionConflict as exc:
         raise HTTPException(
             409, "High-frequency file changed; reload before saving."
@@ -1582,8 +1629,9 @@ async def _submit_rebuild(topic: str, topic_info: dict, user_id: str,
     label = f"重建 {topic_info.get('name', topic)} 向量索引"
     if not force:
         evict_topic_cache(topic, user_id)
-    result = await asyncio.to_thread(
-        try_schedule_index_rebuild,
+    # Run try_schedule_index_rebuild on the event-loop thread: _task_queue.submit()
+    # touches asyncio.PriorityQueue / asyncio.create_task and is not thread-safe.
+    result = try_schedule_index_rebuild(
         topic, user_id, file_count=file_count, label=label,
         force_invalidate=force,
     )
@@ -1609,6 +1657,14 @@ async def rebuild_topic_index(topic: str, force: bool = False,
     topics = await asyncio.to_thread(load_topics, user_id)
     if topic not in topics:
         raise HTTPException(400, f"Unknown topic: {topic}")
+    if force:
+        _enforce_rebuild_rate_limit(
+            _force_rebuild_history,
+            user_id,
+            limit=FORCE_REBUILD_RATE_LIMIT,
+            window_seconds=FORCE_REBUILD_RATE_WINDOW_SECONDS,
+            detail="强制重建过于频繁，请稍后重试",
+        )
 
     manifest = await _submit_rebuild(topic, topics[topic], user_id, force=force)
     if not manifest["submitted"] and manifest.get("reason") == "queue_full":
@@ -1633,6 +1689,13 @@ async def rebuild_all_topics(user_id: str = Depends(get_current_user)):
     topics = await asyncio.to_thread(load_topics, user_id)
     if not topics:
         raise HTTPException(400, "No topics configured")
+    _enforce_rebuild_rate_limit(
+        _rebuild_all_history,
+        user_id,
+        limit=REBUILD_ALL_RATE_LIMIT,
+        window_seconds=REBUILD_ALL_RATE_WINDOW_SECONDS,
+        detail="全量重建过于频繁，请稍后重试",
+    )
 
     submitted = [
         await _submit_rebuild(key, info, user_id, force=True)

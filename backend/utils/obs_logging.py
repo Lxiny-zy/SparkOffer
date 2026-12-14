@@ -21,7 +21,7 @@ import time
 from datetime import datetime, timezone
 
 from backend.utils import request_context
-from backend.utils.error_store import ErrorCaptureHandler, redact_secrets
+from backend.utils.error_store import ErrorCaptureHandler, redact_secrets, redact_value
 
 # Attributes present on every LogRecord. Anything outside this set was passed by
 # a call site via `extra={...}` and is worth forwarding into the JSON payload.
@@ -76,8 +76,9 @@ class JsonLogFormatter(logging.Formatter):
             if key in _STANDARD_ATTRS or key.startswith("_") or key in payload:
                 continue
             try:
-                json.dumps(value)
-                payload[key] = redact_secrets(value) if isinstance(value, str) else value
+                scrubbed = redact_value(value)
+                json.dumps(scrubbed)
+                payload[key] = scrubbed
             except (TypeError, ValueError):
                 payload[key] = redact_secrets(repr(value))[:200]
 

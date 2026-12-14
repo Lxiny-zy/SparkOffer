@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import shutil
+import threading
 import time
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
@@ -406,11 +407,16 @@ def diagnostics_summary(_owner: str = Depends(require_owner)):
     return sections
 
 
+_rebuild_shared_seed_lock = threading.Lock()
+_rebuild_shared_seed_running = False
+
+
 class RebuildSharedSeedRequest(BaseModel):
     topic: str | None = None
 
 
 def _run_rebuild_shared_seed(topics: list[str], origin_request_id: str) -> None:
+    global _rebuild_shared_seed_running
     from backend import indexer
 
     tokens = request_context.bind(
@@ -432,6 +438,8 @@ def _run_rebuild_shared_seed(topics: list[str], origin_request_id: str) -> None:
             except (OSError, RuntimeError, ValueError, TypeError) as exc:
                 logger.warning("Shared seed rebuild failed for %s: %s", dir_name, exc)
     finally:
+        with _rebuild_shared_seed_lock:
+            _rebuild_shared_seed_running = False
         request_context.unbind(tokens)
 
 
@@ -442,6 +450,7 @@ def diagnostics_rebuild_shared_seed(
     _owner: str = Depends(require_owner),
 ):
     """Schedule forced rebuilds for one or all built-in shared-seed topic indices."""
+    global _rebuild_shared_seed_running
     seed_map = _shared_seed_dirs()
     if req.topic is not None and req.topic.strip():
         requested = req.topic.strip()
@@ -454,8 +463,18 @@ def diagnostics_rebuild_shared_seed(
     else:
         target_dirs = sorted(set(seed_map.values()))
 
+    with _rebuild_shared_seed_lock:
+        if _rebuild_shared_seed_running:
+            raise HTTPException(409, "Shared seed rebuild is already running")
+        _rebuild_shared_seed_running = True
+
     origin_request_id = request_context.get_request_id()
-    background_tasks.add_task(_run_rebuild_shared_seed, target_dirs, origin_request_id)
+    try:
+        background_tasks.add_task(_run_rebuild_shared_seed, target_dirs, origin_request_id)
+    except Exception:
+        with _rebuild_shared_seed_lock:
+            _rebuild_shared_seed_running = False
+        raise
     return {"status": "scheduled", "topics": target_dirs}
 
 

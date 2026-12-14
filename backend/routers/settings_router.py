@@ -1,4 +1,6 @@
 """AI settings routes — runtime config, connection tests, multi-channel management."""
+import asyncio
+import httpcore as _httpcore
 import httpx as _httpx
 from urllib.parse import urlsplit
 
@@ -15,6 +17,8 @@ from backend.routers.auth import client_ip
 from backend.storage.audit import log_event
 from backend.utils.outbound import (
     OutboundTargetError,
+    _host_ips,
+    _is_public_ip,
     redact_url_credentials,
     validate_probe_targets,
 )
@@ -32,21 +36,97 @@ def _validate_test_network(api_base: str = "", proxy: str = "") -> str | None:
     return None
 
 
-def _probe_client(proxy: str | None = None, **kw) -> _httpx.AsyncClient:
+class _PublicOnlyNetworkBackend(_httpcore.AsyncNetworkBackend):
+    """Connect-time SSRF guard preventing DNS rebinding TOCTOU on public probes.
+
+    Resolves *host* immediately before opening the TCP socket, rejects any
+    non-public IP via ``outbound._is_public_ip``, and dials the validated IP
+    literal directly while httpcore preserves the original ``Host`` header and
+    TLS SNI ``server_hostname``.
+    """
+
+    def __init__(self, inner: _httpcore.AsyncNetworkBackend, *, resolver=None) -> None:
+        self._inner = inner
+        self._resolver = resolver
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options=None,
+    ):
+        addresses = await asyncio.to_thread(_host_ips, host, port, resolver=self._resolver)
+        for address in addresses:
+            if not _is_public_ip(address):
+                raise OutboundTargetError(
+                    "probe target resolves to a private or non-public address"
+                )
+        last_exc: Exception | None = None
+        for address in addresses:
+            try:
+                return await self._inner.connect_tcp(
+                    str(address),
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options=None,
+    ):
+        raise OutboundTargetError("unix sockets are not permitted for public probes")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def _probe_client(
+    proxy: str | None = None,
+    *,
+    allow_private: bool = False,
+    **kw,
+) -> _httpx.AsyncClient:
     """Build the async client a connection probe must use.
 
     Probes await ``ainvoke`` / ``aget_text_embedding``, which read the SDK's
     *async* client parameter. Passing a sync ``httpx.Client`` there is silently
     ignored, so the SDK falls back to a default client that follows redirects
     and skips the proxy — defeating the SSRF guard in ``_validate_test_network``.
-    Callers must close it (``async with``).
+    When ``not allow_private``, the transport also pins connect-time peer IP
+    validation to block DNS rebinding TOCTOU. Callers must close it
+    (``async with``).
     """
     from backend.llm_provider import _normalize_proxy_url
 
     kw.setdefault("headers", {"User-Agent": "curl/7.88.1"})
     kw["follow_redirects"] = False
-    if proxy:
-        kw["proxy"] = _normalize_proxy_url(proxy)
+    normalized_proxy = _normalize_proxy_url(proxy) if proxy else None
+    if not allow_private:
+        kw.setdefault("trust_env", False)
+        if "transport" not in kw:
+            transport = _httpx.AsyncHTTPTransport(
+                proxy=normalized_proxy,
+                trust_env=False,
+            )
+            pool = getattr(transport, "_pool", None)
+            inner_backend = getattr(pool, "_network_backend", None)
+            if pool is not None and inner_backend is not None:
+                pool._network_backend = _PublicOnlyNetworkBackend(inner_backend)
+            kw["transport"] = transport
+        elif normalized_proxy:
+            kw["proxy"] = normalized_proxy
+    elif normalized_proxy:
+        kw["proxy"] = normalized_proxy
     return _httpx.AsyncClient(**kw)
 
 
@@ -448,15 +528,11 @@ async def test_channel(req: TestChannelRequest, user_id: str = Depends(require_o
 
     elif section == "reranker":
         try:
-            from backend.llm_provider import _normalize_proxy_url
             api_base = (ch.get("api_base", "") or "").rstrip("/")
             if not api_base:
                 return {"ok": False, "error": "API Base URL 不能为空"}
             url = api_base if api_base.endswith("/rerank") else f"{api_base}/rerank"
-            client_kw: dict = {"headers": {"User-Agent": "curl/7.88.1"}, "follow_redirects": False}
-            if proxy:
-                client_kw["proxy"] = _normalize_proxy_url(proxy)
-            async with _httpx.AsyncClient(timeout=20.0, **client_kw) as client:
+            async with _probe_client(proxy, timeout=20.0) as client:
                 resp = await client.post(
                     url,
                     headers={

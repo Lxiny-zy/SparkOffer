@@ -12,6 +12,7 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Depends, Header, Query
@@ -31,10 +32,15 @@ logger = logging.getLogger("uvicorn")
 
 MAX_EVAL_LLM_CALLS = 300
 MAX_QUEUED_EVAL_JOBS = 4
+MAX_QUEUED_EVAL_JOBS_PER_USER = 1
+RAG_EVAL_START_RATE_LIMIT = 10
+RAG_EVAL_START_RATE_WINDOW_SECONDS = 60.0
 
 # 强引用在途任务，防止 asyncio 只持弱引用导致任务被 GC（同 main.warmup_task /
 # embedding_tasks._bg_tasks 的做法）。
 _eval_tasks: set[asyncio.Task] = set()
+_eval_task_users: dict[asyncio.Task, str] = {}
+_start_rate_history: dict[str, deque[float]] = {}
 # One benchmark at a time per backend process. Each run already fans out LLM and
 # embedding calls internally; allowing different topics to multiply those
 # semaphores defeats their provider-rate-limit protection.
@@ -108,6 +114,7 @@ async def stop() -> None:
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     _eval_tasks.clear()
+    _eval_task_users.clear()
     _inflight.clear()
 
 
@@ -592,8 +599,44 @@ def _public_job(job: dict, *, owner: bool = False) -> dict:
     }
 
 
+def _check_start_rate_limit(user_id: str) -> None:
+    """Sliding-window rate limit for POST /api/rag-eval/start per user."""
+    now = time.monotonic()
+    cutoff = now - RAG_EVAL_START_RATE_WINDOW_SECONDS
+    bucket = _start_rate_history.get(user_id)
+    if bucket is None:
+        bucket = deque()
+        _start_rate_history[user_id] = bucket
+    while bucket and bucket[0] <= cutoff:
+        bucket.popleft()
+    if len(bucket) >= RAG_EVAL_START_RATE_LIMIT:
+        retry_after = max(1, int(bucket[0] + RAG_EVAL_START_RATE_WINDOW_SECONDS - now) + 1)
+        raise HTTPException(
+            429,
+            "发起评测过于频繁，请稍后重试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    bucket.append(now)
+    if len(_start_rate_history) > 1000:
+        stale_users = [
+            uid for uid, times in _start_rate_history.items()
+            if not times or times[-1] <= cutoff
+        ]
+        for uid in stale_users:
+            _start_rate_history.pop(uid, None)
+
+
+def _active_eval_jobs_for_user(user_id: str) -> int:
+    return sum(
+        1
+        for task in _eval_tasks
+        if not task.done() and _eval_task_users.get(task) == user_id
+    )
+
+
 def _finish_eval_task(task: asyncio.Task, key: str, job_id: str) -> None:
     _eval_tasks.discard(task)
+    _eval_task_users.pop(task, None)
     if _inflight.get(key) == job_id:
         _inflight.pop(key, None)
     if task.cancelled():
@@ -654,6 +697,8 @@ async def start_rag_eval(
             if replay is not None:
                 return replay
 
+    _check_start_rate_limit(user_id)
+
     topics = load_topics(user_id)
     if req.topic not in topics:
         raise HTTPException(400, f"Unknown topic: {req.topic}")
@@ -677,7 +722,6 @@ async def start_rag_eval(
     # only; the frozen retrieval suite is deterministic and can diagnose a
     # user's own topic without granting a general-purpose token sink.
     if req.eval_kind == "synthetic_e2e":
-        from backend.auth import is_owner
         if not is_owner(user_id):
             raise HTTPException(403, "合成式端到端评测仅限管理员")
     estimated_llm_calls = (
@@ -784,6 +828,14 @@ async def start_rag_eval(
             return _start_response_from_job(existing_job, reused=True)
         job_id = uuid.uuid4().hex[:12]
 
+    if not is_owner(user_id) and _active_eval_jobs_for_user(user_id) >= MAX_QUEUED_EVAL_JOBS_PER_USER:
+        if durable_claim is not None:
+            await asyncio.to_thread(
+                rag_eval_store.expire_rag_eval_start_request,
+                *durable_claim,
+            )
+        raise HTTPException(429, "您已有正在进行或排队中的评测任务，请等待完成后再发起")
+
     if len(_eval_tasks) >= MAX_QUEUED_EVAL_JOBS:
         if durable_claim is not None:
             await asyncio.to_thread(
@@ -831,6 +883,7 @@ async def start_rag_eval(
         context=contextvars.Context(),
     )
     _eval_tasks.add(task)
+    _eval_task_users[task] = user_id
     task.add_done_callback(
         lambda completed, request_key=key, current_job_id=job_id: _finish_eval_task(
             completed, request_key, current_job_id,

@@ -267,8 +267,9 @@ def init_config():
         _cache = _load_from_disk()
         if _cache and _migrate_flat_to_channels(_cache):
             AI_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-            AI_CONFIG_PATH.write_text(json.dumps(_cache, indent=2, ensure_ascii=False), encoding="utf-8")
-            _restrict_permissions(AI_CONFIG_PATH)
+            tmp = AI_CONFIG_PATH.with_suffix(AI_CONFIG_PATH.suffix + f".tmp.{os.getpid()}")
+            _write_private_text(tmp, json.dumps(_cache, indent=2, ensure_ascii=False))
+            os.replace(tmp, AI_CONFIG_PATH)
             logger.info("Migrated flat AI config to channels format")
     if _cache:
         logger.info(f"Loaded AI config overrides from {AI_CONFIG_PATH}")
@@ -404,19 +405,41 @@ def _restrict_permissions(path) -> None:
         pass
 
 
+def _write_private_text(path: Path, text: str) -> None:
+    """Create/truncate *path* with 0o600 permissions before writing secret text."""
+    payload = text.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except OSError:
+        if os.name == "nt":
+            path.write_bytes(payload)
+            _restrict_permissions(path)
+            return
+        raise
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+    except BaseException:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _restrict_permissions(path)
+
+
 def _write_and_bump():
     global _config_version
     AI_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic write: serialize to a temp file in the same dir, then os.replace().
-    # A crash mid-write must not leave a truncated ai_config.json — that would
-    # silently drop all runtime channel config back to .env on next load.
+    # Atomic write: serialize to a temp file created with 0o600 in the same
+    # dir, then os.replace(). A crash mid-write must not leave a truncated
+    # ai_config.json or a world-readable temp file holding plaintext API keys.
     tmp = AI_CONFIG_PATH.with_suffix(AI_CONFIG_PATH.suffix + f".tmp.{os.getpid()}")
-    tmp.write_text(
-        json.dumps(_cache, indent=2, ensure_ascii=False), encoding="utf-8",
-    )
-    # Tighten the temp file BEFORE it becomes the real path: doing it after
-    # os.replace leaves a window where the live file is world-readable.
-    _restrict_permissions(tmp)
+    _write_private_text(tmp, json.dumps(_cache, indent=2, ensure_ascii=False))
     os.replace(tmp, AI_CONFIG_PATH)
     _config_version += 1
 

@@ -40,10 +40,27 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1[REDACTED]",
     ),
+    # Authorization Basic credentials
+    (
+        re.compile(
+            r"(?i)(Authorization['\"]?\s*[:=]\s*['\"]?Basic\s+)[A-Za-z0-9+/=]{4,}"
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Raw JWTs (header.payload.signature)
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
+        "[REDACTED]",
+    ),
     # Vendor sk-... API keys (OpenAI / Anthropic / DeepSeek / DashScope / SiliconFlow)
     (re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b"), "sk-[REDACTED]"),
-    # URL query parameters ?api_key=... / ?key=... / &key=...
-    (re.compile(r"(?i)([?&](?:api[_-]?key|key)=)([^&\s'\"<>]+)"), r"\1[REDACTED]"),
+    # URL query parameters ?api_key=... / ?key=... / ?token=... / ?access_token=... / ?secret=... / ?password=...
+    (
+        re.compile(
+            r"(?i)([?&](?:api[_-]?key|key|access[_-]?token|token|secret|password)=)([^&#\s'\"<>]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
     # Inline api_key=... or api_key: "..."
     (
         re.compile(r"(?i)\b(api[_-]?key\s*[=:]\s*['\"]?)([^'\"&\s,;)\]}]+)"),
@@ -61,6 +78,24 @@ def redact_secrets(text: object) -> str:
         return ""
     for pattern, replacement in _SECRET_PATTERNS:
         value = pattern.sub(replacement, value)
+    return value
+
+
+def redact_value(value: object, *, _depth: int = 0) -> object:
+    """Recursively scrub secrets from strings, dicts, lists, and tuples."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if _depth >= 12:
+        return value
+    if isinstance(value, dict):
+        return {
+            (redact_secrets(k) if isinstance(k, str) else k): redact_value(v, _depth=_depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_value(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_value(item, _depth=_depth + 1) for item in value)
     return value
 
 # Per-field caps. A traceback tail is far more useful than a traceback head (the
@@ -82,6 +117,8 @@ class ErrorRecord:
     message: str
     request_id: str = ""
     user_id: str = ""
+    run_id: str = ""
+    session_id: str = ""
     route: str = ""
     method: str = ""
     stage: str = ""
@@ -160,13 +197,15 @@ class ErrorStore:
                 message=_clip(redact_secrets(message), _MAX_MESSAGE_CHARS),
                 request_id=ctx.get("request_id", ""),
                 user_id=ctx.get("user_id", ""),
+                run_id=ctx.get("run_id", ""),
+                session_id=ctx.get("session_id", ""),
                 route=ctx.get("route", ""),
                 method=method,
                 stage=ctx.get("stage", ""),
                 status=status,
                 error_type=error_type,
                 traceback_tail=tb_tail,
-                extra=dict(extra or {}),
+                extra=redact_value(dict(extra or {})) if extra else {},
             )
             self._records.append(record)
             key = error_type or level
@@ -272,9 +311,13 @@ class ErrorCaptureHandler(logging.Handler):
         try:
             if getattr(record, "_error_store_recorded", False):
                 return
+            try:
+                message = record.getMessage()
+            except Exception:
+                message = str(record.msg)
             get_error_store().record(
                 level=record.levelname,
-                message=record.getMessage(),
+                message=message,
                 logger_name=record.name,
                 exc_info=record.exc_info,
             )

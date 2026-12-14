@@ -28,11 +28,76 @@ class OutboundTarget:
 _HTTP_SCHEMES = {"http", "https"}
 _PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
 
+_DENIED_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("100.64.0.0/10"),   # RFC 6598 CGNAT / Aliyun metadata 100.100.100.200
+    ipaddress.IPv4Network("169.254.0.0/16"),  # Link-local / cloud metadata 169.254.169.254
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("0.0.0.0/8"),
+)
+_DENIED_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("fc00::/7"),
+    ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("::/128"),
+)
+_NAT64_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+)
+
+
+def _is_public_ip(address: ipaddress._BaseAddress | str) -> bool:
+    """Return True only when *address* is a globally routable public IP.
+
+    Unwraps IPv6 transition mechanisms (IPv4-mapped, 6to4, Teredo, NAT64) and
+    explicitly rejects RFC 6598 / cloud metadata and private/local ranges.
+    """
+    if isinstance(address, str):
+        cleaned = address[1:-1] if address.startswith("[") and address.endswith("]") else address
+        try:
+            address = ipaddress.ip_address(cleaned)
+        except ValueError:
+            return False
+
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return _is_public_ip(address.ipv4_mapped)
+        if address.sixtofour is not None:
+            return _is_public_ip(address.sixtofour)
+        if address.teredo is not None:
+            server, client = address.teredo
+            if not (_is_public_ip(server) and _is_public_ip(client)):
+                return False
+        if any(address in net for net in _NAT64_NETWORKS):
+            # Extract embedded IPv4 (last 32 bits) and always treat NAT64
+            # translation prefixes as non-public to prevent NAT64 SSRF.
+            embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+            _is_public_ip(embedded)
+            return False
+        if not address.is_global:
+            return False
+        if any(address in net for net in _DENIED_IPV6_NETWORKS):
+            return False
+        return True
+
+    if isinstance(address, ipaddress.IPv4Address):
+        if not address.is_global:
+            return False
+        if any(address in net for net in _DENIED_IPV4_NETWORKS):
+            return False
+        return True
+
+    return False
+
 
 def _host_ips(hostname: str, port: int, *, resolver=None) -> tuple[ipaddress._BaseAddress, ...]:
     """Resolve all address records, retaining every address for rebinding checks."""
+    cleaned = hostname[1:-1] if hostname.startswith("[") and hostname.endswith("]") else hostname
     try:
-        literal = ipaddress.ip_address(hostname)
+        literal = ipaddress.ip_address(cleaned)
     except ValueError:
         literal = None
     if literal is not None:
@@ -98,10 +163,11 @@ def _validate_common(
         raise OutboundTargetError(f"{field} has an invalid port")
 
     addresses = _host_ips(hostname, port, resolver=resolver) if resolve_host else ()
-    # `is_global` excludes loopback, RFC1918, link-local, metadata, multicast,
-    # unspecified, documentation and other non-routable ranges.  Check every
-    # DNS answer so a single private record cannot bypass the policy.
-    private = [address for address in addresses if not address.is_global]
+    # `_is_public_ip` excludes loopback, RFC1918, RFC6598/Aliyun metadata,
+    # link-local, NAT64/6to4/Teredo/IPv4-mapped transition bypasses, and other
+    # non-routable ranges.  Check every DNS answer so a single private record
+    # cannot bypass the policy.
+    private = [address for address in addresses if not _is_public_ip(address)]
     if private and not allow_private:
         raise OutboundTargetError(f"{field} resolves to a private or non-public address")
     if require_https_for_public and parsed.scheme.casefold() != "https":
@@ -133,7 +199,7 @@ def validate_api_base(
         if resolve_host:
             host_ips = _host_ips(target.parsed.hostname or "", target.parsed.port or 80, resolver=resolver)
             loopback_only = all(address.is_loopback for address in host_ips)
-            private_allowed = allow_private and any(not address.is_global for address in host_ips)
+            private_allowed = allow_private and any(not _is_public_ip(address) for address in host_ips)
         else:
             hostname = (target.parsed.hostname or "").rstrip(".").casefold()
             try:
@@ -141,7 +207,7 @@ def validate_api_base(
             except ValueError:
                 literal = None
             loopback_only = hostname == "localhost" or bool(literal and literal.is_loopback)
-            private_allowed = bool(allow_private and literal and not literal.is_global)
+            private_allowed = bool(allow_private and literal and not _is_public_ip(literal))
         if not (private_allowed or (allow_http_loopback and loopback_only)):
             raise OutboundTargetError("api_base must use HTTPS")
     return target

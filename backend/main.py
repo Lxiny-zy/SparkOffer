@@ -179,7 +179,10 @@ async def lifespan(app: FastAPI):
         if asyncio.iscoroutine(maybe_coro):
             await maybe_coro
     await rag_eval.stop()
-    await qa_arena.stop()
+    try:
+        await asyncio.wait_for(qa_arena.stop(timeout=5.0), timeout=5.0)
+    except asyncio.TimeoutError:
+        logger.warning("Timed out waiting for qa_arena tasks to stop during shutdown")
     from backend.memory_dreaming import stop_memory_dream_worker
     await stop_memory_dream_worker()
     from backend.training_runs import stop as stop_training_runs
@@ -206,7 +209,40 @@ async def lifespan(app: FastAPI):
             logger.warning("Knowledge-index warmup ended with an error: %s", exc)
 
     from backend.embedding_tasks import get_task_queue as _get_tq
-    await _get_tq().stop()
+    try:
+        await asyncio.wait_for(_get_tq().stop(), timeout=8.0)
+    except asyncio.TimeoutError:
+        logger.warning("Timed out waiting for embedding task queue to stop during shutdown")
+
+    _shutdown_databases()
+
+
+def _shutdown_databases() -> None:
+    """Close the LangGraph checkpointer and passively checkpoint interviews.db."""
+    try:
+        from backend.graphs import checkpointer as _checkpointer
+        with _checkpointer._lock:
+            saver = _checkpointer._saver
+            _checkpointer._saver = None
+        if saver is not None:
+            cp_conn = getattr(saver, "conn", None)
+            if cp_conn is not None:
+                try:
+                    cp_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                except Exception:
+                    pass
+                cp_conn.close()
+            elif callable(getattr(saver, "close", None)):
+                saver.close()
+    except Exception as exc:
+        logger.warning("Error closing LangGraph checkpointer during shutdown: %s", exc)
+
+    try:
+        from backend.storage import database as _database
+        if _database.DB_PATH.exists():
+            _database.get_db().execute("PRAGMA wal_checkpoint(PASSIVE)")
+    except Exception as exc:
+        logger.warning("WAL checkpoint on interviews.db failed during shutdown: %s", exc)
 
 
 app = FastAPI(title="SparkOffer", version="0.3.0", lifespan=lifespan)
@@ -243,11 +279,49 @@ def _request_limit_for_path(path: str) -> int | None:
 
 
 _active_knowledge_uploads: set[str] = set()
+_active_resume_uploads: set[str] = set()
+_active_qa_chats: set[str] = set()
+_RESUME_UPLOAD_CONCURRENCY = 2
+_QA_CHAT_CONCURRENCY = 2
+
+
+def _qa_chat_session_id(path: str) -> str | None:
+    segments = path.rstrip("/").split("/")
+    if (
+        len(segments) == 6
+        and segments[:4] == ["", "api", "qa-arena", "sessions"]
+        and segments[4]
+        and segments[5] == "chat"
+    ):
+        return segments[4]
+    return None
+
+
+def _is_large_body_request(scope) -> bool:
+    """Return True when headers indicate a >1 MiB or chunked payload."""
+    default_limit = _effective_body_limit("max_request_body_bytes")
+    raw_length: bytes | None = None
+    raw_te = b""
+    for name, value in scope.get("headers", []):
+        lower = name.lower()
+        if lower == b"content-length":
+            raw_length = value
+        elif lower == b"transfer-encoding":
+            raw_te = value.lower()
+    if b"chunked" in raw_te:
+        return True
+    if raw_length is not None:
+        try:
+            return int(raw_length) > default_limit
+        except ValueError:
+            return True
+    return False
 
 
 @asynccontextmanager
 async def _large_body_guard(scope):
-    route = _large_body_route(scope.get("path", ""))
+    path = scope.get("path", "")
+    route = _large_body_route(path)
     if route is None:
         yield None
         return
@@ -268,20 +342,42 @@ async def _large_body_guard(scope):
     except HTTPException as exc:
         yield (exc.status_code, str(exc.detail))
         return
-    if route != "knowledge":
-        yield None
-        return
+
+    if route == "qa_chat" and _is_large_body_request(scope):
+        session_id = _qa_chat_session_id(path)
+        from backend.storage import qa_sessions
+        session = (
+            await asyncio.to_thread(qa_sessions.get_session, session_id, user_id)
+            if session_id
+            else None
+        )
+        if session is None:
+            yield (404, "会话不存在")
+            return
+
+    if route == "knowledge":
+        active_set = _active_knowledge_uploads
+        global_cap = settings.knowledge_upload_concurrency
+        busy_detail = "知识上传正在进行，请稍后重试"
+    elif route == "resume":
+        active_set = _active_resume_uploads
+        global_cap = _RESUME_UPLOAD_CONCURRENCY
+        busy_detail = "简历上传正在进行，请稍后重试"
+    else:
+        active_set = _active_qa_chats
+        global_cap = _QA_CHAT_CONCURRENCY
+        busy_detail = "问答请求正在处理中，请稍后重试"
 
     # Single-worker deployment: check and reserve without an await. Reject,
-    # don't queue multipart bodies. A busy tenant cannot occupy both slots.
-    if user_id in _active_knowledge_uploads or len(_active_knowledge_uploads) >= settings.knowledge_upload_concurrency:
-        yield (429, "知识上传正在进行，请稍后重试")
+    # don't queue large bodies. A busy tenant cannot occupy more than one slot.
+    if user_id in active_set or len(active_set) >= global_cap:
+        yield (429, busy_detail)
         return
-    _active_knowledge_uploads.add(user_id)
+    active_set.add(user_id)
     try:
         yield None
     finally:
-        _active_knowledge_uploads.discard(user_id)
+        active_set.discard(user_id)
 
 
 @app.get("/health/live", include_in_schema=False)

@@ -102,6 +102,7 @@ class RequestContextMiddleware:
             )
             logger.error(
                 "Unhandled exception on %s %s", method, path,
+                exc_info=(type(exc), exc, exc.__traceback__),
                 # Recorded above with full context; mark the record so the
                 # capture handler on the root logger does not file it twice.
                 extra={"_error_store_recorded": True},

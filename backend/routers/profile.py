@@ -63,6 +63,7 @@ _WINDOWS_RESERVED_TOPIC_KEYS = frozenset({
     *(f"com{i}" for i in range(1, 10)),
     *(f"lpt{i}" for i in range(1, 10)),
 })
+MAX_TOPICS_PER_USER = 100
 _KNOWLEDGE_QUOTA_EXTS = frozenset({".md", ".txt", ".pdf", ".py"})
 _BUILTIN_TOPIC_NAMES = {"resume_gaps": "简历补充知识"}
 _RESUME_PHASE_PROGRESS = {
@@ -203,6 +204,11 @@ def create_topic(body: TopicCreateRequest, user_id: str = Depends(get_current_us
             key_folded = key.casefold()
             if key in topics or any(k.casefold() == key_folded for k in topics):
                 raise HTTPException(409, f"Topic '{key}' already exists")
+            if len(topics) >= MAX_TOPICS_PER_USER:
+                raise HTTPException(
+                    400,
+                    f"Maximum number of topics ({MAX_TOPICS_PER_USER}) reached",
+                )
             readme = topic_dir / "README.md"
             # A visible seed README (re-created built-in dir) must not be shadowed.
             write_readme = not readme.exists() and not (
@@ -320,7 +326,7 @@ def delete_topic(key: str, user_id: str = Depends(get_current_user)):
                     os.replace(orig_tombstone, staged_tombstone)
                 # Drop persisted state while the source can still be restored
                 # if invalidation or topics.json persistence fails.
-                invalidate_topic_index(key, user_id, strict=True)
+                invalidate_topic_index(key, user_id, strict=True, keep_revision=False)
                 delete_topic_cards(user_id=user_id, topic=key)
                 conn = get_db()
                 if conn.in_transaction:
