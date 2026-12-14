@@ -12,6 +12,12 @@ import weakref
 from backend.llm_provider import get_langchain_llm
 from backend.ai_runtime import AIDeadlineExceeded, bind_deadline, reset_deadline
 from backend.context_assembler import resolve_input_budget, pack_tool_messages, ContextBudgetExceeded
+from backend.assistant_policy import (
+    POLICY_ERROR_CODES,
+    PolicyContext,
+    TurnPurpose,
+    tool_category,
+)
 from backend.assistant_runtime import (
     MAX_TOOL_ROUNDS, MAX_TOOLS_PER_ROUND, TOOL_CONCURRENCY,
     build_tool_validators, execute_checked, tool_error,
@@ -811,13 +817,20 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
 
 
 async def _stream_assistant_chat_unlocked(
-    message: str, user_id: str
+    message: str, user_id: str, *, turn_purpose: TurnPurpose = "general"
 ) -> AsyncGenerator[str, None]:
     """Stream SSE events for assistant chat with tool calling."""
     from backend.storage.assistant_chats import load_history
 
+    policy_ctx = PolicyContext(purpose=turn_purpose)
+    active_tools = (
+        [t for t in TOOLS if tool_category(t["function"]["name"]) == "read"]
+        if turn_purpose == "review_only"
+        else TOOLS
+    )
+
     llm = get_langchain_llm()
-    llm_with_tools = llm.bind_tools(TOOLS)
+    llm_with_tools = llm.bind_tools(active_tools)
 
     # ── Dynamic system prompt: inject user profile ──
     profile_summary = get_profile_summary(user_id)
@@ -842,15 +855,15 @@ async def _stream_assistant_chat_unlocked(
     pending_actions = False
     exhausted = False
     semaphore = asyncio.Semaphore(TOOL_CONCURRENCY)
-    action_results: dict[str, dict] = {}
     # The last call is reserved for a grounded summary, with tools unbound.
+    # Once a side-effect handoff is active, proceed directly to the unbound summary.
     for round_idx in range(MAX_TOOL_ROUNDS + 1):
-        summary_only = round_idx == MAX_TOOL_ROUNDS
+        summary_only = round_idx == MAX_TOOL_ROUNDS or policy_ctx.handoff_active
         current_messages = list(lc_messages)
         if summary_only:
             current_messages.append({"role": "system", "content": ASSISTANT_SUMMARY_PROMPT})
         current_messages, budget_report = pack_tool_messages(
-            current_messages, [] if summary_only else TOOLS, resolve_input_budget(),
+            current_messages, [] if summary_only else active_tools, resolve_input_budget(),
         )
         yield sse_event({"type": "context_budget", "round": round_idx + 1, **budget_report})
         full_response = None
@@ -894,8 +907,11 @@ async def _stream_assistant_chat_unlocked(
 
         tool_calls = getattr(full_response, "tool_calls", []) or []
         if summary_only and tool_calls:
-            exhausted = True
-            final_content = "本轮工具调用额度已用完，任务尚未全部完成，请根据已有结果继续提问。"
+            if policy_ctx.handoff_active and round_idx < MAX_TOOL_ROUNDS:
+                final_content = "已发起操作请求，请等待当前操作完成后再继续。"
+            else:
+                exhausted = True
+                final_content = "本轮工具调用额度已用完，任务尚未全部完成，请根据已有结果继续提问。"
             yield sse_event({"type": "token", "content": final_content})
             break
         if not tool_calls:
@@ -944,19 +960,12 @@ async def _stream_assistant_chat_unlocked(
             assistant_turns.start_step(turn_id, user_id, tc["step_id"], tc["name"], tc["args"])
             yield sse_event({"type": "tool_status", "tool": tc["name"], "call_id": tc["step_id"], "status": "running"})
         set_stage(f"assistant:tools:{round_idx + 1}")
-        action_lock = asyncio.Lock()
         async def run_tool(tc):
             started = time.monotonic()
-            if tc.get("name") not in {"start_interview", "navigate"}:
-                result = await execute_checked(tc, user_id, TOOL_VALIDATORS, _execute_tool, semaphore)
-            else:
-                async with action_lock:
-                    if action_results:
-                        result = tool_error("action_already_issued", "本轮已发送一个页面操作，请等待执行结果后再发起新操作。")
-                    else:
-                        result = await execute_checked(tc, user_id, TOOL_VALIDATORS, _execute_tool, semaphore)
-                        if result.get("ok"):
-                            action_results[tc["id"]] = result
+            result = await execute_checked(
+                tc, user_id, TOOL_VALIDATORS, _execute_tool, semaphore,
+                policy_ctx=policy_ctx,
+            )
             duration = round((time.monotonic() - started) * 1000)
             if not assistant_turns.complete_step(turn_id, user_id, tc["step_id"], result, duration):
                 raise LookupError("执行记录已清除")
@@ -975,7 +984,7 @@ async def _stream_assistant_chat_unlocked(
                     if result["ok"]:
                         successful_tools += 1
                         failures.discard(identity)
-                    else:
+                    elif result.get("error") not in POLICY_ERROR_CODES:
                         failures.add(identity)
                     yield sse_event({"type": "tool_status", "tool": tc["name"], "call_id": tc["step_id"],
                                      "status": "completed" if result["ok"] else "failed", "error": result.get("error"), "duration_ms": duration})
@@ -1010,7 +1019,7 @@ async def _stream_assistant_chat_unlocked(
 
 
 async def stream_assistant_chat(
-    message: str, user_id: str
+    message: str, user_id: str, *, turn_purpose: TurnPurpose = "general"
 ) -> AsyncGenerator[str, None]:
     """Serialize a complete assistant turn for one user's shared history."""
     from backend.storage import assistant_turns
@@ -1025,7 +1034,12 @@ async def stream_assistant_chat(
                 turn_id = assistant_turns.create(user_id)
                 set_run_id(turn_id)
                 yield sse_event({"type": "turn", "turn_id": turn_id})
-                async for event in _stream_assistant_chat_unlocked(message, user_id):
+                turn_stream = (
+                    _stream_assistant_chat_unlocked(message, user_id)
+                    if turn_purpose == "general"
+                    else _stream_assistant_chat_unlocked(message, user_id, turn_purpose=turn_purpose)
+                )
+                async for event in turn_stream:
                     if event.startswith("data: "):
                         parsed = json.loads(event[6:])
                         if parsed.get("type") == "done":
