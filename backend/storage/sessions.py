@@ -1233,6 +1233,25 @@ def _cleanup_deleted_session_checkpoints(session_id: str) -> None:
         )
 
 
+def _cleanup_learning_and_memory_sync(conn, user_id: str, session_id: str) -> None:
+    """Remove session-scoped learning records and pending memory sync rows."""
+    if _table_present(conn, "learning_activity"):
+        conn.execute("DELETE FROM learning_activity WHERE session_id = ?", (session_id,))
+    if _table_present(conn, "learning_reflections"):
+        conn.execute("DELETE FROM learning_reflections WHERE session_id = ?", (session_id,))
+    if _table_present(conn, "pending_memory_sync"):
+        prefix = f"session-sync:{session_id}:"
+        prefix_len = len(prefix)
+        conn.execute(
+            "DELETE FROM pending_memory_sync "
+            "WHERE user_id = ? "
+            "AND (session_id = ? "
+            "OR substr(session_id, 1, ?) = ? "
+            "OR substr(operation_id, 1, ?) = ?)",
+            (user_id, session_id, prefix_len, prefix, prefix_len, prefix),
+        )
+
+
 def discard_unready_resume(conn, session_id: str, user_id: str) -> bool:
     """Caller owns transaction; only discard an initialization with no user work."""
     row = conn.execute("SELECT mode,meta,transcript,questions,review FROM sessions WHERE session_id=? AND user_id=?", (session_id, user_id)).fetchone()
@@ -1242,6 +1261,7 @@ def discard_unready_resume(conn, session_id: str, user_id: str) -> bool:
         return False
     conn.execute("DELETE FROM live_sessions WHERE session_id=? AND user_id=?", (session_id, user_id))
     conn.execute("DELETE FROM rag_metrics WHERE session_id=? AND user_id=?", (session_id, user_id))
+    _cleanup_learning_and_memory_sync(conn, user_id, session_id)
     if _table_present(conn, "assistant_actions"):
         conn.execute("UPDATE assistant_actions SET session_id=NULL WHERE session_id=? AND user_id=?", (session_id, user_id))
     if _table_present(conn, "ai_runs"):
@@ -1291,6 +1311,7 @@ def delete_session(session_id: str, *, user_id: str, initialization_failure=Fals
                     "DELETE FROM rag_metrics WHERE session_id = ? AND user_id = ?",
                     (session_id, user_id),
                 )
+                _cleanup_learning_and_memory_sync(conn, user_id, session_id)
                 if _table_present(conn, "assistant_actions"):
                     conn.execute(
                         "UPDATE assistant_actions SET session_id = NULL WHERE session_id = ? AND user_id = ?",

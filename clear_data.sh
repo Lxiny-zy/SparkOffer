@@ -65,6 +65,7 @@ if [ -f "$DB_PATH" ]; then
         profile_history_archive
         profile_history_archive_batches
         pending_index_rebuilds
+        pending_memory_sync
         checkpoint_orphan_watch
         checkpoint_compaction_cursor
         llm_usage

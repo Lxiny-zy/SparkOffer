@@ -1,46 +1,44 @@
 """Execution attempts, including failure and absent usage; never stores prompts."""
 import logging
 
-from backend.storage.database import get_db, reset_stale_transaction
+from backend.storage.database import get_db, write_tx
 from backend.storage.llm_usage_store import _clean_int
 
 logger = logging.getLogger("uvicorn")
 
 
 def start_attempt(**fields):
-    conn = None
     try:
-        conn = get_db()
         columns = ("attempt_id", "call_id", "run_id", "request_id", "user_id", "session_id", "route", "stage", "channel", "model", "call_kind", "attempt_number")
         versions = ("prompt_version", "schema_version", "retrieval_version", "channel_policy_version")
         columns += versions
-        conn.execute(f"INSERT INTO llm_attempts ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
-                     [fields.get(column) if column == "attempt_number" or column in versions else str(fields.get(column) or "")[:200] for column in columns])
-        conn.commit()
+        with write_tx(get_db()) as conn:
+            conn.execute(
+                f"INSERT INTO llm_attempts ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
+                [fields.get(column) if column == "attempt_number" or column in versions else str(fields.get(column) or "")[:200] for column in columns],
+            )
     except Exception:
-        if conn is not None:
-            try:
-                reset_stale_transaction(conn)
-            except Exception:
-                logger.debug("Could not roll back failed attempt telemetry", exc_info=True)
         logger.debug("Attempt telemetry unavailable", exc_info=True)
 
 
 def finish_attempt(attempt_id, *, status, error_type, queue_ms, first_output_ms, latency_ms, usage):
-    conn = None
     try:
-        conn = get_db()
-        conn.execute("""UPDATE llm_attempts SET status=?, error_type=?, queue_ms=?, first_output_ms=?, latency_ms=?,
-            input_tokens=?, output_tokens=?, cache_read_tokens=?, reasoning_tokens=?, finished_at=CURRENT_TIMESTAMP
-            WHERE attempt_id=?""", (status, error_type, queue_ms, first_output_ms, latency_ms,
-                *[_clean_int(usage.get(key)) for key in ("input_tokens", "output_tokens", "cache_read_tokens", "reasoning_tokens")], attempt_id))
-        conn.commit()
+        with write_tx(get_db()) as conn:
+            conn.execute(
+                """UPDATE llm_attempts SET status=?, error_type=?, queue_ms=?, first_output_ms=?, latency_ms=?,
+                    input_tokens=?, output_tokens=?, cache_read_tokens=?, reasoning_tokens=?, finished_at=CURRENT_TIMESTAMP
+                    WHERE attempt_id=?""",
+                (
+                    status,
+                    error_type,
+                    queue_ms,
+                    first_output_ms,
+                    latency_ms,
+                    *[_clean_int(usage.get(key)) for key in ("input_tokens", "output_tokens", "cache_read_tokens", "reasoning_tokens")],
+                    attempt_id,
+                ),
+            )
     except Exception:
-        if conn is not None:
-            try:
-                reset_stale_transaction(conn)
-            except Exception:
-                logger.debug("Could not roll back failed attempt completion telemetry", exc_info=True)
         logger.debug("Attempt completion telemetry unavailable", exc_info=True)
 
 

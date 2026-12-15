@@ -15,6 +15,8 @@ logger = logging.getLogger("uvicorn")
 DB_PATH = settings.db_path
 
 _local = threading.local()
+_connections_lock = threading.Lock()
+_connections: set[sqlite3.Connection] = set()
 
 
 def _make_connection() -> sqlite3.Connection:
@@ -29,6 +31,8 @@ def _make_connection() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=5000")  # 等待锁最多 5s，而非直接报错
+    with _connections_lock:
+        _connections.add(conn)
     return conn
 
 
@@ -43,9 +47,44 @@ def get_db() -> sqlite3.Connection:
     try:
         conn.execute("SELECT 1")
     except Exception:
+        with _connections_lock:
+            _connections.discard(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
         conn = _make_connection()
         _local.conn = conn
     return conn
+
+
+def close_all_connections() -> None:
+    """Drain tracked SQLite connections, checkpoint WAL once, and close all cleanly."""
+    with _connections_lock:
+        tracked = list(_connections)
+        _connections.clear()
+    _local.conn = None
+    tx_depth = getattr(_local, "tx_depth", None)
+    if isinstance(tx_depth, dict):
+        tx_depth.clear()
+
+    checkpointed = False
+    for conn in tracked:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except Exception:
+            pass
+        if not checkpointed:
+            try:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                checkpointed = True
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def reset_stale_transaction(conn: sqlite3.Connection) -> sqlite3.Connection:
@@ -55,23 +94,63 @@ def reset_stale_transaction(conn: sqlite3.Connection) -> sqlite3.Connection:
     return conn
 
 
+def _tx_depth_map() -> dict[int, int]:
+    depths = getattr(_local, "tx_depth", None)
+    if depths is None:
+        depths = {}
+        _local.tx_depth = depths
+    return depths
+
+
 @contextmanager
 def write_tx(
     conn: sqlite3.Connection | None = None,
     *,
     immediate: bool = False,
 ):
-    """Run a SQLite write transaction with stale-transaction reset and rollback on error."""
+    """Run a SQLite write transaction with re-entrant SAVEPOINT support."""
     resolved = get_db() if conn is None else conn
-    reset_stale_transaction(resolved)
-    if immediate:
-        resolved.execute("BEGIN IMMEDIATE")
+    conn_key = id(getattr(resolved, "_conn", resolved))
+    depths = _tx_depth_map()
+    depth = depths.get(conn_key, 0)
+    if depth == 0:
+        reset_stale_transaction(resolved)
+        if immediate:
+            resolved.execute("BEGIN IMMEDIATE")
+        depths[conn_key] = 1
+        try:
+            yield resolved
+            resolved.commit()
+        except BaseException:
+            reset_stale_transaction(resolved)
+            raise
+        finally:
+            if depths.get(conn_key, 0) <= 1:
+                depths.pop(conn_key, None)
+            else:
+                depths[conn_key] = depths[conn_key] - 1
+        return
+
+    if not resolved.in_transaction:
+        resolved.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+    sp_name = f"sp_write_tx_{depth}"
+    resolved.execute(f"SAVEPOINT {sp_name}")
+    depths[conn_key] = depth + 1
     try:
         yield resolved
-        resolved.commit()
+        resolved.execute(f"RELEASE SAVEPOINT {sp_name}")
     except BaseException:
-        reset_stale_transaction(resolved)
+        try:
+            resolved.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+            resolved.execute(f"RELEASE SAVEPOINT {sp_name}")
+        except Exception:
+            pass
         raise
+    finally:
+        if depths.get(conn_key, 0) <= 1:
+            depths.pop(conn_key, None)
+        else:
+            depths[conn_key] = depths[conn_key] - 1
 
 
 def init_all_tables():
@@ -726,16 +805,6 @@ def init_all_tables():
     """)
 
     conn.commit()
-    # Do not auto-delete anything at startup.  Surface existing corruption so
-    # operators can repair it explicitly before enabling strict FK migrations.
-    try:
-        from backend.storage.integrity import find_orphans, format_findings
-
-        findings = find_orphans(conn)
-        if findings:
-            logger.warning(format_findings(findings))
-    except Exception:
-        logger.exception("Database referential-integrity check failed")
 
     # ── 运维支撑表 ──
     # DDL 放在各自模块里，避免这个已 500+ 行的函数继续膨胀：
@@ -757,5 +826,16 @@ def init_all_tables():
     ensure_run_tables()
     from backend.storage.assistant_turns import ensure_tables as ensure_assistant_turn_tables
     ensure_assistant_turn_tables()
+
+    # Do not auto-delete anything at startup.  Surface existing corruption so
+    # operators can repair it explicitly before enabling strict FK migrations.
+    try:
+        from backend.storage.integrity import find_orphans, format_findings
+
+        findings = find_orphans(conn)
+        if findings:
+            logger.warning(format_findings(findings))
+    except Exception:
+        logger.exception("Database referential-integrity check failed")
 
     logger.info("All database tables and indexes initialized.")

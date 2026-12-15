@@ -162,10 +162,10 @@ def plan(body: PlanInput, user_id: str = Depends(get_current_user)):
     if not candidates:
         raise HTTPException(400, "请先添加目标岗位或在知识库中启用至少一个训练领域。")
     if existing and all_skipped and existing.get("id"):
-        conn = store.get_db()
-        with conn:
-            conn.execute(
-                "DELETE FROM training_plans WHERE id = ? AND user_id = ? "
+        with store.write_tx(store.get_db(), immediate=True) as conn:
+            deletable = conn.execute(
+                "SELECT 1 FROM training_plans "
+                "WHERE id = ? AND user_id = ? "
                 "AND NOT EXISTS ("
                 "  SELECT 1 FROM training_tasks "
                 "  WHERE plan_id = training_plans.id "
@@ -173,7 +173,16 @@ def plan(body: PlanInput, user_id: str = Depends(get_current_user)):
                 "         OR (claim_token IS NOT NULL AND COALESCE(claim_until, 0) > ?))"
                 ")",
                 (existing["id"], user_id, time.time()),
-            )
+            ).fetchone()
+            if deletable is not None:
+                conn.execute(
+                    "DELETE FROM training_tasks WHERE plan_id = ? AND user_id = ?",
+                    (existing["id"], user_id),
+                )
+                conn.execute(
+                    "DELETE FROM training_plans WHERE id = ? AND user_id = ?",
+                    (existing["id"], user_id),
+                )
     return store.create_plan(user_id, body.day.isoformat(), scope, body.minutes, candidates)
 
 

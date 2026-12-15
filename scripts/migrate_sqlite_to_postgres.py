@@ -213,7 +213,7 @@ TARGET_NOT_NULL = {
     "live_sessions": {"session_id", "session_type", "user_id", "data", "created_at", "updated_at"},
     "assistant_actions": {"action_id", "user_id", "mode", "status", "created_at"},
     "assistant_chats": {"id", "user_id", "role", "content", "created_at"},
-    "assistant_turns": {"turn_id", "user_id", "status", "created_at"},
+    "assistant_turns": {"turn_id", "user_id", "status", "created_at", "context_loads"},
     "assistant_steps": {"turn_id", "step_id", "tool", "effect", "arguments", "status", "started"},
     "ai_runs": {"run_id", "user_id", "request_key", "kind", "payload", "payload_hash", "status", "created_at", "updated_at", "event_seq", "attempt", "attempt_start", "snapshot"},
     "ai_run_events": {"run_id", "seq", "data", "created_at"},
@@ -330,7 +330,7 @@ TARGET_REQUIRED_COLUMNS = {
     "qa_messages": {"session_id", "user_id", "role", "content"},
     "qa_ingest_requests": {
         "user_id", "session_id", "idempotency_key", "content_hash",
-        "idempotency_marker", "claim_token", "created_at", "updated_at",
+        "idempotency_marker", "claim_token", "status", "created_at", "updated_at",
     },
     "rag_metrics": {"session_id", "user_id", "topic", "stage"},
     "rag_eval_runs": {"job_id", "user_id", "topic", "n_questions", "k", "status"},

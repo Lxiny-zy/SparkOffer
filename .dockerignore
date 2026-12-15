@@ -3,7 +3,9 @@
 # either runtime state, docs, or dev tooling, and shipping it to the daemon slows
 # every build on a small host.
 __pycache__
+**/__pycache__
 *.pyc
+**/*.pyc
 .env
 .git
 .venv
@@ -37,6 +39,8 @@ data/qa_notes
 data/seed_pool
 data/topics.json
 data/eval/reports
+backend/eval/reports/*
+!backend/eval/reports/baseline.json
 # Service-owned persistence — can grow to hundreds of MB and must never be read
 # by the backend directly (compose masks both with read-only tmpfs).
 data/qdrant

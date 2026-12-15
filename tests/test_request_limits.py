@@ -119,7 +119,7 @@ def test_large_body_routes_authenticate_before_receive(path, monkeypatch):
     monkeypatch.setattr(auth, "get_current_user", accept)
     def request(token, messages=()):
         return asyncio.run(_run_request(
-            messages, path=path, headers=[(b"authorization", token)],
+            messages, path=path, headers=[(b"authorization", token), (b"content-length", b"2")],
             pre_parse_guard=_large_body_guard,
         ))
 

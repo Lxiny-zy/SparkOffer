@@ -88,20 +88,18 @@ def _public_eval_detail(detail: object, *, owner: bool):
 
 def recover_rag_eval_leases() -> int:
     """Expire orphaned process-local RAG eval start leases left by a prior run."""
-    from backend.storage.database import get_db
+    from backend.storage.database import get_db, write_tx
 
-    conn = get_db()
     now_text = datetime.now(timezone.utc).isoformat()
-    cur = conn.execute(
-        "UPDATE rag_eval_start_requests "
-        "SET claim_token = lower(hex(randomblob(16))), "
-        "    lease_expires_at = ?, "
-        "    updated_at = ? "
-        "WHERE lease_expires_at > ? "
-        "   OR julianday(lease_expires_at) > julianday(?)",
-        (now_text, now_text, now_text, now_text),
-    )
-    conn.commit()
+    with write_tx(get_db()) as conn:
+        cur = conn.execute(
+            "UPDATE rag_eval_start_requests "
+            "SET claim_token = lower(hex(randomblob(16))), "
+            "    lease_expires_at = ?, "
+            "    updated_at = ? "
+            "WHERE julianday(lease_expires_at) > julianday(?)",
+            (now_text, now_text, now_text),
+        )
     return int(cur.rowcount or 0)
 
 

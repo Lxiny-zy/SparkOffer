@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from typing import Any
 
-from backend.storage.database import get_db, reset_stale_transaction
+from backend.storage.database import get_db, write_tx
 
 
 _UPSERT_RAG_METRICS = """
@@ -43,7 +42,6 @@ def save_rag_metrics(
     # historical trend charts stay continuous) plus coverage + diversity;
     # answer_eval writes the generation-side columns. Circular precision/recall
     # are no longer written.
-    conn = get_db()
     values = (
         session_id, user_id, topic, stage,
         relevance, coverage, diversity,
@@ -51,7 +49,7 @@ def save_rag_metrics(
         chunk_count,
         json.dumps(detail or {}, ensure_ascii=False),
     )
-    try:
+    with write_tx(get_db()) as conn:
         if evaluation_token is not None:
             doc = "COALESCE(NULLIF(meta, ''), '{}')"
             cursor = conn.execute(
@@ -88,11 +86,7 @@ def save_rag_metrics(
                {_UPSERT_RAG_METRICS}""",
                 (*values, session_id, user_id),
             )
-        conn.commit()
-        return cursor.rowcount > 0
-    except sqlite3.Error:
-        reset_stale_transaction(conn)
-        raise
+    return cursor.rowcount > 0
 
 
 def get_rag_metrics_history(

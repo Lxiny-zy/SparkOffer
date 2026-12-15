@@ -370,7 +370,7 @@ def test_m19_large_body_guard_enforces_per_user_and_global_caps(path, monkeypatc
     def guard(user: bytes):
         return main._large_body_guard({
             "path": path,
-            "headers": [(b"authorization", b"Bearer " + user)],
+            "headers": [(b"authorization", b"Bearer " + user), (b"content-length", b"2")],
         })
 
     async def scenario():

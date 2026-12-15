@@ -129,18 +129,17 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
 
 def ensure_maintenance_tables() -> None:
     """Maintenance bookkeeping, not user history. Called from init_all_tables."""
-    conn = get_db()
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS checkpoint_orphan_watch (
-            thread_id     TEXT PRIMARY KEY,
-            first_seen_at REAL NOT NULL
+    with write_tx(get_db()) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS checkpoint_orphan_watch (
+                thread_id     TEXT PRIMARY KEY,
+                first_seen_at REAL NOT NULL
+            )
+            """
         )
-        """
-    )
-    conn.execute("CREATE TABLE IF NOT EXISTS checkpoint_compaction_cursor ("
-                 "id INTEGER PRIMARY KEY CHECK(id = 1), after_id TEXT NOT NULL)")
-    conn.commit()
+        conn.execute("CREATE TABLE IF NOT EXISTS checkpoint_compaction_cursor ("
+                     "id INTEGER PRIMARY KEY CHECK(id = 1), after_id TEXT NOT NULL)")
 
 
 # ── Retention ──
@@ -177,17 +176,29 @@ def _prune_ai_runs_and_events(conn: sqlite3.Connection, deleted: dict[str, int])
         except sqlite3.Error as exc:
             logger.warning("Retention sweep failed for ai_run_events: %s", exc)
 
+    pending_resume_guard = ""
+    if _table_exists(conn, "sessions"):
+        pending_resume_guard = (
+            " AND NOT EXISTS ("
+            "SELECT 1 FROM sessions AS s "
+            "WHERE s.user_id = ai_runs.user_id "
+            "  AND s.session_id = ai_runs.session_id "
+            "  AND s.mode = 'resume' "
+            "  AND json_extract(COALESCE(NULLIF(s.meta, ''), '{}'), '$.initialization_status') = 'pending'"
+            ")"
+        )
     try:
         with write_tx(conn):
             expired_runs = [
                 str(row[0])
                 for row in conn.execute(
-                    """
+                    f"""
                     SELECT run_id FROM ai_runs
                     WHERE status IN ('failed', 'interrupted', 'deleted')
                       AND COALESCE(updated_at, created_at) IS NOT NULL
                       AND julianday(COALESCE(updated_at, created_at)) IS NOT NULL
                       AND julianday(COALESCE(updated_at, created_at)) < julianday('now', ?)
+                      {pending_resume_guard}
                     """,
                     (f"-{_TERMINAL_AI_RUN_RETENTION_DAYS} days",),
                 ).fetchall()
@@ -292,6 +303,19 @@ def run_retention() -> dict[str, int]:
             deleted[table] = cursor.rowcount
     _prune_ai_runs_and_events(conn, deleted)
     _prune_assistant_turns_and_steps(conn, deleted)
+    if _table_exists(conn, "pending_memory_sync"):
+        cutoff_ts = time.time() - 30 * 86400
+        try:
+            with write_tx(conn):
+                cursor = conn.execute(
+                    "DELETE FROM pending_memory_sync "
+                    "WHERE status = 'failed' AND updated_at < ?",
+                    (cutoff_ts,),
+                )
+            if cursor.rowcount and cursor.rowcount > 0:
+                deleted["pending_memory_sync"] = cursor.rowcount
+        except sqlite3.Error as exc:
+            logger.warning("Retention sweep failed for pending_memory_sync: %s", exc)
     return deleted
 
 
@@ -622,6 +646,7 @@ def database_sizes() -> dict:
         "llm_usage", "llm_attempts", "ai_runs", "ai_run_events",
         "assistant_turns", "assistant_steps",
         "auth_rate_limit_events", "profile_history_archive",
+        "pending_memory_sync", "pending_index_rebuilds", "index_build_logs",
     ):
         if not _table_exists(conn, table):
             continue

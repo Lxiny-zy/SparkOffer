@@ -31,7 +31,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 
-from backend.storage.database import get_db, reset_stale_transaction
+from backend.storage.database import get_db, write_tx
 
 logger = logging.getLogger("uvicorn")
 
@@ -76,40 +76,33 @@ def record_usage(
     Called from the LLM failover wrapper on the success path only, so a row here
     means "one billable provider call completed".
     """
-    conn = None
     try:
-        conn = get_db()
-        conn.execute(
-            """
-            INSERT INTO llm_usage (
-                request_id, user_id, route, stage, channel, model, call_kind,
-                input_tokens, cache_read_tokens, output_tokens, reasoning_tokens,
-                latency_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                str(request_id or "")[:64],
-                str(user_id or "")[:64],
-                str(route or "")[:200],
-                str(stage or "")[:64],
-                str(channel or "")[:120],
-                str(model or "")[:120],
-                str(call_kind or "")[:16],
-                _clean_int(input_tokens),
-                _clean_int(cache_read_tokens),
-                _clean_int(output_tokens),
-                _clean_int(reasoning_tokens),
-                round(float(latency_ms), 2) if latency_ms is not None else None,
-            ),
-        )
-        conn.commit()
+        with write_tx(get_db()) as conn:
+            conn.execute(
+                """
+                INSERT INTO llm_usage (
+                    request_id, user_id, route, stage, channel, model, call_kind,
+                    input_tokens, cache_read_tokens, output_tokens, reasoning_tokens,
+                    latency_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(request_id or "")[:64],
+                    str(user_id or "")[:64],
+                    str(route or "")[:200],
+                    str(stage or "")[:64],
+                    str(channel or "")[:120],
+                    str(model or "")[:120],
+                    str(call_kind or "")[:16],
+                    _clean_int(input_tokens),
+                    _clean_int(cache_read_tokens),
+                    _clean_int(output_tokens),
+                    _clean_int(reasoning_tokens),
+                    round(float(latency_ms), 2) if latency_ms is not None else None,
+                ),
+            )
         return True
-    except (sqlite3.Error, Exception) as exc:  # telemetry must never break a call
-        if conn is not None:
-            try:
-                reset_stale_transaction(conn)
-            except Exception:
-                logger.warning("llm_usage rollback failed", exc_info=True)
+    except Exception as exc:  # telemetry must never break a call
         logger.warning("llm_usage write failed: %s: %s", type(exc).__name__, exc)
         return False
 

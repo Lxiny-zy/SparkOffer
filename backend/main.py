@@ -3,7 +3,7 @@ import logging
 import os
 import asyncio
 import contextvars
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from backend.ai_runtime import TurnBudgetExceeded
 from backend.config import REQUEST_BODY_CEILINGS, settings
 from backend.utils import request_context
 from backend.utils.error_store import get_error_store, init_error_store
@@ -222,7 +223,7 @@ async def lifespan(app: FastAPI):
     except asyncio.TimeoutError:
         logger.warning("Timed out waiting for embedding task queue to stop during shutdown")
 
-    _shutdown_databases()
+    await asyncio.to_thread(_shutdown_databases)
 
 
 def _shutdown_databases() -> None:
@@ -233,22 +234,22 @@ def _shutdown_databases() -> None:
             saver = _checkpointer._saver
             _checkpointer._saver = None
         if saver is not None:
-            cp_conn = getattr(saver, "conn", None)
-            if cp_conn is not None:
-                try:
-                    cp_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                except Exception:
-                    pass
-                cp_conn.close()
-            elif callable(getattr(saver, "close", None)):
-                saver.close()
+            with (getattr(saver, "lock", None) or nullcontext()):
+                cp_conn = getattr(saver, "conn", None)
+                if cp_conn is not None:
+                    try:
+                        cp_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    except Exception:
+                        pass
+                    cp_conn.close()
+                elif callable(getattr(saver, "close", None)):
+                    saver.close()
     except Exception as exc:
         logger.warning("Error closing LangGraph checkpointer during shutdown: %s", exc)
 
     try:
         from backend.storage import database as _database
-        if _database.DB_PATH.exists():
-            _database.get_db().execute("PRAGMA wal_checkpoint(PASSIVE)")
+        _database.close_all_connections()
     except Exception as exc:
         logger.warning("WAL checkpoint on interviews.db failed during shutdown: %s", exc)
 
@@ -306,22 +307,30 @@ def _qa_chat_session_id(path: str) -> str | None:
 
 
 def _is_large_body_request(scope) -> bool:
-    """Return True when headers indicate a >1 MiB or chunked payload."""
+    """Return True when headers indicate a >1 MiB, chunked, ambiguous, or unsized payload."""
     default_limit = _effective_body_limit("max_request_body_bytes")
-    raw_length: bytes | None = None
-    raw_te = b""
+    content_lengths: list[bytes] = []
+    transfer_encodings: list[bytes] = []
     for name, value in scope.get("headers", []):
         lower = name.lower()
         if lower == b"content-length":
-            raw_length = value
+            content_lengths.append(value.strip())
         elif lower == b"transfer-encoding":
-            raw_te = value.lower()
-    if b"chunked" in raw_te:
+            transfer_encodings.append(value.lower())
+    if any(b"chunked" in te for te in transfer_encodings):
         return True
-    if raw_length is not None:
+    if not content_lengths:
+        return True
+    if len(set(content_lengths)) > 1:
+        return True
+    for raw_length in content_lengths:
+        if not raw_length.isdigit():
+            return True
         try:
-            return int(raw_length) > default_limit
+            length = int(raw_length)
         except ValueError:
+            return True
+        if length < 0 or length > default_limit:
             return True
     return False
 
@@ -498,6 +507,13 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     for key, value in (getattr(exc, "headers", None) or {}).items():
         response.headers[key] = value
     return response
+
+
+@app.exception_handler(TurnBudgetExceeded)
+async def turn_budget_exception_handler(request: Request, exc: TurnBudgetExceeded):
+    status_code = int(getattr(exc, "status_code", 409) or 409)
+    detail = getattr(exc, "detail", None) or str(exc) or "Turn budget exceeded"
+    return _error_body(detail, status_code)
 
 
 @app.exception_handler(RequestValidationError)

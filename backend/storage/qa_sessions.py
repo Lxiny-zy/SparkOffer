@@ -143,6 +143,13 @@ def delete_session_checked(session_id: str, user_id: str) -> str:
             "DELETE FROM qa_ingest_requests WHERE session_id = ? AND user_id = ?",
             (session_id, user_id),
         )
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_memory_sync'"
+        ).fetchone():
+            conn.execute(
+                "DELETE FROM pending_memory_sync WHERE user_id = ? AND session_id = ?",
+                (user_id, session_id),
+            )
         cur = conn.execute(
             "DELETE FROM qa_sessions WHERE id = ? AND user_id = ?",
             (session_id, user_id),
