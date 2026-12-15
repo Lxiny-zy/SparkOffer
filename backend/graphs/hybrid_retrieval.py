@@ -450,21 +450,6 @@ def _build_shared_view(
 ) -> tuple[SharedOverlayLexicalIndex | None, list, str | None]:
     seed_chunks = seed_entry.chunks if seed_entry is not None else ()
     overlay_chunks = overlay_entry.chunks
-    total_chunks = len(seed_chunks) + len(overlay_chunks)
-    if total_chunks == 0:
-        return None, [], None
-    seed_chars = seed_entry.text_chars if seed_entry is not None else 0
-    total_chars = seed_chars + overlay_entry.text_chars
-    if (
-        total_chunks > MAX_BM25_CHUNKS
-        or total_chars > MAX_BM25_TEXT_CHARS
-        or overlay_entry.text_chars > BM25_CACHE_MAX_TEXT_CHARS
-    ):
-        _record_corpus_limit(user_id, topic, revision)
-        with _cache_lock:
-            _stats["corpus_limit_skips"] += 1
-        return None, list(seed_chunks) + list(overlay_chunks), "corpus_limit"
-
     masked_relpaths = set(tombstones) | set(overlay_entry.relpaths)
     if seed_entry is not None and masked_relpaths:
         excluded = frozenset(
@@ -475,13 +460,34 @@ def _build_shared_view(
     else:
         excluded = frozenset()
 
+    visible_seed_count = len(seed_chunks) - len(excluded)
+    total_chunks = visible_seed_count + len(overlay_chunks)
+    if total_chunks == 0:
+        return None, [], None
+    seed_chars = seed_entry.text_chars if seed_entry is not None else 0
+    if excluded and seed_entry is not None:
+        excluded_chars = sum(len(seed_chunks[idx].content) for idx in excluded)
+        visible_seed_chars = max(0, seed_chars - excluded_chars)
+    else:
+        visible_seed_chars = seed_chars
+    total_chars = visible_seed_chars + overlay_entry.text_chars
+    corpus = list(seed_chunks) + list(overlay_chunks)
+    if (
+        total_chunks > MAX_BM25_CHUNKS
+        or total_chars > MAX_BM25_TEXT_CHARS
+        or overlay_entry.text_chars > BM25_CACHE_MAX_TEXT_CHARS
+    ):
+        _record_corpus_limit(user_id, topic, revision)
+        with _cache_lock:
+            _stats["corpus_limit_skips"] += 1
+        return None, corpus, "corpus_limit"
+
     index = SharedOverlayLexicalIndex(
         seed=seed_entry,
         overlay=overlay_entry,
         excluded_seed_indices=excluded,
         text_chars=total_chars,
     )
-    corpus = list(seed_chunks) + list(overlay_chunks)
     return index, corpus, None
 
 
@@ -596,6 +602,8 @@ def _load_shared_topic_lexical_index(
         if need_overlay:
             overlay_entry = _get_cached_overlay(user_id, topic, overlay_rev, overlay_empty, now)
             if overlay_entry is None:
+                from backend import indexer
+
                 o_chunks, o_relpaths = _load_dir_chunks(overlay_dir)
                 o_chars = sum(len(c.content) for c in o_chunks)
                 if len(o_chunks) > MAX_BM25_CHUNKS or o_chars > MAX_BM25_TEXT_CHARS or o_chars > BM25_CACHE_MAX_TEXT_CHARS:
@@ -603,13 +611,16 @@ def _load_shared_topic_lexical_index(
                     with _cache_lock:
                         _stats["corpus_limit_skips"] += 1
                     return None, list(o_chunks), "corpus_limit"
-                if o_chunks:
+                overlay_relpaths = frozenset(
+                    indexer._overlay_relpaths(overlay_dir, [".md", ".txt", ".py"])
+                ) | frozenset(rel for rel in o_relpaths if rel)
+                if o_chunks or overlay_relpaths:
                     o_keys = tuple(_chunk_key(c) for c in o_chunks)
                     overlay_entry = _OverlayLexicalEntry(
-                        bm25=BM25([c.content for c in o_chunks]),
+                        bm25=BM25([c.content for c in o_chunks]) if o_chunks else None,
                         chunks=o_chunks,
                         chunk_keys=o_keys,
-                        relpaths=frozenset(rel for rel in o_relpaths if rel),
+                        relpaths=overlay_relpaths,
                         text_chars=o_chars,
                         utf8_bytes=_utf8_bytes(o_chunks),
                     )

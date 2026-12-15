@@ -236,10 +236,13 @@ def topics_transaction(user_id: str):
 
 
 _reader_lock_guard = threading.Lock()
+_reader_lock_cond = threading.Condition(_reader_lock_guard)
 _reader_lock_holders: dict[int, int] = {}
+_reader_lock_owner_thread: dict[int, int] = {}
 _reader_lock_waiters: dict[int, int] = {}
 _writer_lock_holders: dict[int, int] = {}
 _writer_lock_owner_thread: dict[int, int] = {}
+_writer_lock_waiters: dict[int, int] = {}
 
 
 def _get_build_lock(cache_key: tuple[str, str]) -> threading.RLock:
@@ -256,15 +259,51 @@ def _acquire_index_lock(
     lock: threading.RLock, *, blocking: bool, busy_msg: str,
 ):
     lock_id = id(lock)
+    tid = threading.get_ident()
     if blocking:
-        lock.acquire()
-        with _reader_lock_guard:
-            _writer_lock_holders[lock_id] = _writer_lock_holders.get(lock_id, 0) + 1
-            _writer_lock_owner_thread[lock_id] = threading.get_ident()
+        with _reader_lock_cond:
+            if (
+                _writer_lock_holders.get(lock_id, 0) > 0
+                and _writer_lock_owner_thread.get(lock_id) == tid
+            ):
+                lock.acquire()
+                _writer_lock_holders[lock_id] += 1
+            else:
+                _writer_lock_waiters[lock_id] = _writer_lock_waiters.get(lock_id, 0) + 1
+                _reader_lock_cond.notify_all()
+                try:
+                    while True:
+                        while (
+                            _writer_lock_holders.get(lock_id, 0) > 0
+                            or _reader_lock_holders.get(lock_id, 0) > 0
+                        ):
+                            _reader_lock_cond.wait()
+                        if lock.acquire(blocking=False):
+                            break
+                        _reader_lock_cond.release()
+                        try:
+                            lock.acquire()
+                        finally:
+                            _reader_lock_cond.acquire()
+                        if (
+                            _writer_lock_holders.get(lock_id, 0) == 0
+                            and _reader_lock_holders.get(lock_id, 0) == 0
+                        ):
+                            break
+                        lock.release()
+                    _writer_lock_holders[lock_id] = _writer_lock_holders.get(lock_id, 0) + 1
+                    _writer_lock_owner_thread[lock_id] = tid
+                finally:
+                    rem_w = _writer_lock_waiters.get(lock_id, 1) - 1
+                    if rem_w <= 0:
+                        _writer_lock_waiters.pop(lock_id, None)
+                    else:
+                        _writer_lock_waiters[lock_id] = rem_w
+                    _reader_lock_cond.notify_all()
         try:
             yield
         finally:
-            with _reader_lock_guard:
+            with _reader_lock_cond:
                 rem = _writer_lock_holders.get(lock_id, 1) - 1
                 if rem <= 0:
                     _writer_lock_holders.pop(lock_id, None)
@@ -272,52 +311,60 @@ def _acquire_index_lock(
                 else:
                     _writer_lock_holders[lock_id] = rem
                 lock.release()
+                _reader_lock_cond.notify_all()
         return
 
-    acquired = False
     reentrant_writer = False
-    with _reader_lock_guard:
+    deadline = time.monotonic() + 15.0
+    with _reader_lock_cond:
         if _writer_lock_holders.get(lock_id, 0) > 0:
-            if threading.get_ident() == _writer_lock_owner_thread.get(lock_id):
+            if tid == _writer_lock_owner_thread.get(lock_id):
                 reentrant_writer = True
             else:
                 raise IndexBusy(busy_msg)
-        elif lock.acquire(blocking=False):
-            _reader_lock_holders[lock_id] = _reader_lock_holders.get(lock_id, 0) + 1
-            acquired = True
-        elif _reader_lock_holders.get(lock_id, 0) > 0 or _reader_lock_waiters.get(lock_id, 0) > 0:
-            _reader_lock_waiters[lock_id] = _reader_lock_waiters.get(lock_id, 0) + 1
-        else:
+        elif _writer_lock_waiters.get(lock_id, 0) > 0 or _reader_lock_waiters.get(lock_id, 0) > 0:
             raise IndexBusy(busy_msg)
+        elif (
+            _reader_lock_holders.get(lock_id, 0) > 0
+            and _reader_lock_owner_thread.get(lock_id) == tid
+        ):
+            lock.acquire()
+            _reader_lock_holders[lock_id] = _reader_lock_holders.get(lock_id, 0) + 1
+        else:
+            while True:
+                if (
+                    _writer_lock_holders.get(lock_id, 0) > 0
+                    or _writer_lock_waiters.get(lock_id, 0) > 0
+                    or _reader_lock_waiters.get(lock_id, 0) > 0
+                ):
+                    raise IndexBusy(busy_msg)
+                if _reader_lock_holders.get(lock_id, 0) == 0:
+                    if lock.acquire(blocking=False):
+                        _reader_lock_holders[lock_id] = 1
+                        _reader_lock_owner_thread[lock_id] = tid
+                        break
+                    raise IndexBusy(busy_msg)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise IndexBusy(busy_msg)
+                _reader_lock_cond.wait(timeout=remaining)
 
     if reentrant_writer:
         yield
         return
 
-    if not acquired:
-        try:
-            if not lock.acquire(timeout=15.0):
-                raise IndexBusy(busy_msg)
-            with _reader_lock_guard:
-                _reader_lock_holders[lock_id] = _reader_lock_holders.get(lock_id, 0) + 1
-        finally:
-            with _reader_lock_guard:
-                rem_w = _reader_lock_waiters.get(lock_id, 1) - 1
-                if rem_w <= 0:
-                    _reader_lock_waiters.pop(lock_id, None)
-                else:
-                    _reader_lock_waiters[lock_id] = rem_w
-
     try:
         yield
     finally:
-        with _reader_lock_guard:
+        with _reader_lock_cond:
             rem_h = _reader_lock_holders.get(lock_id, 1) - 1
             if rem_h <= 0:
                 _reader_lock_holders.pop(lock_id, None)
+                _reader_lock_owner_thread.pop(lock_id, None)
             else:
                 _reader_lock_holders[lock_id] = rem_h
             lock.release()
+            _reader_lock_cond.notify_all()
 
 
 @contextmanager
@@ -470,6 +517,29 @@ def _manifest_path(cache_dir: Path) -> Path:
     return cache_dir / "_file_hashes.json"
 
 
+_EMPTY_NODES_MARKER = "_empty_nodes"
+
+
+def _empty_nodes_path(cache_dir: Path) -> Path:
+    return cache_dir / _EMPTY_NODES_MARKER
+
+
+def _mark_empty_nodes(cache_dir: Path | None) -> None:
+    if cache_dir is None:
+        return
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _empty_nodes_path(cache_dir).write_text("0", encoding="utf-8")
+
+
+def _clear_empty_nodes(cache_dir: Path | None) -> None:
+    if cache_dir is None:
+        return
+    try:
+        _empty_nodes_path(cache_dir).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _floating_sources_path(cache_dir: Path) -> Path:
     return cache_dir / "_floating_sources.json"
 
@@ -495,6 +565,7 @@ def _load_floating_sources(cache_dir: Path) -> tuple[set[str], set[str]]:
 
 
 def _record_floating_source(cache_dir: Path, source: str, file_name: str) -> None:
+    _clear_empty_nodes(cache_dir)
     sources, file_names = _load_floating_sources(cache_dir)
     if source:
         sources.add(source)
@@ -628,6 +699,10 @@ def _shared_seed_cache_dir(dir_name: str, seed_identity: str) -> Path:
     return _shared_seed_cache_root(dir_name) / identity
 
 
+class _SharedSeedSnapshotRetired(IndexSnapshotChanged):
+    """Pinned shared-seed snapshot was already retired before retrieval entered guard."""
+
+
 # namespace -> collection whose superseded siblings were already retired in this
 # process. Retirement runs once per published snapshot (and again after a
 # restart), not on every cache miss.
@@ -641,6 +716,31 @@ _SHARED_SEED_READERS_COND = threading.Condition(_SHARED_SEED_READERS_LOCK)
 _SHARED_SEED_ACTIVE_READERS: dict[str, int] = {}
 _PENDING_RETIRE_COLLECTIONS: set[str] = set()
 _PENDING_RETIRE_DIRS: dict[str, Path] = {}
+_RETIRED_SHARED_SNAPSHOTS: OrderedDict[str, float] = OrderedDict()
+_RETIRED_SHARED_SNAPSHOTS_MAX = 256
+
+
+def _mark_retired_snapshot_locked(key: str) -> None:
+    """Record a retired snapshot key under ``_SHARED_SEED_READERS_COND``."""
+    if not key:
+        return
+    _RETIRED_SHARED_SNAPSHOTS[key] = time.monotonic()
+    _RETIRED_SHARED_SNAPSHOTS.move_to_end(key)
+    while len(_RETIRED_SHARED_SNAPSHOTS) > _RETIRED_SHARED_SNAPSHOTS_MAX:
+        _RETIRED_SHARED_SNAPSHOTS.popitem(last=False)
+
+
+def _unmark_active_snapshot_locked(
+    collection: str = "", cache_dir: Path | None = None,
+) -> None:
+    """Clear active snapshot keys from pending/retired sets under ``_SHARED_SEED_READERS_COND``."""
+    if collection:
+        _PENDING_RETIRE_COLLECTIONS.discard(collection)
+        _RETIRED_SHARED_SNAPSHOTS.pop(collection, None)
+    if cache_dir is not None:
+        dir_key = f"dir:{cache_dir.resolve(strict=False)}"
+        _PENDING_RETIRE_DIRS.pop(dir_key, None)
+        _RETIRED_SHARED_SNAPSHOTS.pop(dir_key, None)
 
 
 def _retire_collection_now(collection: str) -> None:
@@ -684,6 +784,8 @@ def _wait_for_collection_readers(collection: str, timeout: float = 5.0) -> None:
 def _shared_seed_read_guard(
     seed_collection: str = "",
     seed_cache_dir: Path | None = None,
+    *,
+    seed_namespace: str = "",
 ):
     """Pin active shared-seed snapshot resources while a retrieval is in flight."""
     col_key = f"col:{seed_collection}" if seed_collection else ""
@@ -693,6 +795,12 @@ def _shared_seed_read_guard(
         return
 
     with _SHARED_SEED_READERS_COND:
+        if (seed_collection and seed_collection in _RETIRED_SHARED_SNAPSHOTS) or (
+            dir_key and dir_key in _RETIRED_SHARED_SNAPSHOTS
+        ):
+            raise _SharedSeedSnapshotRetired(
+                f"Shared seed snapshot already retired: {seed_collection or dir_key}"
+            )
         if col_key:
             _SHARED_SEED_ACTIVE_READERS[col_key] = _SHARED_SEED_ACTIVE_READERS.get(col_key, 0) + 1
         if dir_key:
@@ -701,16 +809,15 @@ def _shared_seed_read_guard(
     try:
         yield
     finally:
-        retire_col: str | None = None
-        retire_dir: Path | None = None
+        pending_col: str | None = None
+        pending_dir_key: str | None = None
         with _SHARED_SEED_READERS_COND:
             if col_key:
                 rem = _SHARED_SEED_ACTIVE_READERS.get(col_key, 1) - 1
                 if rem <= 0:
                     _SHARED_SEED_ACTIVE_READERS.pop(col_key, None)
                     if seed_collection in _PENDING_RETIRE_COLLECTIONS:
-                        _PENDING_RETIRE_COLLECTIONS.discard(seed_collection)
-                        retire_col = seed_collection
+                        pending_col = seed_collection
                     _SHARED_SEED_READERS_COND.notify_all()
                 else:
                     _SHARED_SEED_ACTIVE_READERS[col_key] = rem
@@ -718,14 +825,52 @@ def _shared_seed_read_guard(
                 rem = _SHARED_SEED_ACTIVE_READERS.get(dir_key, 1) - 1
                 if rem <= 0:
                     _SHARED_SEED_ACTIVE_READERS.pop(dir_key, None)
-                    retire_dir = _PENDING_RETIRE_DIRS.pop(dir_key, None)
+                    if dir_key in _PENDING_RETIRE_DIRS:
+                        pending_dir_key = dir_key
                     _SHARED_SEED_READERS_COND.notify_all()
                 else:
                     _SHARED_SEED_ACTIVE_READERS[dir_key] = rem
-        if retire_col is not None:
-            _retire_collection_now(retire_col)
-        if retire_dir is not None:
-            _retire_dir_now(retire_dir)
+
+        if pending_col is not None or pending_dir_key is not None:
+            retire_col: str | None = None
+            retire_dir: Path | None = None
+            seed_lock = (
+                _get_build_lock(("__shared_seed__", seed_namespace))
+                if seed_namespace
+                else None
+            )
+            if seed_lock is None or seed_lock.acquire(blocking=False):
+                try:
+                    with _SHARED_SEED_READERS_COND:
+                        with _SHARED_SEED_RETIRED_LOCK:
+                            active_col = (
+                                _SHARED_SEED_RETIRED.get(seed_namespace)
+                                if seed_namespace
+                                else None
+                            )
+                        if (
+                            pending_col is not None
+                            and _SHARED_SEED_ACTIVE_READERS.get(col_key, 0) == 0
+                            and pending_col in _PENDING_RETIRE_COLLECTIONS
+                            and pending_col != active_col
+                        ):
+                            _PENDING_RETIRE_COLLECTIONS.discard(pending_col)
+                            _mark_retired_snapshot_locked(pending_col)
+                            retire_col = pending_col
+                        if (
+                            pending_dir_key is not None
+                            and _SHARED_SEED_ACTIVE_READERS.get(dir_key, 0) == 0
+                            and pending_dir_key in _PENDING_RETIRE_DIRS
+                        ):
+                            retire_dir = _PENDING_RETIRE_DIRS.pop(pending_dir_key, None)
+                            _mark_retired_snapshot_locked(pending_dir_key)
+                finally:
+                    if seed_lock is not None:
+                        seed_lock.release()
+                if retire_col is not None:
+                    _retire_collection_now(retire_col)
+                if retire_dir is not None:
+                    _retire_dir_now(retire_dir)
 
 
 @dataclass
@@ -875,10 +1020,21 @@ def _retire_superseded_shared_seed(
     before their store is deleted.
     """
     namespace = _shared_seed_namespace(dir_name)
-    with _SHARED_SEED_RETIRED_LOCK:
-        if _SHARED_SEED_RETIRED.get(namespace) == current_collection:
-            return
     prefix = _shared_seed_collection_prefix(dir_name)
+    root = current_cache.parent
+    current_dir_key = f"dir:{current_cache.resolve(strict=False)}"
+    with _SHARED_SEED_READERS_COND:
+        _unmark_active_snapshot_locked(current_collection, current_cache)
+        has_pending = any(
+            c != current_collection and c.startswith(prefix)
+            for c in _PENDING_RETIRE_COLLECTIONS
+        ) or any(
+            k != current_dir_key and p.parent == root
+            for k, p in _PENDING_RETIRE_DIRS.items()
+        )
+    with _SHARED_SEED_RETIRED_LOCK:
+        if _SHARED_SEED_RETIRED.get(namespace) == current_collection and not has_pending:
+            return
     stale_collections: list[str] = []
     client = None
     if _use_qdrant_kb():
@@ -889,7 +1045,6 @@ def _retire_superseded_shared_seed(
             and c.name.startswith(prefix)
             and _SHARED_SEED_COLLECTION_TAIL.fullmatch(c.name[len(prefix):])
         )
-    root = current_cache.parent
     stale_dirs = sorted(
         path for path in (root.iterdir() if root.is_dir() else ())
         if path.is_dir() and not path.is_symlink()
@@ -920,6 +1075,9 @@ def _retire_superseded_shared_seed(
             if _SHARED_SEED_ACTIVE_READERS.get(col_key, 0) > 0:
                 _PENDING_RETIRE_COLLECTIONS.add(name)
                 defer = True
+            else:
+                _PENDING_RETIRE_COLLECTIONS.discard(name)
+                _mark_retired_snapshot_locked(name)
         if defer:
             logger.info("Deferring retirement of superseded shared seed collection %s (active readers)", name)
         else:
@@ -932,6 +1090,9 @@ def _retire_superseded_shared_seed(
             if _SHARED_SEED_ACTIVE_READERS.get(dir_key, 0) > 0:
                 _PENDING_RETIRE_DIRS[dir_key] = path
                 defer = True
+            else:
+                _PENDING_RETIRE_DIRS.pop(dir_key, None)
+                _mark_retired_snapshot_locked(dir_key)
         if defer:
             logger.info("Deferring retirement of superseded shared seed cache %s (active readers)", path)
         else:
@@ -1140,6 +1301,7 @@ def _load_or_build_shared_seed_index(
             or (
                 _use_qdrant_kb()
                 and not _get_qdrant_client().collection_exists(seed_collection)
+                and not _is_clean_empty_index(seed_cache, seed_collection)
             )
         )
     )
@@ -1155,6 +1317,8 @@ def _load_or_build_shared_seed_index(
         blocking=build_if_missing or force_rebuild,
         busy_msg=f"shared seed index build in progress: {label_topic or dir_name}",
     ):
+        with _SHARED_SEED_READERS_COND:
+            _unmark_active_snapshot_locked(seed_collection, seed_cache)
         if force_rebuild:
             with _index_cache_lock:
                 for key, (_exp, cached, _fp) in list(_index_cache.items()):
@@ -3049,16 +3213,26 @@ def _try_incremental_qdrant_update(
         # collection is empty (e.g. recreated Qdrant volume).
         # A failed read is not evidence of an empty collection. Propagate it
         # to the retry queue, never translate a transient error into deletion.
-        if old_hashes and new_hashes and client.count(collection).count == 0:
+        if (
+            old_hashes
+            and new_hashes
+            and not _empty_nodes_path(manifest_dir).is_file()
+            and client.count(collection).count == 0
+        ):
             logger.info("Qdrant KB %s: collection empty but manifest present, full rebuild", collection)
             return None
 
         if not added and not modified and not deleted and not files_to_remove and not sources_to_purge:
-            if _dirty_path(manifest_dir).exists() and not _save_manifest_if_unchanged(
-                manifest_dir, source_dir, new_hashes, required_exts,
-                build_fingerprint, build_config_version, build_dirty_generation,
-            ):
-                raise IndexSnapshotChanged(f"Source changed during no-op Qdrant rebuild: {collection}")
+            if _dirty_path(manifest_dir).exists():
+                if client.count(collection, exact=True).count == 0:
+                    _mark_empty_nodes(manifest_dir)
+                else:
+                    _clear_empty_nodes(manifest_dir)
+                if not _save_manifest_if_unchanged(
+                    manifest_dir, source_dir, new_hashes, required_exts,
+                    build_fingerprint, build_config_version, build_dirty_generation,
+                ):
+                    raise IndexSnapshotChanged(f"Source changed during no-op Qdrant rebuild: {collection}")
             if (
                 _compute_file_hashes(source_dir, required_exts) != new_hashes
                 or _embedding_fingerprint() != build_fingerprint
@@ -3109,6 +3283,11 @@ def _try_incremental_qdrant_update(
         _qdrant_delete_kb_points(client, collection, files_to_remove, sources_to_purge)
         if new_nodes:
             index.insert_nodes(new_nodes)
+            _clear_empty_nodes(manifest_dir)
+        elif client.count(collection, exact=True).count == 0:
+            _mark_empty_nodes(manifest_dir)
+        else:
+            _clear_empty_nodes(manifest_dir)
 
         if not _save_manifest_if_unchanged(
             manifest_dir, source_dir, new_hashes, required_exts,
@@ -3191,7 +3370,7 @@ def _build_or_load_qdrant_index(
             not floating_s
             and not floating_f
             and _has_valid_manifest(manifest_dir)
-            and _load_manifest(manifest_dir) == {}
+            and (_load_manifest(manifest_dir) == {} or _empty_nodes_path(manifest_dir).is_file())
             and _embedding_fingerprint_matches(manifest_dir)
         ):
             return VectorStoreIndex.from_vector_store(vector_store)
@@ -3240,6 +3419,11 @@ def _build_or_load_qdrant_index(
         index = VectorStoreIndex(
             nodes, storage_context=storage_context, embed_model=embed_model,
         )
+        if manifest_dir:
+            if nodes:
+                _clear_empty_nodes(manifest_dir)
+            else:
+                _mark_empty_nodes(manifest_dir)
         if manifest_dir and not _save_manifest_if_unchanged(
             manifest_dir, source_dir, expected_hashes, required_exts,
             build_fingerprint, build_config_version,
@@ -3394,6 +3578,10 @@ def _try_incremental_local_update(
 
         _discard_embedding_fingerprint(cache_dir)
         index.storage_context.persist(persist_dir=str(cache_dir))
+        if len(index.docstore.docs) == 0:
+            _mark_empty_nodes(cache_dir)
+        else:
+            _clear_empty_nodes(cache_dir)
         if not _save_manifest_if_unchanged(
             cache_dir, source_dir, new_hashes, required_exts,
             build_fingerprint, build_config_version,
@@ -3471,6 +3659,10 @@ def _build_or_load_local_index(
         index = VectorStoreIndex(nodes, embed_model=embed_model)
         cache_dir.mkdir(parents=True, exist_ok=True)
         index.storage_context.persist(persist_dir=str(cache_dir))
+        if nodes:
+            _clear_empty_nodes(cache_dir)
+        else:
+            _mark_empty_nodes(cache_dir)
         if not _save_manifest_if_unchanged(
             cache_dir, source_dir, expected_hashes, required_exts,
             build_fingerprint, build_config_version,
@@ -3908,6 +4100,7 @@ def _invalidate_index(index_id: str, user_id: str, *, strict: bool) -> None:
         except OSError as exc:
             failures.append(("embedding fingerprint", exc))
 
+        _clear_empty_nodes(cache_dir)
         _clear_embed_stage(cache_dir)
 
         if _use_qdrant_kb():
@@ -4167,6 +4360,7 @@ class _SharedSeedOverlayRetriever:
         overlay_dir: Path | None = None,
         seed_collection: str = "",
         seed_cache_dir: Path | None = None,
+        seed_namespace: str = "",
     ):
         # ``None`` means "no store on that side" (absent seed dir or a clean
         # 0-document Qdrant baseline without a collection): skip, don't query.
@@ -4178,6 +4372,7 @@ class _SharedSeedOverlayRetriever:
         self.top_k = max(1, int(top_k))
         self.seed_collection = seed_collection
         self.seed_cache_dir = seed_cache_dir
+        self.seed_namespace = seed_namespace
 
     def _effective_masked_paths(self) -> set[str]:
         return self.tombstones | _overlay_relpaths(self.overlay_dir)
@@ -4217,11 +4412,14 @@ class _SharedSeedOverlayRetriever:
 
     def retrieve(self, query: str):
         candidates: list[tuple[int, int, object]] = []
-        query_arg = self._prepare_query_arg(query)
+        guard_col = self.seed_collection if self.seed_index is not None else ""
+        guard_dir = self.seed_cache_dir if self.seed_index is not None else None
+        guard_ns = self.seed_namespace if self.seed_index is not None else ""
         # Seed tombstones and same-path overlay files apply only to the shared
         # corpus. A same-path overlay is the tenant's replacement and stays visible.
-        if self.seed_index is not None:
-            with _shared_seed_read_guard(self.seed_collection, self.seed_cache_dir):
+        with _shared_seed_read_guard(guard_col, guard_dir, seed_namespace=guard_ns):
+            query_arg = self._prepare_query_arg(query)
+            if self.seed_index is not None:
                 masked = self._effective_masked_paths()
                 seed_k = min(200, max(self.top_k * 2, self.top_k + min(len(masked), 32)))
                 seed_nodes = []
@@ -4324,6 +4522,7 @@ class _SharedSeedOverlayIndex:
             top_k=similarity_top_k,
             seed_collection=self.seed_collection if self.seed_queryable else "",
             seed_cache_dir=self.seed_cache_dir if self.seed_queryable else None,
+            seed_namespace=self.seed_namespace if self.seed_queryable else "",
         )
 
     def as_query_engine(self, similarity_top_k: int = 5, **kwargs):
@@ -4359,7 +4558,9 @@ def _is_published_empty_topic(topic: str, user_id: str) -> bool:
 
 def _is_clean_empty_index(cache_dir: Path, collection: str | None = None) -> bool:
     """True only for a clean, current 0-document baseline (Qdrant may omit it)."""
-    if not _has_valid_manifest(cache_dir) or _load_manifest(cache_dir) != {}:
+    if not _has_valid_manifest(cache_dir) or (
+        _load_manifest(cache_dir) != {} and not _empty_nodes_path(cache_dir).is_file()
+    ):
         return False
     if not _embedding_fingerprint_matches(cache_dir):
         return False
@@ -4535,17 +4736,43 @@ def _format_chunk_with_lineage(
     return f"{prefix}\n{body}"
 
 
+def _evict_retired_shared_cache(
+    user_id: str, topic: str, retired_collection: str,
+) -> None:
+    if not retired_collection:
+        return
+    cache_key = (user_id, _topic_index_id(topic))
+    with _index_cache_lock:
+        entry = _index_cache.get(cache_key)
+        if (
+            entry is not None
+            and isinstance(entry[1], _SharedSeedOverlayIndex)
+            and entry[1].seed_collection == retired_collection
+        ):
+            _index_cache.pop(cache_key, None)
+
+
 def retrieve_topic_context(topic: str, question: str, user_id: str, top_k: int = 5,
                            build_if_missing: bool = True) -> list[str]:
     """Retrieve text chunks with parent section lineage from topic index."""
     if build_topic_index is _ORIG_BUILD_TOPIC_INDEX and _is_published_empty_topic(topic, user_id):
         return []
-    index = build_topic_index(topic, user_id, build_if_missing=build_if_missing)
-    seed_col = index.seed_collection if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else ""
-    seed_dir_cache = index.seed_cache_dir if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else None
-    with _shared_seed_read_guard(seed_col, seed_dir_cache):
-        retriever = index.as_retriever(similarity_top_k=top_k)
-        nodes = retriever.retrieve(question)
+    nodes = []
+    for attempt in range(2):
+        index = build_topic_index(topic, user_id, build_if_missing=build_if_missing)
+        seed_col = index.seed_collection if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else ""
+        seed_dir_cache = index.seed_cache_dir if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else None
+        seed_ns = index.seed_namespace if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else ""
+        try:
+            with _shared_seed_read_guard(seed_col, seed_dir_cache, seed_namespace=seed_ns):
+                retriever = index.as_retriever(similarity_top_k=top_k)
+                nodes = retriever.retrieve(question)
+            break
+        except _SharedSeedSnapshotRetired:
+            _evict_retired_shared_cache(user_id, topic, seed_col)
+            if attempt == 0:
+                continue
+            raise
     results: list[str] = []
     for node in nodes:
         raw_content = node.get_content()
@@ -4561,12 +4788,22 @@ def retrieve_topic_context_with_scores(
     """Retrieve chunks with similarity scores, lineage prefix, and stable IDs."""
     if build_topic_index is _ORIG_BUILD_TOPIC_INDEX and _is_published_empty_topic(topic, user_id):
         return []
-    index = build_topic_index(topic, user_id, build_if_missing=build_if_missing)
-    seed_col = index.seed_collection if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else ""
-    seed_dir_cache = index.seed_cache_dir if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else None
-    with _shared_seed_read_guard(seed_col, seed_dir_cache):
-        retriever = index.as_retriever(similarity_top_k=top_k)
-        nodes = retriever.retrieve(question)
+    nodes = []
+    for attempt in range(2):
+        index = build_topic_index(topic, user_id, build_if_missing=build_if_missing)
+        seed_col = index.seed_collection if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else ""
+        seed_dir_cache = index.seed_cache_dir if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else None
+        seed_ns = index.seed_namespace if isinstance(index, _SharedSeedOverlayIndex) and index.seed_queryable else ""
+        try:
+            with _shared_seed_read_guard(seed_col, seed_dir_cache, seed_namespace=seed_ns):
+                retriever = index.as_retriever(similarity_top_k=top_k)
+                nodes = retriever.retrieve(question)
+            break
+        except _SharedSeedSnapshotRetired:
+            _evict_retired_shared_cache(user_id, topic, seed_col)
+            if attempt == 0:
+                continue
+            raise
     results: list[ChunkWithMeta] = []
     from backend.rag_ids import stable_chunk_id
     for node in nodes:

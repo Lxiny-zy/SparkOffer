@@ -389,6 +389,8 @@ class EmbeddingTaskQueue:
         self._sync_executions: set[asyncio.Task] = set()
         self._started = False
         self._stopping = False
+        self._epoch: int = 0
+        self._inflight_enqueues: int = 0
         self._stats = {"completed": 0, "failed": 0, "retried": 0, "dropped": 0}
         # task_id -> TaskStatus. Bounded retention via _gc_statuses().
         self._statuses: dict[str, "TaskStatus"] = {}
@@ -446,8 +448,9 @@ class EmbeddingTaskQueue:
             if self._stopping:
                 raise RuntimeError("Embedding task queue is still stopping")
             self._loop = asyncio.get_running_loop()
-            self._queue = asyncio.PriorityQueue(maxsize=self._max_queue_size)
+            self._queue = asyncio.PriorityQueue()
             self._started = True
+            self._epoch += 1
         for i in range(self._max_workers):
             worker = asyncio.create_task(self._worker(f"embed-worker-{i}"))
             self._workers.append(worker)
@@ -459,6 +462,7 @@ class EmbeddingTaskQueue:
             if self._stopping:
                 return
             self._stopping = True
+            self._epoch += 1
         completed = False
         try:
             with self._state_lock:
@@ -503,6 +507,7 @@ class EmbeddingTaskQueue:
                 self._pending_ids.clear()
                 self._active_tasks.clear()
                 self._followup_tasks.clear()
+                self._inflight_enqueues = 0
                 self._queue = None
                 self._loop = None
             completed = True
@@ -516,6 +521,11 @@ class EmbeddingTaskQueue:
     @property
     def is_stopping(self) -> bool:
         return self._stopping
+
+    def _occupied_slots_unlocked(self) -> int:
+        """Count physically queued items plus deferred submits not yet placed onto _queue."""
+        queued = self._queue.qsize() if self._queue is not None else 0
+        return queued + max(0, self._inflight_enqueues)
 
     def submit(
         self,
@@ -559,6 +569,7 @@ class EmbeddingTaskQueue:
         queue_full_dropped = False
         marshal_loop: asyncio.AbstractEventLoop | None = None
         should_auto_start = False
+        submit_epoch = 0
 
         with self._state_lock:
             if self._stopping:
@@ -600,13 +611,10 @@ class EmbeddingTaskQueue:
                 and self._queue is not None
                 and (target_loop is None or running_loop is target_loop)
             )
-            if on_queue_loop and self._queue is not None:
-                queue_full = self._queue.full()
-            else:
-                queue_full = (
-                    self._max_queue_size > 0
-                    and len(self._pending_ids) >= self._max_queue_size
-                )
+            queue_full = (
+                self._max_queue_size > 0
+                and self._occupied_slots_unlocked() >= self._max_queue_size
+            )
             if queue_full:
                 self._stats["dropped"] += 1
                 queue_full_dropped = True
@@ -633,6 +641,8 @@ class EmbeddingTaskQueue:
                             queue_full_dropped = True
                     elif target_loop is not None and not target_loop.is_closed():
                         marshal_loop = target_loop
+                        submit_epoch = self._epoch
+                        self._inflight_enqueues += 1
                     else:
                         self._pending_ids.discard(task_id)
                         self._statuses.pop(task_id, None)
@@ -644,6 +654,8 @@ class EmbeddingTaskQueue:
                         return False
                 else:
                     should_auto_start = True
+                    submit_epoch = self._epoch
+                    self._inflight_enqueues += 1
 
         if queue_full_dropped:
             logger.warning(f"Embedding task queue full, dropping: {task_id}")
@@ -652,9 +664,11 @@ class EmbeddingTaskQueue:
 
         if marshal_loop is not None:
             try:
-                marshal_loop.call_soon_threadsafe(self._enqueue_on_loop, task)
+                marshal_loop.call_soon_threadsafe(self._enqueue_on_loop, task, submit_epoch)
             except RuntimeError:
                 with self._state_lock:
+                    if self._epoch == submit_epoch:
+                        self._inflight_enqueues = max(0, self._inflight_enqueues - 1)
                     self._pending_ids.discard(task_id)
                     self._statuses.pop(task_id, None)
                     self._stats["dropped"] += 1
@@ -662,50 +676,102 @@ class EmbeddingTaskQueue:
                     "Embedding task queue loop closed while marshaling: %s",
                     task_id,
                 )
+                self._promote_followup(task_id)
                 return False
         elif should_auto_start:
             # Loop not started yet: start it, then enqueue this exact task.
-            self._track(self._auto_start_and_enqueue(task))
+            self._track(self._auto_start_and_enqueue(task, submit_epoch))
         return True
 
-    def _enqueue_on_loop(self, task: "EmbeddingTask") -> None:
+    def _enqueue_on_loop(self, task: "EmbeddingTask", epoch: int | None = None) -> None:
         """Enqueue a cross-thread submitted task on the queue's owning event loop."""
         queue_full = False
-        stopped = False
+        aborted = False
+        stale_epoch = False
         with self._state_lock:
-            if not self._started or self._queue is None:
-                self._pending_ids.discard(task.task_id)
-                stopped = True
+            if epoch is not None and self._epoch != epoch:
+                stale_epoch = True
             else:
-                try:
-                    self._queue.put_nowait(task)
-                except asyncio.QueueFull:
+                if epoch is not None:
+                    self._inflight_enqueues = max(0, self._inflight_enqueues - 1)
+                if (
+                    not self._started
+                    or self._stopping
+                    or self._queue is None
+                    or task.task_id not in self._pending_ids
+                ):
                     self._pending_ids.discard(task.task_id)
-                    self._stats["dropped"] += 1
-                    self._update_status(
-                        task.task_id, state="failed",
-                        finished_at=time.time(), error="队列已满",
-                    )
-                    queue_full = True
-        if stopped:
+                    aborted = True
+                else:
+                    try:
+                        self._queue.put_nowait(task)
+                    except asyncio.QueueFull:
+                        self._pending_ids.discard(task.task_id)
+                        self._stats["dropped"] += 1
+                        self._update_status(
+                            task.task_id, state="failed",
+                            finished_at=time.time(), error="队列已满",
+                        )
+                        queue_full = True
+        if stale_epoch:
+            logger.debug("Ignoring stale cross-thread enqueue for %s (epoch=%s)", task.task_id, epoch)
+            return
+        if aborted:
             self._mark_abandoned(task.task_id, "Embedding task queue stopped")
+            self._promote_followup(task.task_id)
         elif queue_full:
             logger.warning("Embedding task queue full, dropping: %s", task.task_id)
             self._record_durable_failure(task, "队列已满，重建任务未入队")
             if task.task_id.startswith("insert:"):
                 _recover_lost_insert(task.topic, task.user_id)
+            self._promote_followup(task.task_id)
 
-    async def _auto_start_and_enqueue(self, task: "EmbeddingTask"):
+    async def _auto_start_and_enqueue(self, task: "EmbeddingTask", expected_epoch: int | None = None):
+        slot_released = False
+        def _release_inflight_unlocked() -> None:
+            nonlocal slot_released
+            if not slot_released and expected_epoch is not None:
+                self._inflight_enqueues = max(0, self._inflight_enqueues - 1)
+                slot_released = True
         try:
+            with self._state_lock:
+                if (
+                    self._stopping
+                    or (expected_epoch is not None and self._epoch != expected_epoch and not self._started)
+                    or task.task_id not in self._pending_ids
+                ):
+                    _release_inflight_unlocked()
+                    self._pending_ids.discard(task.task_id)
+                    self._mark_abandoned(task.task_id, "Embedding task queue stopped")
+                    self._promote_followup(task.task_id)
+                    return
             await self.start()
-            self._queue.put_nowait(task)
+            aborted = False
+            with self._state_lock:
+                _release_inflight_unlocked()
+                if (
+                    not self._started
+                    or self._stopping
+                    or self._queue is None
+                    or task.task_id not in self._pending_ids
+                ):
+                    self._pending_ids.discard(task.task_id)
+                    aborted = True
+                else:
+                    self._queue.put_nowait(task)
+            if aborted:
+                self._mark_abandoned(task.task_id, "Embedding task queue stopped")
+                self._promote_followup(task.task_id)
         except asyncio.CancelledError:
             with self._state_lock:
+                _release_inflight_unlocked()
                 self._pending_ids.discard(task.task_id)
             self._mark_abandoned(task.task_id, "Embedding task enqueue cancelled")
+            self._promote_followup(task.task_id)
             raise
         except asyncio.QueueFull:
             with self._state_lock:
+                _release_inflight_unlocked()
                 self._pending_ids.discard(task.task_id)
                 self._stats["dropped"] += 1
             logger.warning(f"Embedding task queue full, dropping: {task.task_id}")
@@ -714,31 +780,49 @@ class EmbeddingTaskQueue:
                 _recover_lost_insert(task.topic, task.user_id)
             self._update_status(task.task_id, state="failed",
                                 finished_at=time.time(), error="队列已满")
+            self._promote_followup(task.task_id)
         except Exception:
             with self._state_lock:
+                _release_inflight_unlocked()
                 self._pending_ids.discard(task.task_id)
             self._mark_abandoned(task.task_id, "Embedding task enqueue failed")
+            self._promote_followup(task.task_id)
             raise
 
-    async def _enqueue_when_space(self, task: "EmbeddingTask"):
+    async def _enqueue_when_space(self, task: "EmbeddingTask", epoch: int | None = None):
         """Enqueue an accepted follow-up without occupying a worker."""
         try:
-            await self._queue.put(task)
+            with self._state_lock:
+                if epoch is not None and self._epoch != epoch:
+                    return
+                if (
+                    not self._started
+                    or self._stopping
+                    or self._queue is None
+                    or task.task_id not in self._pending_ids
+                ):
+                    self._pending_ids.discard(task.task_id)
+                    self._mark_abandoned(task.task_id, "Embedding task queue stopped")
+                    return
+                q = self._queue
+            await q.put(task)
         except asyncio.CancelledError:
             with self._state_lock:
-                self._pending_ids.discard(task.task_id)
+                if epoch is None or self._epoch == epoch:
+                    self._pending_ids.discard(task.task_id)
             self._mark_abandoned(task.task_id, "Follow-up enqueue cancelled")
             raise
         except Exception:
             with self._state_lock:
-                self._pending_ids.discard(task.task_id)
+                if epoch is None or self._epoch == epoch:
+                    self._pending_ids.discard(task.task_id)
             self._mark_abandoned(task.task_id, "Follow-up enqueue failed")
             raise
 
     def _promote_followup(self, task_id: str) -> None:
         """Move a coalesced rerun into the queue after a terminal attempt."""
         with self._state_lock:
-            if not self._started:
+            if not self._started or self._stopping or self._queue is None:
                 return
             followup = self._followup_tasks.pop(task_id, None)
             if followup is None:
@@ -754,7 +838,8 @@ class EmbeddingTaskQueue:
                 file_count=followup.file_count,
                 message="Source changed; follow-up rebuild queued",
             )
-        self._track(self._enqueue_when_space(followup))
+            epoch = self._epoch
+        self._track(self._enqueue_when_space(followup, epoch))
 
     def _track(self, coro) -> asyncio.Task:
         """Run a detached coroutine, keeping a reference so it isn't GC'd mid-flight
@@ -805,10 +890,13 @@ class EmbeddingTaskQueue:
     def _spawn_retry(self, task: EmbeddingTask, delay: float):
         """Reserve the dedup id and schedule a delayed re-enqueue off the worker."""
         with self._state_lock:
+            if not self._started or self._stopping:
+                return
             self._pending_ids.add(task.task_id)
-        self._track(self._schedule_retry(task, delay))
+            epoch = self._epoch
+        self._track(self._schedule_retry(task, delay, epoch))
 
-    async def _schedule_retry(self, task: EmbeddingTask, delay: float):
+    async def _schedule_retry(self, task: EmbeddingTask, delay: float, epoch: int | None = None):
         """Re-enqueue `task` after `delay`s WITHOUT occupying a worker.
 
         The worker returns as soon as it spawns this, so the backoff sleep no
@@ -820,19 +908,34 @@ class EmbeddingTaskQueue:
             await asyncio.sleep(delay)
         except asyncio.CancelledError:
             with self._state_lock:
-                self._pending_ids.discard(task.task_id)
+                if epoch is None or self._epoch == epoch:
+                    self._pending_ids.discard(task.task_id)
             raise
-        if not self._started:
-            with self._state_lock:
+        stopped = False
+        queue_full = False
+        with self._state_lock:
+            if epoch is not None and self._epoch != epoch:
+                return
+            if not self._started or self._stopping or self._queue is None:
                 self._pending_ids.discard(task.task_id)
-            self._mark_abandoned(task.task_id, "Embedding task queue stopped")
-            return
-        try:
-            self._queue.put_nowait(task)
-        except asyncio.QueueFull:
-            with self._state_lock:
+                stopped = True
+            elif epoch is not None and task.task_id not in self._pending_ids:
+                return
+            elif self._max_queue_size > 0 and self._occupied_slots_unlocked() >= self._max_queue_size:
                 self._pending_ids.discard(task.task_id)
                 self._stats["dropped"] += 1
+                queue_full = True
+            else:
+                try:
+                    self._queue.put_nowait(task)
+                except asyncio.QueueFull:
+                    self._pending_ids.discard(task.task_id)
+                    self._stats["dropped"] += 1
+                    queue_full = True
+        if stopped:
+            self._mark_abandoned(task.task_id, "Embedding task queue stopped")
+            return
+        if queue_full:
             logger.warning(f"Embedding task queue full, dropping retry: {task.task_id}")
             self._record_durable_failure(task, "队列已满，重建重试已丢弃")
             if task.task_id.startswith("insert:"):
@@ -1415,6 +1518,7 @@ async def _do_session_memory_index(
         user_id=user_id,
         strong_points=strong_points,
         insight_text=insight_text,
+        require_complete=True,
     )
     uid = str(user_id or "").strip()
     sid = str(session_id or "").strip()

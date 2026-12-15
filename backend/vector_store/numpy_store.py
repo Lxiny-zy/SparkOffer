@@ -15,7 +15,7 @@ import logging
 
 import numpy as np
 
-from backend.storage.database import get_db
+from backend.storage.database import get_db, write_tx
 from backend.vector_store.base import (
     EMBEDDING_SPACE_KEY,
     MAX_VECTORS_PER_USER,
@@ -164,31 +164,29 @@ class NumpyVectorStore(AbstractVectorStore):
         return hits[:limit]
 
     def delete_by_type(self, user_id: str, chunk_type: str) -> None:
-        conn = get_db()
-        conn.execute(
-            "DELETE FROM memory_vectors WHERE chunk_type = ? AND user_id = ?",
-            (chunk_type, user_id),
-        )
-        conn.commit()
+        with write_tx(get_db()) as conn:
+            conn.execute(
+                "DELETE FROM memory_vectors WHERE chunk_type = ? AND user_id = ?",
+                (chunk_type, user_id),
+            )
 
     def cleanup_oldest(self, user_id: str, max_count: int) -> None:
-        conn = get_db()
-        count = conn.execute(
-            "SELECT COUNT(*) FROM memory_vectors WHERE user_id = ?", (user_id,)
-        ).fetchone()[0]
-        if count <= max_count:
-            return
-        # 保留 created_at 最新的 max_count 条（id 仅做确定性 tie-break），删其余。
-        # 以 created_at 为主序与 QdrantVectorStore.cleanup_oldest 对齐，使两个后端
-        # 越过上限时淘汰同一批记录（qdrant 无插入自增 id，只能按 created_at）。
-        conn.execute(
-            "DELETE FROM memory_vectors WHERE user_id = ? AND id NOT IN ("
-            "  SELECT id FROM memory_vectors WHERE user_id = ? "
-            "  ORDER BY created_at DESC, id DESC LIMIT ?"
-            ")",
-            (user_id, user_id, max_count),
-        )
-        conn.commit()
+        with write_tx(get_db()) as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM memory_vectors WHERE user_id = ?", (user_id,)
+            ).fetchone()[0]
+            if count <= max_count:
+                return
+            # 保留 created_at 最新的 max_count 条（id 仅做确定性 tie-break），删其余。
+            # 以 created_at 为主序与 QdrantVectorStore.cleanup_oldest 对齐，使两个后端
+            # 越过上限时淘汰同一批记录（qdrant 无插入自增 id，只能按 created_at）。
+            conn.execute(
+                "DELETE FROM memory_vectors WHERE user_id = ? AND id NOT IN ("
+                "  SELECT id FROM memory_vectors WHERE user_id = ? "
+                "  ORDER BY created_at DESC, id DESC LIMIT ?"
+                ")",
+                (user_id, user_id, max_count),
+            )
 
     def count(self, user_id: str) -> int:
         return get_db().execute(
