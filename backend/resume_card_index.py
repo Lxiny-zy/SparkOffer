@@ -43,6 +43,7 @@ from backend.knowledge_training import (
     collect_topic_sections,
     strip_reasoning_and_fences,
 )
+from backend.prompts._common import escape_xml_tags
 from backend.prompts.knowledge_training import KNOWLEDGE_TRAINING_SYSTEM
 from backend.seed_knowledge import is_shared_seed_user, topic_read_files, topic_write_dir
 from backend.prompts.resume_card_index import (
@@ -410,7 +411,13 @@ def _stable_id(prefix: str, *parts: str) -> str:
 def build_analysis_messages(resume_text: str, names: list[str]) -> list[dict[str, str]]:
     return [
         {"role": "system", "content": RESUME_ANALYSIS_SYSTEM},
-        {"role": "user", "content": build_resume_analysis_prompt(resume_text, names)},
+        {
+            "role": "user",
+            "content": build_resume_analysis_prompt(
+                escape_xml_tags(resume_text, ("resume",)),
+                names,
+            ),
+        },
     ]
 
 

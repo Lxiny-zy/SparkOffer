@@ -122,7 +122,21 @@ class ResumeAlignment(Artifact):
     hard_requirements: list[dict[str, str]] = Field(default_factory=list)
     recommended_stories: list[dict[str, str]] = Field(default_factory=list)
 
-    @field_validator("expression_gaps", "evidence_gaps", "capability_gaps", mode="before")
+    @field_validator("fit_assessment", mode="before")
+    @classmethod
+    def _coerce_fit_assessment(cls, value):
+        if value is None:
+            return ""
+        return value
+
+    @field_validator(
+        "matching_evidence",
+        "risk_gaps",
+        "expression_gaps",
+        "evidence_gaps",
+        "capability_gaps",
+        mode="before",
+    )
     @classmethod
     def _coerce_optional_gap_list(cls, value):
         if value is None:
@@ -205,6 +219,30 @@ class ResumeAlignment(Artifact):
             entry["status"] = entry.get("status", "").strip() or "unconfirmed"
             entry["evidence"] = entry.get("evidence", "").strip()
             items.append(entry)
+        return items
+
+    @field_validator("recommended_stories", mode="before")
+    @classmethod
+    def _coerce_recommended_stories(cls, value):
+        if value is None or not isinstance(value, (list, tuple)):
+            return []
+        items: list[dict[str, str]] = []
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            story: dict[str, str] = {}
+            for key, raw_val in item.items():
+                if not isinstance(key, str) or not key.strip():
+                    continue
+                norm_key = key.strip()
+                if raw_val is None:
+                    story[norm_key] = ""
+                elif isinstance(raw_val, str):
+                    story[norm_key] = raw_val.strip()
+                else:
+                    story[norm_key] = str(raw_val).strip()
+            if story:
+                items.append(story)
         return items
 
 

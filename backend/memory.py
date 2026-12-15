@@ -822,7 +822,8 @@ async def _ensure_profile_artifacts(
         from backend.storage import memory_sync_outbox
         from backend.vector_memory import index_session_memory
 
-        outbox_hash = memory_sync_outbox.mark_pending(
+        outbox_hash = await asyncio.to_thread(
+            memory_sync_outbox.mark_pending,
             user_id,
             operation_id,
             {
@@ -848,7 +849,8 @@ async def _ensure_profile_artifacts(
             )
         except Exception as exc:
             if outbox_hash:
-                memory_sync_outbox.record_failure(
+                await asyncio.to_thread(
+                    memory_sync_outbox.record_failure,
                     user_id,
                     operation_id,
                     f"{type(exc).__name__}: {exc}",
@@ -856,7 +858,12 @@ async def _ensure_profile_artifacts(
                 )
             raise
         if outbox_hash:
-            memory_sync_outbox.clear_pending(user_id, operation_id, expected_hash=outbox_hash)
+            await asyncio.to_thread(
+                memory_sync_outbox.clear_pending,
+                user_id,
+                operation_id,
+                expected_hash=outbox_hash,
+            )
         return
 
     from backend.embedding_tasks import schedule_session_memory_index
@@ -1878,10 +1885,28 @@ async def update_profile_after_interview(
     raw_extract = chunk_text(response)
     try:
         extraction = _parse_json_safe(raw_extract)
-    except json.JSONDecodeError as exc:
-        raise ValueError("Failed to extract valid JSON from profile analysis response") from exc
+    except json.JSONDecodeError:
+        extraction = None
     if not isinstance(extraction, dict):
-        raise ValueError("Profile extraction response must be a JSON object")
+        repair_prompt = (
+            "你上一次返回的面试洞察提取结果不是合法的 JSON 对象。\n"
+            "请严格修复并只返回一个合法的 JSON 对象（不要 markdown 代码块或额外解释），"
+            "包含字段：weak_points, strong_points, topic_mastery, "
+            "communication_observations, thinking_patterns, session_summary, "
+            "dimension_scores, avg_score。\n\n"
+            f"原始输出如下：\n{raw_extract[:4000]}"
+        )
+        repair_response = await llm.ainvoke([
+            SystemMessage(content="你是 JSON 修复器。只返回一个合法的 JSON 对象。"),
+            HumanMessage(content=repair_prompt),
+        ])
+        raw_repaired = chunk_text(repair_response)
+        try:
+            extraction = _parse_json_safe(raw_repaired)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Failed to extract valid JSON from profile analysis response") from exc
+        if not isinstance(extraction, dict):
+            raise ValueError("Profile extraction response must be a JSON object")
 
     # An LLM can return syntactically valid JSON with malformed field shapes.
     # Normalize before llm_update_profile writes its durable operation marker,

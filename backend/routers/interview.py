@@ -49,6 +49,7 @@ from backend.utils.durable_task import (
 )
 from backend.auth import get_current_user
 from backend.graphs.resume_reconciliation import ResumeTranscriptConflict, checked_resume_values, visible as _visible_resume_messages
+from backend.prompts._common import escape_xml_tags
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger("uvicorn")
@@ -631,6 +632,192 @@ async def _apply_job_prep_side_effects(session_id: str, questions: list,
             if result is False:
                 raise RuntimeError(f"high-frequency collection failed for {target_topic}")
             await _mark_sync_step(session_id, freq_step, user_id, claim_token)
+
+    synced = await asyncio.to_thread(
+        mark_session_synced, session_id,
+        user_id=user_id, claim_token=claim_token,
+    )
+    if synced:
+        await _confirm_profile_operations(session_id, user_id)
+    return synced
+
+
+def _messages_from_transcript(transcript: list | None) -> list:
+    """Reconstruct LangChain messages from a persisted session transcript."""
+    msgs = []
+    for row in transcript or []:
+        if not isinstance(row, dict):
+            continue
+        role = row.get("role")
+        content = row.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        if role == "assistant":
+            msgs.append(AIMessage(content=content))
+        elif role == "user":
+            msgs.append(HumanMessage(content=content))
+    return msgs
+
+
+def _resume_scores_from_session(session: dict, messages: list) -> list[dict]:
+    """Read persisted resume scores or reconstruct them from meta.eval_history."""
+    raw_scores = session.get("scores")
+    if isinstance(raw_scores, list) and raw_scores:
+        return [row for row in raw_scores if isinstance(row, dict)]
+    eval_hist = (session.get("meta") or {}).get("eval_history")
+    if isinstance(eval_hist, list) and eval_hist:
+        return _resume_inline_scores(eval_hist, messages)
+    return []
+
+
+async def _sync_resume_knowledge_targets(
+    session_id: str,
+    resume_topics: list[str],
+    scores: list,
+    steps: set[str],
+    user_id: str,
+    claim_token: str,
+) -> None:
+    """Execute idempotent knowledge writeback and high-freq steps for resume mode."""
+    from backend.knowledge_evolution import extract_and_writeback, collect_high_freq
+
+    linked_scores = [row for row in scores if row.get("question") and row.get("answer")]
+    if resume_topics and not linked_scores:
+        if "knowledge_skipped:no_scored_turn" not in steps:
+            await _mark_sync_step(
+                session_id,
+                "knowledge_skipped:no_scored_turn",
+                user_id,
+                claim_token,
+                result={"topics": resume_topics},
+            )
+        return
+    if not (resume_topics and linked_scores):
+        return
+
+    resume_qs = [
+        {"id": e.get("question_id"), "question": e["question"]}
+        for e in linked_scores
+    ]
+    resume_scores = linked_scores
+    resume_answers = [e["answer"] for e in linked_scores]
+    for target_topic in resume_topics:
+        extract_step = f"knowledge_extract:{target_topic}"
+        freq_step = f"high_freq:{target_topic}"
+        if await _skip_deleted_topic_steps(
+            session_id,
+            target_topic,
+            steps,
+            user_id,
+            claim_token,
+        ):
+            continue
+        if extract_step not in steps:
+            ok = await extract_and_writeback(
+                target_topic, resume_qs, resume_answers,
+                resume_scores, user_id,
+                operation_id=_sync_operation_id(session_id, extract_step),
+            )
+            if ok is False:
+                raise RuntimeError(f"knowledge extraction failed for {target_topic}")
+            await _mark_sync_step(
+                session_id, extract_step, user_id, claim_token,
+            )
+        if freq_step not in steps:
+            ok = await collect_high_freq(
+                target_topic, resume_qs, resume_scores, user_id,
+                operation_id=_sync_operation_id(session_id, freq_step),
+            )
+            if ok is False:
+                raise RuntimeError(f"high-frequency collection failed for {target_topic}")
+            await _mark_sync_step(
+                session_id, freq_step, user_id, claim_token,
+            )
+
+
+async def _apply_resume_side_effects(
+    session_id: str,
+    session: dict,
+    messages: list,
+    scores: list,
+    user_id: str,
+    claim_token: str,
+    target_topics: list[str] | None = None,
+) -> bool:
+    """Apply resume profile and knowledge side-effects with durable step idempotency."""
+    steps = await asyncio.to_thread(session_sync_steps, session_id, user_id=user_id)
+    extraction_ = {}
+    stored_overall = session.get("overall") or {}
+    resume_overall = dict(stored_overall) if isinstance(stored_overall, dict) else {}
+    weak_points = session.get("weak_points") or []
+    profile_updated = False
+
+    if "profile" not in steps:
+        extraction_ = await update_profile_after_interview(
+            mode=InterviewMode.RESUME.value,
+            topic=session.get("topic"),
+            messages=messages,
+            user_id=user_id,
+            scores=scores,
+            operation_id=_sync_operation_id(session_id, "profile"),
+        )
+        new_overall = dict(resume_overall)
+        if extraction_.get("dimension_scores") is not None:
+            new_overall["dimension_scores"] = extraction_["dimension_scores"]
+        if extraction_.get("avg_score") is not None:
+            new_overall["avg_score"] = extraction_["avg_score"]
+        resume_overall = new_overall
+        await _mark_sync_step(
+            session_id,
+            "profile",
+            user_id,
+            claim_token,
+            result={
+                "extraction": extraction_,
+                "overall": resume_overall,
+            },
+        )
+        profile_updated = True
+    else:
+        profile_result = await asyncio.to_thread(
+            session_sync_step_result, session_id, "profile", user_id=user_id,
+        )
+        if profile_result:
+            stored_extraction = profile_result.get("extraction")
+            step_overall = profile_result.get("overall")
+            if isinstance(stored_extraction, dict):
+                extraction_ = stored_extraction
+            if isinstance(step_overall, dict) and step_overall:
+                resume_overall = step_overall
+
+    extracted_points = extraction_.get("weak_points")
+    next_weak_points = (
+        extracted_points if isinstance(extracted_points, list) else weak_points
+    )
+    if profile_updated or (
+        extraction_
+        and (
+            resume_overall != stored_overall
+            or next_weak_points != weak_points
+        )
+    ):
+        save_review(
+            session_id,
+            session["review"],
+            session.get("scores") or scores,
+            next_weak_points,
+            overall=resume_overall,
+            user_id=user_id,
+        )
+
+    resume_topics = (
+        target_topics
+        if target_topics is not None
+        else await asyncio.to_thread(_match_resume_to_topics, messages, user_id)
+    )
+    await _sync_resume_knowledge_targets(
+        session_id, resume_topics, scores, steps, user_id, claim_token,
+    )
 
     synced = await asyncio.to_thread(
         mark_session_synced, session_id,
@@ -2211,6 +2398,7 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
         # plus review/knowledge writeback complete even if the client disconnects mid-review.
         async def _persist_resume():
             claim_token = None
+            review_saved_fallback = False
             try:
                 already_synced = bool(existing and (existing.get("meta") or {}).get("synced_at"))
                 resume_target_topics = await asyncio.to_thread(
@@ -2244,14 +2432,35 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                 )
                 profile_pending = bool(claim_token and "profile" not in steps)
                 if profile_pending:
-                    extraction_ = await update_profile_after_interview(
-                        mode=entry["mode"].value,
-                        topic=entry.get("topic"),
-                        messages=messages,
-                        user_id=user_id,
-                        scores=scores,
-                        operation_id=_sync_operation_id(session_id, "profile"),
-                    )
+                    try:
+                        extraction_ = await update_profile_after_interview(
+                            mode=entry["mode"].value,
+                            topic=entry.get("topic"),
+                            messages=messages,
+                            user_id=user_id,
+                            scores=scores,
+                            operation_id=_sync_operation_id(session_id, "profile"),
+                        )
+                    except Exception:
+                        if not (existing or {}).get("review"):
+                            try:
+                                if save_review(
+                                    session_id,
+                                    review_text,
+                                    scores,
+                                    weak_points,
+                                    overall=resume_overall,
+                                    user_id=user_id,
+                                    evaluation_token=evaluation_token,
+                                ):
+                                    review_saved_fallback = True
+                            except Exception as save_exc:
+                                logger.warning(
+                                    "Fallback save_review failed for %s: %s",
+                                    session_id,
+                                    save_exc,
+                                )
+                        raise
 
                     resume_overall = {}
                     if extraction_.get("dimension_scores") is not None:
@@ -2294,56 +2503,9 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                     raise _SyncClaimLost("evaluation generation changed before resume persistence")
 
                 if claim_token:
-                    from backend.knowledge_evolution import extract_and_writeback, collect_high_freq
-                    resume_topics = frozen_resume_targets
-                    linked_scores = [row for row in scores if row.get("question") and row.get("answer")]
-                    if resume_topics and not linked_scores:
-                        await _mark_sync_step(session_id, "knowledge_skipped:no_scored_turn", user_id, claim_token,
-                                              result={"topics": resume_topics})
-                    if resume_topics and linked_scores:
-                        resume_qs = [{"id": e["question_id"], "question": e["question"]} for e in linked_scores]
-                        resume_scores = linked_scores
-                        resume_answers = [e["answer"] for e in linked_scores]
-                        for target_topic in resume_topics:
-                            extract_step = f"knowledge_extract:{target_topic}"
-                            freq_step = f"high_freq:{target_topic}"
-                            if await _skip_deleted_topic_steps(
-                                session_id,
-                                target_topic,
-                                steps,
-                                user_id,
-                                claim_token,
-                            ):
-                                continue
-                            if extract_step not in steps:
-                                ok = await extract_and_writeback(
-                                    target_topic, resume_qs, resume_answers,
-                                    resume_scores, user_id,
-                                    operation_id=_sync_operation_id(
-                                        session_id, extract_step,
-                                    ),
-                                )
-                                if ok is False:
-                                    raise RuntimeError(
-                                        f"knowledge extraction failed for {target_topic}"
-                                    )
-                                await _mark_sync_step(
-                                    session_id, extract_step, user_id, claim_token,
-                                )
-                            if freq_step not in steps:
-                                ok = await collect_high_freq(
-                                    target_topic, resume_qs, resume_scores, user_id,
-                                    operation_id=_sync_operation_id(
-                                        session_id, freq_step,
-                                    ),
-                                )
-                                if ok is False:
-                                    raise RuntimeError(
-                                        f"high-frequency collection failed for {target_topic}"
-                                    )
-                                await _mark_sync_step(
-                                    session_id, freq_step, user_id, claim_token,
-                                )
+                    await _sync_resume_knowledge_targets(
+                        session_id, frozen_resume_targets, scores, steps, user_id, claim_token,
+                    )
                     marked = await asyncio.to_thread(
                         mark_session_synced, session_id,
                         user_id=user_id, claim_token=claim_token,
@@ -2366,10 +2528,28 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                 import logging
                 logging.getLogger("uvicorn").error(f"Resume persistence failed: {e}")
                 if claim_token:
-                    await asyncio.to_thread(
-                        release_session_sync_claim, session_id,
-                        user_id=user_id, claim_token=claim_token,
+                    current_steps = await asyncio.to_thread(
+                        session_sync_steps, session_id, user_id=user_id,
                     )
+                    if (
+                        not review_saved_fallback
+                        and not (existing or {}).get("review")
+                        and not current_steps
+                    ):
+                        aborted = await asyncio.to_thread(
+                            abort_session_sync_claim, session_id,
+                            user_id=user_id, claim_token=claim_token,
+                        )
+                        if not aborted:
+                            await asyncio.to_thread(
+                                release_session_sync_claim, session_id,
+                                user_id=user_id, claim_token=claim_token,
+                            )
+                    else:
+                        await asyncio.to_thread(
+                            release_session_sync_claim, session_id,
+                            user_id=user_id, claim_token=claim_token,
+                        )
                 raise
 
         try:
@@ -2487,28 +2667,43 @@ async def sync_session_side_effects(session_id: str, user_id: str = Depends(get_
     if not session:
         raise HTTPException(404, "Session not found.")
     mode = session.get("mode")
-    if mode not in ("topic_drill", "jd_prep"):
-        raise HTTPException(400, "仅训练 / JD 备面会话支持同步到画像。")
+    if mode not in ("topic_drill", "jd_prep", "resume"):
+        raise HTTPException(400, "仅训练 / JD 备面 / 简历面试会话支持同步到画像。")
     if (session.get("meta") or {}).get("synced_at"):
         return {"status": "already_synced", "synced_at": session["meta"]["synced_at"]}
 
-    scores = _normalize_scores(session.get("scores") or [], session.get("questions") or [])
-    has_valid = _has_valid_side_effect_score(scores)
-    if not has_valid:
-        raise HTTPException(400, "该会话没有有效评分，请先重新评估再同步。")
-
-    jd_target_candidates = None
-    if mode == "jd_prep":
-        jd_target_candidates = await asyncio.to_thread(
-            _match_jd_to_topics, session.get("meta", {}) or {}, user_id,
+    if mode == "resume":
+        if not str(session.get("review") or "").strip():
+            raise HTTPException(400, "该简历面试尚未生成复盘报告，请先完成复盘再同步。")
+        resume_messages = _messages_from_transcript(session.get("transcript"))
+        resume_target_topics = await asyncio.to_thread(
+            _match_resume_to_topics, resume_messages, user_id,
         )
-    claimed = await asyncio.to_thread(
-        try_claim_session_sync,
-        session_id,
-        user_id=user_id,
-        target_group="knowledge" if mode == "jd_prep" else None,
-        target_topics=jd_target_candidates,
-    )
+        claimed = await asyncio.to_thread(
+            try_claim_session_sync,
+            session_id,
+            user_id=user_id,
+            target_group="knowledge",
+            target_topics=resume_target_topics,
+        )
+    else:
+        scores = _normalize_scores(session.get("scores") or [], session.get("questions") or [])
+        has_valid = _has_valid_side_effect_score(scores)
+        if not has_valid:
+            raise HTTPException(400, "该会话没有有效评分，请先重新评估再同步。")
+
+        jd_target_candidates = None
+        if mode == "jd_prep":
+            jd_target_candidates = await asyncio.to_thread(
+                _match_jd_to_topics, session.get("meta", {}) or {}, user_id,
+            )
+        claimed = await asyncio.to_thread(
+            try_claim_session_sync,
+            session_id,
+            user_id=user_id,
+            target_group="knowledge" if mode == "jd_prep" else None,
+            target_topics=jd_target_candidates,
+        )
     if not claimed:
         latest = await asyncio.to_thread(get_session, session_id, user_id=user_id)
         meta = (latest or {}).get("meta", {}) or {}
@@ -2539,23 +2734,33 @@ async def sync_session_side_effects(session_id: str, user_id: str = Depends(get_
             "claimed_at": fresh_meta.get("sync_claimed_at"),
         }
     mode = session.get("mode")
-    if mode not in ("topic_drill", "jd_prep"):
+    if mode not in ("topic_drill", "jd_prep", "resume"):
         await asyncio.to_thread(
             abort_session_sync_claim, session_id,
             user_id=user_id, claim_token=claimed,
         )
-        raise HTTPException(400, "仅训练 / JD 备面会话支持同步到画像。")
+        raise HTTPException(400, "仅训练 / JD 备面 / 简历面试会话支持同步到画像。")
 
-    questions = session.get("questions") or []
-    scores = _normalize_scores(session.get("scores") or [], questions)
-    if not _has_valid_side_effect_score(scores):
-        await asyncio.to_thread(
-            abort_session_sync_claim, session_id,
-            user_id=user_id, claim_token=claimed,
-        )
-        raise HTTPException(400, "该会话没有有效评分，请先重新评估再同步。")
-    overall = _normalize_overall(session.get("overall") or {})
-    answers = _answers_from_transcript(questions, session.get("transcript", []))
+    if mode == "resume":
+        if not str(session.get("review") or "").strip():
+            await asyncio.to_thread(
+                abort_session_sync_claim, session_id,
+                user_id=user_id, claim_token=claimed,
+            )
+            raise HTTPException(400, "该简历面试尚未生成复盘报告，请先完成复盘再同步。")
+        resume_messages = _messages_from_transcript(session.get("transcript"))
+        resume_scores = _resume_scores_from_session(session, resume_messages)
+    else:
+        questions = session.get("questions") or []
+        scores = _normalize_scores(session.get("scores") or [], questions)
+        if not _has_valid_side_effect_score(scores):
+            await asyncio.to_thread(
+                abort_session_sync_claim, session_id,
+                user_id=user_id, claim_token=claimed,
+            )
+            raise HTTPException(400, "该会话没有有效评分，请先重新评估再同步。")
+        overall = _normalize_overall(session.get("overall") or {})
+        answers = _answers_from_transcript(questions, session.get("transcript", []))
 
     try:
         if mode == "topic_drill":
@@ -2563,7 +2768,7 @@ async def sync_session_side_effects(session_id: str, user_id: str = Depends(get_
                 session_id, session.get("topic"), questions, answers, scores,
                 overall, user_id, claimed,
             )
-        else:
+        elif mode == "jd_prep":
             frozen_jd_targets = await asyncio.to_thread(
                 session_sync_targets,
                 session_id,
@@ -2575,6 +2780,23 @@ async def sync_session_side_effects(session_id: str, user_id: str = Depends(get_
                 session_id, questions, answers, scores, overall,
                 session.get("meta", {}) or {}, user_id, claimed,
                 target_topics=frozen_jd_targets,
+            )
+        else:
+            frozen_resume_targets = await asyncio.to_thread(
+                session_sync_targets,
+                session_id,
+                "knowledge",
+                user_id=user_id,
+                claim_token=claimed,
+            )
+            synced = await _apply_resume_side_effects(
+                session_id,
+                session,
+                resume_messages,
+                resume_scores,
+                user_id,
+                claimed,
+                target_topics=frozen_resume_targets,
             )
     except Exception as exc:
         await asyncio.to_thread(
@@ -2595,8 +2817,10 @@ async def sync_session_side_effects(session_id: str, user_id: str = Depends(get_
         return {"status": "sync_in_progress"}
     if mode == "topic_drill":
         del_live(drill_sessions, session_id, user_id)
-    else:
+    elif mode == "jd_prep":
         del_live(job_prep_sessions, session_id, user_id)
+    else:
+        del_live(graphs, session_id, user_id)
     return {"status": "synced", "synced_at": synced_at}
 
 
@@ -2662,14 +2886,15 @@ async def generate_reference_answer(
             build_if_missing=False,
         ))
     knowledge_context = "\n\n".join(refs) if refs else "（暂无参考材料）"
+    safe_knowledge_context = escape_xml_tags(knowledge_context, ("knowledge",))
 
     if mode == "hint":
         prompt = HINT_PROMPT.format(
-            topic_name=topic_name, question=question, knowledge_context=knowledge_context,
+            topic_name=topic_name, question=question, knowledge_context=safe_knowledge_context,
         )
     else:
         prompt = REFERENCE_ANSWER_PROMPT.format(
-            topic_name=topic_name, question=question, knowledge_context=knowledge_context,
+            topic_name=topic_name, question=question, knowledge_context=safe_knowledge_context,
         )
 
     from backend.utils.request_context import set_stage

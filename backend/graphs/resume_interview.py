@@ -76,7 +76,14 @@ _RESUME_TECH_STOPWORDS = frozenset({
 })
 _RESUME_SKILL_LINE_RE = re.compile(r"(?:技术栈|专业技能|核心技能|熟悉|精通|掌握|使用|架构|负责)[:：]?\s*([^\n。；;]{4,80})")
 _RESUME_ASCII_TECH_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+#.\-]{1,24}\b")
-_RESUME_BLOCK_RE = re.compile(r"<resume>\s*(.*?)\s*</resume>", re.DOTALL)
+_RESUME_BLOCK_RE = re.compile(
+    r"^<resume>[ \t]*\r?\n(.*?)\r?\n[ \t]*</resume>[ \t]*$",
+    re.DOTALL | re.MULTILINE,
+)
+_RESUME_INLINE_BLOCK_RE = re.compile(
+    r"(?<!`)<resume>(?!`)\s*(.*?)\s*(?<!`)</resume>(?!`)",
+    re.DOTALL,
+)
 _PROJECT_SECTION_HINTS = (
     "项目", "架构", "负责", "系统", "平台", "研发", "工程", "优化", "实战", "project",
 )
@@ -172,7 +179,7 @@ def _extract_resume_text_from_state(state: ResumeInterviewState) -> str:
     if direct:
         return direct
     stable = str(state.get("system_prompt") or "")
-    match = _RESUME_BLOCK_RE.search(stable)
+    match = _RESUME_BLOCK_RE.search(stable) or _RESUME_INLINE_BLOCK_RE.search(stable)
     return match.group(1).strip() if match else ""
 
 

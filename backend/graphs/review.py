@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
 from backend.llm_provider import get_langchain_llm
+from backend.prompts._common import escape_xml_tags
 from backend.prompts.reviewer import REVIEW_SYSTEM
 from backend.models import InterviewMode
 from backend.utils.request_context import set_stage
@@ -69,7 +70,7 @@ def _build_review_messages(
 
     prompt = REVIEW_SYSTEM.format(
         mode=mode.value,
-        transcript=transcript,
+        transcript=escape_xml_tags(transcript, ("transcript",)),
         extra_context=extra,
     )
 

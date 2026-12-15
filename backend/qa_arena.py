@@ -32,6 +32,7 @@ from backend.utils.sse_helpers import (
 )
 
 logger = logging.getLogger("uvicorn")
+_LEADING_THINK_RE = re.compile(r"\A(?:\s*<think>[\s\S]*?</think>)+\s*", re.IGNORECASE)
 
 _turn_locks: "weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock]" = (
     weakref.WeakValueDictionary()
@@ -909,7 +910,7 @@ async def stream_generate_summary(
             yield f"data: {json.dumps({'type': 'error', 'message': '生成失败，请稍后重试'}, ensure_ascii=False)}\n\n"
             return
 
-        content = re.sub(r"<think>[\s\S]*?</think>", "", content, flags=re.IGNORECASE).strip()
+        content = _LEADING_THINK_RE.sub("", content).strip()
         if content.lower().startswith("<think>"):
             content = ""
         if content.startswith("```"):

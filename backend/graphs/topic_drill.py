@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import re
 from collections.abc import AsyncGenerator
 
 from langchain_core.messages import SystemMessage, HumanMessage
@@ -18,6 +19,7 @@ from backend.artifact_validation import validate_or_repair
 from backend.assessment import finalize_assessment
 
 _logger = logging.getLogger("uvicorn")
+_LEADING_THINK_RE = re.compile(r"\A(?:\s*<think>[\s\S]*?</think>)+\s*", re.IGNORECASE)
 
 def _get_topic_display(user_id: str) -> dict[str, str]:
     """Dynamic {key: display_name} from topics.json."""
@@ -32,7 +34,6 @@ def _parse_json_response(content: str) -> dict | list:
     reasoning field), and trailing prose after the JSON value (via ``raw_decode``).
     Raises ``json.JSONDecodeError`` when nothing parseable is found (incl. empty).
     """
-    import re
     content = (content or "").strip()
     if not content:
         raise json.JSONDecodeError("Empty content", "", 0)
@@ -40,7 +41,7 @@ def _parse_json_response(content: str) -> dict | list:
     # Strip an inline reasoning block. Closed <think>…</think> first; then an
     # unclosed leading <think> with no terminator (budget ran out mid-thought) —
     # keep from the first JSON bracket so a truncated-but-present JSON still parses.
-    content = re.sub(r"<think>[\s\S]*?</think>", "", content, flags=re.IGNORECASE).strip()
+    content = _LEADING_THINK_RE.sub("", content).strip()
     if content.lower().startswith("<think>"):
         brace = next((i for i, c in enumerate(content) if c in "{["), -1)
         content = content[brace:] if brace >= 0 else ""

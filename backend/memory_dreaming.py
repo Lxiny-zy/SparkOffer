@@ -11,6 +11,7 @@ import re
 from datetime import datetime, timezone
 
 from backend.config import settings
+from backend.prompts._common import escape_xml_tags
 from backend.prompts.memory import DREAM_MEMORY_PROMPT
 from backend.utils import request_context
 from backend.utils.sse_helpers import chunk_text
@@ -319,8 +320,14 @@ async def consolidate_topic_memory(user_id: str, topic: str, *, llm=None) -> dic
     base_hash = existing.get("source_hash") if isinstance(existing, dict) else None
     disputed = [r["anchor"]["claim"] for r in _review_ledger(existing if isinstance(existing, dict) else {}).values()
                 if isinstance(r, dict) and r.get("status") == "disputed" and (r.get("anchor") or {}).get("claim")]
-    prompt = DREAM_MEMORY_PROMPT.format(topic=topic, training_evidence=evidence_json,
-        disputed_claims=json.dumps(disputed[:MAX_TOPIC_REVIEWS], ensure_ascii=False))
+    prompt = DREAM_MEMORY_PROMPT.format(
+        topic=topic,
+        training_evidence=escape_xml_tags(evidence_json, ("training_evidence", "disputed_observations")),
+        disputed_claims=escape_xml_tags(
+            json.dumps(disputed[:MAX_TOPIC_REVIEWS], ensure_ascii=False),
+            ("training_evidence", "disputed_observations"),
+        ),
+    )
     response = await llm.ainvoke([
         {"role": "system", "content": "你是证据约束的记忆整理器。只按 schema 提交可核验的候选观察。"},
         {"role": "user", "content": prompt},

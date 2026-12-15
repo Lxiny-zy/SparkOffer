@@ -142,7 +142,9 @@ def test_h9_update_profile_after_interview_raises_and_keeps_operation_retryable(
 
     responses = [
         SimpleNamespace(content="not valid json at all"),
+        SimpleNamespace(content="still not valid json"),
         SimpleNamespace(content='["not", "an", "object"]'),
+        SimpleNamespace(content='["still", "not", "an", "object"]'),
         SimpleNamespace(content=[
             {"type": "text", "text": '<think>analyze</think>{"session_summary": "recovered", "weak_points": [], "strong_points": []}'},
         ]),

@@ -60,13 +60,12 @@ class BuildJob:
         self._seq += 1
         entry = (self._seq, event)
         if len(self.events) >= MAX_JOB_EVENTS and event.get("type") == "progress":
-            # Keep the log bounded; overwrite the tail progress slot with a new
-            # monotonic sequence number so live observers still receive it.
-            self.events[-1] = event
-            self._entries[-1] = entry
-        else:
-            self.events.append(event)
-            self._entries.append(entry)
+            # Keep the log bounded; evict the oldest event so recent progress
+            # remains continuous and in chronological order.
+            self.events.pop(0)
+            self._entries.pop(0)
+        self.events.append(event)
+        self._entries.append(entry)
         self._wake()
 
     def finish(self) -> None:

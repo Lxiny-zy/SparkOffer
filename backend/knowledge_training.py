@@ -28,6 +28,7 @@ MIN_SECTION_CHARS = 80
 SUPPORTED_MODES = {"random", "high_freq"}
 SUPPORTED_DEPTHS = {"basic", "understand", "interview_expression"}
 MAX_SECTION_GROUP_SPAN = 3
+_LEADING_THINK_RE = re.compile(r"\A(?:\s*<think>[\s\S]*?</think>)+\s*", re.IGNORECASE)
 
 NON_KNOWLEDGE_HEADING_RE = re.compile(
     r"(目录|大纲|计划|安排|冲刺|进度|打卡|复盘|刷题建议|每天固定时间|今日任务|todo|待办)",
@@ -509,7 +510,7 @@ def build_llm_messages(
 
 def strip_reasoning_and_fences(raw: str) -> str:
     text = (raw or "").strip()
-    text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+    text = _LEADING_THINK_RE.sub("", text).strip()
     if text.lower().startswith("<think>"):
         idx = next((i for i, ch in enumerate(text) if ch in "[{"), -1)
         text = text[idx:] if idx >= 0 else ""
