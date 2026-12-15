@@ -6,6 +6,8 @@ from contextlib import AbstractAsyncContextManager
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from backend.utils import request_context
+
 
 class RequestBodyTooLarge(Exception):
     pass
@@ -54,7 +56,11 @@ class RequestBodyLimitMiddleware:
         self, send: Send, status: int = 413,
         detail: str = "Request body too large",
     ) -> None:
-        body = json.dumps({"detail": detail}).encode("utf-8")
+        payload: dict[str, str] = {"detail": detail}
+        rid = request_context.get_request_id()
+        if rid:
+            payload["request_id"] = rid
+        body = json.dumps(payload).encode("utf-8")
         await send({
             "type": "http.response.start",
             "status": status,
@@ -83,15 +89,30 @@ class RequestBodyLimitMiddleware:
 
     async def _limited_request(self, scope: Scope, receive: Receive, send: Send) -> None:
         limit = self._limit_for_scope(scope)
-        headers = dict(scope.get("headers") or [])
-        raw_length = headers.get(b"content-length")
-        if raw_length is not None:
+        content_lengths: list[int] = []
+        for raw_name, raw_value in scope.get("headers") or ():
+            if raw_name.lower() != b"content-length":
+                continue
             try:
-                if int(raw_length) > limit:
-                    await self._reject(send)
-                    return
-            except ValueError:
-                pass
+                text = raw_value.decode("ascii").strip()
+            except UnicodeDecodeError:
+                await self._reject(send, 400, "Invalid Content-Length header")
+                return
+            if not text or not (text.isascii() and text.isdigit()):
+                await self._reject(send, 400, "Invalid Content-Length header")
+                return
+            parsed_len = int(text)
+            if parsed_len < 0:
+                await self._reject(send, 400, "Invalid Content-Length header")
+                return
+            content_lengths.append(parsed_len)
+
+        if len(set(content_lengths)) > 1:
+            await self._reject(send, 400, "Conflicting Content-Length headers")
+            return
+        if content_lengths and content_lengths[0] > limit:
+            await self._reject(send)
+            return
 
         received = 0
         response_started = False

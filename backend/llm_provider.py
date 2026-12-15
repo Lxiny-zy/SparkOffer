@@ -6,7 +6,7 @@ import os
 import re
 import threading
 import time
-from urllib.parse import urlparse, urlunparse, quote
+from urllib.parse import urlparse, urlunparse, quote, unquote
 
 import httpx
 from langchain_openai import ChatOpenAI
@@ -89,14 +89,19 @@ def _normalize_proxy_url(proxy: str) -> str:
     if not proxy or "@" not in proxy:
         return proxy
     parsed = urlparse(proxy)
-    if not parsed.username:
+    if parsed.username is None and parsed.password is None:
         return proxy
-    username = quote(parsed.username, safe="")
-    password = quote(parsed.password or "", safe="")
+    username = quote(unquote(parsed.username or ""), safe="")
     host_port = parsed.hostname or ""
+    if ":" in host_port:
+        host_port = f"[{host_port}]"
     if parsed.port:
         host_port += f":{parsed.port}"
-    new_netloc = f"{username}:{password}@{host_port}"
+    if parsed.password is not None:
+        password = quote(unquote(parsed.password), safe="")
+        new_netloc = f"{username}:{password}@{host_port}"
+    else:
+        new_netloc = f"{username}@{host_port}"
     return urlunparse(parsed._replace(netloc=new_netloc))
 
 

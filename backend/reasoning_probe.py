@@ -63,8 +63,9 @@ _VALUE_REJECTED_MARKERS = (
     "input should be",
     "invalid value",
     "invalid_value",
+    "unsupported value",
+    "unsupported_value",
     "enum",
-    "invalid",
 )
 
 
@@ -180,17 +181,21 @@ def _classify_negative_control_error(code: str, param: str, message: str) -> str
     if code_l in _PARAM_UNSUPPORTED_CODES:
         return "unsupported"
 
-    if code_l in _VALUE_REJECTED_CODES:
-        return "rejected_value"
-
     if any(marker in msg_l for marker in _PARAM_UNSUPPORTED_MARKERS):
         return "unsupported"
 
-    if any(marker in msg_l for marker in _VALUE_REJECTED_MARKERS):
+    if "not supported" in msg_l or (
+        "unsupported" in msg_l
+        and "unsupported value" not in msg_l
+        and "unsupported_value" not in msg_l
+    ):
+        return "unsupported"
+
+    if code_l in _VALUE_REJECTED_CODES:
         return "rejected_value"
 
-    if "not supported" in msg_l or "unsupported" in msg_l:
-        return "unsupported"
+    if any(marker in msg_l for marker in _VALUE_REJECTED_MARKERS):
+        return "rejected_value"
 
     return "unknown"
 
@@ -198,6 +203,36 @@ def _classify_negative_control_error(code: str, param: str, message: str) -> str
 def _is_max_completion_tokens_rejection(param: str, message: str) -> bool:
     combined = f"{param} {message}".lower()
     return "max_completion_tokens" in combined and "reasoning" not in combined
+
+
+def _is_min_token_budget_rejection(code: str, param: str, message: str) -> bool:
+    combined = f"{code} {param} {message}".lower()
+    mentions_limit = any(
+        token in combined for token in ("max_tokens", "max_completion_tokens", "budget")
+    )
+    mentions_min = any(
+        hint in combined
+        for hint in ("minimum", "at least", "too small", "too low", "greater than", ">=", "min_")
+    )
+    return mentions_limit and mentions_min
+
+
+def _is_http_error_envelope(resp: httpx.Response, data: Any) -> bool:
+    return resp.status_code in (400, 422) or (
+        resp.status_code == 200 and isinstance(data, dict) and bool(data.get("error"))
+    )
+
+
+def _is_reasoning_related_error(code: str, param: str, message: str) -> bool:
+    code_l = code.strip().lower()
+    param_l = param.strip().lower()
+    msg_l = message.strip().lower()
+    return (
+        code_l in _VALUE_REJECTED_CODES
+        or code_l in _PARAM_UNSUPPORTED_CODES
+        or "reasoning" in param_l
+        or "reasoning" in msg_l
+    )
 
 
 def _is_valid_completion_response(resp: httpx.Response, data: Any) -> bool:
@@ -208,12 +243,17 @@ def _is_valid_completion_response(resp: httpx.Response, data: Any) -> bool:
     return True
 
 
-def _build_payload(api_model: str, effort: str, token_limit_key: str) -> dict[str, Any]:
+def _build_payload(
+    api_model: str,
+    effort: str,
+    token_limit_key: str,
+    max_tokens: int = PROBE_MAX_TOKENS,
+) -> dict[str, Any]:
     return {
         "model": api_model,
         "messages": [{"role": "user", "content": "Reply with OK."}],
         "reasoning_effort": effort,
-        token_limit_key: PROBE_MAX_TOKENS,
+        token_limit_key: max_tokens,
         "stream": False,
     }
 
@@ -265,23 +305,30 @@ async def probe_reasoning_effort(
 
     requests_made = 0
     token_limit_key = "max_completion_tokens"
+    token_limit_value = PROBE_MAX_TOKENS
+    budget_retried = False
 
-    async def _send(active_client: httpx.AsyncClient, effort: str, limit_key: str) -> httpx.Response:
+    async def _send(
+        active_client: httpx.AsyncClient,
+        effort: str,
+        limit_key: str,
+        limit_value: int,
+    ) -> httpx.Response:
         nonlocal requests_made
         requests_made += 1
         return await active_client.post(
             url,
             headers=headers,
-            json=_build_payload(model, effort, limit_key),
+            json=_build_payload(model, effort, limit_key, limit_value),
             timeout=PROBE_TIMEOUT_SECONDS,
         )
 
     async def _run(active_client: httpx.AsyncClient) -> dict[str, Any]:
-        nonlocal token_limit_key
+        nonlocal token_limit_key, token_limit_value, budget_retried
 
         # Step 1: Negative control with an intentionally invalid effort value.
         try:
-            resp = await _send(active_client, INVALID_EFFORT, token_limit_key)
+            resp = await _send(active_client, INVALID_EFFORT, token_limit_key, token_limit_value)
         except Exception as exc:
             return {
                 "status": "failed",
@@ -293,12 +340,14 @@ async def probe_reasoning_effort(
         data = _parse_json_body(resp)
 
         # Compatibility fallback for legacy gateways that only accept max_tokens.
-        if resp.status_code in (400, 422):
+        if _is_http_error_envelope(resp, data):
             _code, _param, _msg = _extract_error_info(resp, data)
             if _is_max_completion_tokens_rejection(_param, _msg):
                 token_limit_key = "max_tokens"
                 try:
-                    resp = await _send(active_client, INVALID_EFFORT, token_limit_key)
+                    resp = await _send(
+                        active_client, INVALID_EFFORT, token_limit_key, token_limit_value
+                    )
                 except Exception as exc:
                     return {
                         "status": "failed",
@@ -358,7 +407,9 @@ async def probe_reasoning_effort(
         supported_values: list[str] = []
         for effort in PROBE_EFFORTS:
             try:
-                effort_resp = await _send(active_client, effort, token_limit_key)
+                effort_resp = await _send(
+                    active_client, effort, token_limit_key, token_limit_value
+                )
             except Exception as exc:
                 return {
                     "status": "failed",
@@ -367,12 +418,61 @@ async def probe_reasoning_effort(
                     "detail": _safe_detail(exc, secrets) or "探测档位时网络请求失败",
                 }
             effort_data = _parse_json_body(effort_resp)
+
+            if _is_http_error_envelope(effort_resp, effort_data):
+                code, param, msg = _extract_error_info(effort_resp, effort_data)
+                if (
+                    token_limit_key == "max_completion_tokens"
+                    and _is_max_completion_tokens_rejection(param, msg)
+                ):
+                    token_limit_key = "max_tokens"
+                    try:
+                        effort_resp = await _send(
+                            active_client, effort, token_limit_key, token_limit_value
+                        )
+                    except Exception as exc:
+                        return {
+                            "status": "failed",
+                            "values": supported_values,
+                            "requests": requests_made,
+                            "detail": _safe_detail(exc, secrets) or "探测档位时网络请求失败",
+                        }
+                    effort_data = _parse_json_body(effort_resp)
+                    if _is_http_error_envelope(effort_resp, effort_data):
+                        code, param, msg = _extract_error_info(effort_resp, effort_data)
+
+                if (
+                    _is_http_error_envelope(effort_resp, effort_data)
+                    and not budget_retried
+                    and _is_min_token_budget_rejection(code, param, msg)
+                ):
+                    budget_retried = True
+                    token_limit_value = 1024
+                    try:
+                        effort_resp = await _send(
+                            active_client, effort, token_limit_key, token_limit_value
+                        )
+                    except Exception as exc:
+                        return {
+                            "status": "failed",
+                            "values": supported_values,
+                            "requests": requests_made,
+                            "detail": _safe_detail(exc, secrets) or "探测档位时网络请求失败",
+                        }
+                    effort_data = _parse_json_body(effort_resp)
+
             if _is_valid_completion_response(effort_resp, effort_data):
                 supported_values.append(effort)
-            elif effort_resp.status_code in (400, 422) or (
-                effort_resp.status_code == 200 and isinstance(effort_data, dict) and effort_data.get("error")
-            ):
-                continue
+            elif _is_http_error_envelope(effort_resp, effort_data):
+                code, param, msg = _extract_error_info(effort_resp, effort_data)
+                if _is_reasoning_related_error(code, param, msg):
+                    continue
+                return {
+                    "status": "failed",
+                    "values": supported_values,
+                    "requests": requests_made,
+                    "detail": _http_failure_detail(effort_resp, effort_data, secrets),
+                }
             else:
                 return {
                     "status": "failed",
@@ -399,15 +499,23 @@ async def probe_reasoning_effort(
     if client is not None:
         return await _run(client)
 
-    owned_client = (
-        client_factory(proxy_url or None, timeout=PROBE_TIMEOUT_SECONDS)
-        if client_factory is not None
-        else httpx.AsyncClient(
-            proxy=proxy_url or None,
-            timeout=PROBE_TIMEOUT_SECONDS,
-            follow_redirects=False,
-            trust_env=False,
+    try:
+        owned_client = (
+            client_factory(proxy_url or None, timeout=PROBE_TIMEOUT_SECONDS)
+            if client_factory is not None
+            else httpx.AsyncClient(
+                proxy=proxy_url or None,
+                timeout=PROBE_TIMEOUT_SECONDS,
+                follow_redirects=False,
+                trust_env=False,
+            )
         )
-    )
-    async with owned_client as active_client:
-        return await _run(active_client)
+        async with owned_client as active_client:
+            return await _run(active_client)
+    except Exception as exc:
+        return {
+            "status": "failed",
+            "values": [],
+            "requests": requests_made,
+            "detail": _safe_detail(exc, secrets) or "网络请求失败",
+        }

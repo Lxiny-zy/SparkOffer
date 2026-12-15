@@ -85,7 +85,7 @@ openssl rand -hex 32  # JWT_SECRET
 openssl rand -hex 32  # QDRANT_API_KEY
 ```
 
-Compose 的代理网络固定为 `172.30.10.0/24`，网关为 `172.30.10.1`，frontend 为 `172.30.10.10`。后端默认只信任这两个地址提供的代理链；宿主 TLS 代理必须覆盖客户端传入的 `X-Forwarded-For`，再由 frontend 追加网关地址。若网段或网关不同，必须同步修改 subnet、frontend `ipv4_address` 和 `TRUSTED_PROXY_CIDRS`，并实测审计日志中的客户端 IP。
+Compose 的代理网络固定为 `172.30.10.0/24`，网关为 `172.30.10.1`，frontend 为 `172.30.10.10`。代理信任不变量：**`172.30.10.1/32` 仅在 `FRONTEND_BIND_ADDRESS=127.0.0.1` 且由宿主反向代理覆盖客户端传入的 `X-Real-IP` 与 `X-Forwarded-For` 再转发至本机 9000 端口时安全**；此时 frontend 再追加网关地址。若直接对外暴露 9000 端口（如修改 `FRONTEND_BIND_ADDRESS` 为非回环地址或放行 9000 端口），外部流量会经 Docker 网关 `172.30.10.1` 进入 frontend，必须移除 `172.30.10.1/32` 并将 `TRUSTED_PROXY_CIDRS` 显式设为 `172.30.10.10/32`。若网段或网关不同，必须同步修改 subnet、frontend `ipv4_address` 和 `TRUSTED_PROXY_CIDRS`，并实测审计日志中的客户端 IP。
 
 > **升级既有部署时必须核验 owner 密码。** 启动校验检查的是 `.env` 中用于新建账号的 `DEFAULT_PASSWORD`，不会重置数据库里已经存在的 owner 密码。旧实例必须登录应用修改密码并验证旧公开口令已失效；若旧凭据可能泄露，还要轮换 `JWT_SECRET` 使既有 token 失效。
 
@@ -144,7 +144,7 @@ ufw allow 80/tcp
 ufw allow 443/tcp
 ```
 
-不要在安全组或防火墙中放行 9000、6333、6334、6379。
+不要在安全组或防火墙中放行 9000、6333、6334、6379。若在非标准场景下必须对外暴露 9000 端口（非 `127.0.0.1` 绑定），必须同时将 `TRUSTED_PROXY_CIDRS` 收紧为 `172.30.10.10/32`（移除 `172.30.10.1/32`），否则任何客户端都可通过网关地址伪造 `X-Real-IP` / `X-Forwarded-For`。
 
 ---
 

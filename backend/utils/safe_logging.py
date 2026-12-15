@@ -17,7 +17,7 @@ from backend.utils import request_context
 
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)\S+")
 _SK_KEY_RE = re.compile(r"sk-[A-Za-z0-9_-]{12,}")
-_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*:)[^@\s/]+(@)")
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@]+)@")
 _URL_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api_key|key|token|secret|password)=)[^&\s'\"]+"
 )
@@ -63,7 +63,7 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
             except ValueError:
                 pass
 
-    result = _URL_USERINFO_RE.sub(r"\1[redacted]\2", text)
+    result = _URL_USERINFO_RE.sub(r"\1[redacted]@", text)
     result = _URL_QUERY_SECRET_RE.sub(r"\1[redacted]", result)
     result = _BEARER_RE.sub(r"\1[redacted]", result)
     result = _SK_KEY_RE.sub("[redacted]", result)

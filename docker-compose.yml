@@ -92,7 +92,11 @@ services:
       - EMBEDDING_CHANNEL_CONCURRENCY=${EMBEDDING_CHANNEL_CONCURRENCY:-3}
       - EMBEDDING_USER_CONCURRENCY=${EMBEDDING_USER_CONCURRENCY:-3}
       - EMBEDDING_BACKGROUND_CONCURRENCY=${EMBEDDING_BACKGROUND_CONCURRENCY:-2}
-      # Trust the frontend and the proxy-network gateway used by host TLS ingress.
+      # Trust the frontend (172.30.10.10/32) and the proxy-network gateway (172.30.10.1/32).
+      # INVARIANT: 172.30.10.1/32 is ONLY safe when FRONTEND_BIND_ADDRESS=127.0.0.1
+      # behind a host reverse proxy that overwrites X-Real-IP and X-Forwarded-For.
+      # If port 9000 is exposed directly (non-loopback FRONTEND_BIND_ADDRESS), you
+      # MUST remove 172.30.10.1/32 and set TRUSTED_PROXY_CIDRS=172.30.10.10/32.
       - TRUSTED_PROXY_CIDRS=${TRUSTED_PROXY_CIDRS:-172.30.10.1/32,172.30.10.10/32}
       # ── Resource-shaped knobs ──
       # config.py keeps defaults sized for a dedicated host; this deployment is a
@@ -153,6 +157,8 @@ services:
       dockerfile: Dockerfile
     ports:
       # Production TLS ingress proxies to this loopback-only HTTP listener.
+      # Keep FRONTEND_BIND_ADDRESS=127.0.0.1 unless TRUSTED_PROXY_CIDRS is narrowed
+      # to 172.30.10.10/32 (exposed port 9000 deployments MUST NOT trust 172.30.10.1/32).
       - "${FRONTEND_BIND_ADDRESS:-127.0.0.1}:9000:80"
     depends_on:
       backend:

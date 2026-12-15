@@ -39,14 +39,36 @@ _DENIED_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
 )
 _DENIED_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
     ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("::/96"),
+    ipaddress.IPv6Network("::ffff:0:0/96"),
+    ipaddress.IPv6Network("::ffff:0:0:0/96"),
+    ipaddress.IPv6Network("100::/64"),
+    ipaddress.IPv6Network("2001::/23"),
+    ipaddress.IPv6Network("2001:db8::/32"),
     ipaddress.IPv6Network("fc00::/7"),
     ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("fec0::/10"),
+    ipaddress.IPv6Network("ff00::/8"),
     ipaddress.IPv6Network("::/128"),
 )
+_IPV6_GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
 _NAT64_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
     ipaddress.IPv6Network("64:ff9b::/96"),
     ipaddress.IPv6Network("64:ff9b:1::/48"),
 )
+
+
+def _has_non_public_flags(address: ipaddress._BaseAddress) -> bool:
+    return (
+        not address.is_global
+        or address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_unspecified
+        or bool(getattr(address, "is_site_local", False))
+    )
 
 
 def _is_public_ip(address: ipaddress._BaseAddress | str) -> bool:
@@ -77,14 +99,16 @@ def _is_public_ip(address: ipaddress._BaseAddress | str) -> bool:
             embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
             _is_public_ip(embedded)
             return False
-        if not address.is_global:
+        if _has_non_public_flags(address):
+            return False
+        if address not in _IPV6_GLOBAL_UNICAST:
             return False
         if any(address in net for net in _DENIED_IPV6_NETWORKS):
             return False
         return True
 
     if isinstance(address, ipaddress.IPv4Address):
-        if not address.is_global:
+        if _has_non_public_flags(address):
             return False
         if any(address in net for net in _DENIED_IPV4_NETWORKS):
             return False
@@ -150,9 +174,9 @@ def _validate_common(
     if parsed.scheme.casefold() not in schemes or not hostname:
         allowed = ", ".join(sorted(schemes))
         raise OutboundTargetError(f"{field} must use one of: {allowed}")
-    if parsed.fragment:
+    if parsed.fragment or "#" in raw:
         raise OutboundTargetError(f"{field} must not contain a fragment")
-    if field == "api_base" and parsed.query:
+    if field == "api_base" and (parsed.query or "?" in raw):
         raise OutboundTargetError("api_base must not contain query parameters")
     if parsed.username is not None or parsed.password is not None:
         if not allow_credentials:
@@ -269,6 +293,8 @@ def redact_url_credentials(value: str) -> str:
         if not has_userinfo and not parsed.query and not parsed.fragment:
             return value
         host = parsed.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
         if parsed.port:
             host += f":{parsed.port}"
         netloc = f"<redacted>@{host}" if has_userinfo else host

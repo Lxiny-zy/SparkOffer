@@ -30,6 +30,9 @@ from contextlib import contextmanager
 
 _REQUEST_ID: contextvars.ContextVar[str] = contextvars.ContextVar("sparkoffer_request_id", default="")
 _USER_ID: contextvars.ContextVar[str] = contextvars.ContextVar("sparkoffer_ctx_user", default="")
+_USER_CELL: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "sparkoffer_ctx_user_cell", default=None
+)
 _ROUTE: contextvars.ContextVar[str] = contextvars.ContextVar("sparkoffer_ctx_route", default="")
 _STAGE: contextvars.ContextVar[str] = contextvars.ContextVar("sparkoffer_ctx_stage", default="")
 _RUN_ID: contextvars.ContextVar[str] = contextvars.ContextVar("sparkoffer_ctx_run", default="")
@@ -65,6 +68,9 @@ def get_request_id() -> str:
 
 
 def get_user_id() -> str:
+    cell = _USER_CELL.get()
+    if cell is not None:
+        return cell[0]
     return _USER_ID.get()
 
 
@@ -98,7 +104,11 @@ def set_user_id(user_id: str) -> None:
     Called from the auth dependency, i.e. after the middleware has already bound
     the request id — the log lines emitted before that point simply carry no user.
     """
-    _USER_ID.set(user_id or "")
+    val = user_id or ""
+    _USER_ID.set(val)
+    cell = _USER_CELL.get()
+    if cell is not None:
+        cell[0] = val
 
 
 def set_stage(stage: str) -> None:
@@ -141,6 +151,10 @@ def bind(
     ):
         if value is not None:
             tokens.append((var, var.set(value)))
+    if user_id is not None:
+        tokens.append((_USER_CELL, _USER_CELL.set([user_id or ""])))
+    elif _USER_CELL.get() is None:
+        tokens.append((_USER_CELL, _USER_CELL.set([_USER_ID.get()])))
     return tokens
 
 
@@ -160,15 +174,14 @@ def snapshot() -> dict:
     """Current context as a dict, empty keys omitted. Used by the log formatter
     and the error store."""
     out = {}
-    for key, var in (
-        ("request_id", _REQUEST_ID),
-        ("user_id", _USER_ID),
-        ("route", _ROUTE),
-        ("stage", _STAGE),
-        ("run_id", _RUN_ID),
-        ("session_id", _SESSION_ID),
+    for key, value in (
+        ("request_id", _REQUEST_ID.get()),
+        ("user_id", get_user_id()),
+        ("route", _ROUTE.get()),
+        ("stage", _STAGE.get()),
+        ("run_id", _RUN_ID.get()),
+        ("session_id", _SESSION_ID.get()),
     ):
-        value = var.get()
         if value:
             out[key] = value
     return out

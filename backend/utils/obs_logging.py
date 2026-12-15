@@ -77,19 +77,23 @@ class JsonLogFormatter(logging.Formatter):
                 continue
             try:
                 scrubbed = redact_value(value)
-                json.dumps(scrubbed)
+                json.dumps(scrubbed, allow_nan=False)
                 payload[key] = scrubbed
             except (TypeError, ValueError):
                 payload[key] = redact_secrets(repr(value))[:200]
 
         try:
-            return json.dumps(payload, ensure_ascii=False)
+            return json.dumps(payload, ensure_ascii=False, allow_nan=False)
         except Exception:
-            # Last-resort: never lose a log line to a serialization problem.
-            return json.dumps(
-                {"level": record.levelname, "logger": record.name, "msg": message[:500]},
-                ensure_ascii=False,
-            )
+            try:
+                return json.dumps(redact_value(payload), ensure_ascii=False, allow_nan=False)
+            except Exception:
+                # Last-resort: never lose a log line to a serialization problem.
+                return json.dumps(
+                    {"level": record.levelname, "logger": record.name, "msg": message[:500]},
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
 
 
 class ContextTextFormatter(logging.Formatter):

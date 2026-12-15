@@ -20,6 +20,7 @@ the call site knowing this module exists.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 import time
@@ -31,8 +32,8 @@ from datetime import datetime, timezone
 from backend.utils import request_context
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # URL userinfo credentials: https://user:pass@host or redis://:pass@host
-    (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@]*:[^/\s@]+)@"), r"\1[REDACTED]@"),
+    # URL userinfo credentials: https://user:pass@host, https://token@host, redis://:pass@host
+    (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@]+)@"), r"\1[REDACTED]@"),
     # Authorization Bearer tokens
     (
         re.compile(
@@ -61,19 +62,63 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1[REDACTED]",
     ),
-    # Inline api_key=... or api_key: "..."
+    # Inline key=value or "key": "value" for common credential fields
     (
-        re.compile(r"(?i)\b(api[_-]?key\s*[=:]\s*['\"]?)([^'\"&\s,;)\]}]+)"),
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_])(['\"]?(?:api[_-]?key|apikey|current_password|new_password|password|jwt_secret|secret|access[_-]?token|invite[_-]?code)['\"]?\s*[=:]\s*['\"]?)(?!\[(?:REDACTED|redacted)\])([^'\"&\s,;)\]}]+)"
+        ),
         r"\1[REDACTED]",
     ),
 )
+
+_MAX_VALUE_DEPTH = 12
+_MAX_VALUE_STRING_CHARS = 2000
+_MAX_VALUE_OBJECT_CHARS = 500
+_MAX_CONTAINER_ITEMS = 64
+_SENSITIVE_DICT_KEYS = frozenset({
+    "api_key",
+    "apikey",
+    "password",
+    "current_password",
+    "new_password",
+    "secret",
+    "jwt_secret",
+    "token",
+    "access_token",
+    "refresh_token",
+    "authorization",
+    "proxy_authorization",
+    "invite_code",
+    "keys",
+    "credentials",
+})
+
+
+def _clip_to_max(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return text[:limit]
+    return text[: limit - 1] + "…"
+
+
+def _safe_str(value: object) -> str:
+    try:
+        return str(value)
+    except Exception:
+        return f"<{type(value).__name__}>"
+
+
+def _is_sensitive_dict_key(raw_key: str) -> bool:
+    normalized = raw_key.strip().lower().replace("-", "_")
+    return normalized in _SENSITIVE_DICT_KEYS
 
 
 def redact_secrets(text: object) -> str:
     """Scrub common inline credentials from log messages and exception strings."""
     if text is None:
         return ""
-    value = text if isinstance(text, str) else str(text)
+    value = text if isinstance(text, str) else _safe_str(text)
     if not value:
         return ""
     for pattern, replacement in _SECRET_PATTERNS:
@@ -81,22 +126,64 @@ def redact_secrets(text: object) -> str:
     return value
 
 
-def redact_value(value: object, *, _depth: int = 0) -> object:
-    """Recursively scrub secrets from strings, dicts, lists, and tuples."""
-    if isinstance(value, str):
-        return redact_secrets(value)
-    if _depth >= 12:
+def redact_value(
+    value: object,
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> object:
+    """Recursively scrub secrets and bound values into JSON-safe primitives."""
+    if _depth >= _MAX_VALUE_DEPTH:
+        return "[TRUNCATED]"
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return str(value)
+        return float(value)
+    if isinstance(value, str):
+        return _clip_to_max(redact_secrets(value), _MAX_VALUE_STRING_CHARS)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw_bytes = value.tobytes() if isinstance(value, memoryview) else bytes(value)
+        decoded = raw_bytes[:16384].decode("utf-8", errors="replace")
+        return _clip_to_max(redact_secrets(decoded), _MAX_VALUE_OBJECT_CHARS)
+
+    seen = _seen if _seen is not None else set()
     if isinstance(value, dict):
-        return {
-            (redact_secrets(k) if isinstance(k, str) else k): redact_value(v, _depth=_depth + 1)
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [redact_value(item, _depth=_depth + 1) for item in value]
-    if isinstance(value, tuple):
-        return tuple(redact_value(item, _depth=_depth + 1) for item in value)
-    return value
+        obj_id = id(value)
+        if obj_id in seen:
+            return "[CIRCULAR]"
+        seen.add(obj_id)
+        try:
+            out: dict[str, object] = {}
+            for _, (k, v) in zip(range(_MAX_CONTAINER_ITEMS), value.items()):
+                raw_k = k if isinstance(k, str) else _safe_str(k)
+                key_limit = _MAX_VALUE_STRING_CHARS if isinstance(k, str) else _MAX_VALUE_OBJECT_CHARS
+                safe_k = _clip_to_max(redact_secrets(raw_k), key_limit)
+                if _is_sensitive_dict_key(raw_k):
+                    out[safe_k] = "[REDACTED]"
+                else:
+                    out[safe_k] = redact_value(v, _depth=_depth + 1, _seen=seen)
+            return out
+        finally:
+            seen.discard(obj_id)
+
+    if isinstance(value, (list, tuple, set, frozenset)):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "[CIRCULAR]"
+        seen.add(obj_id)
+        try:
+            return [
+                redact_value(item, _depth=_depth + 1, _seen=seen)
+                for _, item in zip(range(_MAX_CONTAINER_ITEMS), value)
+            ]
+        finally:
+            seen.discard(obj_id)
+
+    return _clip_to_max(redact_secrets(_safe_str(value)), _MAX_VALUE_OBJECT_CHARS)
 
 # Per-field caps. A traceback tail is far more useful than a traceback head (the
 # innermost frame is where it broke), and 2 KB comfortably covers the last ~20

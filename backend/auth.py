@@ -664,7 +664,7 @@ def update_user_profile(
     email_changed = False
     verified_password_hash = None
     verified_token_version = None
-    current_email = None
+    raw_current_email = None
     if normalized_email is not None:
         if not _EMAIL_PATTERN.match(normalized_email):
             raise HTTPException(422, "Invalid email format")
@@ -674,7 +674,8 @@ def update_user_profile(
         ).fetchone()
         if not current:
             raise HTTPException(404, "User not found")
-        current_email = (current["email"] or "").lower().strip()
+        raw_current_email = current["email"]
+        current_email = (raw_current_email or "").lower().strip()
         email_changed = normalized_email != current_email
         if email_changed:
             if not current_password:
@@ -715,13 +716,21 @@ def update_user_profile(
         where = "id = ?"
         where_values: tuple = (user_id,)
         if email_changed:
-            where += " AND email = ? AND password = ? AND token_version = ?"
-            where_values = (
-                user_id,
-                current_email,
-                verified_password_hash,
-                verified_token_version,
-            )
+            if raw_current_email is None:
+                where += " AND email IS NULL AND password = ? AND token_version = ?"
+                where_values = (
+                    user_id,
+                    verified_password_hash,
+                    verified_token_version,
+                )
+            else:
+                where += " AND email = ? AND password = ? AND token_version = ?"
+                where_values = (
+                    user_id,
+                    raw_current_email,
+                    verified_password_hash,
+                    verified_token_version,
+                )
         try:
             with write_tx(conn):
                 update_result = conn.execute(

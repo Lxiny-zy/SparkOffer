@@ -1,18 +1,25 @@
 """AI settings routes — runtime config, connection tests, multi-channel management."""
 import asyncio
-import httpcore as _httpcore
-import httpx as _httpx
+import threading
+import time
+from collections import deque
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 
+import httpcore as _httpcore
+import httpx as _httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ValidationError
 
-from backend.models import (
-    LLMChannelConfig, EmbeddingChannelConfig, RerankerChannelConfig,
-    TestChannelRequest, TuningConfig,
-)
 from backend.auth import require_owner
 from backend.model_limits import provider_output_params
+from backend.models import (
+    EmbeddingChannelConfig,
+    LLMChannelConfig,
+    RerankerChannelConfig,
+    TestChannelRequest,
+    TuningConfig,
+)
 from backend.routers.auth import client_ip
 from backend.storage.audit import log_event
 from backend.utils.outbound import (
@@ -191,6 +198,7 @@ def _resolve_test_api_key(section: str, channel: dict) -> str:
         return str(supplied)
 
     slot = key_mask_slot(supplied)
+    has_masked_key = is_secret_mask(supplied)
     # Older callers may omit api_key and submit the key list itself. Honor an
     # explicit first key, or resolve its mask marker to the corresponding slot.
     if supplied in (None, ""):
@@ -198,25 +206,32 @@ def _resolve_test_api_key(section: str, channel: dict) -> str:
             if isinstance(key, str) and key and not is_secret_mask(key):
                 return key
             if is_secret_mask(key):
+                has_masked_key = True
                 slot = key_mask_slot(key)
                 if slot is None:
                     slot = index
                 break
 
-    stored = _stored_test_channel(section, channel)
-    if stored is not None:
-        keys = stored.get("keys") or []
-        if slot is not None:
-            stored_key = str(keys[slot]) if 0 <= slot < len(keys) else ""
-        else:
-            stored_key = str(keys[0]) if keys else ""
-        if stored_key:
-            if not _stored_target_matches(channel, stored):
-                raise _MaskedTestCredentialTargetChange(
-                    "Stored API key cannot be tested against a changed API base or proxy; "
-                    "enter the key again."
-                )
-            return stored_key
+    should_resolve_stored = has_masked_key or (
+        supplied is None
+        and "keys" not in channel
+        and "api_key" not in channel
+    )
+    if should_resolve_stored:
+        stored = _stored_test_channel(section, channel)
+        if stored is not None:
+            keys = stored.get("keys") or []
+            if slot is not None:
+                stored_key = str(keys[slot]) if 0 <= slot < len(keys) else ""
+            else:
+                stored_key = str(keys[0]) if keys else ""
+            if stored_key:
+                if not _stored_target_matches(channel, stored):
+                    raise _MaskedTestCredentialTargetChange(
+                        "Stored API key cannot be tested against a changed API base or proxy; "
+                        "enter the key again."
+                    )
+                return stored_key
 
     # Retain the old behavior for explicit unmasked keys in a direct request
     # that has no persisted channel id.
@@ -453,132 +468,318 @@ def update_channel_section(section: str, request: Request,
     return {"ok": True, "section": section}
 
 
+_PROBE_MAX_CONCURRENT_PER_OWNER = 3
+_PROBE_RATE_LIMIT = 20
+_PROBE_RATE_WINDOW_SECONDS = 60.0
+_PROBE_MAX_TRACKED_OWNERS = 1000
+_probe_state_lock = threading.Lock()
+_probe_active_counts: dict[str, int] = {}
+_probe_rate_history: dict[str, deque[float]] = {}
+
+
+def _prune_probe_rate_history(now: float) -> None:
+    stale_keys = [
+        owner
+        for owner, history in _probe_rate_history.items()
+        if not history or (now - history[-1]) >= _PROBE_RATE_WINDOW_SECONDS
+    ]
+    for owner in stale_keys:
+        _probe_rate_history.pop(owner, None)
+    while len(_probe_rate_history) >= _PROBE_MAX_TRACKED_OWNERS:
+        oldest_owner = next(iter(_probe_rate_history), None)
+        if oldest_owner is None:
+            break
+        _probe_rate_history.pop(oldest_owner, None)
+
+
+@contextmanager
+def _probe_guard(user_id: str):
+    now = time.monotonic()
+    owner_key = str(user_id or "")
+    with _probe_state_lock:
+        active = _probe_active_counts.get(owner_key, 0)
+        if active >= _PROBE_MAX_CONCURRENT_PER_OWNER:
+            raise HTTPException(
+                429,
+                "Too many concurrent probe requests; please wait.",
+                headers={"Retry-After": "1"},
+            )
+        history = _probe_rate_history.get(owner_key)
+        if history is not None:
+            while history and (now - history[0]) >= _PROBE_RATE_WINDOW_SECONDS:
+                history.popleft()
+            if not history:
+                _probe_rate_history.pop(owner_key, None)
+                history = None
+        if history is not None and len(history) >= _PROBE_RATE_LIMIT:
+            retry_after = max(
+                1,
+                int(_PROBE_RATE_WINDOW_SECONDS - (now - history[0])) + 1,
+            )
+            raise HTTPException(
+                429,
+                "Too many probe requests; please retry shortly.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        if history is None:
+            _prune_probe_rate_history(now)
+            history = deque()
+            _probe_rate_history[owner_key] = history
+        history.append(now)
+        if len(_probe_active_counts) >= _PROBE_MAX_TRACKED_OWNERS and owner_key not in _probe_active_counts:
+            stale_active = [k for k, v in _probe_active_counts.items() if v <= 0]
+            for k in stale_active:
+                _probe_active_counts.pop(k, None)
+        _probe_active_counts[owner_key] = active + 1
+    try:
+        yield
+    finally:
+        with _probe_state_lock:
+            remaining = _probe_active_counts.get(owner_key, 0) - 1
+            if remaining <= 0:
+                _probe_active_counts.pop(owner_key, None)
+            else:
+                _probe_active_counts[owner_key] = remaining
+
+
+def _audit_channel_probe(
+    *,
+    action: str,
+    user_id: str,
+    request: Request | None,
+    section: str,
+    channel: dict,
+    ok: bool,
+    status: str = "",
+    error: str = "",
+    secrets: list[object] = (),
+) -> None:
+    api_base = str(channel.get("api_base") or "").strip()
+    proxy = str(channel.get("proxy") or "").strip()
+    detail: dict[str, object] = {
+        "action": action,
+        "section": section,
+        "channel_id": str(channel.get("id") or ""),
+        "channel_name": str(channel.get("name") or ""),
+        "model": str(channel.get("model") or channel.get("api_model") or ""),
+        "api_base": redact_url_credentials(api_base) if api_base else "",
+        "proxy": redact_url_credentials(proxy) if proxy else "",
+        "ok": bool(ok),
+    }
+    if status:
+        detail["status"] = status
+    if error:
+        extra = [str(s) for s in secrets if s] + _collect_channel_secrets(channel)
+        detail["error"] = redact_secrets(error, extra)[:240]
+    ip = client_ip(request) if request is not None else ""
+    log_event("channel_probed", user_id=user_id, ip=ip, detail=detail)
+
+
 @router.post("/settings/ai/channels/test")
-async def test_channel(req: TestChannelRequest, user_id: str = Depends(require_owner)):
+async def test_channel(
+    req: TestChannelRequest,
+    request: Request = None,
+    user_id: str = Depends(require_owner),
+):
     ch = req.channel
     section = req.section
-    if section not in {"llm", "embedding", "reranker"}:
-        return {"ok": False, "error": f"Unknown section: {section}"}
-    if section == "embedding" and str(ch.get("backend", "api")).strip().lower() == "local":
-        return {"ok": False, "error": "Local embedding test is not supported via API. Requires server-side model files."}
-
-    ch = _restore_masked_test_target_urls(section, ch)
-    try:
-        test_api_key = _resolve_test_api_key(section, ch)
-    except _MaskedTestCredentialTargetChange as exc:
-        return {"ok": False, "error": str(exc)}
-
-    api_base = str(ch.get("api_base", "") or "")
-    proxy = str(ch.get("proxy", "") or "")
-    should_validate_base = bool(api_base.strip() or proxy.strip())
-    network_error = (
-        _validate_test_network(api_base, proxy)
-        if should_validate_base else None
-    )
-    if network_error:
-        return {"ok": False, "error": network_error}
-    proxy = proxy or None
-
-    if section == "llm":
-        try:
-            from langchain_openai import ChatOpenAI
-            from backend.llm_provider import _resolve_reasoning_effort
-            effort = _resolve_reasoning_effort(ch.get("reasoning_effort"))
-            extra_body = {"reasoning_effort": effort} if effort else None
-            async with _probe_client(proxy) as http_client:
-                llm = ChatOpenAI(
-                    model=ch.get("model", ""),
-                    api_key=test_api_key,
-                    base_url=api_base,
-                    **({"temperature": float(ch["temperature"])} if ch.get("temperature") is not None else {}),
-                    http_async_client=http_client,
-                    default_headers={"User-Agent": "curl/7.88.1"},
-                    **provider_output_params(ch),
-                    max_retries=0,
-                    extra_body=extra_body,
-                )
-                resp = await llm.ainvoke("Say hello in one word.")
-            return {"ok": True, "message": resp.content[:100]}
-        except Exception as e:
-            return {"ok": False, "error": _redact_probe_error(e, test_api_key, proxy, *(ch.get("keys") or []))}
-
-    elif section == "embedding":
-        try:
-            from llama_index.embeddings.openai import OpenAIEmbedding
-            from backend.embedding_space import EmbeddingSpace
-            space = EmbeddingSpace.for_channel(ch)
-            if space is None:
-                return {"ok": False, "error": "Only API embedding channels can be tested here"}
-            async with _probe_client(proxy) as http_client:
-                kwargs = {
-                    "model_name": ch.get("api_model", ""),
-                    "api_key": test_api_key,
-                    "async_http_client": http_client,
-                    "max_retries": 0,
-                }
-                if api_base:
-                    kwargs["api_base"] = api_base
-                embed = OpenAIEmbedding(**kwargs)
-                result = await embed.aget_text_embedding("hello")
-            if space.dimensions is not None and len(result) != space.dimensions:
-                return {"ok": False, "dimensions": len(result), "error": f"预期维度 {space.dimensions}，实际 {len(result)}"}
-            return {"ok": True, "dimensions": len(result)}
-        except Exception as e:
-            return {"ok": False, "error": _redact_probe_error(e, test_api_key, proxy, *(ch.get("keys") or []))}
-
-    elif section == "reranker":
-        try:
-            api_base = (ch.get("api_base", "") or "").rstrip("/")
-            if not api_base:
-                return {"ok": False, "error": "API Base URL 不能为空"}
-            url = api_base if api_base.endswith("/rerank") else f"{api_base}/rerank"
-            async with _probe_client(proxy, timeout=20.0) as client:
-                resp = await client.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {test_api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": ch.get("api_model", ""),
-                        "query": "什么是向量检索",
-                        "documents": ["向量检索通过语义相似度匹配文档", "今天天气晴朗适合出门"],
-                        "top_n": 2,
-                        "return_documents": False,
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
-            n = len(data.get("results", []))
-            return {"ok": True, "message": f"Rerank OK — {n} 条结果"}
-        except _httpx.HTTPStatusError as e:
-            detail = _redact_probe_error(
-                Exception(e.response.text[:200]),
-                test_api_key,
-                proxy,
-                *(ch.get("keys") or []),
+    with _probe_guard(user_id):
+        if section not in {"llm", "embedding", "reranker"}:
+            result = {"ok": False, "error": f"Unknown section: {section}"}
+            _audit_channel_probe(
+                action="test", user_id=user_id, request=request, section=section,
+                channel=ch, ok=False, error=result["error"],
             )
-            return {"ok": False, "error": f"HTTP {e.response.status_code}: {detail}"}
-        except Exception as e:
-            return {"ok": False, "error": _redact_probe_error(e, test_api_key, proxy, *(ch.get("keys") or []))}
+            return result
+        if section == "embedding" and str(ch.get("backend", "api")).strip().lower() == "local":
+            result = {"ok": False, "error": "Local embedding test is not supported via API. Requires server-side model files."}
+            _audit_channel_probe(
+                action="test", user_id=user_id, request=request, section=section,
+                channel=ch, ok=False, error=result["error"],
+            )
+            return result
 
-    return {"ok": False, "error": f"Unsupported section: {section}"}
+        ch = _restore_masked_test_target_urls(section, ch)
+        try:
+            test_api_key = _resolve_test_api_key(section, ch)
+        except _MaskedTestCredentialTargetChange as exc:
+            result = {"ok": False, "error": str(exc)}
+            _audit_channel_probe(
+                action="test", user_id=user_id, request=request, section=section,
+                channel=ch, ok=False, error=result["error"],
+            )
+            return result
+
+        api_base = str(ch.get("api_base", "") or "")
+        proxy = str(ch.get("proxy", "") or "")
+        should_validate_base = bool(api_base.strip() or proxy.strip())
+        network_error = (
+            _validate_test_network(api_base, proxy)
+            if should_validate_base else None
+        )
+        if network_error:
+            result = {"ok": False, "error": network_error}
+            _audit_channel_probe(
+                action="test", user_id=user_id, request=request, section=section,
+                channel=ch, ok=False, error=network_error, secrets=[test_api_key, proxy],
+            )
+            return result
+        proxy = proxy or None
+        secrets = [test_api_key, proxy, *(ch.get("keys") or [])]
+
+        if section == "llm":
+            try:
+                from langchain_openai import ChatOpenAI
+                from backend.llm_provider import _resolve_reasoning_effort
+                effort = _resolve_reasoning_effort(ch.get("reasoning_effort"))
+                extra_body = {"reasoning_effort": effort} if effort else None
+                async with _probe_client(proxy) as http_client:
+                    llm = ChatOpenAI(
+                        model=ch.get("model", ""),
+                        api_key=test_api_key,
+                        base_url=api_base,
+                        **({"temperature": float(ch["temperature"])} if ch.get("temperature") is not None else {}),
+                        http_async_client=http_client,
+                        default_headers={"User-Agent": "curl/7.88.1"},
+                        **provider_output_params(ch),
+                        max_retries=0,
+                        extra_body=extra_body,
+                    )
+                    resp = await llm.ainvoke("Say hello in one word.")
+                _audit_channel_probe(
+                    action="test", user_id=user_id, request=request, section=section,
+                    channel=ch, ok=True, secrets=secrets,
+                )
+                return {"ok": True, "message": resp.content[:100]}
+            except Exception as e:
+                err = _redact_probe_error(e, test_api_key, proxy, *(ch.get("keys") or []))
+                _audit_channel_probe(
+                    action="test", user_id=user_id, request=request, section=section,
+                    channel=ch, ok=False, error=err, secrets=secrets,
+                )
+                return {"ok": False, "error": err}
+
+        elif section == "embedding":
+            try:
+                from llama_index.embeddings.openai import OpenAIEmbedding
+                from backend.embedding_space import EmbeddingSpace
+                space = EmbeddingSpace.for_channel(ch)
+                if space is None:
+                    result = {"ok": False, "error": "Only API embedding channels can be tested here"}
+                    _audit_channel_probe(
+                        action="test", user_id=user_id, request=request, section=section,
+                        channel=ch, ok=False, error=result["error"], secrets=secrets,
+                    )
+                    return result
+                async with _probe_client(proxy) as http_client:
+                    kwargs = {
+                        "model_name": ch.get("api_model", ""),
+                        "api_key": test_api_key,
+                        "async_http_client": http_client,
+                        "max_retries": 0,
+                    }
+                    if api_base:
+                        kwargs["api_base"] = api_base
+                    embed = OpenAIEmbedding(**kwargs)
+                    result = await embed.aget_text_embedding("hello")
+                if space.dimensions is not None and len(result) != space.dimensions:
+                    err = f"预期维度 {space.dimensions}，实际 {len(result)}"
+                    _audit_channel_probe(
+                        action="test", user_id=user_id, request=request, section=section,
+                        channel=ch, ok=False, error=err, secrets=secrets,
+                    )
+                    return {"ok": False, "dimensions": len(result), "error": err}
+                _audit_channel_probe(
+                    action="test", user_id=user_id, request=request, section=section,
+                    channel=ch, ok=True, secrets=secrets,
+                )
+                return {"ok": True, "dimensions": len(result)}
+            except Exception as e:
+                err = _redact_probe_error(e, test_api_key, proxy, *(ch.get("keys") or []))
+                _audit_channel_probe(
+                    action="test", user_id=user_id, request=request, section=section,
+                    channel=ch, ok=False, error=err, secrets=secrets,
+                )
+                return {"ok": False, "error": err}
+
+        elif section == "reranker":
+            try:
+                api_base = (ch.get("api_base", "") or "").rstrip("/")
+                if not api_base:
+                    err = "API Base URL 不能为空"
+                    _audit_channel_probe(
+                        action="test", user_id=user_id, request=request, section=section,
+                        channel=ch, ok=False, error=err, secrets=secrets,
+                    )
+                    return {"ok": False, "error": err}
+                url = api_base if api_base.endswith("/rerank") else f"{api_base}/rerank"
+                async with _probe_client(proxy, timeout=20.0) as client:
+                    resp = await client.post(
+                        url,
+                        headers={
+                            "Authorization": f"Bearer {test_api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": ch.get("api_model", ""),
+                            "query": "什么是向量检索",
+                            "documents": ["向量检索通过语义相似度匹配文档", "今天天气晴朗适合出门"],
+                            "top_n": 2,
+                            "return_documents": False,
+                        },
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                n = len(data.get("results", []))
+                _audit_channel_probe(
+                    action="test", user_id=user_id, request=request, section=section,
+                    channel=ch, ok=True, secrets=secrets,
+                )
+                return {"ok": True, "message": f"Rerank OK — {n} 条结果"}
+            except _httpx.HTTPStatusError as e:
+                detail = _redact_probe_error(
+                    Exception(e.response.text[:200]),
+                    test_api_key,
+                    proxy,
+                    *(ch.get("keys") or []),
+                )
+                err = f"HTTP {e.response.status_code}: {detail}"
+                _audit_channel_probe(
+                    action="test", user_id=user_id, request=request, section=section,
+                    channel=ch, ok=False, error=err, secrets=secrets,
+                )
+                return {"ok": False, "error": err}
+            except Exception as e:
+                err = _redact_probe_error(e, test_api_key, proxy, *(ch.get("keys") or []))
+                _audit_channel_probe(
+                    action="test", user_id=user_id, request=request, section=section,
+                    channel=ch, ok=False, error=err, secrets=secrets,
+                )
+                return {"ok": False, "error": err}
+
+        result = {"ok": False, "error": f"Unsupported section: {section}"}
+        _audit_channel_probe(
+            action="test", user_id=user_id, request=request, section=section,
+            channel=ch, ok=False, error=result["error"], secrets=secrets,
+        )
+        return result
 
 
 class ProbeReasoningRequest(BaseModel):
     section: str = "llm"
     channel_id: str = ""
-    api_base: str = ""
-    api_key: str = ""
-    api_model: str = ""
-    proxy: str = ""
-    keys: list[str] = Field(default_factory=list)
+    api_base: str | None = None
+    api_key: str | None = None
+    api_model: str | None = None
+    proxy: str | None = None
+    keys: list[str] | None = None
     channel: dict | None = None
 
 
 @router.post("/settings/ai/channels/probe-reasoning")
 async def probe_channel_reasoning(
     req: ProbeReasoningRequest,
+    request: Request = None,
     user_id: str = Depends(require_owner),
 ):
     from backend.reasoning_probe import probe_reasoning_effort
@@ -590,39 +791,56 @@ async def probe_channel_reasoning(
     ch = dict(req.channel) if isinstance(req.channel, dict) else {}
     if req.channel_id:
         ch["id"] = req.channel_id
-    if req.api_base:
+    else:
+        ch.setdefault("id", "")
+    if req.api_base is not None:
         ch["api_base"] = req.api_base
-    if req.api_key:
+    if req.api_key is not None:
         ch["api_key"] = req.api_key
-    if req.keys:
+    if req.keys is not None:
         ch["keys"] = list(req.keys)
-    if req.api_model:
+    if req.api_model is not None:
         ch["model"] = req.api_model
         ch["api_model"] = req.api_model
-    if req.proxy:
+    if req.proxy is not None:
         ch["proxy"] = req.proxy
-    ch.setdefault("id", req.channel_id)
-    ch.setdefault("api_base", req.api_base)
-    ch.setdefault("api_key", req.api_key)
-    ch.setdefault("proxy", req.proxy)
 
-    ch = _restore_masked_test_target_urls("llm", ch)
-    try:
-        probe_api_key = _resolve_test_api_key("llm", ch)
-    except _MaskedTestCredentialTargetChange as exc:
-        raise HTTPException(422, str(exc)) from exc
+    with _probe_guard(user_id):
+        ch = _restore_masked_test_target_urls("llm", ch)
+        try:
+            probe_api_key = _resolve_test_api_key("llm", ch)
+        except _MaskedTestCredentialTargetChange as exc:
+            _audit_channel_probe(
+                action="probe_reasoning", user_id=user_id, request=request, section=section,
+                channel=ch, ok=False, status="rejected", error=str(exc),
+            )
+            raise HTTPException(422, str(exc)) from exc
 
-    api_base = str(ch.get("api_base") or "").strip()
-    api_model = str(ch.get("model") or ch.get("api_model") or "").strip()
-    proxy = str(ch.get("proxy") or "").strip()
+        api_base = str(ch.get("api_base") or "").strip()
+        api_model = str(ch.get("model") or ch.get("api_model") or "").strip()
+        proxy = str(ch.get("proxy") or "").strip()
+        secrets = [probe_api_key, proxy, *(ch.get("keys") or [])]
 
-    return await probe_reasoning_effort(
-        api_base=api_base,
-        api_key=probe_api_key,
-        api_model=api_model,
-        proxy=proxy,
-        client_factory=_probe_client,
-    )
+        result = await probe_reasoning_effort(
+            api_base=api_base,
+            api_key=probe_api_key,
+            api_model=api_model,
+            proxy=proxy,
+            client_factory=_probe_client,
+        )
+        status_val = str(result.get("status") or "")
+        _audit_channel_probe(
+            action="probe_reasoning",
+            user_id=user_id,
+            request=request,
+            section=section,
+            channel=ch,
+            ok=status_val in {"supported", "unsupported", "unknown"},
+            status=status_val,
+            error=str(result.get("detail") or "") if status_val == "failed" else "",
+            secrets=secrets,
+        )
+        return result
 
 
 @router.get("/settings/ai/channels/health")
