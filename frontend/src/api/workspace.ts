@@ -1,22 +1,9 @@
 import { API_BASE, authFetch, readApiError } from "./client";
 import { fetchSSE, type SSECallbacks } from "./sse";
-import type { Profile, TopicInfo } from "../types/api";
+import type { JobPreview, Profile, TopicInfo } from "../types/api";
 import type { GenerationResult } from "../types/generation";
 
-export interface JobPreview {
-  role_summary?: string;
-  focus_areas?: { area: string; priority?: string; reason?: string }[];
-  prep_priorities?: string[];
-  resume_alignment?: {
-    resume_used?: boolean;
-    fit_assessment?: string;
-    matching_evidence?: string[];
-    risk_gaps?: string[];
-    recommended_stories?: { project: string; reason: string }[];
-  };
-  likely_question_groups?: { title: string; reason: string; sample_questions: string[] }[];
-  [key: string]: unknown;
-}
+export type { JobPreview };
 
 export interface TargetInput {
   company: string;

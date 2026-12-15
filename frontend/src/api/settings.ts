@@ -67,6 +67,7 @@ export interface ProbeReasoningPayload {
   channel_id?: string;
   api_base: string;
   api_key: string;
+  keys?: string[];
   api_model: string;
   proxy?: string;
 }

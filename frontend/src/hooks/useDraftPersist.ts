@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { hasMemoryAuthToken } from "../api/client";
 import { safeStorageGet, safeStorageRemove, safeStorageSet } from "@/lib/utils";
 
 interface UseDraftPersistOptions<T> {
@@ -71,7 +72,10 @@ export default function useDraftPersist<T>({
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const valueRef = useRef(value);
   valueRef.current = value;
+  const isEmptyRef = useRef(isEmpty);
+  isEmptyRef.current = isEmpty;
   const skipInitialSaveKeyRef = useRef<string | null>(null);
+  const pendingSaveRef = useRef<{ key: string; value: T } | null>(null);
 
   const cancelPendingSave = () => {
     if (timerRef.current) {
@@ -80,16 +84,40 @@ export default function useDraftPersist<T>({
     }
   };
 
+  const commitDraft = (targetKey: string, targetValue: T) => {
+    if (isEmptyRef.current?.(targetValue)) {
+      safeStorageRemove(targetKey);
+      return;
+    }
+    if (targetKey.startsWith("draft:v2:") && !hasMemoryAuthToken()) {
+      return;
+    }
+    try {
+      safeStorageSet(targetKey, JSON.stringify({ value: targetValue, savedAt: Date.now() } as StoredDraft<T>));
+    } catch {
+      /* quota / serialization failure: non-fatal */
+    }
+  };
+
+  const flushPendingSave = () => {
+    cancelPendingSave();
+    const pending = pendingSaveRef.current;
+    if (!pending) return;
+    pendingSaveRef.current = null;
+    commitDraft(pending.key, pending.value);
+  };
+
   const clear = () => {
     if (!key) return;
     cancelPendingSave();
+    pendingSaveRef.current = null;
     safeStorageRemove(key);
   };
 
   // Restore once per key, and skip the first save for that key so previous
   // screen/session state cannot be copied into the new draft slot.
   useEffect(() => {
-    cancelPendingSave();
+    flushPendingSave();
     skipInitialSaveKeyRef.current = key;
     if (!key) return;
     try {
@@ -117,17 +145,12 @@ export default function useDraftPersist<T>({
       return;
     }
     cancelPendingSave();
+    pendingSaveRef.current = { key, value };
     timerRef.current = setTimeout(() => {
-      const current = valueRef.current;
-      if (isEmpty?.(current)) {
-        safeStorageRemove(key);
-        return;
-      }
-      try {
-        safeStorageSet(key, JSON.stringify({ value: current, savedAt: Date.now() } as StoredDraft<T>));
-      } catch {
-        /* quota / serialization failure: non-fatal */
-      }
+      const pending = pendingSaveRef.current;
+      pendingSaveRef.current = null;
+      timerRef.current = null;
+      commitDraft(pending ? pending.key : key, valueRef.current);
     }, debounceMs);
 
     return () => {
@@ -135,6 +158,11 @@ export default function useDraftPersist<T>({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, value, debounceMs]);
+
+  useEffect(() => () => {
+    flushPendingSave();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return { clear };
 }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { FileText, ArrowRight, ArrowUpRight, Target, Zap, BriefcaseBusiness, CheckCircle2, Brain, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
@@ -184,8 +184,12 @@ export default function Training() {
   }, [startRequestStorageKey]);
   const resumeInputRef = useRef<HTMLInputElement>(null);
   const warnedDeepLinkTopicRef = useRef<string | null>(null);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const prevUrlModeRef = useRef<string>(searchParams.get("mode") || "topic_drill");
+  const prevUrlTopicRef = useRef<string | null>(searchParams.get("topic"));
 
-  const resetStreaming = () => {
+  const resetStreaming = useCallback(() => {
     streamGenRef.current += 1;
     streamAbortRef.current?.abort();
     streamAbortRef.current = null;
@@ -199,7 +203,7 @@ export default function Training() {
     setStreamingQuestions([]);
     pipelineStagesRef.current = {};
     streamedQuestionsRef.current = [];
-  };
+  }, []);
 
   // Abort any in-flight question stream on unmount. Bump the generation too so
   // the abort doesn't surface as a "启动失败" toast from the catch block.
@@ -211,14 +215,34 @@ export default function Training() {
 
   useEffect(() => {
     const requestedMode = searchParams.get("mode");
+    const urlTopic = searchParams.get("topic");
     if (requestedMode === "job_prep") {
+      prevUrlModeRef.current = "job_prep";
+      prevUrlTopicRef.current = urlTopic;
+      resetStreaming();
       navigate("/job-prep", { replace: true });
-    } else if (requestedMode === "knowledge_training") {
-      navigate("/knowledge-training", { replace: true });
-    } else if (requestedMode === "resume" || requestedMode === "topic_drill") {
-      setMode(requestedMode);
+      return;
     }
-  }, [navigate, searchParams]);
+    if (requestedMode === "knowledge_training") {
+      prevUrlModeRef.current = "knowledge_training";
+      prevUrlTopicRef.current = urlTopic;
+      resetStreaming();
+      navigate("/knowledge-training", { replace: true });
+      return;
+    }
+    const nextMode = requestedMode === "resume" ? "resume" : "topic_drill";
+    const modeChanged =
+      nextMode !== modeRef.current || nextMode !== prevUrlModeRef.current;
+    const topicChanged = urlTopic !== prevUrlTopicRef.current;
+    prevUrlModeRef.current = nextMode;
+    prevUrlTopicRef.current = urlTopic;
+    if (modeChanged || topicChanged) {
+      resetStreaming();
+    }
+    if (nextMode !== modeRef.current) {
+      setMode(nextMode);
+    }
+  }, [navigate, searchParams, resetStreaming]);
 
   useEffect(() => {
     let active = true;

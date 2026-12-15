@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { hasMemoryAuthToken } from "../../api/client";
 import { saveDrillProgress, type DrillProgressPayload } from "../../api/interview";
 import { safeStorageGet, safeStorageRemove, safeStorageSet } from "@/lib/utils";
 import type { HintState } from "./interviewStorage";
@@ -27,6 +28,7 @@ export function useBatchDraftSync({ enabled, sessionId, draftKey, currentIndex, 
   }, []);
 
   const save = useCallback((payload: DrillProgressPayload, keepalive = false) => {
+    if (!hasMemoryAuthToken()) return;
     // No baseline until the authoritative GET (and any offline merge) succeeds.
     if (acknowledged.current === null || !draftKey) return;
     const body = JSON.stringify(payload);

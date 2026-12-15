@@ -99,6 +99,7 @@ const EXACT_ERROR_MAP: Record<string, string> = {
   "content must be a string": "文档内容必须为字符串",
   "request body must be an object": "请求体格式不正确",
   "dependencies not ready": "后端依赖尚未就绪，请稍后重试",
+  "Stored API key cannot be tested against a changed API base or proxy; enter the key again.": "已修改 API Base URL 或代理地址，无法使用已保存的脱敏密钥测试，请重新输入 API Key",
 };
 
 const PATTERN_ERROR_MAP: [RegExp, (...matches: string[]) => string][] = [
@@ -228,6 +229,10 @@ export function setMemoryAuthToken(token: string | null) {
   _memoryToken = token;
 }
 
+export function hasMemoryAuthToken(): boolean {
+  return Boolean(_memoryToken);
+}
+
 export function onSessionExpired(listener: SessionExpiredListener) {
   _sessionExpiredListeners.push(listener);
   return () => {
@@ -255,12 +260,15 @@ export function authHeaders(extra: Record<string, string> = {}): Record<string, 
 }
 
 export async function authFetch(url: string, options: RequestInit = {}): Promise<Response> {
+  const sentToken = _memoryToken;
   const headers = authHeaders(options.headers as Record<string, string>);
   const res = await fetch(url, { ...options, headers });
   if (res.status === 401) {
     // Fire session expired event instead of hard redirect
     // This allows the UI to show a re-login modal without losing page state
-    _fireSessionExpired();
+    if (Boolean(sentToken) && _memoryToken === sentToken) {
+      _fireSessionExpired();
+    }
     throw await readUnauthorizedError(res);
   }
   if (res.status >= 500) {
@@ -279,7 +287,7 @@ export async function authFetch(url: string, options: RequestInit = {}): Promise
  */
 export function handleStreamUnauthorized(res: Response): boolean {
   if (res.status === 401) {
-    _fireSessionExpired();
+    if (_memoryToken) _fireSessionExpired();
     return true;
   }
   return false;

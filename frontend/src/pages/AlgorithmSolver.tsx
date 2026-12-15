@@ -13,7 +13,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import ChatBubble, { Markdown } from "@/components/ChatBubble";
 import { scrollToElement } from "@/lib/utils";
-import useDraftPersist from "../hooks/useDraftPersist";
+import useDraftPersist, { readDraft } from "../hooks/useDraftPersist";
 import type { ChatMessage } from "../types/api";
 import { useAuth } from "../contexts/AuthContext";
 import { userDraftKey } from "../lib/userDrafts";
@@ -51,6 +51,9 @@ export default function AlgorithmSolver() {
   const solveRequestRef = useRef(0);
   const chatRequestRef = useRef(0);
   const mountedRef = useRef(false);
+  const seededFromStateRef = useRef(false);
+  const userIdRef = useRef(user?.id);
+  userIdRef.current = user?.id;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -103,10 +106,24 @@ export default function AlgorithmSolver() {
   useEffect(() => {
     const s = location.state as any;
     if (s?.problemText) {
+      solveRequestRef.current += 1;
+      chatRequestRef.current += 1;
+      solveAbortRef.current?.abort();
+      solveAbortRef.current = null;
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+      seededFromStateRef.current = true;
+      setSessionId(null);
+      setSolving(false);
+      setSolveProgress("");
+      setChatLoading(false);
+      setChatProgress("");
+      setSolveError(null);
+      setShowSave(false);
+      setChatInput("");
       setProblemText(s.problemText);
       setSourceUrl(s.sourceUrl || "");
       setLanguage(s.language || "python");
-      setSolveError(null);
       // Restore the full saved flow so re-opening a collected card shows the
       // original solve + chat (read-only review), not just the problem text.
       // No sessionId is set, so the save/chat/restart actions stay hidden.
@@ -119,7 +136,34 @@ export default function AlgorithmSolver() {
           })),
         );
         setReviewing(true);
+      } else {
+        setSolution("");
+        setChatMessages([]);
+        setReviewing(false);
       }
+    } else if (seededFromStateRef.current) {
+      solveRequestRef.current += 1;
+      chatRequestRef.current += 1;
+      solveAbortRef.current?.abort();
+      solveAbortRef.current = null;
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+      seededFromStateRef.current = false;
+      setReviewing(false);
+      setSessionId(null);
+      setSolving(false);
+      setSolveProgress("");
+      setChatLoading(false);
+      setChatProgress("");
+      setSolution("");
+      setChatMessages([]);
+      setSolveError(null);
+      setShowSave(false);
+      setChatInput("");
+      setSourceUrl("");
+      setLanguage("python");
+      const draft = readDraft<string>(userDraftKey(userIdRef.current, "algo:draft:problem"));
+      setProblemText(draft || "");
     }
   }, [location.state]);
 
@@ -265,6 +309,7 @@ export default function AlgorithmSolver() {
     solveAbortRef.current = null;
     chatAbortRef.current?.abort();
     chatAbortRef.current = null;
+    seededFromStateRef.current = false;
     setSolving(false);
     setSolveProgress("");
     setSolveError(null);

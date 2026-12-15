@@ -116,7 +116,40 @@ export default function Knowledge() {
   const hiddenBuiltinsRequestRef = useRef(0);
   const highFreqRequestRef = useRef(0);
   const selectedRef = useRef<string | null>(null);
+  const prevSelectedRef = useRef<string | null>(selected);
+  const activeFilenameRef = useRef<string | null>(null);
+  const coreDraftsRef = useRef(coreDrafts);
+  coreDraftsRef.current = coreDrafts;
+  const hfEditRef = useRef(hfEdit);
+  hfEditRef.current = hfEdit;
   const hydratedCoreTopic = useRef<string | null>(null);
+
+  const clearWorkspaceState = useCallback((nextSelected: string | null) => {
+    generateAbortRef.current?.abort();
+    generateAbortRef.current = null;
+    setGenerating(false);
+    setGenProgress("");
+    selectedRef.current = nextSelected;
+    hydratedCoreTopic.current = null;
+    activeFilenameRef.current = null;
+    setCoreFiles([]);
+    setCoreDrafts({});
+    setActiveFilename(null);
+    setCoreLoadingFile(null);
+    setCoreLoadError(null);
+    setCoreLoadedTopic(null);
+    setHighFreq("");
+    setHfEdit(null);
+    setHighFreqMtime(0);
+    setHighFreqVersion(undefined);
+    setHighFreqLoadError(null);
+    setHighFreqLoadedTopic(null);
+    setHiddenBuiltins([]);
+    setRestoringFile(null);
+    setStats(null);
+    setShowNewFile(false);
+    setNewFileName("");
+  }, []);
 
   useEffect(() => () => {
     generateAbortRef.current?.abort();
@@ -125,6 +158,10 @@ export default function Knowledge() {
   useEffect(() => {
     selectedRef.current = selected;
   }, [selected]);
+
+  useEffect(() => {
+    activeFilenameRef.current = activeFilename;
+  }, [activeFilename]);
 
   const refreshTopics = useCallback(async () => {
     const t = await getTopics();
@@ -254,18 +291,18 @@ export default function Knowledge() {
         setCoreLoadedTopic(topic);
         setCoreLoadError(null);
 
-        setActiveFilename((prev) => {
-          if (preferredFile && files.some((f) => f.filename === preferredFile)) return preferredFile;
-          if (prev && files.some((f) => f.filename === prev)) return prev;
-          return files[0]?.filename ?? null;
-        });
-
-        const firstToOpen =
+        const prevActive = activeFilenameRef.current;
+        const targetFile =
           (preferredFile && files.find((f) => f.filename === preferredFile)) ||
+          (prevActive && files.find((f) => f.filename === prevActive)) ||
           files[0] ||
           null;
-        if (firstToOpen && firstToOpen.content === undefined) {
-          void loadCoreFile(topic, firstToOpen.filename, generation);
+        const targetFilename = targetFile?.filename ?? null;
+        activeFilenameRef.current = targetFilename;
+        setActiveFilename(targetFilename);
+
+        if (targetFile && targetFile.content === undefined) {
+          void loadCoreFile(topic, targetFile.filename, generation);
         }
       } catch (error: unknown) {
         if (
@@ -351,6 +388,19 @@ export default function Knowledge() {
   }, []);
 
   useEffect(() => {
+    const prev = prevSelectedRef.current;
+    prevSelectedRef.current = selected;
+    if (prev !== null && prev !== selected) {
+      topicGenerationRef.current += 1;
+      coreFileRequestRef.current += 1;
+      coreListRequestRef.current += 1;
+      hiddenBuiltinsRequestRef.current += 1;
+      highFreqRequestRef.current += 1;
+      clearWorkspaceState(selected);
+    }
+  }, [selected, clearWorkspaceState]);
+
+  useEffect(() => {
     if (!selected) return;
     const generation = ++topicGenerationRef.current;
     coreFileRequestRef.current += 1;
@@ -365,6 +415,7 @@ export default function Knowledge() {
   }, [selected, loadCore, loadHiddenBuiltins, loadHighFreq, loadStats]);
 
   const handleSelectCoreFile = (file: CoreFile) => {
+    activeFilenameRef.current = file.filename;
     setActiveFilename(file.filename);
     if (file.content === undefined && selected) {
       void loadCoreFile(selected, file.filename, topicGenerationRef.current);
@@ -375,13 +426,13 @@ export default function Knowledge() {
   const hfConflict = hfDirty && (!hfEdit?.baseVersion || hfEdit.baseVersion !== highFreqVersion);
   const anyDirty = Object.keys(coreDrafts).length > 0 || hfDirty;
 
-  useDraftPersist({
+  const { clear: clearCoreDraft } = useDraftPersist({
     key: selected && selected === coreLoadedTopic ? userDraftKey(userId, `knowledge:core:${selected}`) : null,
     value: coreDrafts,
     isEmpty: (obj) => Object.keys(obj).length === 0,
   });
 
-  useDraftPersist({
+  const { clear: clearHfDraft } = useDraftPersist({
     key: selected && selected === highFreqLoadedTopic ? userDraftKey(userId, `knowledge:hf:${selected}`) : null,
     value: hfEdit,
     isEmpty: (draft) => !draft,
@@ -437,10 +488,20 @@ export default function Knowledge() {
             : f,
         ),
       );
+      const nextDraftsSnapshot = { ...coreDraftsRef.current };
+      if (nextDraftsSnapshot[filename]?.content === content) delete nextDraftsSnapshot[filename];
+      else if (nextDraftsSnapshot[filename]) nextDraftsSnapshot[filename] = { ...nextDraftsSnapshot[filename], baseVersion: result.version };
+      if (Object.keys(nextDraftsSnapshot).length === 0) {
+        clearCoreDraft();
+      }
       setCoreDrafts((prev) => {
         const next = { ...prev };
         if (next[filename]?.content === content) delete next[filename];
         else if (next[filename]) next[filename] = { ...next[filename], baseVersion: result.version };
+        if (Object.keys(next).length === 0) {
+          const coreDraftKey = userDraftKey(userId, `knowledge:core:${topic}`);
+          if (coreDraftKey) safeStorageRemove(coreDraftKey);
+        }
         return next;
       });
       void loadStats(topic, generation);
@@ -470,7 +531,11 @@ export default function Knowledge() {
       setHighFreq(content);
       setHighFreqMtime(result.mtime);
       setHighFreqVersion(result.version);
+      const hasNewerEdits = hfEditRef.current && hfEditRef.current.content !== content;
       setHfEdit((prev) => (prev && prev.content !== content ? { ...prev, baseVersion: result.version } : null));
+      if (!hasNewerEdits) {
+        clearHfDraft();
+      }
       void loadStats(topic, generation);
       void loadOverview();
       toast.success("高频题库已保存");
@@ -619,6 +684,7 @@ export default function Knowledge() {
         setActiveFilename((current) => {
           if (current !== file.filename) return current;
           const next = remaining[0]?.filename ?? null;
+          activeFilenameRef.current = next;
           if (next && remaining[0]?.content === undefined) {
             void loadCoreFile(topic, next, topicGenerationRef.current);
           }
@@ -739,32 +805,6 @@ export default function Knowledge() {
         setGenProgress("");
       }
     }
-  };
-
-  const clearWorkspaceState = (nextSelected: string | null) => {
-    generateAbortRef.current?.abort();
-    generateAbortRef.current = null;
-    setGenerating(false);
-    setGenProgress("");
-    selectedRef.current = nextSelected;
-    hydratedCoreTopic.current = null;
-    setCoreFiles([]);
-    setCoreDrafts({});
-    setActiveFilename(null);
-    setCoreLoadingFile(null);
-    setCoreLoadError(null);
-    setCoreLoadedTopic(null);
-    setHighFreq("");
-    setHfEdit(null);
-    setHighFreqMtime(0);
-    setHighFreqVersion(undefined);
-    setHighFreqLoadError(null);
-    setHighFreqLoadedTopic(null);
-    setHiddenBuiltins([]);
-    setRestoringFile(null);
-    setStats(null);
-    setShowNewFile(false);
-    setNewFileName("");
   };
 
   const handleSelectTopic = (key: string) => {
@@ -1056,7 +1096,10 @@ export default function Knowledge() {
                 : { content, baseVersion: prev ? prev.baseVersion : highFreqVersion ?? null },
             )
           }
-          onResetHighFreq={() => setHfEdit(null)}
+          onResetHighFreq={() => {
+            clearHfDraft();
+            setHfEdit(null);
+          }}
           onSaveHighFreq={() => void handleSaveHighFreq()}
         />
       ) : (

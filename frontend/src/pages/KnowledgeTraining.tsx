@@ -105,7 +105,8 @@ function familiarityDotClass(value?: Familiarity) {
 
 export default function KnowledgeTraining() {
   const { user } = useAuth();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const lastAppliedUrlTopicRef = useRef<string | null>(null);
   const [availability, setAvailability] = useState<Record<string, KnowledgeTrainingAvailabilityItem>>({});
   const [selected, setSelected] = useState<string>("");
   const [count, setCount] = useState(5);
@@ -207,7 +208,9 @@ export default function KnowledgeTraining() {
       // Prefer ?topic= URL param (e.g. from Profile weak-point links), then
       // existing state, then first enabled topic.
       const urlTopic = searchParams.get("topic");
-      const preferredTopic = urlTopic && data.topics[urlTopic] ? urlTopic : null;
+      const shouldApplyUrlTopic = urlTopic !== lastAppliedUrlTopicRef.current;
+      lastAppliedUrlTopicRef.current = urlTopic;
+      const preferredTopic = shouldApplyUrlTopic && urlTopic && data.topics[urlTopic] ? urlTopic : null;
       setSelected((prev) =>
         preferredTopic ||
         (prev && data.topics[prev] && data.topics[prev].enabled !== false ? prev : firstEnabled)
@@ -392,10 +395,15 @@ export default function KnowledgeTraining() {
     setFamiliarity({});
   }, [sessionKey, studyMode, hydrateFamiliarity, cancelCardStream]);
 
+  const draftSessionValue = useMemo(
+    () => ({ cards, currentIndex: retryWeakIds !== null ? 0 : effectiveIndex }),
+    [cards, effectiveIndex, retryWeakIds],
+  );
+
   // Persist the generated card session per topic (new mode only).
   useDraftPersist({
     key: studyMode === "new" && cards.length > 0 ? sessionKey : null,
-    value: { cards, currentIndex: retryWeakIds !== null ? 0 : effectiveIndex },
+    value: draftSessionValue,
     isEmpty: (s) => !s.cards.length,
   });
 
@@ -875,6 +883,22 @@ export default function KnowledgeTraining() {
   const switchSource = (next: CardSource) => {
     if (next === source || generating) return;
     setSource(next);
+    const nextParams = new URLSearchParams(searchParams);
+    if (next === "resume") {
+      nextParams.delete("topic");
+      nextParams.set("source", "resume");
+      lastAppliedUrlTopicRef.current = null;
+    } else {
+      nextParams.set("source", "scatter");
+      if (selected) {
+        nextParams.set("topic", selected);
+        lastAppliedUrlTopicRef.current = selected;
+      } else {
+        nextParams.delete("topic");
+        lastAppliedUrlTopicRef.current = null;
+      }
+    }
+    setSearchParams(nextParams, { replace: true });
   };
 
   const resumePanel = (
@@ -995,7 +1019,16 @@ export default function KnowledgeTraining() {
                 aria-label="Knowledge topic"
                 className="h-9 min-w-[150px] max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
                 value={selected}
-                onChange={(e) => setSelected(e.target.value)}
+                onChange={(e) => {
+                  const nextTopic = e.target.value;
+                  setSelected(nextTopic);
+                  lastAppliedUrlTopicRef.current = nextTopic || null;
+                  const nextParams = new URLSearchParams(searchParams);
+                  if (nextTopic) nextParams.set("topic", nextTopic);
+                  else nextParams.delete("topic");
+                  if (nextParams.get("source") === "resume") nextParams.set("source", "scatter");
+                  setSearchParams(nextParams, { replace: true });
+                }}
                 disabled={loadingTopics || generating}
               >
                 {topicKeys.map((key) => (

@@ -113,7 +113,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   const [saving, setSaving] = useState(false);
   const [resumeFile, setResumeFile] = useState<ResumeFile | null>(null);
   const [useResume, setUseResume] = useState(initialTarget?.use_resume ?? false);
-  const [preview, setPreview] = useState<JobPreview | null>((initialTarget?.preview as JobPreview | null) ?? null);
+  const [preview, setPreview] = useState<JobPreview | null>(initialTarget?.preview ?? null);
   const [formExpanded, setFormExpanded] = useState<boolean>(() => !initialTarget?.preview);
   const [previewSignature, setPreviewSignature] = useState(() => initialTarget?.preview ? JSON.stringify({ company: initialTarget.company || null, position: initialTarget.position || null, jd_text: initialTarget.jd_text, use_resume: initialTarget.use_resume }) : "");
   const [loadingResume, setLoadingResume] = useState<boolean>(true);
@@ -148,9 +148,14 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
     };
   }, []);
 
+  const draftValue = useMemo<JobPrepDraft>(
+    () => ({ company, position, jdText, preview, previewSignature, interviewDate, dailyMinutes, useResume, targetVersion: savedTarget?.version }),
+    [company, position, jdText, preview, previewSignature, interviewDate, dailyMinutes, useResume, savedTarget?.version],
+  );
+
   const { clear: clearJobPrepDraft } = useDraftPersist<JobPrepDraft>({
     key: userDraftKey(user?.id, `${JOB_PREP_DRAFT_KEY}:${initialTarget?.id ?? "new"}`),
-    value: { company, position, jdText, preview, previewSignature, interviewDate, dailyMinutes, useResume, targetVersion: savedTarget?.version },
+    value: draftValue,
     onRestore: (d) => {
       if (initialTarget && d.targetVersion !== initialTarget.version) return;
       setCompany(d.company || "");

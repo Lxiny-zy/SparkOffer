@@ -23,6 +23,8 @@ import type { ChannelHealth } from "@/types/channels";
 
 type ChannelData = Record<string, any>;
 
+const MASKED_KEY_RE = /^\*{8}(?:#\d{1,4})?$/;
+
 function embeddingIdentitySnapshot(list: ChannelData[]): string {
   return JSON.stringify(
     list.map((c) => ({
@@ -184,7 +186,13 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
     setChannels((prev) => prev.map((ch, i) => i === idx ? { ...ch, ...patch } : ch));
     const ch = channels[idx];
     const chId = ch?.id || `idx-${idx}`;
-    if (section === "llm" && ("api_base" in patch || "model" in patch || "proxy" in patch)) {
+    if (section === "llm" && ("api_base" in patch || "model" in patch || "proxy" in patch || "keys" in patch)) {
+      probeGenRef.current[chId] = (probeGenRef.current[chId] || 0) + 1;
+      probeInFlightRef.current.delete(chId);
+      setProbingReasoning((prev) => {
+        if (!prev[chId]) return prev;
+        return { ...prev, [chId]: false };
+      });
       setReasoningProbes((prev) => {
         if (!(chId in prev)) return prev;
         const next = { ...prev };
@@ -296,12 +304,13 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
     setProbingReasoning((prev) => ({ ...prev, [chId]: true }));
     try {
       const testKeys = (ch.keys || []).map((k: string) => k.trim()).filter(Boolean);
-      const testKey = testKeys[0] || "";
+      const testKey = testKeys.find((k: string) => !MASKED_KEY_RE.test(k)) ?? testKeys[0] ?? "";
       const res = await probeChannelReasoning({
         section: "llm",
         channel_id: ch.id || "",
         api_base: ch.api_base || "",
         api_key: testKey,
+        keys: testKeys,
         api_model: ch.model || "",
         proxy: ch.proxy || "",
       });
@@ -316,9 +325,11 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
       }));
       toast.error(detail);
     } finally {
-      probeInFlightRef.current.delete(chId);
-      if (mountedRef.current && probeGenRef.current[chId] === gen) {
-        setProbingReasoning((prev) => ({ ...prev, [chId]: false }));
+      if (probeGenRef.current[chId] === gen) {
+        probeInFlightRef.current.delete(chId);
+        if (mountedRef.current) {
+          setProbingReasoning((prev) => ({ ...prev, [chId]: false }));
+        }
       }
     }
   };
@@ -339,7 +350,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
     setTesting((prev) => ({ ...prev, [chId]: "loading" }));
     try {
       const testKeys = (ch.keys || []).map((k: string) => k.trim()).filter(Boolean);
-      const testKey = testKeys[0] || "";
+      const testKey = testKeys.find((k: string) => !MASKED_KEY_RE.test(k)) ?? testKeys[0] ?? "";
       const payload: any = { ...ch, api_key: testKey };
       const res = await testChannel(section, payload);
       if (!mountedRef.current || testGenRef.current[chId] !== gen) return;
