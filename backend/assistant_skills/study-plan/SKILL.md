@@ -9,7 +9,7 @@ description: 制定7天复习计划或考前冲刺安排。当用户希望规划
 
 ## 执行步骤
 
-1. 盘点真实训练状态：并发调用 `get_due_reviews`、`get_weak_points_detail`、`get_score_trends` 与 `get_training_stats`；若用户提及目标岗位或特定领域，补充调用 `list_topics` 核对已启用领域。
+1. 盘点真实训练状态（全回合最多 3 轮、单轮最多并发 4 个工具）：在首轮查询并发调用 `get_due_reviews`、`get_weak_points_detail`、`get_score_trends` 与 `get_training_stats`；若用户提及目标岗位或特定领域，在下一轮补充 `list_topics` 核对已启用领域（切勿单轮并发超过 4 个工具）。
 2. 排序优先级与时间配比：遵循「SM-2 已到期薄弱点 > 反复出现的低分薄弱点 > 得分下滑领域 > 目标岗位增量主题」；如需每日时长分配、防疲劳节奏或 3 天极限冲刺压缩规则，再按需调用 `read_coach_guide(skill="study-plan", resource="references/schedule-heuristics.md")`。
 3. 生成分日行动表：按天列出 1–2 个主线任务，写清目标领域、具体知识点、建议时长与训练方式（到期复习、专项训练、知识卡片或 JD 备面），避免把所有薄弱点堆进同一天。
 4. 衔接起步动作：规划阶段默认只输出方案与 Day 1 最小起步动作；仅当用户明确要求立刻开练或跳转页面时，再调用 `start_interview` 或 `navigate`。

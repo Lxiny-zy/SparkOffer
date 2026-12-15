@@ -7,6 +7,12 @@ import threading
 from typing import Any, Literal
 
 TurnPurpose = Literal["general", "review_only", "action_handoff"]
+# TurnPurpose modes:
+# - "general": standard assistant turn (reads + at most one action or navigate handoff).
+# - "review_only": read-only review/analysis turn (denies non-read tools with READ_ONLY_TURN).
+# - "action_handoff": action-oriented turn sharing the single-handoff fence (reads + at most
+#   one action or navigate handoff; further non-read calls denied with WAITING_FOR_USER /
+#   DUPLICATE_NAVIGATION).
 ToolCategory = Literal["read", "navigate", "action"]
 
 VALID_TOOL_CATEGORIES: frozenset[str] = frozenset({"read", "navigate", "action"})
@@ -150,6 +156,14 @@ class PolicyContext:
 def _evaluate_policy_unlocked(ctx: PolicyContext, name: str, args: dict) -> PolicyDecision:
     category = tool_category(name)
 
+    if ctx.purpose not in ("general", "review_only", "action_handoff"):
+        return PolicyDecision(
+            allowed=False,
+            code="READ_ONLY_TURN",
+            message=f"未知的回合策略模式（{ctx.purpose!r}），已拒绝执行「{name}」（applied=false）。",
+            retryable=False,
+        )
+
     if ctx.purpose == "review_only" and category != "read":
         return PolicyDecision(
             allowed=False,
@@ -174,16 +188,27 @@ def _evaluate_policy_unlocked(ctx: PolicyContext, name: str, args: dict) -> Poli
             retryable=False,
         )
 
-    if (name == "navigate" or category == "navigate") and (ctx.navigated or ctx._reserved_navigate):
-        return PolicyDecision(
-            allowed=False,
-            code="DUPLICATE_NAVIGATION",
-            message=(
-                "本轮已经发起过一次页面导航，不能在同一轮中重复跳转（applied=false）。"
-                "请直接基于已发起的导航结果回复用户，不要再次调用 navigate。"
-            ),
-            retryable=False,
-        )
+    if ctx.navigated or ctx._reserved_navigate:
+        if name == "navigate" or category == "navigate":
+            return PolicyDecision(
+                allowed=False,
+                code="DUPLICATE_NAVIGATION",
+                message=(
+                    "本轮已经发起过一次页面导航，不能在同一轮中重复跳转（applied=false）。"
+                    "请直接基于已发起的导航结果回复用户，不要再次调用 navigate。"
+                ),
+                retryable=False,
+            )
+        if category != "read":
+            return PolicyDecision(
+                allowed=False,
+                code="WAITING_FOR_USER",
+                message=(
+                    f"本轮已发起页面导航，正在等待客户端完成跳转，同轮不能继续执行「{name}」（applied=false）。"
+                    "请不要在导航后继续调用写操作，直接基于已发起的导航结果回复用户。"
+                ),
+                retryable=False,
+            )
 
     return PolicyDecision(allowed=True)
 

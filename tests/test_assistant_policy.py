@@ -490,7 +490,7 @@ def test_stream_assistant_chat_blocks_second_start_interview_and_skips_extra_too
     assert len(model.inputs) == 2
     assert model.calls_with_tools == [True, False]
     assert any(
-        m.get("role") == "system" and m.get("content") == assistant.ASSISTANT_SUMMARY_PROMPT
+        m.get("role") == "system" and m.get("content") == assistant.ASSISTANT_HANDOFF_SUMMARY_PROMPT
         for m in model.inputs[1]
     )
 

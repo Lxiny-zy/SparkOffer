@@ -1,7 +1,9 @@
 """AI Assistant — floating helper that can chat and execute site actions."""
 from backend.config import settings
 import asyncio
+import contextlib
 import contextvars
+import inspect
 import json
 import logging
 import re
@@ -11,7 +13,14 @@ from typing import AsyncGenerator
 import weakref
 
 from backend.llm_provider import get_langchain_llm
-from backend.ai_runtime import AIDeadlineExceeded, bind_deadline, reset_deadline
+from backend.ai_runtime import (
+    AIDeadlineExceeded,
+    TurnBudget,
+    TurnBudgetExceeded,
+    bind_deadline,
+    reset_deadline,
+    turn_budget_scope,
+)
 from backend.context_assembler import resolve_input_budget, pack_tool_messages, ContextBudgetExceeded
 from backend.assistant_policy import (
     POLICY_ERROR_CODES,
@@ -90,6 +99,22 @@ IDLE_HEARTBEAT_SECONDS = 30
 ASSISTANT_HISTORY_LIMIT = 50
 
 from backend.prompts.assistant import ASSISTANT_SYSTEM_PROMPT as SYSTEM_PROMPT, ASSISTANT_SUMMARY_PROMPT
+
+ASSISTANT_HANDOFF_SUMMARY_PROMPT = (
+    "已向客户端发起操作交接请求，请根据已有查询结果向用户说明已发起的动作和当前进度，"
+    "不得声称尚未收到回执的操作已经执行完成。"
+)
+
+_SELF_CORRECTABLE_ERROR_CODES: frozenset[str] = frozenset({
+    "INVALID_TOOL_ARGS",
+    "invalid_arguments",
+    "invalid_skill",
+    "unknown_skill",
+    "invalid_resource",
+    "resource_not_found",
+    "invalid_offset",
+    "invalid_limit",
+})
 
 TOOLS = [
     {
@@ -328,13 +353,22 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "read_coach_guide",
-            "description": "按需读取内置教练方法指南（SKILL.md 或其 references/*.md 参考细则），用于制定学习计划、薄弱点根因诊断或简历深挖演练",
+            "description": (
+                "按需读取内置教练方法指南（SKILL.md 或其 references/*.md 参考细则），"
+                "覆盖学习计划（study-plan）、薄弱点诊断（weak-point-diagnosis）、"
+                "简历缺口补写（resume-drill-prep）、简历 Claim 压力追问（resume-claim-grill）、"
+                "JD 匹配分析（jd-evidence-match）、简历证据审计（resume-evidence-audit）"
+                "与 Offer 决策（offer-decision）"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "skill": {
                         "type": "string",
-                        "description": "指南名称（如 study-plan、weak-point-diagnosis、resume-drill-prep）",
+                        "description": (
+                            "指南名称（可选：study-plan、weak-point-diagnosis、resume-drill-prep、"
+                            "resume-claim-grill、jd-evidence-match、resume-evidence-audit、offer-decision）"
+                        ),
                     },
                     "resource": {
                         "type": "string",
@@ -441,7 +475,10 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         lines = []
         for s in sessions:
             topic_disp = s.get("topic_name") or _topic_label(s.get("topic"), names, "-")
-            line = f"- {s.get('created_at', '?')[:10]} | {s.get('mode', '?')} | {topic_disp}"
+            line = (
+                f"- {s.get('created_at', '?')[:10]} | {s.get('mode', '?')} "
+                f"| {topic_disp} | session_id={s.get('session_id', '?')}"
+            )
             if s.get("avg_score") is not None:
                 line += f" | 得分 {s['avg_score']}"
             lines.append(line)
@@ -955,13 +992,18 @@ def _build_active_tools(turn_purpose: TurnPurpose) -> list[dict]:
 
 
 async def _stream_assistant_chat_unlocked(
-    message: str, user_id: str, *, turn_purpose: TurnPurpose = "general"
+    message: str,
+    user_id: str,
+    *,
+    turn_purpose: TurnPurpose = "general",
+    turn_id: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """Stream SSE events for assistant chat with tool calling."""
     from backend.storage import assistant_turns
     from backend.storage.assistant_chats import load_history
     from backend.utils.request_context import get_run_id
 
+    effective_turn_id = turn_id or get_run_id()
     policy_ctx = PolicyContext(purpose=turn_purpose)
     context_ledger = TurnContextLedger(char_budget=TURN_RESOURCE_CHAR_BUDGET)
     prev_ledger = _turn_context_ledger.get()
@@ -990,7 +1032,7 @@ async def _stream_assistant_chat_unlocked(
             save_message(user_id, "user", message)
 
         final_content = ""
-        failures: set[str] = set()
+        failures: dict[str, tuple[str, str]] = {}
         successful_tools = 0
         pending_actions = False
         exhausted = False
@@ -1001,7 +1043,12 @@ async def _stream_assistant_chat_unlocked(
             summary_only = round_idx == MAX_TOOL_ROUNDS or policy_ctx.handoff_active
             current_messages = list(lc_messages)
             if summary_only:
-                current_messages.append({"role": "system", "content": ASSISTANT_SUMMARY_PROMPT})
+                summary_prompt = (
+                    ASSISTANT_HANDOFF_SUMMARY_PROMPT
+                    if policy_ctx.handoff_active
+                    else ASSISTANT_SUMMARY_PROMPT
+                )
+                current_messages.append({"role": "system", "content": summary_prompt})
             current_messages, budget_report = pack_tool_messages(
                 current_messages, [] if summary_only else active_tools, resolve_input_budget(),
             )
@@ -1009,45 +1056,54 @@ async def _stream_assistant_chat_unlocked(
             full_response = None
             has_tool_chunks = False
             streamed_content = ""
+            aiter = None
             try:
                 set_stage(f"assistant:llm:{round_idx + 1}")
                 model = llm if summary_only else llm_with_tools
                 aiter = model.astream(current_messages).__aiter__()
                 last_beat = time.monotonic()
-                async for kind, chunk in iter_chunks_with_idle(aiter, IDLE_HEARTBEAT_SECONDS):
-                    if kind == "idle":
-                        last_beat = time.monotonic()
-                        yield sse_event({"type": "ping"})
-                        continue
-                    full_response = chunk if full_response is None else full_response + chunk
-                    if getattr(chunk, "tool_call_chunks", None):
-                        has_tool_chunks = True
-                    reasoning = chunk_reasoning(chunk)
-                    if reasoning and time.monotonic() - last_beat >= 2.0:
-                        last_beat = time.monotonic()
-                        yield sse_event({"type": "ping"})
-                    token = chunk_text(chunk)
-                    if token and not has_tool_chunks:
-                        streamed_content += token
-                        last_beat = time.monotonic()
-                        yield sse_event({"type": "token", "content": token})
-                    elif not reasoning and time.monotonic() - last_beat >= IDLE_HEARTBEAT_SECONDS:
-                        # Some OpenAI-compatible gateways emit transport keepalive chunks
-                        # with neither visible text nor recognized reasoning fields, keeping
-                        # the upstream socket active so iter_chunks_with_idle never fires.
-                        last_beat = time.monotonic()
-                        yield sse_event({"type": "ping"})
-            except (ContextBudgetExceeded, AIDeadlineExceeded, asyncio.CancelledError):
+                async with contextlib.aclosing(
+                    iter_chunks_with_idle(aiter, IDLE_HEARTBEAT_SECONDS)
+                ) as chunk_stream:
+                    async for kind, chunk in chunk_stream:
+                        if kind == "idle":
+                            last_beat = time.monotonic()
+                            yield sse_event({"type": "ping"})
+                            continue
+                        full_response = chunk if full_response is None else full_response + chunk
+                        if getattr(chunk, "tool_call_chunks", None):
+                            has_tool_chunks = True
+                        reasoning = chunk_reasoning(chunk)
+                        if reasoning and time.monotonic() - last_beat >= 2.0:
+                            last_beat = time.monotonic()
+                            yield sse_event({"type": "ping"})
+                        token = chunk_text(chunk)
+                        if token and not has_tool_chunks:
+                            streamed_content += token
+                            last_beat = time.monotonic()
+                            yield sse_event({"type": "token", "content": token})
+                        elif not reasoning and time.monotonic() - last_beat >= IDLE_HEARTBEAT_SECONDS:
+                            # Some OpenAI-compatible gateways emit transport keepalive chunks
+                            # with neither visible text nor recognized reasoning fields, keeping
+                            # the upstream socket active so iter_chunks_with_idle never fires.
+                            last_beat = time.monotonic()
+                            yield sse_event({"type": "ping"})
+            except (ContextBudgetExceeded, AIDeadlineExceeded, TurnBudgetExceeded, asyncio.CancelledError):
                 raise
             except Exception as exc:
                 logger.error("Assistant LLM call failed (%s)", type(exc).__name__)
                 yield sse_error("AI 服务暂时不可用，请稍后重试")
                 yield sse_done(terminal="error", status="failed")
                 return
+            finally:
+                aclose = getattr(aiter, "aclose", None)
+                if aclose is not None:
+                    with contextlib.suppress(Exception):
+                        await aclose()
 
             tool_calls = getattr(full_response, "tool_calls", []) or []
             if summary_only and tool_calls:
-                if policy_ctx.handoff_active and round_idx < MAX_TOOL_ROUNDS:
+                if policy_ctx.handoff_active:
                     final_content = "已发起操作请求，请等待当前操作完成后再继续。"
                 else:
                     exhausted = True
@@ -1056,10 +1112,10 @@ async def _stream_assistant_chat_unlocked(
                 break
             if not tool_calls:
                 if getattr(full_response, "invalid_tool_calls", None):
-                    failures.add("invalid_tool_call")
+                    failures["__invalid_tool_call__"] = ("", "invalid_tool_call")
                 final_content = streamed_content
                 if not final_content:
-                    failures.add("empty_response")
+                    failures["__empty_response__"] = ("", "empty_response")
                     final_content = "未获得有效回答，请稍后重试。"
                     yield sse_event({"type": "token", "content": final_content})
                 break
@@ -1080,7 +1136,7 @@ async def _stream_assistant_chat_unlocked(
                 any(not isinstance(call_id, str) or not call_id.strip() for call_id in tool_call_ids)
                 or len(set(tool_call_ids)) != len(tool_call_ids)
             ):
-                failures.add("invalid_tool_call")
+                failures["__invalid_tool_call__"] = ("", "invalid_tool_call")
                 final_content = "模型返回了无效的工具调用，请重试。"
                 yield sse_event({"type": "token", "content": final_content})
                 break
@@ -1090,12 +1146,11 @@ async def _stream_assistant_chat_unlocked(
                     "name": tc["name"], "arguments": json.dumps(tc["args"], ensure_ascii=False),
                 }} for tc in tool_calls],
             })
-            turn_id = get_run_id()
             # Round-qualified IDs preserve separate attempts even when a provider
             # reuses its call ID in a later round.
             for tc in tool_calls:
                 tc["step_id"] = f"{round_idx + 1}:{tc['id']}"
-                assistant_turns.start_step(turn_id, user_id, tc["step_id"], tc["name"], tc["args"])
+                assistant_turns.start_step(effective_turn_id, user_id, tc["step_id"], tc["name"], tc["args"])
                 yield sse_event({"type": "tool_status", "tool": tc["name"], "call_id": tc["step_id"], "status": "running"})
             set_stage(f"assistant:tools:{round_idx + 1}")
             async def run_tool(tc):
@@ -1110,7 +1165,7 @@ async def _stream_assistant_chat_unlocked(
                 finally:
                     _turn_tool_call_id.set(prev_call_id)
                 duration = round((time.monotonic() - started) * 1000)
-                if not assistant_turns.complete_step(turn_id, user_id, tc["step_id"], result, duration):
+                if not assistant_turns.complete_step(effective_turn_id, user_id, tc["step_id"], result, duration):
                     raise LookupError("执行记录已清除")
                 return tc, result, duration
             pending = {asyncio.create_task(run_tool(tc)) for tc in tool_calls}
@@ -1126,12 +1181,18 @@ async def _stream_assistant_chat_unlocked(
                         identity = json.dumps([tc["name"], tc["args"]], sort_keys=True, ensure_ascii=False)
                         if result["ok"]:
                             successful_tools += 1
-                            failures.discard(identity)
+                            failures.pop(identity, None)
+                            for err_key in [
+                                k
+                                for k, (prev_name, err_code) in failures.items()
+                                if prev_name == tc["name"] and err_code in _SELF_CORRECTABLE_ERROR_CODES
+                            ]:
+                                failures.pop(err_key, None)
                         elif (
                             result.get("error") not in POLICY_ERROR_CODES
                             and result.get("error") != "RESOURCE_BUDGET_EXCEEDED"
                         ):
-                            failures.add(identity)
+                            failures[identity] = (tc["name"], str(result.get("error") or "tool_error"))
                         yield sse_event({"type": "tool_status", "tool": tc["name"], "call_id": tc["step_id"],
                                          "status": "completed" if result["ok"] else "failed", "error": result.get("error"), "duration_ms": duration})
                         if result["ok"] and "action" in result:
@@ -1148,13 +1209,17 @@ async def _stream_assistant_chat_unlocked(
         status = "completed"
         if exhausted:
             status = "budget_exhausted"
+        elif pending_actions:
+            status = "awaiting_action"
+            if failures:
+                note = "\n\n部分查询未完成，请稍后重试。"
+                final_content += note
+                yield sse_event({"type": "token", "content": note})
         elif failures:
             status = "partial" if successful_tools else "failed"
             note = "\n\n部分查询未完成，请稍后重试。" if successful_tools else "\n\n本轮查询未成功，请稍后重试。"
             final_content += note
             yield sse_event({"type": "token", "content": note})
-        elif pending_actions:
-            status = "awaiting_action"
         if final_content:
             save_message(user_id, "assistant", final_content)
         if message:
@@ -1166,10 +1231,9 @@ async def _stream_assistant_chat_unlocked(
         _turn_context_ledger.set(prev_ledger)
         if context_ledger.total_characters > 0 or context_ledger.budget_exceeded:
             try:
-                turn_id = get_run_id()
-                if turn_id:
+                if effective_turn_id:
                     assistant_turns.record_context_loads(
-                        turn_id, user_id, context_ledger.summary(),
+                        effective_turn_id, user_id, context_ledger.summary(),
                     )
             except Exception as exc:
                 logger.warning(
@@ -1186,28 +1250,51 @@ async def stream_assistant_chat(
     from backend.utils.request_context import get_run_id, set_run_id
     previous_run = get_run_id()
     deadline_token = bind_deadline(settings.ai_task_timeout_seconds)
+    cancel_event = threading.Event()
+    budget = TurnBudget(
+        max_model_calls=MAX_TOOL_ROUNDS + 1,
+        max_tool_calls=MAX_TOOL_ROUNDS * MAX_TOOLS_PER_ROUND,
+        cancel_event=cancel_event,
+    )
     turn_id = None
     status = "interrupted"
     try:
-        async with asyncio.timeout(settings.ai_task_timeout_seconds):
-            async with _get_assistant_turn_lock(user_id):
-                turn_id = assistant_turns.create(user_id)
-                set_run_id(turn_id)
-                yield sse_event({"type": "turn", "turn_id": turn_id})
-                turn_stream = (
-                    _stream_assistant_chat_unlocked(message, user_id)
-                    if turn_purpose == "general"
-                    else _stream_assistant_chat_unlocked(message, user_id, turn_purpose=turn_purpose)
-                )
-                async for event in turn_stream:
-                    if event.startswith("data: "):
-                        parsed = json.loads(event[6:])
-                        if parsed.get("type") == "done":
-                            status = parsed.get("status", "completed")
-                    yield event
+        with turn_budget_scope(budget):
+            async with asyncio.timeout(settings.ai_task_timeout_seconds):
+                async with _get_assistant_turn_lock(user_id):
+                    turn_id = assistant_turns.create(user_id)
+                    set_run_id(turn_id)
+                    yield sse_event({"type": "turn", "turn_id": turn_id})
+                    unlocked_kwargs: dict[str, object] = {}
+                    try:
+                        params = inspect.signature(_stream_assistant_chat_unlocked).parameters
+                        accepts_varkw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                        )
+                        if accepts_varkw or "turn_purpose" in params:
+                            unlocked_kwargs["turn_purpose"] = turn_purpose
+                        if accepts_varkw or "turn_id" in params:
+                            unlocked_kwargs["turn_id"] = turn_id
+                    except (TypeError, ValueError):
+                        if turn_purpose != "general":
+                            unlocked_kwargs["turn_purpose"] = turn_purpose
+                    turn_stream = _stream_assistant_chat_unlocked(
+                        message, user_id, **unlocked_kwargs,
+                    )
+                    async with contextlib.aclosing(turn_stream) as stream:
+                        async for event in stream:
+                            if event.startswith("data: "):
+                                parsed = json.loads(event[6:])
+                                if parsed.get("type") == "done":
+                                    status = parsed.get("status", "completed")
+                            yield event
     except ContextBudgetExceeded:
         status = "budget_exhausted"
         yield sse_error("当前输入或上下文过长，请缩短问题或清空历史后重试。")
+        yield sse_done(terminal="error", status=status)
+    except TurnBudgetExceeded as exc:
+        status = "interrupted" if exc.code == "TURN_CANCELLED" else "budget_exhausted"
+        yield sse_error(str(exc))
         yield sse_done(terminal="error", status=status)
     except AIDeadlineExceeded as exc:
         status = "timed_out"
@@ -1222,6 +1309,7 @@ async def stream_assistant_chat(
         yield sse_error("执行记录已清除，本轮已停止。")
         yield sse_done(terminal="error", status="failed")
     finally:
+        cancel_event.set()
         if turn_id:
             assistant_turns.finish(turn_id, user_id, status)
         set_run_id(previous_run)

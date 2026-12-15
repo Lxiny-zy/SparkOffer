@@ -590,7 +590,7 @@ def read_coach_guide(
     if skill_dir_resolved == resolved_root or not skill_dir_resolved.is_relative_to(resolved_root):
         raise SkillGuideError("invalid_skill", "指南目录不在允许的根目录内。")
 
-    if resource is None:
+    if resource is None or (isinstance(resource, str) and resource.strip() in ("", "SKILL.md")):
         target = meta.path.resolve()
         if not target.is_relative_to(skill_dir_resolved) or not target.is_file():
             raise SkillGuideError("resource_not_found", "指南主文档 SKILL.md 不存在或路径无效。")

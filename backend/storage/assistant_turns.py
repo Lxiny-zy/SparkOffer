@@ -1,5 +1,6 @@
 """Owned assistant execution records. Clearing history fences late writes."""
 
+from datetime import datetime, timedelta, timezone
 import json
 import time
 import uuid
@@ -22,8 +23,9 @@ def ensure_tables():
     CREATE TABLE IF NOT EXISTS assistant_turns (
       turn_id TEXT PRIMARY KEY,user_id TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'running',
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,finished_at TEXT,
-      context_loads TEXT DEFAULT '{}');
+      context_loads TEXT NOT NULL DEFAULT '{}');
     CREATE INDEX IF NOT EXISTS idx_assistant_turns_owner ON assistant_turns(user_id,created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_assistant_turns_created ON assistant_turns(created_at);
     CREATE TABLE IF NOT EXISTS assistant_steps (
       turn_id TEXT NOT NULL,step_id TEXT NOT NULL,tool TEXT NOT NULL,effect TEXT NOT NULL,
       arguments TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'running',result TEXT,
@@ -37,7 +39,12 @@ def ensure_tables():
     if "context_loads" not in cols:
         with write_tx(conn):
             conn.execute(
-                "ALTER TABLE assistant_turns ADD COLUMN context_loads TEXT DEFAULT '{}'"
+                "ALTER TABLE assistant_turns ADD COLUMN context_loads TEXT NOT NULL DEFAULT '{}'"
+            )
+    else:
+        with write_tx(conn):
+            conn.execute(
+                "UPDATE assistant_turns SET context_loads='{}' WHERE context_loads IS NULL"
             )
 
 
@@ -71,10 +78,13 @@ def summarize_context_loads(days: int = 7) -> dict:
     """Aggregate pure-metadata context load stats across recent assistant turns."""
     window_days = max(1, int(days))
     cutoff = f"-{window_days} days"
+    cutoff_utc = (
+        datetime.now(timezone.utc) - timedelta(days=window_days + 1)
+    ).strftime("%Y-%m-%d %H:%M:%S")
     rows = get_db().execute(
         """SELECT context_loads FROM assistant_turns
-           WHERE julianday(created_at) >= julianday('now', ?)""",
-        (cutoff,),
+           WHERE created_at >= ? AND julianday(created_at) >= julianday('now', ?)""",
+        (cutoff_utc, cutoff),
     ).fetchall()
 
     turns_total = len(rows)
@@ -259,13 +269,15 @@ def detail(turn_id, user_id):
 
 
 def list_recent(user_id):
-    return [
-        dict(r)
-        for r in get_db().execute(
-            "SELECT * FROM assistant_turns WHERE user_id=? ORDER BY created_at DESC,rowid DESC LIMIT 10",
-            (user_id,),
-        )
-    ]
+    out = []
+    for r in get_db().execute(
+        "SELECT * FROM assistant_turns WHERE user_id=? ORDER BY created_at DESC,rowid DESC LIMIT 10",
+        (user_id,),
+    ):
+        item = dict(r)
+        item["context_loads"] = _parse_context_loads(item.get("context_loads"))
+        out.append(item)
+    return out
 
 
 def retry_arguments(turn_id, step_id, user_id):

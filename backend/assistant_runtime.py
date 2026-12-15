@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import ConfigDict, Field, ValidationError, create_model
+from pydantic import ConfigDict, Field, ValidationError, create_model, model_validator
+
+from backend.ai_runtime import TurnBudgetExceeded, get_active_turn_budget
 
 from backend.assistant_policy import (
     PolicyContext,
@@ -29,16 +31,42 @@ def build_tool_validators(tools: list[dict]) -> dict:
         fn = item["function"]
         schema = fn["parameters"]
         fields = {}
-        for name, spec in schema.get("properties", {}).items():
-            kind = {"string": str, "boolean": bool}[spec["type"]]
+        props = schema.get("properties", {})
+        required_set = set(schema.get("required", []))
+        optional_str_fields = frozenset(
+            name
+            for name, spec in props.items()
+            if spec.get("type") == "string" and name not in required_set
+        )
+        for name, spec in props.items():
+            kind = {"string": str, "boolean": bool, "integer": int}[spec["type"]]
             if "enum" in spec:
                 kind = Literal[tuple(spec["enum"])]
-            required = name in schema.get("required", [])
+            required = name in required_set
             options = {"min_length": 1, "max_length": 4096} if spec["type"] == "string" and "enum" not in spec else {}
             fields[name] = (kind if required else kind | None, Field(... if required else None, **options))
+
+        validators_ns: dict[str, Any] = {}
+        if optional_str_fields:
+            @model_validator(mode="before")
+            @classmethod
+            def _normalize_empty_optional_strings(cls, data: Any, _opt=optional_str_fields) -> Any:
+                if not isinstance(data, dict):
+                    return data
+                updated = None
+                for key in _opt:
+                    if key in data and isinstance(data[key], str) and not data[key].strip():
+                        if updated is None:
+                            updated = dict(data)
+                        updated[key] = None
+                return updated if updated is not None else data
+
+            validators_ns["_normalize_empty_optional_strings"] = _normalize_empty_optional_strings
+
         validators[fn["name"]] = create_model(
             fn["name"] + "Arguments",
             __config__=ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True),
+            __validators__=validators_ns or None,
             **fields,
         )
     return validators
@@ -123,6 +151,17 @@ async def execute_checked(
         decision, reservation = policy_ctx.try_acquire(name, args)
         if not decision.allowed:
             return policy_error_payload(decision)
+
+    tb = get_active_turn_budget()
+    if tb is not None:
+        try:
+            tb.check_and_record_tool_call(name)
+        except TurnBudgetExceeded as exc:
+            if policy_ctx is not None and reservation is not None:
+                policy_ctx.release(reservation)
+            if exc.code == "TURN_CANCELLED":
+                raise
+            return tool_error(exc.code, str(exc), retryable=False)
 
     committed = False
     try:

@@ -2,6 +2,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from backend.assistant_policy import TurnPurpose
 from backend.auth import get_current_user
 
 router = APIRouter(prefix="/api")
@@ -85,6 +86,7 @@ class AssistantChatRequest(BaseModel):
     messages: list[AssistantHistoryMessage] = Field(
         default_factory=list, max_length=200,
     )
+    turn_purpose: TurnPurpose = "general"
 
     @field_validator("message")
     @classmethod
@@ -117,7 +119,9 @@ async def assistant_chat(
     if message is None:
         message = req.messages[-1].content
 
-    return streaming_response(stream_assistant_chat(message, user_id))
+    return streaming_response(
+        stream_assistant_chat(message, user_id, turn_purpose=req.turn_purpose)
+    )
 
 
 @router.get("/assistant/history")
