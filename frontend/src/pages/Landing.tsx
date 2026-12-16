@@ -2,8 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, RefObject } from "react";
 import { useNavigate } from "react-router-dom";
 import {
-  Sun, Moon, ArrowRight, ArrowDown, Target, FileText, BriefcaseBusiness,
-  MessageSquare, Code2, Brain, Radar, ChartLine, GitFork, User, Flame,
+  Sun, Moon, ArrowRight, ArrowDown, Compass, Radar, ChartLine, GitFork, User, Flame,
   BarChart3, BookOpen, ShieldCheck, RotateCcw, Heart,
 } from "lucide-react";
 import CatAvatar from "@/components/CatAvatar";
@@ -13,6 +12,10 @@ import {
   CoachSkillsShowcase,
   EngineeringSection,
 } from "@/features/landing/LandingShowcase";
+import {
+  InteractiveScenesExplorer,
+  ArchitectureBlueprint,
+} from "@/features/landing/LandingExtraSections";
 import { safeStorageGet, safeStorageSet, scrollToElement } from "@/lib/utils";
 
 /* ─────────────────────────────────────────────────────────────
@@ -79,16 +82,6 @@ const LAYER_OUTPUT = {
   name: "融合出题",
   desc: "三层上下文融合后进入对应引擎 —— 简历面试由 LangGraph 状态机驱动，专项与岗位训练走异步流水线；命中你的薄弱点，引用你的知识库，避开你刚练过的题。",
 };
-
-/* ── 六种训练场景（与产品内命名一致：Home 四模式 + 算法/问答两个竞技场）── */
-const SCENES = [
-  { icon: Target, tag: "精准打击", title: "弱点狙击站", desc: "选定领域走异步出题流水线，前几题精准命中历史薄弱点并按掌握度动态配难；支持流式逐题预览、按稳定题号原地修复与零 LLM 准备回放。" },
-  { icon: FileText, tag: "状态机模拟", title: "实战模拟场", desc: "简历面试由 LangGraph 状态机驱动（自我介绍、技术问答、项目深挖、反问收尾），围绕 5 类 Claim 逐层核验，连续 2 轮无新证据自动止损切换。" },
-  { icon: BriefcaseBusiness, tag: "定向突破", title: "岗位特训营", desc: "贴入目标岗位 JD，硬性门槛独立单列，缺口拆分为表达、证据不足与真实缺口三层并输出四档定性结论，联动简历与知识库生成定制考题。" },
-  { icon: Brain, tag: "散落 / 聚合", title: "知识训练场", desc: "支持按领域散落抽卡与基于简历锚点的全库聚合出卡；严格基于知识库原文生成，缺口可显式 AI 补写进独立笔记，并接入 SM-2 到期复习。" },
-  { icon: Code2, tag: "错题闭环", title: "算法竞技场", desc: "刷题收藏、错题回顾、AI 解题陪练 —— 反复出错的题自动进入高频复习队列，与助手检索工具打通。" },
-  { icon: MessageSquare, tag: "知识回流", title: "问答演练场", desc: "自由追问任意技术点；好答案一键沉淀为知识卡片，回流进你的知识库覆盖层参与后续出题。" },
-];
 
 /* ── 可观测成长 ── */
 const OBSERVABILITY = [
@@ -371,8 +364,9 @@ export default function Landing() {
         <nav className="hidden md:flex items-center gap-5 lg:gap-7" aria-label="页面导航">
           {[
             { id: "loop", label: "闭环" },
-            { id: "showcase", label: "交互预览" },
+            { id: "showcase", label: "页内预览" },
             { id: "skills", label: "教练技能" },
+            { id: "architecture", label: "架构蓝图" },
             { id: "engineering", label: "工程底座" },
           ].map((item) => (
             <button
@@ -385,7 +379,15 @@ export default function Landing() {
             </button>
           ))}
         </nav>
-        <div className="flex items-center gap-4 shrink-0">
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={() => navigate("/demo")}
+            className="sig-btn sig-mono text-[11.5px] py-1.5 px-3 cursor-pointer"
+          >
+            <Compass size={13} className="text-[color:var(--sig-accent)]" aria-hidden="true" />
+            Demo 展厅
+          </button>
           <button type="button" onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))} className="sig-iconbtn" aria-label="toggle theme">
             {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
           </button>
@@ -416,16 +418,24 @@ export default function Landing() {
               不是一次性问答，而是跨会话的训练闭环 —— 作答、评估、画像更新、复习调度自动完成。
               你练得越多，AI 越懂你；下一道题，永远来自你此刻真实的薄弱点。
             </p>
-            <div className="sig-rise mt-10 flex flex-col sm:flex-row items-stretch sm:items-center gap-3" style={{ animationDelay: "0.45s" }}>
-              <button data-magnetic onClick={() => navigate("/login")} className="sig-cta btn-sheen magnetic justify-center">
+            <div className="sig-rise mt-10 flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-3" style={{ animationDelay: "0.45s" }}>
+              <button type="button" data-magnetic onClick={() => navigate("/login")} className="sig-cta btn-sheen magnetic justify-center cursor-pointer">
                 立即开始训练 <ArrowRight size={16} />
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate("/demo")}
+                className="sig-cta-ghost justify-center cursor-pointer border-[color:var(--sig-accent)]"
+              >
+                <Compass size={15} className="text-[color:var(--sig-accent)]" aria-hidden="true" />
+                进入 Demo 展厅 <ArrowRight size={14} />
               </button>
               <button
                 type="button"
                 onClick={() => scrollToElement(document.getElementById("showcase"))}
                 className="sig-cta-ghost justify-center cursor-pointer"
               >
-                免登录交互预览 <ArrowDown size={15} />
+                页内快速预览 <ArrowDown size={15} />
               </button>
             </div>
           </div>
@@ -500,15 +510,24 @@ export default function Landing() {
 
       {/* Interactive sandbox — zero-backend static snapshot */}
       <section id="showcase" className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
-        <div className="sig-reveal flex items-end justify-between mb-4">
+        <div className="sig-reveal flex flex-wrap items-end justify-between gap-4 mb-4">
           <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">免登录，先看核心体验<span className="sig-accent-c">.</span></h2>
-          <span className="sig-kicker hidden md:block">交互预览 / Sandbox</span>
+          <button
+            type="button"
+            onClick={() => navigate("/demo")}
+            className="sig-btn sig-mono text-[12px] cursor-pointer"
+          >
+            打开完整 6 展台 Demo 展厅 (/demo) <ArrowRight size={14} aria-hidden="true" />
+          </button>
         </div>
         <p className="sig-reveal max-w-2xl mb-10 text-sm md:text-[15px] leading-relaxed text-[color:var(--sig-dim)]" style={{ transitionDelay: "80ms" }}>
-          用脱敏示例快照直接点开 SparkOffer 最具代表性的三条交互链路：岗位三层缺口拆解、5 类 Claim 压力追问止损、以及零 LLM 物化回放与证据质疑。
+          用脱敏示例快照直接点开最具代表性的三条交互链路；想体验完整自路由侧边栏工作台（含知识卡片翻面、掌握度雷达与 2C2G 运维诊断），可一键进入独立 Demo 展厅。
         </p>
         <div className="sig-reveal" style={{ transitionDelay: "140ms" }}>
-          <InteractiveSandbox onTryLogin={() => navigate("/login")} />
+          <InteractiveSandbox
+            onTryLogin={() => navigate("/login")}
+            onOpenDemo={(subPath) => navigate(subPath)}
+          />
         </div>
       </section>
 
@@ -530,32 +549,34 @@ export default function Landing() {
 
       <div className="sig-hr" />
 
-      {/* Training scenes — index list */}
+      {/* Training scenes — interactive expandable blueprint index */}
       <section className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
-        <div className="sig-reveal flex items-end justify-between mb-10">
+        <div className="sig-reveal flex items-end justify-between mb-4">
           <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">六种训练场景<span className="sig-accent-c">.</span></h2>
-          <span className="sig-kicker hidden md:block">场景 / Arenas</span>
+          <span className="sig-kicker hidden md:block">点击展开蓝图 / Arenas</span>
         </div>
-        <div className="sig-reveal sig-hr" />
-        {SCENES.map((f, i) => {
-          const Icon = f.icon;
-          return (
-            <div key={f.title} className="sig-reveal" style={{ transitionDelay: `${i * 60}ms` }}>
-              <div className="sig-row group flex items-center gap-5 md:gap-10 py-7 md:py-8 cursor-default">
-                <span className="sig-row-num sig-num text-sm md:text-base text-[color:var(--sig-faint)] w-10 shrink-0">
-                  {String(i + 1).padStart(2, "0")}
-                </span>
-                <div className="flex-1 min-w-0">
-                  <h3 className="text-lg md:text-2xl font-semibold tracking-[-0.01em]">{f.title}</h3>
-                  <p className="mt-1.5 text-[13.5px] md:text-sm text-[color:var(--sig-dim)] max-w-xl leading-relaxed">{f.desc}</p>
-                </div>
-                <span className="sig-kicker hidden lg:block shrink-0">{f.tag}</span>
-                <Icon size={22} className="shrink-0 text-[color:var(--sig-faint)] group-hover:text-[color:var(--sig-accent)] transition-colors" />
-              </div>
-              <div className="sig-hr" />
-            </div>
-          );
-        })}
+        <p className="sig-reveal max-w-2xl mb-10 text-sm md:text-[15px] leading-relaxed text-[color:var(--sig-dim)]" style={{ transitionDelay: "80ms" }}>
+          点击任意场景展开输入源、执行引擎与闭环产出，并可直接跳转到 Demo 展厅的对应子路由。
+        </p>
+        <div className="sig-reveal" style={{ transitionDelay: "140ms" }}>
+          <InteractiveScenesExplorer onOpenDemo={(subPath) => navigate(subPath)} />
+        </div>
+      </section>
+
+      <div className="sig-hr" />
+
+      {/* Architecture blueprint */}
+      <section id="architecture" className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+        <div className="sig-reveal flex items-end justify-between mb-4">
+          <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">五层全链路工程蓝图<span className="sig-accent-c">.</span></h2>
+          <span className="sig-kicker hidden md:block">架构透明 / Architecture</span>
+        </div>
+        <p className="sig-reveal max-w-2xl mb-10 text-sm md:text-[15px] leading-relaxed text-[color:var(--sig-dim)]" style={{ transitionDelay: "80ms" }}>
+          从反代安全接入、受限 Agent 编排到混合检索、双 Outbox 崩溃恢复与 2C2G 零依赖诊断，每一层边界清晰可查。
+        </p>
+        <div className="sig-reveal" style={{ transitionDelay: "140ms" }}>
+          <ArchitectureBlueprint onOpenDemo={(subPath) => navigate(subPath)} />
+        </div>
       </section>
 
       <div className="sig-hr" />
@@ -642,9 +663,13 @@ export default function Landing() {
           <br />
           <span className="sig-accent-c">holder</span> 了吗？
         </h2>
-        <div className="sig-reveal mt-12 flex justify-center" style={{ transitionDelay: "160ms" }}>
-          <button data-magnetic onClick={() => navigate("/login")} className="sig-cta btn-sheen magnetic">
+        <div className="sig-reveal mt-12 flex flex-wrap justify-center gap-3" style={{ transitionDelay: "160ms" }}>
+          <button type="button" data-magnetic onClick={() => navigate("/login")} className="sig-cta btn-sheen magnetic cursor-pointer">
             免费开始 <ArrowRight size={16} />
+          </button>
+          <button type="button" onClick={() => navigate("/demo")} className="sig-cta-ghost cursor-pointer">
+            <Compass size={15} className="text-[color:var(--sig-accent)]" aria-hidden="true" />
+            免登录逛 Demo 展厅 <ArrowRight size={15} />
           </button>
         </div>
       </section>

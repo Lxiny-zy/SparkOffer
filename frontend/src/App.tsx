@@ -11,9 +11,10 @@ import PointerFX from "./components/PointerFX";
 import ErrorBoundary from "./components/ErrorBoundary";
 import "./workspace.css";
 
-// Lazy-loaded pages — including public Landing / Login & signed-in Welcome
+// Lazy-loaded pages — including public Landing / Login / DemoShowroom & signed-in Welcome
 const Landing = lazy(() => import("./pages/Landing"));
 const Login = lazy(() => import("./pages/Login"));
+const DemoShowroom = lazy(() => import("./pages/DemoShowroom"));
 const Welcome = lazy(() => import("./pages/Welcome"));
 const Home = lazy(() => import("./pages/Home"));
 const Interview = lazy(() => import("./pages/Interview"));
@@ -49,6 +50,14 @@ function AppBootScreen() {
 function AppRoutes() {
   const { token, loading } = useAuth();
   const location = useLocation();
+
+  if (location.pathname === "/demo" || location.pathname.startsWith("/demo/")) {
+    return (
+      <Suspense fallback={<AppBootScreen />}>
+        <DemoShowroom />
+      </Suspense>
+    );
+  }
 
   if (location.pathname === "/login") {
     if (loading) return <AppBootScreen />;

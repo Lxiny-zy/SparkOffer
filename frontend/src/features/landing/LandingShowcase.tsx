@@ -347,7 +347,13 @@ function handleRovingKeyDown<T extends string>(
   }
 }
 
-export function InteractiveSandbox({ onTryLogin }: { onTryLogin: () => void }) {
+export function InteractiveSandbox({
+  onTryLogin,
+  onOpenDemo,
+}: {
+  onTryLogin: () => void;
+  onOpenDemo?: (path: string) => void;
+}) {
   const [activeTab, setActiveTab] = useState<SandboxTabId>("jd");
   const [gapFilter, setGapFilter] = useState<GapCategory>("all");
   const [stopLossShown, setStopLossShown] = useState(false);
@@ -562,15 +568,26 @@ export function InteractiveSandbox({ onTryLogin }: { onTryLogin: () => void }) {
             {/* Footer CTA */}
             <div className="pt-4 border-t border-[color:var(--sig-line)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <span className="text-[12px] text-[color:var(--sig-dim)]">
-                登录后在「岗位特训营」贴入真实 JD，并自动联动简历与知识库生成 10 道定制考题。
+                可进入完整展台查看 10 道定制考题与准备回放，或登录后分析真实 JD。
               </span>
-              <button
-                type="button"
-                onClick={onTryLogin}
-                className="sig-btn sig-btn-accent sig-mono text-[12px] uppercase tracking-[0.08em] self-start sm:self-auto"
-              >
-                登录后分析我的真实 JD <ArrowRight size={14} aria-hidden="true" />
-              </button>
+              <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                {onOpenDemo && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenDemo("/demo/job-prep")}
+                    className="sig-btn sig-mono text-[12px] cursor-pointer"
+                  >
+                    进入岗位特训展台 <ArrowRight size={13} aria-hidden="true" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onTryLogin}
+                  className="sig-btn sig-btn-accent sig-mono text-[12px] uppercase tracking-[0.08em] cursor-pointer"
+                >
+                  登录后分析我的真实 JD <ArrowRight size={14} aria-hidden="true" />
+                </button>
+              </div>
             </div>
           </div>
         )}

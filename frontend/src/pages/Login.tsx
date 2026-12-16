@@ -156,10 +156,15 @@ export default function Login() {
 
       {/* Header */}
       <header className="relative z-10 mx-auto w-full max-w-[1200px] px-6 md:px-8 h-16 flex items-center justify-between">
-        <button type="button" onClick={() => navigate("/")} className="sig-navlink sig-mono text-[12.5px] uppercase tracking-[0.14em] flex items-center gap-2 group">
-          <ArrowLeft size={14} className="transition-transform duration-300 group-hover:-translate-x-1" />
-          返回首页
-        </button>
+        <div className="flex items-center gap-5">
+          <button type="button" onClick={() => navigate("/")} className="sig-navlink sig-mono text-[12.5px] uppercase tracking-[0.14em] flex items-center gap-2 group cursor-pointer">
+            <ArrowLeft size={14} className="transition-transform duration-300 group-hover:-translate-x-1" />
+            返回首页
+          </button>
+          <button type="button" onClick={() => navigate("/demo")} className="sig-navlink sig-mono text-[12.5px] uppercase tracking-[0.14em] text-[color:var(--sig-accent)] cursor-pointer">
+            Demo 展厅
+          </button>
+        </div>
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -321,6 +326,16 @@ export default function Login() {
                   </div>
                 </div>
               )}
+              <div className="mt-5 pt-4 border-t border-[color:var(--sig-line)] flex items-center justify-between gap-3">
+                <span className="text-[12px] text-[color:var(--sig-dim)]">没有账号？免登录体验全套界面</span>
+                <button
+                  type="button"
+                  onClick={() => navigate("/demo")}
+                  className="sig-btn sig-mono text-[11.5px] py-1.5 px-3 cursor-pointer"
+                >
+                  进入 Demo 展厅 <ArrowRight size={13} aria-hidden="true" />
+                </button>
+              </div>
             </div>
 
             <p className="sig-kicker mt-6 text-center">本地优先 · 数据归你 · Built with Claude</p>

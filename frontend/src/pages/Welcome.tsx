@@ -6,6 +6,7 @@ import {
   BookOpen,
   BriefcaseBusiness,
   CalendarDays,
+  Compass,
   FileText,
   LayoutDashboard,
   Loader2,
@@ -126,6 +127,7 @@ export default function Welcome() {
               {resume
                 ? <Link to={`/interview/${resume.session_id}`} className="welcome-ghost"><Play size={15} aria-hidden="true" />继续上次训练</Link>
                 : <Link to="/training" className="welcome-ghost"><Play size={15} aria-hidden="true" />自由训练</Link>}
+              <Link to="/demo" className="welcome-ghost"><Compass size={15} aria-hidden="true" />Demo 展厅</Link>
             </div>
           </div>
           <div data-spotlight className="welcome-mascot spotlight"><CatCompanion size={168} mood={allDone ? "happy" : "curious"} label="摸摸小鱼" /></div>
