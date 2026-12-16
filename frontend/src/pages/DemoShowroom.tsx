@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import type { LucideIcon } from "lucide-react";
 import {
   ArrowLeft,
@@ -318,10 +318,30 @@ export default function DemoShowroom() {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [mobileOpen]);
 
-  const currentIdx = SHOWROOM_ROOMS.findIndex(
-    (r) => location.pathname === r.path || location.pathname.startsWith(`${r.path}/`),
-  );
+  const normalizedPath = location.pathname.replace(/\/+$/, "") || "/demo";
+  const currentIdx = SHOWROOM_ROOMS.findIndex((r) => normalizedPath === r.path);
   const currentRoom = currentIdx >= 0 ? SHOWROOM_ROOMS[currentIdx] : null;
+
+  const renderActiveView = () => {
+    switch (normalizedPath) {
+      case "/demo":
+        return <ShowroomOverview />;
+      case "/demo/job-prep":
+        return <DemoJobPrepRoom />;
+      case "/demo/interview":
+        return <DemoInterviewRoom />;
+      case "/demo/knowledge":
+        return <DemoKnowledgeRoom />;
+      case "/demo/profile":
+        return <DemoProfileRoom />;
+      case "/demo/assistant":
+        return <DemoAssistantRoom />;
+      case "/demo/diagnostics":
+        return <DemoDiagnosticsRoom />;
+      default:
+        return <Navigate to="/demo" replace />;
+    }
+  };
   const prevRoom = currentIdx > 0 ? SHOWROOM_ROOMS[currentIdx - 1] : null;
   const nextRoom =
     currentIdx >= 0 && currentIdx < SHOWROOM_ROOMS.length - 1
@@ -702,18 +722,9 @@ export default function DemoShowroom() {
           ref={mainScrollRef}
           className="sig-app-content relative z-[1] flex-1 overflow-y-auto flex flex-col min-h-0"
         >
-          <div key={location.pathname} className="sig-page-enter flex-1">
+          <div key={normalizedPath} className="sig-page-enter flex-1">
             <Suspense fallback={<RoomLoadingFallback />}>
-              <Routes>
-                <Route index element={<ShowroomOverview />} />
-                <Route path="job-prep" element={<DemoJobPrepRoom />} />
-                <Route path="interview" element={<DemoInterviewRoom />} />
-                <Route path="knowledge" element={<DemoKnowledgeRoom />} />
-                <Route path="profile" element={<DemoProfileRoom />} />
-                <Route path="assistant" element={<DemoAssistantRoom />} />
-                <Route path="diagnostics" element={<DemoDiagnosticsRoom />} />
-                <Route path="*" element={<Navigate to="/demo" replace />} />
-              </Routes>
+              {renderActiveView()}
             </Suspense>
           </div>
 
