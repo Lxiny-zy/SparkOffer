@@ -8,6 +8,11 @@ import {
 } from "lucide-react";
 import CatAvatar from "@/components/CatAvatar";
 import GeometricNetwork from "@/components/GeometricNetwork";
+import {
+  InteractiveSandbox,
+  CoachSkillsShowcase,
+  EngineeringSection,
+} from "@/features/landing/LandingShowcase";
 import { safeStorageGet, safeStorageSet, scrollToElement } from "@/lib/utils";
 
 /* ─────────────────────────────────────────────────────────────
@@ -19,16 +24,16 @@ import { safeStorageGet, safeStorageSet, scrollToElement } from "@/lib/utils";
    ───────────────────────────────────────────────────────────── */
 
 const SPECS = [
-  { k: "知识增强", v: "RAG" },
-  { k: "长期画像", v: "Mem0" },
-  { k: "复习调度", v: "SM-2" },
-  { k: "面试状态机", v: "LangGraph" },
+  { k: "Hybrid RAG", v: "Qdrant+BM25" },
+  { k: "长期画像", v: "Mem0 风格" },
+  { k: "教练技能", v: "7 Skills" },
+  { k: "自动化契约", v: "1,843" },
 ];
 
 const TICKER = [
-  "三层上下文融合", "Mem0 画像合并", "SM-2 间隔复习", "RAG 知识检索",
-  "LangGraph 状态机", "增量向量索引", "确定性掌握度", "错题热区",
-  "多路召回 RRF", "语义去重",
+  "三层上下文融合", "Mem0 风格画像合并", "SM-2 间隔复习", "Dense + BM25 RRF",
+  "7 个内置教练技能", "5 类 Claim 压力追问", "三层 JD 缺口拆解", "幂等租约与零 LLM 回放",
+  "Shared-Seed Copy-on-Write", "Qdrant on-disk + int8", "证据分离与用户质疑", "1,843 项自动化契约",
 ];
 
 /* ── 闭环节点 ── */
@@ -60,7 +65,7 @@ const LAYERS = [
   },
   {
     tag: "LAYER 2", name: "领域掌握度",
-    desc: "0-100 掌握度走确定性算法（难度/5 × 得分/10 加权），不靠 LLM 主观分。掌握度决定难度带：概念辨析、场景应用、系统设计。",
+    desc: "评分输入来自 LLM 评估，0-100 掌握度更新走确定性算法（难度/5 × 得分/10 加权）。掌握度决定难度带：概念辨析、场景应用、系统设计。",
     src: ["掌握度算法", "历史薄弱点", "SM-2 到期项"],
   },
   {
@@ -72,17 +77,17 @@ const LAYERS = [
 
 const LAYER_OUTPUT = {
   name: "融合出题",
-  desc: "三层上下文注入 LangGraph 工作流 —— 生成 10 道只属于你的题：命中你的薄弱点，引用你的知识库，避开你刚练过的。",
+  desc: "三层上下文融合后进入对应引擎 —— 简历面试由 LangGraph 状态机驱动，专项与岗位训练走异步流水线；命中你的薄弱点，引用你的知识库，避开你刚练过的题。",
 };
 
 /* ── 六种训练场景（与产品内命名一致：Home 四模式 + 算法/问答两个竞技场）── */
 const SCENES = [
-  { icon: Target, tag: "精准打击", title: "弱点狙击站", desc: "选一个领域集中训练，AI 根据你的回答动态调整难度。前几题精准命中历史薄弱点，掌握度越高题越难。" },
-  { icon: FileText, tag: "沉浸体验", title: "实战模拟场", desc: "AI 读取你的简历，模拟真实面试官。自我介绍、技术问题、项目深挖、反问收尾，完整走一遍面试流程。" },
-  { icon: BriefcaseBusiness, tag: "定向突破", title: "岗位特训营", desc: "贴入目标岗位 JD，AI 拆解岗位重点，结合简历生成高概率问题和岗位匹配复盘。" },
-  { icon: Brain, tag: "记忆强化", title: "知识训练场", desc: "AI 把知识库拆成记忆卡片，正反翻面强化记忆，三档深度循序渐进，配合 SM-2 到期复习。" },
-  { icon: Code2, tag: "错题闭环", title: "算法竞技场", desc: "刷题收藏、错题回顾、AI 解题陪练 —— 反复出错的题自动进入高频复习队列。" },
-  { icon: MessageSquare, tag: "知识回流", title: "问答演练场", desc: "自由追问任意技术点；好答案一键沉淀为知识卡片，回流进你的知识库参与下次出题。" },
+  { icon: Target, tag: "精准打击", title: "弱点狙击站", desc: "选定领域走异步出题流水线，前几题精准命中历史薄弱点并按掌握度动态配难；支持流式逐题预览、按稳定题号原地修复与零 LLM 准备回放。" },
+  { icon: FileText, tag: "状态机模拟", title: "实战模拟场", desc: "简历面试由 LangGraph 状态机驱动（自我介绍、技术问答、项目深挖、反问收尾），围绕 5 类 Claim 逐层核验，连续 2 轮无新证据自动止损切换。" },
+  { icon: BriefcaseBusiness, tag: "定向突破", title: "岗位特训营", desc: "贴入目标岗位 JD，硬性门槛独立单列，缺口拆分为表达、证据不足与真实缺口三层并输出四档定性结论，联动简历与知识库生成定制考题。" },
+  { icon: Brain, tag: "散落 / 聚合", title: "知识训练场", desc: "支持按领域散落抽卡与基于简历锚点的全库聚合出卡；严格基于知识库原文生成，缺口可显式 AI 补写进独立笔记，并接入 SM-2 到期复习。" },
+  { icon: Code2, tag: "错题闭环", title: "算法竞技场", desc: "刷题收藏、错题回顾、AI 解题陪练 —— 反复出错的题自动进入高频复习队列，与助手检索工具打通。" },
+  { icon: MessageSquare, tag: "知识回流", title: "问答演练场", desc: "自由追问任意技术点；好答案一键沉淀为知识卡片，回流进你的知识库覆盖层参与后续出题。" },
 ];
 
 /* ── 可观测成长 ── */
@@ -301,7 +306,7 @@ function ContextStack() {
         >
           <div className="flex items-baseline justify-between gap-4">
             <span className="text-sm md:text-[15px] font-semibold tracking-[-0.01em]">{LAYER_OUTPUT.name}</span>
-            <span className="sig-kicker">LangGraph</span>
+            <span className="sig-kicker">LangGraph / Pipeline</span>
           </div>
           <p className="lg:hidden mt-1.5 text-[12.5px] leading-relaxed text-[color:var(--sig-dim)]">{LAYER_OUTPUT.desc}</p>
         </div>
@@ -356,18 +361,35 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* Header */}
-      <header className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 h-16 flex items-center justify-between">
-        <div className="flex items-center gap-3">
+      <header className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 h-16 flex items-center justify-between gap-4">
+        <div className="flex items-center gap-3 shrink-0">
           <CatAvatar size={24} mood="static" />
           <span className="sig-display text-[17px] tracking-[-0.03em]">SparkOffer</span>
-          <span className="hidden sm:block sig-vr h-4" />
-          <span className="hidden sm:block sig-kicker">AI Mock Interview</span>
+          <span className="hidden lg:block sig-vr h-4" />
+          <span className="hidden lg:block sig-kicker">AI Mock Interview</span>
         </div>
-        <div className="flex items-center gap-4">
-          <button onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))} className="sig-iconbtn" aria-label="toggle theme">
+        <nav className="hidden md:flex items-center gap-5 lg:gap-7" aria-label="页面导航">
+          {[
+            { id: "loop", label: "闭环" },
+            { id: "showcase", label: "交互预览" },
+            { id: "skills", label: "教练技能" },
+            { id: "engineering", label: "工程底座" },
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => scrollToElement(document.getElementById(item.id))}
+              className="sig-navlink sig-mono text-[12px] tracking-[0.08em] cursor-pointer whitespace-nowrap"
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+        <div className="flex items-center gap-4 shrink-0">
+          <button type="button" onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))} className="sig-iconbtn" aria-label="toggle theme">
             {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
           </button>
-          <button onClick={() => navigate("/login")} className="sig-navlink sig-mono text-[12.5px] uppercase tracking-[0.14em]">
+          <button type="button" onClick={() => navigate("/login")} className="sig-navlink sig-mono text-[12.5px] uppercase tracking-[0.14em] cursor-pointer">
             登录
           </button>
         </div>
@@ -399,10 +421,11 @@ export default function Landing() {
                 立即开始训练 <ArrowRight size={16} />
               </button>
               <button
-                onClick={() => scrollToElement(document.getElementById("loop"))}
-                className="sig-cta-ghost justify-center"
+                type="button"
+                onClick={() => scrollToElement(document.getElementById("showcase"))}
+                className="sig-cta-ghost justify-center cursor-pointer"
               >
-                看它如何进化 <ArrowDown size={15} />
+                免登录交互预览 <ArrowDown size={15} />
               </button>
             </div>
           </div>
@@ -414,9 +437,9 @@ export default function Landing() {
             <div className="sig-hr" />
             {SPECS.map((s) => (
               <div key={s.k} className="sig-spec-item">
-                <div className="flex items-baseline justify-between py-4">
-                  <span className="sig-kicker">{s.k}</span>
-                  <span className="sig-num text-2xl md:text-3xl font-semibold">{s.v}</span>
+                <div className="flex items-baseline justify-between gap-3 py-4">
+                  <span className="sig-kicker whitespace-nowrap">{s.k}</span>
+                  <span className="sig-num text-xl md:text-2xl font-semibold whitespace-nowrap shrink-0">{s.v}</span>
                 </div>
                 <div className="sig-hr" />
               </div>
@@ -470,6 +493,38 @@ export default function Landing() {
         </p>
         <div className="sig-reveal" style={{ transitionDelay: "160ms" }}>
           <ContextStack />
+        </div>
+      </section>
+
+      <div className="sig-hr" />
+
+      {/* Interactive sandbox — zero-backend static snapshot */}
+      <section id="showcase" className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+        <div className="sig-reveal flex items-end justify-between mb-4">
+          <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">免登录，先看核心体验<span className="sig-accent-c">.</span></h2>
+          <span className="sig-kicker hidden md:block">交互预览 / Sandbox</span>
+        </div>
+        <p className="sig-reveal max-w-2xl mb-10 text-sm md:text-[15px] leading-relaxed text-[color:var(--sig-dim)]" style={{ transitionDelay: "80ms" }}>
+          用脱敏示例快照直接点开 SparkOffer 最具代表性的三条交互链路：岗位三层缺口拆解、5 类 Claim 压力追问止损、以及零 LLM 物化回放与证据质疑。
+        </p>
+        <div className="sig-reveal" style={{ transitionDelay: "140ms" }}>
+          <InteractiveSandbox onTryLogin={() => navigate("/login")} />
+        </div>
+      </section>
+
+      <div className="sig-hr" />
+
+      {/* 7 Built-in Coach Skills */}
+      <section id="skills" className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+        <div className="sig-reveal flex items-end justify-between mb-4">
+          <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">7 个内置教练技能<span className="sig-accent-c">.</span></h2>
+          <span className="sig-kicker hidden md:block">渐进披露 / Coach Skills</span>
+        </div>
+        <p className="sig-reveal max-w-2xl mb-10 text-sm md:text-[15px] leading-relaxed text-[color:var(--sig-dim)]" style={{ transitionDelay: "80ms" }}>
+          悬浮侧栏采用单 Agent + 19 个工具，而非重型多 Agent。7 个内置技能按需渐进加载，先读技能指南，再并发受限地调用只读工具取证，最后按需加载细则文档。
+        </p>
+        <div className="sig-reveal" style={{ transitionDelay: "140ms" }}>
+          <CoachSkillsShowcase />
         </div>
       </section>
 
@@ -530,18 +585,34 @@ export default function Landing() {
 
       <div className="sig-hr" />
 
+      {/* Engineering comparison & verified metrics */}
+      <section id="engineering" className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+        <div className="sig-reveal flex items-end justify-between mb-4">
+          <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">不止能对话，更经得起工程深挖<span className="sig-accent-c">.</span></h2>
+          <span className="sig-kicker hidden md:block">工程底座 / Engineering</span>
+        </div>
+        <p className="sig-reveal max-w-2xl mb-10 text-sm md:text-[15px] leading-relaxed text-[color:var(--sig-dim)]" style={{ transitionDelay: "80ms" }}>
+          每一条指标都附带真实来源、测试条件与边界说明 —— 把长耗时、会失败的模型调用，收敛成可恢复、可追溯、能在 2C2G 宿主机稳定运行的闭环系统。
+        </p>
+        <div className="sig-reveal" style={{ transitionDelay: "140ms" }}>
+          <EngineeringSection />
+        </div>
+      </section>
+
+      <div className="sig-hr" />
+
       {/* Knowledge & ownership */}
       <section className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
         <div className="sig-reveal sig-kicker mb-10">知识与数据 / Ownership</div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-px bg-[color:var(--sig-line)] border border-[color:var(--sig-line)]">
           <div className="sig-reveal bg-[color:var(--sig-bg)] p-7 md:p-9">
             <BookOpen size={20} className="text-[color:var(--sig-accent)]" />
-            <h3 className="mt-6 text-lg md:text-xl font-semibold">你的知识库，出题的事实依据</h3>
+            <h3 className="mt-6 text-lg md:text-xl font-semibold">Shared-Seed 知识库，出题的事实依据</h3>
             <p className="mt-2 text-[13.5px] md:text-sm leading-relaxed text-[color:var(--sig-dim)]">
-              上传自己的 Markdown 笔记，增量向量化入库 —— 只重嵌变更的文件。出题与评分引用你的知识库原文，而不是模型的泛泛记忆。
+              内置语料采用 Shared-Seed 共享只读种子 + Copy-on-Write 租户覆盖层与软删除标记；上传个人 Markdown 笔记后增量向量化入库，通过 Dense / BM25 RRF 混合检索命中原文出处，而非模型泛泛记忆。
             </p>
             <div className="mt-5 flex flex-wrap gap-2">
-              {["Markdown 入库", "增量向量化", "引用出处"].map((s) => (
+              {["Shared-Seed CoW", "Dense/BM25 RRF", "增量向量化", "引用出处"].map((s) => (
                 <span key={s} className="sig-badge sig-mono">{s}</span>
               ))}
             </div>
