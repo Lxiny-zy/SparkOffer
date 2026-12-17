@@ -79,7 +79,7 @@ const ARENA_SCENES: ArenaSceneItem[] = [
       "technical / project_deep_dive 阶段有界动态检索注入独立 turn_ctx",
     ],
     coreEngine: [
-      "LangGraph 5 阶段有向状态机 + SqliteSaver（checkpoints.db 跨重启可恢复）",
+      "LangGraph 5 个交互阶段（6 枚举态，含终态 end）有向状态机 + SqliteSaver（checkpoints.db 跨重启可恢复）",
       "三阶追问阶梯：事实核验 → 故障与资源边界 → 架构反事实取舍",
       "卡壳自动降阶给提示脚手架；连续 2 轮无新证据立即止损切下一锚点",
     ],
@@ -109,7 +109,7 @@ const ARENA_SCENES: ArenaSceneItem[] = [
       "出题成功 create_session 后延迟执行 save_jd_rag_metrics 跨过 EXISTS 围栏",
     ],
     outputLoop: [
-      "四档定性投递建议 + 10 道紧贴岗位技术栈与个人盲区的定向考题",
+      "四档定性投递建议 + 8 道紧贴岗位技术栈与个人盲区的定向考题",
       "同一会话评分严格复用出题阶段锁定的服务端知识快照，防标准漂移",
       "暴露出的真实能力缺口无缝交接至教练助手排定冲刺补强计划",
     ],
@@ -399,7 +399,7 @@ const BLUEPRINT_LAYERS: BlueprintLayer[] = [
     ],
     tradeoffTitle: "不滥用多智能体：只在真正需要状态持久化的地方用图编排",
     tradeoffDetail:
-      "仅 5 阶段简历模拟面试使用 LangGraph StateGraph + SqliteSaver；专项与岗位特训采用轻量异步流水线并用裸 set_stage 避免跨 yield 持有 contextvar token 报错。悬浮助手采用单 Agent + 19 工具 + 7 套两阶段渐进披露技能，受 3+1 轮、单轮 ≤4 调用、并发 ≤2 与 PolicyContext 对称锁刚性约束。",
+      "仅 5 个交互阶段（6 枚举态，含终态 end）的简历模拟面试使用 LangGraph StateGraph + SqliteSaver；专项与岗位特训采用轻量异步流水线并用裸 set_stage 避免跨 yield 持有 contextvar token 报错。悬浮助手采用单 Agent + 19 工具 + 7 套三层渐进披露技能（首轮目录 → SKILL.md → references/*.md），受 3+1 轮、单轮 ≤4 调用、并发 ≤2 与 PolicyContext 对称锁刚性约束。",
     verifiedEvidence: "graphs/resume_interview.py · assistant.py · assistant_policy.py · assistant_skills_loader.py",
   },
   {

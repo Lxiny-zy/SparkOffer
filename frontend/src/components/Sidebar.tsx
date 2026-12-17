@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "../contexts/AuthContext";
 import { cn, safeStorageGet, safeStorageSet } from "@/lib/utils";
+import { useTheme } from "@/lib/theme";
 import CatAvatar from "./CatAvatar";
 import { Button } from "@/components/ui/button";
 import {
@@ -139,7 +140,7 @@ export default function Sidebar() {
   const location = useLocation();
   const { user, logout } = useAuth();
   const isOwner = !!user?.is_owner;
-  const [theme, setTheme] = useState(() => safeStorageGet("theme") || "dark");
+  const [theme, setTheme] = useTheme();
   const [openForLocation, setOpenForLocation] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(() => safeStorageGet("sidebar-collapsed") === "true");
   const open = openForLocation === location.key;
@@ -200,15 +201,10 @@ export default function Sidebar() {
   }, [open]);
 
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", theme === "dark");
-    safeStorageSet("theme", theme);
-  }, [theme]);
-
-  useEffect(() => {
     safeStorageSet("sidebar-collapsed", String(collapsed));
   }, [collapsed]);
 
-  const toggleTheme = () => setTheme((t: string) => t === "dark" ? "light" : "dark");
+  const toggleTheme = () => setTheme((t) => t === "dark" ? "light" : "dark");
   const isActive = (path: string) =>
     path === "/" ? location.pathname === "/" : location.pathname === path || location.pathname.startsWith(`${path}/`);
 

@@ -16,7 +16,8 @@ import {
   InteractiveScenesExplorer,
   ArchitectureBlueprint,
 } from "@/features/landing/LandingExtraSections";
-import { safeStorageGet, safeStorageSet, scrollToElement } from "@/lib/utils";
+import { scrollToElement } from "@/lib/utils";
+import { useTheme } from "@/lib/theme";
 
 /* ─────────────────────────────────────────────────────────────
    访客首页 · 设计假设（sig 系统内深化，不引入新设计语言）
@@ -330,22 +331,14 @@ function ContextStack() {
 
 export default function Landing() {
   const navigate = useNavigate();
-  const [theme, setTheme] = useState<string>(() => {
-    if (typeof window === "undefined") return "dark";
-    return safeStorageGet("theme") || "dark";
-  });
-
-  useEffect(() => {
-    document.documentElement.classList.toggle("dark", theme === "dark");
-    safeStorageSet("theme", theme);
-  }, [theme]);
+  const [theme, setTheme] = useTheme();
 
   useScrollReveal();
   const progressRef = useRef<HTMLSpanElement>(null);
   useScrollProgress(progressRef);
 
   return (
-    <div className="sig-root min-h-screen relative overflow-hidden">
+    <div className="sig-root min-h-screen relative overflow-x-clip">
       {/* 顶部滚动进度 */}
       <div className="sig-scrollbar" aria-hidden="true"><span ref={progressRef} /></div>
       {/* Blueprint grid */}
@@ -354,10 +347,10 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* Header */}
-      <header className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 h-16 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3 shrink-0">
+      <header className="relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 h-16 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0 min-w-0">
           <CatAvatar size={24} mood="static" />
-          <span className="sig-display text-[17px] tracking-[-0.03em]">SparkOffer</span>
+          <span className="sig-display text-[16px] sm:text-[17px] tracking-[-0.03em]">SparkOffer</span>
           <span className="hidden lg:block sig-vr h-4" />
           <span className="hidden lg:block sig-kicker">AI Mock Interview</span>
         </div>
@@ -379,19 +372,19 @@ export default function Landing() {
             </button>
           ))}
         </nav>
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
           <button
             type="button"
             onClick={() => navigate("/demo")}
-            className="sig-btn sig-mono text-[11.5px] py-1.5 px-3 cursor-pointer"
+            className="sig-btn sig-mono text-[11px] sm:text-[11.5px] py-1 sm:py-1.5 px-2 sm:px-3 cursor-pointer whitespace-nowrap"
           >
-            <Compass size={13} className="text-[color:var(--sig-accent)]" aria-hidden="true" />
+            <Compass size={13} className="hidden sm:inline-block text-[color:var(--sig-accent)]" aria-hidden="true" />
             Demo 展厅
           </button>
-          <button type="button" onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))} className="sig-iconbtn" aria-label="toggle theme">
+          <button type="button" onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))} className="sig-iconbtn shrink-0" aria-label="toggle theme">
             {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
           </button>
-          <button type="button" onClick={() => navigate("/login")} className="sig-navlink sig-mono text-[12.5px] uppercase tracking-[0.14em] cursor-pointer">
+          <button type="button" onClick={() => navigate("/login")} className="sig-navlink sig-mono text-[12px] sm:text-[12.5px] uppercase tracking-[0.08em] sm:tracking-[0.14em] px-1 cursor-pointer whitespace-nowrap">
             登录
           </button>
         </div>
@@ -419,16 +412,21 @@ export default function Landing() {
               你练得越多，AI 越懂你；下一道题，永远来自你此刻真实的薄弱点。
             </p>
             <div className="sig-rise mt-10 flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-3" style={{ animationDelay: "0.45s" }}>
-              <button type="button" data-magnetic onClick={() => navigate("/login")} className="sig-cta btn-sheen magnetic justify-center cursor-pointer">
-                立即开始训练 <ArrowRight size={16} />
+              <button
+                type="button"
+                data-magnetic
+                onClick={() => navigate("/demo")}
+                className="sig-cta btn-sheen magnetic justify-center cursor-pointer"
+              >
+                <Compass size={15} aria-hidden="true" />
+                免登录进入 Demo 展厅 <ArrowRight size={16} />
               </button>
               <button
                 type="button"
-                onClick={() => navigate("/demo")}
-                className="sig-cta-ghost justify-center cursor-pointer border-[color:var(--sig-accent)]"
+                onClick={() => navigate("/login")}
+                className="sig-cta-ghost justify-center cursor-pointer"
               >
-                <Compass size={15} className="text-[color:var(--sig-accent)]" aria-hidden="true" />
-                进入 Demo 展厅 <ArrowRight size={14} />
+                账号登录 <ArrowRight size={14} />
               </button>
               <button
                 type="button"
@@ -664,12 +662,12 @@ export default function Landing() {
           <span className="sig-accent-c">holder</span> 了吗？
         </h2>
         <div className="sig-reveal mt-12 flex flex-wrap justify-center gap-3" style={{ transitionDelay: "160ms" }}>
-          <button type="button" data-magnetic onClick={() => navigate("/login")} className="sig-cta btn-sheen magnetic cursor-pointer">
-            免费开始 <ArrowRight size={16} />
+          <button type="button" data-magnetic onClick={() => navigate("/demo")} className="sig-cta btn-sheen magnetic cursor-pointer">
+            <Compass size={15} aria-hidden="true" />
+            免登录进入 Demo 展厅 <ArrowRight size={16} />
           </button>
-          <button type="button" onClick={() => navigate("/demo")} className="sig-cta-ghost cursor-pointer">
-            <Compass size={15} className="text-[color:var(--sig-accent)]" aria-hidden="true" />
-            免登录逛 Demo 展厅 <ArrowRight size={15} />
+          <button type="button" onClick={() => navigate("/login")} className="sig-cta-ghost cursor-pointer">
+            账号登录 <ArrowRight size={15} />
           </button>
         </div>
       </section>

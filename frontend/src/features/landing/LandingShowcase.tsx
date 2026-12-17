@@ -66,6 +66,8 @@ const JD_GAPS: {
   title: string;
   diagnosis: string;
   nextAction: string;
+  demoPath: string;
+  demoCta: string;
 }[] = [
   {
     id: "g-exp-1",
@@ -76,6 +78,8 @@ const JD_GAPS: {
     title: "“实现知识库检索优化”未对齐 JD 关注的混合召回与隔离词",
     diagnosis: "实际已落地 Dense + BM25 RRF 融合与共享种子 Copy-on-Write，但简历仍写成泛化短句，筛选阶段易被漏判。",
     nextAction: "交接 resume-evidence-audit 按 JD 焦点重写 bullet，仅补实已有设计，不虚构新功能。",
+    demoPath: "/demo/assistant?skill=resume-evidence-audit",
+    demoCta: "去 05 展台看教练改写轨迹",
   },
   {
     id: "g-evi-1",
@@ -85,7 +89,9 @@ const JD_GAPS: {
     badgeClass: "sig-badge-warning",
     title: "“召回率显著提升 / 稳定运行”缺少基线口径与样本边界",
     diagnosis: "只出现结果结论，未写明评测集条数、判定标准（关键词代理 vs 人工标注）及置信下界，现场深挖风险高。",
-    nextAction: "回查冻结评测脚本与 baseline.json，补齐样本量、检索路径与耗时边界后再写入简历。",
+    nextAction: "回查冻结评测脚本与 reports/baseline.json，补齐样本量、检索路径与耗时边界后再写入简历。",
+    demoPath: "/demo/diagnostics?tab=rag",
+    demoCta: "去 06 展台核对冻结评测基线",
   },
   {
     id: "g-evi-2",
@@ -96,6 +102,8 @@ const JD_GAPS: {
     title: "未说明模型超时与断连场景下的幂等/并发边界",
     diagnosis: "JD 明确考察“长耗时 Agent 任务可靠性”，当前简历侧重正向链路，缺少失败路径与排障实例佐证。",
     nextAction: "补充 1 条真实故障修复（如同步超时槽位占用或幂等租约防迟到回写），并用 resume-claim-grill 压测。",
+    demoPath: "/demo/diagnostics?tab=rag",
+    demoCta: "去 06 展台核对双轨看板与诊断链",
   },
   {
     id: "g-cap-1",
@@ -105,7 +113,9 @@ const JD_GAPS: {
     badgeClass: "sig-badge-danger",
     title: "缺少多节点分布式队列消费与死信治理实战",
     diagnosis: "现有项目基于单进程双 worker + SQLite WAL，历史薄弱点记录亦未覆盖分区重平衡与跨节点锁取舍。",
-    nextAction: "不硬凑“高并发分布式”措辞；先走 topic_drill 补齐核心原理，并在面试中讲清为何单机阶段刻意不做。",
+    nextAction: "不硬凑“高并发分布式”措辞；先走聚合补写与专项训练补齐原理，并在面试中讲清为何单机阶段刻意不做。",
+    demoPath: "/demo/knowledge?mode=resume",
+    demoCta: "去 03 展台看缺口补写与闪卡",
   },
 ];
 
@@ -145,8 +155,8 @@ const REPLAY_STEPS: {
   },
   {
     step: "03",
-    title: "流式逐题生成（10 题）",
-    duration: "8.4 s",
+    title: "流式逐题生成（8 题 JD 定向）",
+    duration: "7.8 s",
     detail: "逐题写入 SSE 预览；浏览器切走或断连不取消后台 worker，重连按单调游标续读。",
   },
   {
@@ -555,10 +565,28 @@ export function InteractiveSandbox({
                       </p>
                     </div>
                     <div className="pt-2.5 border-t border-[color:var(--sig-line)] text-[12px] text-[color:var(--sig-fg)]">
-                      <span className="sig-mono text-[11px] text-[color:var(--sig-accent)] mr-1.5">
-                        NEXT →
-                      </span>
-                      {gap.nextAction}
+                      {onOpenDemo ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpenDemo(gap.demoPath)}
+                          className="group w-full text-left cursor-pointer hover:text-[color:var(--sig-accent)] transition-colors"
+                        >
+                          <span className="sig-mono text-[11px] font-semibold text-[color:var(--sig-accent)] mr-1.5">
+                            NEXT →
+                          </span>
+                          <span>{gap.nextAction}</span>
+                          <span className="mt-1.5 sig-mono text-[11px] font-semibold text-[color:var(--sig-accent)] inline-flex items-center gap-1 block">
+                            {gap.demoCta} <ArrowRight size={12} className="transition-transform group-hover:translate-x-0.5" aria-hidden="true" />
+                          </span>
+                        </button>
+                      ) : (
+                        <>
+                          <span className="sig-mono text-[11px] text-[color:var(--sig-accent)] mr-1.5">
+                            NEXT →
+                          </span>
+                          {gap.nextAction}
+                        </>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -568,7 +596,7 @@ export function InteractiveSandbox({
             {/* Footer CTA */}
             <div className="pt-4 border-t border-[color:var(--sig-line)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <span className="text-[12px] text-[color:var(--sig-dim)]">
-                可进入完整展台查看 10 道定制考题与准备回放，或登录后分析真实 JD。
+                可进入完整展台查看 8 道 JD 定制考题与准备回放，或登录后分析真实 JD。
               </span>
               <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
                 {onOpenDemo && (

@@ -52,6 +52,8 @@ interface GapItem {
   diagnosis: string;
   nextStepTag: string;
   nextStepDetail: string;
+  deepLinkPath: string;
+  deepLinkCta: string;
 }
 
 interface QuestionRepairDiff {
@@ -215,6 +217,8 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
           "实际已实现跨轮冻结 system_prompt 命中网关前缀缓存、按路独立 Cross-Encoder 重排及 _jd_signal_excerpt 尾部蒸馏，但简历写成笼统优化短句，初筛易被低估。",
         nextStepTag: "交接 resume-evidence-audit 改写 bullet",
         nextStepDetail: "按 JD 关键词重组既有实现动作与可核验指标，仅转译真实代码事实，不虚构任何未上线特性。",
+        deepLinkPath: "/demo/assistant?skill=resume-evidence-audit",
+        deepLinkCta: "去 05 展台看教练改写轨迹",
       },
       {
         id: "gap-a-evi-1",
@@ -225,7 +229,9 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
         diagnosis:
           "只报单一百分比会被面试官连续追问分子分母口径、K≥5 饱和效应以及增加重排跳后的 P95 耗时折中。",
         nextStepTag: "回查评测报告补齐基线与样本量",
-        nextStepDetail: "核对 backend/eval/baseline.json 冻结记录（54/55 Hit@8=98.2%，Wilson 95% 下界 90.4%）并写明离线评测前提。",
+        nextStepDetail: "核对 backend/eval/reports/baseline.json 冻结记录（54/55 Hit@8=98.2%，Wilson 95% 下界 90.4%）并写明离线评测前提。",
+        deepLinkPath: "/demo/diagnostics?tab=rag",
+        deepLinkCta: "去 06 展台看基线核验",
       },
       {
         id: "gap-a-evi-2",
@@ -235,8 +241,10 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
         title: "长耗时 AI 任务缺少『超时槽位驻留』与『上游计费非 exactly-once』失败边界佐证",
         diagnosis:
           "JD 高度重视异常链路鲁棒性；简历目前只讲了幂等防重成功路径，未交代租约过期撞车时的取舍边界。",
-        nextStepTag: "回查评测报告补齐基线与样本量",
+        nextStepTag: "转入状态机模拟场做压力核验",
         nextStepDetail: "从设计文档补入 lease_token 本地写围栏与 llm_usage_store 真实记账边界，并在模拟场做反事实压测。",
+        deepLinkPath: "/demo/interview",
+        deepLinkCta: "去 02 展台看止损与反事实核验",
       },
       {
         id: "gap-a-cap-1",
@@ -246,8 +254,10 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
         title: "缺乏分布式 Broker（Kafka / Celery）消费者重平衡、幂等消费与死信队列实战",
         diagnosis:
           "单机 SQLite Outbox 能解决进程重启恢复，但未涉及多副本分区 Rebalance 期间的重复投递窗口与跨节点锁续期。",
-        nextStepTag: "转入 topic_drill 专项补强",
-        nextStepDetail: "严禁把单机队列包装成分布式集群；先转入分布式消息队列 topic_drill 补齐核心机制，面试中坦诚讲清 2C2G 架构取舍。",
+        nextStepTag: "转入聚合缺口补写与专项补强",
+        nextStepDetail: "严禁把单机队列包装成分布式集群；先补写 resume_gaps 笔记并走专项训练，面试中坦诚讲清 2C2G 架构取舍。",
+        deepLinkPath: "/demo/knowledge?mode=resume&gap=1",
+        deepLinkCta: "去 03 展台看缺口补写与闪卡",
       },
     ],
     questions: [
@@ -321,7 +331,7 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
             "validate 阶段检出：初版题目退化为泛化概念问答，未命中 JD『Agent 运行时成本归因与安全隔离』焦点，也未关联候选人前缀缓存锚点。",
           afterTitle:
             "多轮 Agent 面试如何在动态注入每阶段 RAG 检索片段的同时，保证跨轮 system_prompt 逐字节一致以命中网关 Prompt Prefix Cache？如何防止检索文档夹带伪造评估指令？",
-          budgetNote: "消耗 1/1 共享语义修复预算 · 按稳定题号 Q04 原地替换 SSE 预览并重验通过，无需重跑整批 10 题",
+          budgetNote: "消耗 1/1 共享语义修复预算 · 按稳定题号 Q04 原地替换预览并重验通过，无需重跑整批 8 题",
         },
       },
       {
@@ -361,7 +371,7 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
         difficulty: 4,
         targetDimension: "Agent 护栏 · 有界工具循环",
         title:
-          "设计面向用户的业务 Agent（含 18+ 工具）时，如何从循环轮次、单轮并发、参数校验与总时长四个维度做硬性收敛，避免模型陷入死循环或静默截断上下文？",
+          "设计面向用户的业务 Agent（含 19 个工具）时，如何从循环轮次、单轮并发、参数校验与总时长四个维度做硬性收敛，避免模型陷入死循环或静默截断上下文？",
         intent: "考察生产级单 Agent 运行时工程边界，验证候选人是否理解“有界执行优于花哨多智能体编排”。",
         kbSourcePath: "kb_seed_agent_runtime_9a4c1e8b :: 01_bounded_tool_loop.md §1.3",
         kbExcerpt:
@@ -388,38 +398,6 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
           "给出超过最大指数退避次数后的 Dead-Letter Topic（DLQ）隔离与人工/诊断面板重放方案",
         ],
       },
-      {
-        code: "Q09",
-        difficulty: 3,
-        targetDimension: "可观测性 · 中间件语义",
-        title:
-          "在 Starlette / FastAPI 中实现贯穿全链路的 X-Request-Id 与有界内存错误环形缓冲时，为什么中间件洋葱顺序（CORS、RequestContext、BodyLimit）排错会导致前端恰好看不到最关键的 500 诊断号？",
-        intent: "考察零重型监控栈前提下的Web框架底层掌控力，检验候选人对异常冒泡与 contextvar 生命周期的实战经验。",
-        kbSourcePath: "kb_seed_python_async_8c21f0a4 :: 05_asgi_middleware_ordering.md §2.1",
-        kbExcerpt:
-          "CORSMiddleware 必须包在 RequestContextMiddleware 外层，否则兜底 500 响应缺失跨域头；RequestContext 必须包在 BodyLimit 外层以保证 413 拒单同样携带 request_id。",
-        rubricPoints: [
-          "讲清外→内顺序：ServerError → CORS → RequestContext → RequestBodyLimit → ExceptionMiddleware",
-          "解释为什么不能只靠 @app.exception_handler(Exception)（会被提升至用户中间件外侧导致 contextvar 已解绑）",
-          "说明后台长驻队列 worker 继承 lifespan 空上下文，必须在 submit 时显式捕获并重绑 origin_request_id",
-        ],
-      },
-      {
-        code: "Q10",
-        difficulty: 4,
-        targetDimension: "状态演进 · 异步生成器陷阱",
-        title:
-          "在 SSE 流式异步生成器（async generator）中追踪当前执行阶段（prepare/retrieve/generate/validate/finalize）时，为什么跨 yield 持有 contextvars Token 在复杂调度下会抛 ValueError？",
-        intent: "深挖流式管道可观测性细节，区分死记语法与真正踩过异步生成器跨 Context 恢复坑的工程师。",
-        kbSourcePath: "kb_seed_python_async_8c21f0a4 :: 04_asyncgen_contextvars.md §1.2",
-        kbExcerpt:
-          "异步生成器在 yield 挂起与恢复/关闭（aclose）时可能由不同 Task Context 驱动，调用 var.reset(token) 会触发 ValueError: token was created in a different Context。",
-        rubricPoints: [
-          "复现跨 yield 使用 with stage() 上下文管理器时 reset(token) 的跨 Context 异常机理",
-          "给出稳健解法：每进新阶段使用无 token 依赖的裸 set_stage(name)，在 finally 出口显式清空",
-          "联系线上排障价值：不仅前端时间线可见哪一步慢，后端单行崩溃日志也能直接定位死在哪个 stage",
-        ],
-      },
     ],
     replayMeta: {
       runId: "run_9f2a",
@@ -427,7 +405,7 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
       leaseStatus: "lease_token 已校验",
       readPolicy: "单读事务 · 0 LLM calls on read",
       artifactSha: "sha256: 7c41…e9b2",
-      cursorWindow: "seq 1..47 / 500 有界事件窗口",
+      cursorWindow: "seq 1..43 / 500 有界事件窗口",
       attemptLabel: "attempt #1 · status=succeeded",
     },
     replaySteps: [
@@ -442,7 +420,7 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
       },
       {
         index: "02",
-        stageCall: 'set_stage("prepare")',
+        stageCall: 'set_stage("jd_prep:prepare")',
         label: "三层上下文装配与 _jd_signal_excerpt 尾部蒸馏",
         duration: "34 ms",
         seqRange: "seq 4..9",
@@ -451,7 +429,7 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
       },
       {
         index: "03",
-        stageCall: 'set_stage("retrieve")',
+        stageCall: 'set_stage("jd_prep:retrieve")',
         label: "Dense + BM25 RRF 混合检索与知识快照锁定",
         duration: "418 ms",
         seqRange: "seq 10..18",
@@ -461,29 +439,29 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
       },
       {
         index: "04",
-        stageCall: 'set_stage("generate")',
-        label: "显式异步流水线流式逐题生成（Q01–Q10）",
-        duration: "8,420 ms",
-        seqRange: "seq 19..38",
+        stageCall: 'set_stage("jd_prep:generate")',
+        label: "显式异步流水线流式逐题生成（Q01–Q08）",
+        duration: "7,640 ms",
+        seqRange: "seq 19..34",
         detail:
-          "增量解析流式 JSON 并按稳定题号推送预览事件；即使浏览器中途关闭标签页，进程内双 worker 仍继续跑完。",
+          "增量解析流式 JSON 并按稳定题号推送 8 道 JD 定向考题预览；即使浏览器中途关闭标签页，进程内双 worker 仍继续跑完。",
       },
       {
         index: "05",
-        stageCall: 'set_stage("validate")',
-        label: "有限预算校验与 Q04 原地语义修复替换",
+        stageCall: 'set_stage("jd_prep:validate")',
+        label: "有限预算校验（minimum=4, maximum=8）与 Q04 语义修复",
         duration: "1,890 ms",
-        seqRange: "seq 39..44",
+        seqRange: "seq 35..40",
         highlightTag: "question_update · Q04",
         detail:
-          "检出 Q04 初版偏离 JD 焦点，在共享修复预算内下发 question_update 原地覆盖 Q04 预览并重检 meta.question_quality。",
+          "validate_questions(minimum=4, maximum=8) 检出 Q04 初版偏离 JD 焦点，在共享修复预算内按稳定题号原地替换并重验。",
       },
       {
         index: "06",
-        stageCall: 'set_stage("finalize")',
+        stageCall: 'set_stage("jd_prep:finalize")',
         label: "单事务冻结题组、落库 JD 检索指标与物化快照",
         duration: "19 ms",
-        seqRange: "seq 45..47",
+        seqRange: "seq 41..43",
         highlightTag: "sha256: 7c41…e9b2",
         detail:
           "校验 lease_token 后在同一事务创建 session、回填 save_jd_rag_metrics 并冻结产物摘要；此后任意回放仅走单读事务。",
@@ -584,6 +562,8 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
           "检索团队极反感把检索出的 chunk 当真值回评查询的伪指标；你实际已彻底清理该缺陷并建立双标尺，但简历未写这一关键重构决策。",
         nextStepTag: "交接 resume-evidence-audit 改写 bullet",
         nextStepDetail: "将“搭建 RAG 监控看板”改写为“解耦在线零 LLM 嵌入健康度与离线冻结真值评测，消除自评虚高并接入 pytest 基线门禁”。",
+        deepLinkPath: "/demo/assistant?skill=resume-evidence-audit",
+        deepLinkCta: "去 05 展台看教练改写轨迹",
       },
       {
         id: "gap-b-evi-1",
@@ -594,7 +574,9 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
         diagnosis:
           "写明了 192M 容器上限能稳跑，但面试官会追问开启 on_disk + scalar int8 前后延迟与 Hit@8 的量化差值。",
         nextStepTag: "回查评测报告补齐基线与样本量",
-        nextStepDetail: "整理 retrofit 前后 /diagnostics 采集的 Qdrant collection 画像与冻结集 Hit@8 对照数据备查。",
+        nextStepDetail: "整理 retrofit 前后 /diagnostics 采集的 Qdrant collection 画像与 backend/eval/reports/baseline.json 冻结集 Hit@8 对照数据备查。",
+        deepLinkPath: "/demo/diagnostics?tab=rag",
+        deepLinkCta: "去 06 展台看基线核验",
       },
       {
         id: "gap-b-cap-1",
@@ -604,8 +586,10 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
         title: "缺少千万/亿级向量分布式 Qdrant 分片迁移与跨节点 Raft 共识排障经验",
         diagnosis:
           "现有系统刻意面向中轻量多租户规模（单用户 ≤500 记忆向量 + 共享种子知识库），未覆盖分布式集群分片重平衡。",
-        nextStepTag: "转入 topic_drill 专项补强",
-        nextStepDetail: "通过向量引擎分布式架构 topic_drill 补齐分片路由与 Write Consistency 原理，回答时严守真实单机量化实绩边界。",
+        nextStepTag: "转入聚合缺口补写与专项补强",
+        nextStepDetail: "通过知识训练场 AI 补写分片路由笔记并配合专项训练，回答时严守真实单机量化实绩边界。",
+        deepLinkPath: "/demo/knowledge?mode=resume&gap=1",
+        deepLinkCta: "去 03 展台看缺口补写与闪卡",
       },
     ],
     questions: [
@@ -679,7 +663,7 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
             "validate 阶段检出：初版仅背诵名词定义，未触及 JD『可复核离线评测护栏与防退化测试』要求，也未结合候选人双标尺解耦实践。",
           afterTitle:
             "为什么绝对不能在在线出题链路上“用检索召回的 chunks 作为真值来计算本次查询的 Precision/Recall”？如何设计互不混淆的在线检索健康度与离线冻结回归护栏？",
-          budgetNote: "消耗 1/1 共享语义修复预算 · 按稳定题号 Q04 原地覆盖预览并复核通过，保留其余 9 题不动",
+          budgetNote: "消耗 1/1 共享语义修复预算 · 按稳定题号 Q04 原地覆盖预览并复核通过，保留其余 7 题不动",
         },
       },
       {
@@ -746,38 +730,6 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
           "补充缓存命中场景：_stats_from_cache 复原历史检索质量来源并标记 from_cache=true，不把原耗时冒充本次检索耗时",
         ],
       },
-      {
-        code: "Q09",
-        difficulty: 4,
-        targetDimension: "记忆向量 · 衰减与去重",
-        title:
-          "针对用户长期训练记忆向量（单用户上限 ≤500 条），如何结合语义相似度去重（0.75 阈值）与 14 天半衰期时间衰减（封顶 30% 权重），既防止近期同质记录刷屏又不让核心老短板完全沉底？",
-        intent: "考察小规模高价值个人记忆库的打分公式与容量上界治理。",
-        kbSourcePath: "kb_seed_vector_storage_2b91a6e0 :: 04_memory_decay_and_dedup.md §2.2",
-        kbExcerpt:
-          "写入时余弦相似度 ≥0.75 走原地合并更新而非无限追加；检索综合分将时间衰减项权重封顶在 30%，确保高语义相关的早期关键失分点仍能被召回。",
-        rubricPoints: [
-          "解释为什么单用户限制 500 条并拒绝引入 Milvus/Pinecone 等超重组件（匹配真实领域问题规模）",
-          "说明时间衰减封顶 30% 的数学意图：避免纯按时间指数衰减把一个月前暴露的致命底层短板彻底归零",
-          "交代多租户 Qdrant 单 collection 下每次查询强制注入 user_id payload filter 的租户隔离底线",
-        ],
-      },
-      {
-        code: "Q10",
-        difficulty: 4,
-        targetDimension: "分布式演进 · 真实缺口推演",
-        title:
-          "假设知识库语料从当前单机百兆级扩展到亿级 chunk、多节点 Qdrant 集群部署，现有的“本地内存缓存 1h + 共享种子集合原子切换”方案需要做哪些改造？",
-        intent: "针对候选人尚未亲历的亿级分片场景做架构推演考察，检验诚实边界与技术迁移视野。",
-        kbSourcePath: "kb_seed_vector_storage_2b91a6e0 :: 05_distributed_sharding_tradeoffs.md §3.1",
-        kbExcerpt:
-          "跨多副本后端实例时，进程内字典缓存需配合 Redis 版本广播或 Collection Alias 原子切流，且单租户小增量与超大租户需按 Shard Key 分级路由。",
-        rubricPoints: [
-          "主动声明当前实绩在单机多租户量级，再推演多实例后端下进程内索引缓存的失效一致性通知",
-          "提出利用 Qdrant Collection Alias 做新旧 kb_seed_* 零停机原子切换，替代单机进程内引用替换",
-          "讨论 custom sharding key（共享大集合固定分片 vs 大租户独立分片）与写入 write_ordering 取舍",
-        ],
-      },
     ],
     replayMeta: {
       runId: "run_9f2a",
@@ -785,7 +737,7 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
       leaseStatus: "lease_token 已校验",
       readPolicy: "单读事务 · 0 LLM calls on read",
       artifactSha: "sha256: 7c41…e9b2",
-      cursorWindow: "seq 1..47 / 500 有界事件窗口",
+      cursorWindow: "seq 1..43 / 500 有界事件窗口",
       attemptLabel: "attempt #1 · status=succeeded",
     },
     replaySteps: [
@@ -800,7 +752,7 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
       },
       {
         index: "02",
-        stageCall: 'set_stage("prepare")',
+        stageCall: 'set_stage("jd_prep:prepare")',
         label: "三层上下文装配与 _jd_signal_excerpt 尾部蒸馏",
         duration: "29 ms",
         seqRange: "seq 4..9",
@@ -809,7 +761,7 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
       },
       {
         index: "03",
-        stageCall: 'set_stage("retrieve")',
+        stageCall: 'set_stage("jd_prep:retrieve")',
         label: "Dense + BM25 RRF 混合检索与知识快照锁定",
         duration: "362 ms",
         seqRange: "seq 10..18",
@@ -819,29 +771,29 @@ const ROLE_PRESETS: Record<RolePresetId, RolePresetData> = {
       },
       {
         index: "04",
-        stageCall: 'set_stage("generate")',
-        label: "显式异步流水线流式逐题生成（Q01–Q10）",
-        duration: "7,910 ms",
-        seqRange: "seq 19..38",
+        stageCall: 'set_stage("jd_prep:generate")',
+        label: "显式异步流水线流式逐题生成（Q01–Q08）",
+        duration: "7,120 ms",
+        seqRange: "seq 19..34",
         detail:
           "逐题流式写入有界事件环形窗口；浏览器仅作只读观察者，中途断连重连按单调游标续读。",
       },
       {
         index: "05",
-        stageCall: 'set_stage("validate")',
-        label: "有限预算校验与 Q04 原地语义修复替换",
+        stageCall: 'set_stage("jd_prep:validate")',
+        label: "有限预算校验（minimum=4, maximum=8）与 Q04 语义修复",
         duration: "1,740 ms",
-        seqRange: "seq 39..44",
+        seqRange: "seq 35..40",
         highlightTag: "question_update · Q04",
         detail:
-          "检出 Q04 初版退化为名词背诵，触发单次语义修复预算下发 question_update 原地替换 Q04 并通过完整性终检。",
+          "validate_questions(minimum=4, maximum=8) 检出 Q04 初版退化为名词背诵，触发单次语义修复预算替换 Q04 并通过终检。",
       },
       {
         index: "06",
-        stageCall: 'set_stage("finalize")',
+        stageCall: 'set_stage("jd_prep:finalize")',
         label: "单事务冻结题组、落库 JD 检索指标与物化快照",
         duration: "17 ms",
-        seqRange: "seq 45..47",
+        seqRange: "seq 41..43",
         highlightTag: "sha256: 7c41…e9b2",
         detail:
           "在单 SQLite 事务内校验 lease_token、落库 session 与 save_jd_rag_metrics，冻结物化快照供后续零 LLM 展开读取。",
@@ -924,7 +876,7 @@ export default function DemoJobPrepRoom() {
   const activeReplayStep = preset.replaySteps[selectedReplayIdx] ?? preset.replaySteps[0];
 
   return (
-    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-6 md:space-y-7 text-[color:var(--sig-fg)]">
+    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
       {/* ── 1. Top Header Strip & Target Role Preset Switcher ── */}
       <header className="sig-card p-5 sm:p-6 md:p-7 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -946,7 +898,7 @@ export default function DemoJobPrepRoom() {
             岗位特训营：硬性门槛置顶、三层缺口拆解与持久准备回放
           </h1>
           <p className="text-[13.5px] leading-relaxed text-[color:var(--sig-dim)] max-w-4xl">
-            切换下方两份真实工程岗脱敏快照，检视 SparkOffer 如何拒绝无统计依据的百分比打分：先单列审核一票否决硬门槛，再将差距拆解为可执行的表达缺口、证据不足与真实缺口，并通过有界异步流水线生成带原文出处的 10 道定制面试题。
+            切换下方两份真实工程岗脱敏快照，检视 SparkOffer 如何拒绝无统计依据的百分比打分：先单列审核一票否决硬门槛，再将差距拆解为可执行的表达缺口、证据不足与真实缺口，并通过有界异步流水线生成带原文出处的 8 道 JD 定向面试题。
           </p>
         </div>
 
@@ -1311,7 +1263,7 @@ export default function DemoJobPrepRoom() {
                 </p>
               </div>
 
-              <div className="pt-3 border-t border-[color:var(--sig-line)] space-y-1.5">
+              <div className="pt-3 border-t border-[color:var(--sig-line)] space-y-2.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="sig-mono text-[11px] font-semibold text-[color:var(--sig-accent)]">
                     NEXT ACTION →
@@ -1321,13 +1273,20 @@ export default function DemoJobPrepRoom() {
                 <p className="text-[12px] leading-relaxed text-[color:var(--sig-fg)]">
                   {gap.nextStepDetail}
                 </p>
+                <button
+                  type="button"
+                  onClick={() => navigate(gap.deepLinkPath)}
+                  className="sig-btn sig-btn-accent sig-mono text-[11.5px] py-1.5 px-3 cursor-pointer w-full sm:w-auto justify-center"
+                >
+                  {gap.deepLinkCta} <ArrowRight size={13} aria-hidden="true" />
+                </button>
               </div>
             </article>
           ))}
         </div>
       </section>
 
-      {/* ── 5. 10 Tailored Interview Questions (Q01–Q10) + Q04 question_update ── */}
+      {/* ── 5. 8 Tailored JD Interview Questions (Q01–Q08) + Q04 question_update ── */}
       <section aria-labelledby="tailored-questions-heading" className="sig-card p-5 sm:p-6 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 pb-4 border-b border-[color:var(--sig-line)]">
           <div className="space-y-2">
@@ -1337,7 +1296,7 @@ export default function DemoJobPrepRoom() {
                 id="tailored-questions-heading"
                 className="text-[15px] sm:text-base font-semibold text-[color:var(--sig-fg)]"
               >
-                10 道定制备面考题（Q01–Q10 · 点击任意题目展开考察意图、知识库原文出处与核验要点）
+                8 道 JD 定向备面考题（Q01–Q08 · 点击任意题目展开考察意图、知识库原文出处与核验要点）
               </h2>
             </div>
             {/* Mandatory Pipeline Note */}
@@ -1351,7 +1310,12 @@ export default function DemoJobPrepRoom() {
               <span className="sig-mono text-[11px] font-semibold text-[color:var(--sig-info)] mr-2">
                 [PIPELINE ARCHITECTURE]
               </span>
-              注意：专项与岗位备面走显式异步出题流水线（非 LangGraph），同一会话后续评分沿用服务端锁定的出题知识快照。
+              岗位备面（<code className="sig-mono text-[11.5px]">job_prep.py</code>，
+              <code className="sig-mono text-[11.5px]">jd_prep:*</code> 阶段）每场生成 8 道 JD 定向题（
+              <code className="sig-mono text-[11.5px]">validate_questions minimum=4, maximum=8</code>
+              ）；专项特训（<code className="sig-mono text-[11.5px]">DrillPipeline</code>）每场生成 10 道题并支持逐项{" "}
+              <code className="sig-mono text-[11.5px]">question_update</code> 流式原地替换 —— 两条显式异步流水线（非 LangGraph）共用{" "}
+              <code className="sig-mono text-[11.5px]">ai_runs</code> 物化回放与服务端锁定的出题知识快照。
             </div>
           </div>
 
@@ -1361,7 +1325,7 @@ export default function DemoJobPrepRoom() {
               onClick={() => setAllQuestionsOpen(true)}
               className="sig-btn sig-mono text-[11.5px] py-1.5 px-2.5"
             >
-              展开全部 10 题
+              展开全部 8 题
             </button>
             <button
               type="button"
@@ -1552,7 +1516,7 @@ export default function DemoJobPrepRoom() {
               <span className="sig-badge sig-mono">{preset.replayMeta.attemptLabel}</span>
             </div>
             <p className="text-[12px] text-[color:var(--sig-dim)]">
-              已保存的准备记录 · 展开读取直接消费 SQLite 物化快照，绝不重新触发任何大模型出题调用
+              job_prep（8 题，jd_prep:*）与 topic_drill（10 题，DrillPipeline）共用 ai_runs 持久快照 · 展开读取绝不重新触发任何大模型出题调用
             </p>
           </div>
 
@@ -1713,34 +1677,6 @@ export default function DemoJobPrepRoom() {
           </div>
         </div>
       </section>
-
-      {/* ── Bottom Cross-Showroom Navigation CTA ── */}
-      <footer className="sig-card p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="space-y-0.5">
-          <div className="sig-mono text-[11px] uppercase tracking-[0.12em] text-[color:var(--sig-dim)]">
-            NEXT SHOWROOM // 下一步体验
-          </div>
-          <p className="text-[13px] text-[color:var(--sig-fg)]">
-            看完异步 JD 备面流水线，继续体验基于 LangGraph 状态机与 5 类简历 Claim 压力追问的实战模拟场。
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => navigate("/demo/interview")}
-            className="sig-btn sig-mono text-[12px]"
-          >
-            前往 LangGraph 模拟面试展台 <ArrowRight size={14} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={() => navigate("/login")}
-            className="sig-btn sig-btn-accent sig-mono text-[12px]"
-          >
-            登录分析我的真实 JD <ArrowRight size={14} aria-hidden="true" />
-          </button>
-        </div>
-      </footer>
     </div>
   );
 }

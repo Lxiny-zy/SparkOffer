@@ -5,7 +5,7 @@ import { ApiError, readApiError } from "../api/client";
 import { ArrowLeft, ArrowRight, BrainCircuit, Database, Moon, ShieldCheck, Sun } from "lucide-react";
 import CatAvatar from "@/components/CatAvatar";
 import GeometricNetwork from "@/components/GeometricNetwork";
-import { safeStorageGet, safeStorageSet } from "@/lib/utils";
+import { useTheme } from "@/lib/theme";
 
 interface AuthConfigResponse {
   allow_registration?: boolean;
@@ -69,22 +69,10 @@ export default function Login() {
   const [inviteCode, setInviteCode] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const [theme, setTheme] = useState<string>(() => {
-    if (typeof window === "undefined") return "dark";
-    const saved = safeStorageGet("theme");
-    if (saved === "light" || saved === "dark") return saved;
-    return typeof document !== "undefined" && !document.documentElement.classList.contains("dark")
-      ? "light"
-      : "dark";
-  });
+  const [theme, setTheme] = useTheme();
   const { login } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-
-  useEffect(() => {
-    document.documentElement.classList.toggle("dark", theme === "dark");
-    safeStorageSet("theme", theme);
-  }, [theme]);
 
   useEffect(() => {
     const controller = new AbortController();

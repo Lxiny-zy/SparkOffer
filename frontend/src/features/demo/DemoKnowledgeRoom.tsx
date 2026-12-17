@@ -1,5 +1,8 @@
-import { useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { useEffect, useMemo, useState } from "react";
+import type { KeyboardEvent } from "react";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
+import { useAuth } from "@/contexts/AuthContext";
+import { scrollToElement } from "@/lib/utils";
 import {
   ArrowRight,
   BookOpen,
@@ -29,7 +32,7 @@ import {
 type CardMode = "resume" | "scatter";
 type BindingKind = "verified" | "lexical" | "gap" | "ai_supplement";
 type CardDepth = "概念辨析" | "场景应用" | "系统设计";
-type ScatterTopicId = "all" | "agent" | "rag" | "async";
+type ScatterTopicId = "all" | "rag" | "storage" | "async" | "gaps";
 
 interface SrState {
   intervalDays: number;
@@ -128,7 +131,7 @@ const RESUME_ANCHORS: ResumeAnchorItem[] = [
       "基于单库 SQLite WAL 模式 + 5s busy_timeout 承载会话与卡片落库，使用命名 SAVEPOINT 隔离嵌套更新回滚边界。",
     kindLabel: "PROJECT // 存储与事务一致性",
     priority: "HIGH",
-    cardsGenerated: 0,
+    cardsGenerated: 1,
     baseBinding: "lexical",
     boundPath: "storage/sqlite_wal.md",
     boundSection: "§3 单写者锁争用、DEFERRED 升级死锁与 SAVEPOINT 嵌套",
@@ -167,6 +170,21 @@ const RESUME_ANCHORS: ResumeAnchorItem[] = [
     lexicalScore: "8.3",
     verificationNote: "LLM 校验通过：章节精确对应多路 fan-out 按路重排与降级跳过 Redis 缓存策略",
     linkedCardId: "card-hybrid-rerank",
+  },
+  {
+    id: "anchor-async",
+    title: "asyncio.to_thread 与长驻队列跨边界 request_id 追踪",
+    resumeExcerpt:
+      "实现贯穿中间件、同步检索线程池与后台 EmbeddingTaskQueue 长驻 worker 的全链路 request_id 追踪轴。",
+    kindLabel: "PROJECT // Python 异步与可观测",
+    priority: "MEDIUM",
+    cardsGenerated: 1,
+    baseBinding: "verified",
+    boundPath: "python_async/contextvars_threadpool.md",
+    boundSection: "§2 ContextVar 在 to_thread 与长驻 Worker 队列的传播差异",
+    lexicalScore: "7.6",
+    verificationNote: "LLM 校验通过：章节精确对应 copy_context() 线程池传播与 origin_request_id 显式快照机制",
+    linkedCardId: "card-async-contextvar",
   },
 ];
 
@@ -215,8 +233,8 @@ const FLASHCARDS: FlashcardItem[] = [
   },
   {
     id: "card-sqlite-wal",
-    topicId: "agent",
-    topicLabel: "Agent 编排",
+    topicId: "storage",
+    topicLabel: "SQLite/存储事务",
     depth: "概念辨析",
     anchorId: "anchor-sqlite",
     resumeLink: "SQLite WAL busy_timeout 与 SAVEPOINT 重入写事务",
@@ -282,7 +300,7 @@ const FLASHCARDS: FlashcardItem[] = [
     topicId: "async",
     topicLabel: "Python 异步并发",
     depth: "场景应用",
-    anchorId: "anchor-sqlite",
+    anchorId: "anchor-async",
     resumeLink: "asyncio.to_thread 与后台队列跨边界 request_id 追踪",
     bindingKind: "verified",
     sourceFile: "python_async/contextvars_threadpool.md",
@@ -311,8 +329,8 @@ const FLASHCARDS: FlashcardItem[] = [
   },
   {
     id: "card-kafka-gap",
-    topicId: "async",
-    topicLabel: "Python 异步并发",
+    topicId: "gaps",
+    topicLabel: "简历补充知识 (resume_gaps)",
     depth: "系统设计",
     anchorId: "anchor-kafka",
     resumeLink: "Kafka 分区重平衡与消费幂等",
@@ -346,9 +364,10 @@ const FLASHCARDS: FlashcardItem[] = [
 
 const SCATTER_TOPICS: { id: ScatterTopicId; label: string; dirHint: string }[] = [
   { id: "all", label: "全部领域", dirHint: "all_topics" },
-  { id: "agent", label: "Agent 编排", dirHint: "agent_orchestration" },
   { id: "rag", label: "Hybrid RAG", dirHint: "rag_vector" },
+  { id: "storage", label: "SQLite/存储事务", dirHint: "storage" },
   { id: "async", label: "Python 异步并发", dirHint: "python_async" },
+  { id: "gaps", label: "简历补充知识 (resume_gaps)", dirHint: "resume_gaps" },
 ];
 
 const SM2_RATINGS: {
@@ -447,19 +466,91 @@ function bindingBadgeMeta(kind: BindingKind): { label: string; className: string
   }
 }
 
+function resolveModeFromParams(searchParams: URLSearchParams): CardMode {
+  return searchParams.get("mode") === "scatter" ? "scatter" : "resume";
+}
+
+function resolveFirstCardId(
+  targetMode: CardMode,
+  targetScatterTopic: ScatterTopicId,
+  targetAnchorId: string,
+  supplemented: boolean,
+): string {
+  const base = FLASHCARDS.filter((c) => !c.requiresSupplement || supplemented);
+  if (targetMode === "scatter") {
+    const list =
+      targetScatterTopic === "all"
+        ? base
+        : base.filter((c) => c.topicId === targetScatterTopic);
+    return (list[0] ?? base[0] ?? FLASHCARDS[0]).id;
+  }
+  const list =
+    targetAnchorId === "all" ? base : base.filter((c) => c.anchorId === targetAnchorId);
+  return (list[0] ?? base[0] ?? FLASHCARDS[0]).id;
+}
+
+interface KnowledgeDeckState {
+  forRoute: string;
+  mode: CardMode;
+  scatterTopic: ScatterTopicId;
+  selectedAnchorId: string;
+  activeCardId: string;
+  isFlipped: boolean;
+  showHint: boolean;
+}
+
 export default function DemoKnowledgeRoom() {
-  const [mode, setMode] = useState<CardMode>("resume");
-  const [scatterTopic, setScatterTopic] = useState<ScatterTopicId>("all");
-  const [selectedAnchorId, setSelectedAnchorId] = useState<string>("all");
+  const { token } = useAuth();
+  const isAuthenticated = Boolean(token);
+  const location = useLocation();
+  const [searchParams] = useSearchParams();
+  const routeKey = `${location.key}:${searchParams.toString()}`;
+  const highlightGapFromQuery = searchParams.get("gap") === "1";
 
   // Anchor 3 interactive AI supplement state
   const [gapSupplemented, setGapSupplemented] = useState<boolean>(false);
   const [gapNoteContent, setGapNoteContent] = useState<string>(DEFAULT_GAP_NOTE_MARKDOWN);
 
-  // Flashcard flip, hint & SM-2 live state per card
-  const [activeCardId, setActiveCardId] = useState<string>("card-qdrant-quant");
-  const [isFlipped, setIsFlipped] = useState<boolean>(false);
-  const [showHint, setShowHint] = useState<boolean>(false);
+  const [deckState, setDeckState] = useState<KnowledgeDeckState>(() => {
+    const initialMode = resolveModeFromParams(searchParams);
+    return {
+      forRoute: routeKey,
+      mode: initialMode,
+      scatterTopic: "all",
+      selectedAnchorId: "all",
+      activeCardId: resolveFirstCardId(initialMode, "all", "all", false),
+      isFlipped: false,
+      showHint: false,
+    };
+  });
+
+  const effectiveDeck: KnowledgeDeckState =
+    deckState.forRoute === routeKey
+      ? deckState
+      : (() => {
+          const derivedMode = resolveModeFromParams(searchParams);
+          return {
+            forRoute: routeKey,
+            mode: derivedMode,
+            scatterTopic: "all",
+            selectedAnchorId: "all",
+            activeCardId: resolveFirstCardId(derivedMode, "all", "all", gapSupplemented),
+            isFlipped: false,
+            showHint: false,
+          };
+        })();
+
+  const { mode, scatterTopic, selectedAnchorId, activeCardId, isFlipped, showHint } =
+    effectiveDeck;
+
+  useEffect(() => {
+    if (!highlightGapFromQuery) return;
+    const el = document.getElementById("knowledge-gap-anchor");
+    if (el) {
+      requestAnimationFrame(() => scrollToElement(el));
+    }
+  }, [highlightGapFromQuery, routeKey]);
+
   const [srByCardId, setSrByCardId] = useState<Record<string, SrState>>(() => {
     const init: Record<string, SrState> = {};
     for (const c of FLASHCARDS) {
@@ -475,10 +566,12 @@ export default function DemoKnowledgeRoom() {
     const base = FLASHCARDS.filter((c) => !c.requiresSupplement || gapSupplemented);
     if (mode === "scatter") {
       if (scatterTopic === "all") return base;
-      return base.filter((c) => c.topicId === scatterTopic);
+      const matching = base.filter((c) => c.topicId === scatterTopic);
+      return matching.length > 0 ? matching : base;
     }
     if (selectedAnchorId === "all") return base;
-    return base.filter((c) => c.anchorId === selectedAnchorId);
+    const matching = base.filter((c) => c.anchorId === selectedAnchorId);
+    return matching.length > 0 ? matching : base;
   }, [mode, scatterTopic, selectedAnchorId, gapSupplemented]);
 
   const currentIndex = useMemo(() => {
@@ -490,25 +583,129 @@ export default function DemoKnowledgeRoom() {
   const currentSr = srByCardId[currentCard.id] ?? currentCard.initialSr;
 
   const selectCard = (cardId: string) => {
-    setActiveCardId(cardId);
-    setIsFlipped(false);
-    setShowHint(false);
+    setDeckState({
+      ...effectiveDeck,
+      forRoute: routeKey,
+      activeCardId: cardId,
+      isFlipped: false,
+      showHint: false,
+    });
+  };
+
+  const switchMode = (nextMode: CardMode) => {
+    setDeckState({
+      ...effectiveDeck,
+      forRoute: routeKey,
+      mode: nextMode,
+      activeCardId: resolveFirstCardId(
+        nextMode,
+        effectiveDeck.scatterTopic,
+        effectiveDeck.selectedAnchorId,
+        gapSupplemented,
+      ),
+      isFlipped: false,
+      showHint: false,
+    });
+  };
+
+  const switchScatterTopic = (nextTopic: ScatterTopicId) => {
+    setDeckState({
+      ...effectiveDeck,
+      forRoute: routeKey,
+      scatterTopic: nextTopic,
+      activeCardId: resolveFirstCardId("scatter", nextTopic, effectiveDeck.selectedAnchorId, gapSupplemented),
+      isFlipped: false,
+      showHint: false,
+    });
+  };
+
+  const switchAnchorFilter = (nextAnchorId: string, preferredCardId?: string) => {
+    setDeckState({
+      ...effectiveDeck,
+      forRoute: routeKey,
+      selectedAnchorId: nextAnchorId,
+      activeCardId:
+        preferredCardId ??
+        resolveFirstCardId("resume", effectiveDeck.scatterTopic, nextAnchorId, gapSupplemented),
+      isFlipped: false,
+      showHint: false,
+    });
+  };
+
+  const setFlipped = (nextFlipped: boolean) => {
+    setDeckState({
+      ...effectiveDeck,
+      forRoute: routeKey,
+      isFlipped: nextFlipped,
+    });
+  };
+
+  const toggleHint = () => {
+    setDeckState({
+      ...effectiveDeck,
+      forRoute: routeKey,
+      showHint: !effectiveDeck.showHint,
+    });
   };
 
   const handleToggleSupplement = () => {
     const next = !gapSupplemented;
     setGapSupplemented(next);
     if (next) {
-      setMode("resume");
-      setSelectedAnchorId("anchor-kafka");
-      setActiveCardId("card-kafka-gap");
-      setIsFlipped(false);
-      setShowHint(false);
-    } else if (selectedAnchorId === "anchor-kafka" || activeCardId === "card-kafka-gap") {
-      setSelectedAnchorId("all");
-      setActiveCardId("card-qdrant-quant");
-      setIsFlipped(false);
-      setShowHint(false);
+      setDeckState({
+        ...effectiveDeck,
+        forRoute: routeKey,
+        mode: "resume",
+        selectedAnchorId: "anchor-kafka",
+        activeCardId: "card-kafka-gap",
+        isFlipped: false,
+        showHint: false,
+      });
+    } else {
+      const nextTopic = effectiveDeck.scatterTopic === "gaps" ? "all" : effectiveDeck.scatterTopic;
+      const nextAnchor =
+        effectiveDeck.selectedAnchorId === "anchor-kafka" ? "all" : effectiveDeck.selectedAnchorId;
+      setDeckState({
+        ...effectiveDeck,
+        forRoute: routeKey,
+        scatterTopic: nextTopic,
+        selectedAnchorId: nextAnchor,
+        activeCardId: resolveFirstCardId(effectiveDeck.mode, nextTopic, nextAnchor, false),
+        isFlipped: false,
+        showHint: false,
+      });
+    }
+  };
+
+  const handleModeTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const modes: CardMode[] = ["resume", "scatter"];
+    const idx = modes.indexOf(mode);
+    let nextIdx: number | null = null;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % modes.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + modes.length) % modes.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = modes.length - 1;
+    if (nextIdx !== null) {
+      event.preventDefault();
+      switchMode(modes[nextIdx]);
+      const tabs = event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]');
+      tabs[nextIdx]?.focus();
+    }
+  };
+
+  const handleCardTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (availableCards.length === 0) return;
+    let nextIdx: number | null = null;
+    if (event.key === "ArrowRight") nextIdx = (currentIndex + 1) % availableCards.length;
+    else if (event.key === "ArrowLeft") {
+      nextIdx = (currentIndex - 1 + availableCards.length) % availableCards.length;
+    } else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = availableCards.length - 1;
+    if (nextIdx !== null) {
+      event.preventDefault();
+      selectCard(availableCards[nextIdx].id);
+      const tabs = event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]');
+      tabs[nextIdx]?.focus();
     }
   };
 
@@ -545,7 +742,7 @@ export default function DemoKnowledgeRoom() {
   }, [currentCard, gapNoteContent]);
 
   return (
-    <div className="w-full space-y-8">
+    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
       {/* ── Top Editorial Header Strip ── */}
       <header className="sig-card p-6 md:p-8 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -584,10 +781,10 @@ export default function DemoKnowledgeRoom() {
               查看长期画像展台 <ArrowRight size={13} aria-hidden="true" />
             </Link>
             <Link
-              to="/login"
+              to={isAuthenticated ? "/knowledge-training" : "/login"}
               className="sig-btn sig-btn-accent sig-mono text-[12px]"
             >
-              登录生成我的简历卡片 <ArrowRight size={13} aria-hidden="true" />
+              {isAuthenticated ? "进入真实对应页面" : "登录真实系统"} <ArrowRight size={13} aria-hidden="true" />
             </Link>
           </div>
         </div>
@@ -603,17 +800,22 @@ export default function DemoKnowledgeRoom() {
             </span>
           </div>
 
-          <div className="inline-flex rounded-[4px] border border-[color:var(--sig-line-2)] bg-[color:var(--sig-bg)] p-0.5 self-start sm:self-auto" role="tablist" aria-label="知识卡片出卡模式">
+          <div
+            className="inline-flex rounded-[4px] border border-[color:var(--sig-line-2)] bg-[color:var(--sig-bg)] p-0.5 self-start sm:self-auto"
+            role="tablist"
+            aria-label="知识卡片出卡模式"
+            onKeyDown={handleModeTabKeyDown}
+          >
             <button
               type="button"
               role="tab"
+              id="knowledge-mode-tab-resume"
               aria-selected={mode === "resume"}
-              onClick={() => {
-                setMode("resume");
-                setIsFlipped(false);
-              }}
+              aria-controls="knowledge-mode-panel-resume"
+              tabIndex={mode === "resume" ? 0 : -1}
+              onClick={() => switchMode("resume")}
               className={[
-                "sig-mono text-[12px] px-3.5 py-1.5 rounded-[3px] transition-colors",
+                "sig-mono text-[12px] px-3.5 py-1.5 rounded-[3px] transition-colors cursor-pointer",
                 mode === "resume"
                   ? "bg-[color:var(--sig-accent)] text-[color:var(--sig-accent-fg)] font-semibold"
                   : "text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)]",
@@ -624,13 +826,13 @@ export default function DemoKnowledgeRoom() {
             <button
               type="button"
               role="tab"
+              id="knowledge-mode-tab-scatter"
               aria-selected={mode === "scatter"}
-              onClick={() => {
-                setMode("scatter");
-                setIsFlipped(false);
-              }}
+              aria-controls="knowledge-mode-panel-scatter"
+              tabIndex={mode === "scatter" ? 0 : -1}
+              onClick={() => switchMode("scatter")}
               className={[
-                "sig-mono text-[12px] px-3.5 py-1.5 rounded-[3px] transition-colors",
+                "sig-mono text-[12px] px-3.5 py-1.5 rounded-[3px] transition-colors cursor-pointer",
                 mode === "scatter"
                   ? "bg-[color:var(--sig-accent)] text-[color:var(--sig-accent-fg)] font-semibold"
                   : "text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)]",
@@ -641,7 +843,12 @@ export default function DemoKnowledgeRoom() {
           </div>
         </div>
 
-        <div className="p-5 md:p-6 space-y-6">
+        <div
+          role="tabpanel"
+          id={mode === "resume" ? "knowledge-mode-panel-resume" : "knowledge-mode-panel-scatter"}
+          aria-labelledby={mode === "resume" ? "knowledge-mode-tab-resume" : "knowledge-mode-tab-scatter"}
+          className="p-5 md:p-6 space-y-6"
+        >
           {mode === "resume" ? (
             <>
               {/* Visual 5-Step Pipeline Strip */}
@@ -696,9 +903,9 @@ export default function DemoKnowledgeRoom() {
 
                   <button
                     type="button"
-                    onClick={() => setSelectedAnchorId("all")}
+                    onClick={() => switchAnchorFilter("all")}
                     className={[
-                      "sig-mono text-[11.5px] px-3 py-1.5 rounded-[4px] border transition-colors",
+                      "sig-mono text-[11.5px] px-3 py-1.5 rounded-[4px] border transition-colors cursor-pointer",
                       selectedAnchorId === "all"
                         ? "border-[color:var(--sig-accent)] bg-[color:color-mix(in_srgb,var(--sig-accent)_12%,transparent)] text-[color:var(--sig-accent)] font-semibold"
                         : "border-[color:var(--sig-line-2)] text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)]",
@@ -716,13 +923,15 @@ export default function DemoKnowledgeRoom() {
                     const badge = bindingBadgeMeta(effectiveKind);
                     const isSelected = selectedAnchorId === anchor.id;
                     const canFocusCard = !isGapAnchor || gapSupplemented;
+                    const highlightGapCard = isGapAnchor && highlightGapFromQuery;
 
                     return (
                       <div
                         key={anchor.id}
+                        id={isGapAnchor ? "knowledge-gap-anchor" : undefined}
                         className={[
                           "border rounded-[4px] p-4 flex flex-col justify-between gap-3.5 transition-colors",
-                          isSelected
+                          isSelected || highlightGapCard
                             ? "border-[color:var(--sig-accent)] bg-[color:color-mix(in_srgb,var(--sig-accent)_5%,var(--sig-bg))]"
                             : "border-[color:var(--sig-line)] bg-[color:var(--sig-bg)]",
                         ].join(" ")}
@@ -793,11 +1002,8 @@ export default function DemoKnowledgeRoom() {
                           {canFocusCard && (
                             <button
                               type="button"
-                              onClick={() => {
-                                setSelectedAnchorId(anchor.id);
-                                selectCard(anchor.linkedCardId);
-                              }}
-                              className="sig-btn sig-mono text-[11.5px] py-1.5 px-2.5"
+                              onClick={() => switchAnchorFilter(anchor.id, anchor.linkedCardId)}
+                              className="sig-btn sig-mono text-[11.5px] py-1.5 px-2.5 cursor-pointer"
                             >
                               定位绑定卡片 <ArrowRight size={12} aria-hidden="true" />
                             </button>
@@ -883,17 +1089,16 @@ export default function DemoKnowledgeRoom() {
                       <button
                         key={t.id}
                         type="button"
+                        disabled={count === 0}
                         aria-pressed={active}
-                        onClick={() => {
-                          setScatterTopic(t.id);
-                          setIsFlipped(false);
-                          setShowHint(false);
-                        }}
+                        onClick={() => switchScatterTopic(t.id)}
                         className={[
                           "sig-mono text-[12px] px-3 py-1.5 rounded-[4px] border transition-colors",
-                          active
-                            ? "border-[color:var(--sig-accent)] bg-[color:color-mix(in_srgb,var(--sig-accent)_12%,transparent)] text-[color:var(--sig-accent)] font-semibold"
-                            : "border-[color:var(--sig-line-2)] text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)] hover:border-[color:var(--sig-fg)]",
+                          count === 0
+                            ? "border-[color:var(--sig-line)] text-[color:var(--sig-faint)] opacity-60 cursor-not-allowed"
+                            : active
+                              ? "border-[color:var(--sig-accent)] bg-[color:color-mix(in_srgb,var(--sig-accent)_12%,transparent)] text-[color:var(--sig-accent)] font-semibold cursor-pointer"
+                              : "border-[color:var(--sig-line-2)] text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)] hover:border-[color:var(--sig-fg)] cursor-pointer",
                         ].join(" ")}
                       >
                         {t.label} ({count})
@@ -954,7 +1159,12 @@ export default function DemoKnowledgeRoom() {
 
         <div className="p-5 md:p-6 space-y-6">
           {/* Card Selector Strip */}
-          <div className="flex flex-wrap gap-2" role="tablist" aria-label="当前可用知识卡片列表">
+          <div
+            className="flex flex-wrap gap-2"
+            role="tablist"
+            aria-label="当前可用知识卡片列表"
+            onKeyDown={handleCardTabKeyDown}
+          >
             {availableCards.map((card, idx) => {
               const active = card.id === currentCard.id;
               return (
@@ -962,10 +1172,13 @@ export default function DemoKnowledgeRoom() {
                   key={card.id}
                   type="button"
                   role="tab"
+                  id={`flashcard-tab-${card.id}`}
                   aria-selected={active}
+                  aria-controls={`flashcard-panel-${card.id}`}
+                  tabIndex={active ? 0 : -1}
                   onClick={() => selectCard(card.id)}
                   className={[
-                    "sig-mono text-[11.5px] px-3 py-1.5 rounded-[4px] border transition-colors flex items-center gap-1.5",
+                    "sig-mono text-[11.5px] px-3 py-1.5 rounded-[4px] border transition-colors flex items-center gap-1.5 cursor-pointer",
                     active
                       ? "border-[color:var(--sig-accent)] bg-[color:color-mix(in_srgb,var(--sig-accent)_12%,transparent)] text-[color:var(--sig-accent)] font-semibold"
                       : "border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)]",
@@ -986,7 +1199,12 @@ export default function DemoKnowledgeRoom() {
           </div>
 
           {/* Active Flashcard Frame */}
-          <div className="border border-[color:var(--sig-line-2)] rounded-[6px] bg-[color:var(--sig-bg)] p-5 md:p-6 space-y-5">
+          <div
+            role="tabpanel"
+            id={`flashcard-panel-${currentCard.id}`}
+            aria-labelledby={`flashcard-tab-${currentCard.id}`}
+            className="border border-[color:var(--sig-line-2)] rounded-[6px] bg-[color:var(--sig-bg)] p-5 md:p-6 space-y-5"
+          >
             {/* Card Metadata Header */}
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-4 border-b border-[color:var(--sig-line)]">
               <div className="flex flex-wrap items-center gap-2">
@@ -1035,7 +1253,7 @@ export default function DemoKnowledgeRoom() {
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                   <button
                     type="button"
-                    onClick={() => setShowHint((v) => !v)}
+                    onClick={toggleHint}
                     className="sig-btn sig-mono text-[12px]"
                   >
                     <HelpCircle size={14} aria-hidden="true" />
@@ -1044,7 +1262,7 @@ export default function DemoKnowledgeRoom() {
 
                   <button
                     type="button"
-                    onClick={() => setIsFlipped(true)}
+                    onClick={() => setFlipped(true)}
                     className="sig-btn sig-btn-accent sig-mono text-[12.5px]"
                   >
                     点击翻看背面解析 <ArrowRight size={14} aria-hidden="true" />
@@ -1060,7 +1278,7 @@ export default function DemoKnowledgeRoom() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setIsFlipped(false)}
+                    onClick={() => setFlipped(false)}
                     className="sig-btn sig-mono text-[11.5px] py-1.5 px-2.5"
                   >
                     <RotateCcw size={12} aria-hidden="true" /> 返回正面题干
@@ -1362,8 +1580,8 @@ export default function DemoKnowledgeRoom() {
                 </div>
                 <pre className="sig-mono text-[12px] rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface)] p-3 overflow-x-auto text-[color:var(--sig-fg)]">
                   {builtinHidden
-                    ? `{\n  "hidden": [\n    "legacy_chunking_v1.md"\n  ]\n}`
-                    : `{\n  "hidden": []\n}`}
+                    ? `[\n  "legacy_chunking_v1.md"\n]`
+                    : `// 恢复后空集自动 unlink 删除 rag_vector.json（等同 []）`}
                 </pre>
               </div>
             </div>

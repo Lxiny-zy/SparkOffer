@@ -1,8 +1,6 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
 import {
   AlertTriangle,
-  ArrowLeft,
   ArrowRight,
   Award,
   CheckCircle2,
@@ -102,8 +100,8 @@ const PHASE_NODES: PhaseNodeSpec[] = [
     id: "technical",
     stepNum: "03",
     label: "technical",
-    turnCount: 1,
-    stateSummary: "按需动态检索底层并发与运行时考点，写入 phase_knowledge_contexts[\"technical\"]",
+    turnCount: 2,
+    stateSummary: "按需动态检索底层并发与中间件考点（至少完成 count >= 2 问才评估流转），写入 phase_knowledge_contexts[\"technical\"]",
     turnCtxPolicy: "注入易失 turn_ctx SystemMessage（已清洗 XML / 评估伪标记）",
   },
   {
@@ -159,42 +157,61 @@ const TRANSCRIPT_TURNS: TranscriptTurn[] = [
     candidateText:
       "我有两年多 Python 与 FastAPI 后端经验。最近半年独立负责了一套面向 2C2G 低资源部署的 AI 面试训练后端：检索侧通过 Qdrant 混合检索与重排把知识库召回率提升到了 98%；执行侧使用 FastAPI 异步包装模型调用，并设计了持久化 ai_runs 幂等租约来防止用户重复创建任务与超时 worker 迟到回写。",
     evalAnnotation: {
-      score: "7.5 / 10",
+      score: "8 / 10",
       shouldAdvance: true,
       nextPhase: "technical",
       claimCategory: "采样队列：Technical + Metric + Ownership",
       riskSignal: "检出『孤立数字（98% 召回率）』与『待验失败路径（异步超时 / 租约过期）』",
-      ladderStage: "ROUTING // 推进至 technical 先验异步底座，再入 project_deep_dive 打穿两处 Claim",
+      ladderStage: "ROUTING // 推进至 technical 先验 2 道运行时底座题，再入 project_deep_dive 打穿两处 Claim",
       cacheTelemetry: "prefix cache HIT (cache_read_tokens=4,812) · phase: self_intro → technical",
       reasoning:
-        "候选人表达清晰且给出三处具体锚点：1) FastAPI 异步包装同步调用 → 放入 technical 阶段抽查超时资源驻留；2) 『召回率提升到 98%』无样本量与基线 → 列为 project_deep_dive 头号高风险 Metric Claim；3) 『ai_runs 幂等租约』→ 列为第二顺位 Ownership/Technical Claim。",
+        "候选人表达清晰且给出三处具体锚点：1) FastAPI 异步包装同步调用与中间件链路 → 放入 technical 阶段连验 2 题；2) 『召回率提升到 98%』无样本量与基线 → 列为 project_deep_dive 头号高风险 Metric Claim；3) 『ai_runs 幂等租约』→ 列为第二顺位 Ownership/Technical Claim。",
     },
   },
   {
     id: "t-03",
     turnLabel: "TURN 03",
     phase: "technical",
-    phaseBadge: "technical · 异步运行时底座",
+    phaseBadge: "technical · Q1/2 异步运行时底座",
     dynamicRagNotice:
       "动态检索命中 kb_seed_python_async :: asyncio.to_thread 超时槽位驻留 → 已清洗 XML 与 [EVAL] 标记后注入当轮易失 turn_ctx SystemMessage（state[\"system_prompt\"] 保持逐字节不变）",
     interviewerText:
-      "我们先看底座技术细节：在 FastAPI 里用 asyncio.to_thread 配合 asyncio.wait_for 给同步 LlamaIndex 检索或厂商 SDK 加超时，当 wait_for 到点抛出 TimeoutError 并向前端返回超时后，线程池里的那个同步调用实际发生了什么？为什么高并发下依然会把 2C2G 进程拖垮，你在准入层是怎么防的？",
+      "我们先看底座技术细节（technical 第 1 问）：在 FastAPI 里用 asyncio.to_thread 配合 asyncio.wait_for 给同步 LlamaIndex 检索或厂商 SDK 加超时，当 wait_for 到点抛出 TimeoutError 并向前端返回超时后，线程池里的那个同步调用实际发生了什么？为什么高并发下依然会把 2C2G 进程拖垮，你在准入层是怎么防的？",
     candidateText:
       "这是个非常容易踩的坑：Python 标准线程不支持从外部安全强杀，asyncio.wait_for 超时只是取消了事件循环侧的等待 Future，底层 ThreadPoolExecutor 工作线程其实还在阻塞等待 socket 返回。如果并发信号量写在协程外层 finally 里一超时就释放，新请求会不断涌入把线程池彻底占满。所以我们在 ai_runtime.py 里把同步 SDK 并发槽位的释放绑定在线程函数真正退出的时机——等待者超时后槽位仍保持占用直至底层连接按 HTTP read timeout 返回，同时在进程/渠道/用户三级做硬准入快速拒单。",
     evalAnnotation: {
-      score: "8.6 / 10",
-      shouldAdvance: true,
-      nextPhase: "project_deep_dive",
+      score: "9 / 10",
+      shouldAdvance: false,
       claimCategory: "Technical（异步并发与资源围栏）",
-      ladderStage: "VERIFIED // 核心机理与代码围栏完全吻合，直接推进至 project_deep_dive",
+      ladderStage: "TECH Q1 VERIFIED // phase_question_count=1 < 2（route_after_answer 规定至少满 2 问才评估流转），继续 technical_q2",
       cacheTelemetry: "prefix cache HIT (4,812 tok) + volatile turn_ctx (618 tok) · ckpt #03 saved",
       reasoning:
-        "准确答出『协程取消不终止底层 OS 线程』与『同步槽位须驻留至线程实际返回（slot retention）』两条关键不变量，无需在 technical 阶段冗余纠缠，切入项目深挖核验高风险量化指标。",
+        "准确答出『协程取消不终止底层 OS 线程』与『同步槽位须驻留至线程实际返回（slot retention）』两条关键不变量；因 technical 阶段需满足 count >= 2 门控，继续追问第 2 道 ASGI 中间件异常传播题。",
+    },
+  },
+  {
+    id: "t-03b",
+    turnLabel: "TURN 04",
+    phase: "technical",
+    phaseBadge: "technical · Q2/2 ASGI 中间件与诊断号传播",
+    interviewerText:
+      "底座第 2 问（technical_q2）：你在 FastAPI 里挂载贯穿全链路的 X-Request-Id 与请求体限流时，为什么 CORSMiddleware、RequestContextMiddleware 和 RequestBodyLimitMiddleware 的注册顺序排错会导致跨域前端恰好看不到 500 或 413 报错里的诊断号？",
+    candidateText:
+      "因为 Starlette 中间件是洋葱嵌套：CORS 必须在 RequestContext 外层，否则 RequestContext 兜底生成的 500 JSON 响应经过内层直接返回时拿不到 CORS 响应头，浏览器会当场按跨域错误吞掉响应体；同时 RequestContext 又必须在 BodyLimit 外层，否则超大请求体触发 413 拒单时 request_id 还没来得及绑定到 contextvar。此外未捕获异常由 RequestContextMiddleware 自己兜底，而不是挂 @app.exception_handler(Exception)，避免被提到 ServerErrorMiddleware 层导致 contextvar 已解绑。",
+    evalAnnotation: {
+      score: "8 / 10",
+      shouldAdvance: true,
+      nextPhase: "project_deep_dive",
+      claimCategory: "Technical（ASGI 洋葱栈与 ContextVar 生命周期）",
+      ladderStage: "VERIFIED (count=2 >= 2) // route_after_answer 满足推进条件，进入 project_deep_dive",
+      cacheTelemetry: "prefix cache HIT (4,812 tok) · phase: technical (count=2) → project_deep_dive",
+      reasoning:
+        "完整讲透 5 层中间件外→内约束与异常处理器提升陷阱，technical 阶段满 2 问且得分扎实，触发 Eval-driven advance 进入项目深挖。",
     },
   },
   {
     id: "t-04",
-    turnLabel: "TURN 04",
+    turnLabel: "TURN 05",
     phase: "project_deep_dive",
     phaseBadge: "project_deep_dive · Arc 1 / L1",
     arcId: "arc1",
@@ -212,7 +229,7 @@ const TRANSCRIPT_TURNS: TranscriptTurn[] = [
     candidateText:
       "当时我们主要是整理了几十道内部常见的技术面试题跑了个测试脚本。之前单用向量检索时，像一些具体的配置参数名或者错误码经常搜不准，印象里大概也就七八十左右；后来把 BM25 融合和重排加上去之后基本都能搜出来了，整体算下来差不多 98%。",
     evalAnnotation: {
-      score: "5.5 / 10",
+      score: "6 / 10",
       shouldAdvance: false,
       claimCategory: "Metric（量化指标）",
       riskSignal: "孤立数字未消解（样本量仅答“几十道”、基线仅答“印象七八十”、未交代真值标注方式）",
@@ -224,7 +241,7 @@ const TRANSCRIPT_TURNS: TranscriptTurn[] = [
   },
   {
     id: "t-05",
-    turnLabel: "TURN 05",
+    turnLabel: "TURN 06",
     phase: "project_deep_dive",
     phaseBadge: "project_deep_dive · Arc 1 / L2 → 止损",
     arcId: "arc1",
@@ -233,7 +250,7 @@ const TRANSCRIPT_TURNS: TranscriptTurn[] = [
     candidateText:
       "具体 top-k 设的是 5 还是 8 我现在记不太清了，当时跑完脚本主要看总命中百分比确实挺高就写上了，没有单独算过置信下界；延迟方面平时自己测体感还挺快的，没有专门统计重排前后的毫秒差值。",
     evalAnnotation: {
-      score: "5.0 / 10",
+      score: "5 / 10",
       shouldAdvance: false,
       claimCategory: "Metric（量化指标）",
       riskSignal: "连续第 2 轮无新事实 / 无新数据 / 无新机制输出",
@@ -246,13 +263,13 @@ const TRANSCRIPT_TURNS: TranscriptTurn[] = [
         code: "STOP-LOSS TRIGGERED // 连续 2 轮无新证据",
         headline: "已标记该 Metric Claim 为「待核实」，停止无效车轮战并平滑切入下一考点",
         detail:
-          "契约动作：不再围绕 98% 召回率追问第 3 轮；将『检索评测基线、top-k 与 Wilson 95% 置信下界缺失』附带 Turn 04–05 原文证据记入复盘报告，复盘时提供补事实 / 降表述强度诚实路径。",
+          "契约动作：不再围绕 98% 召回率追问第 3 轮；将『检索评测基线、top-k 与 Wilson 95% 置信下界缺失』附带 Turn 05–06 原文证据记入复盘报告，复盘时提供补事实 / 降表述强度诚实路径。",
       },
     },
   },
   {
     id: "t-06",
-    turnLabel: "TURN 06",
+    turnLabel: "TURN 07",
     phase: "project_deep_dive",
     phaseBadge: "project_deep_dive · Arc 2 / L1–L2",
     arcId: "arc2",
@@ -268,7 +285,7 @@ const TRANSCRIPT_TURNS: TranscriptTurn[] = [
     candidateText:
       "这部分表结构和状态机是我独立写完并补齐并发契约测试的。前端发起准备请求时生成幂等 request_key（或绑定助手侧 action_id），SQLite 的 ai_runs 表在 (user_id, request_key) 上建唯一索引拦截重复点击；worker 认领任务时递增 attempt 并签发不可复用的随机 lease_token。最关键的是终态回写：worker 必须在一个单 SQLite WAL 写事务里同时核对 run_id、attempt 和当前有效 lease_token，只有三者完全匹配才原子写入冻结题组 SHA-256、创建或关联 session_id 并把状态置为 succeeded。如果中途被新一代重试接管，旧 worker 事务受条件更新围栏拦截影响行数为 0，迟到数据直接丢弃。",
     evalAnnotation: {
-      score: "8.9 / 10",
+      score: "9 / 10",
       shouldAdvance: false,
       claimCategory: "Technical / Ownership（技术实现与归属权）",
       ladderStage: "L2 → L3 // 证据充分！按契约仅补 1 个反事实极端边界题完成收束",
@@ -286,7 +303,7 @@ const TRANSCRIPT_TURNS: TranscriptTurn[] = [
   },
   {
     id: "t-07",
-    turnLabel: "TURN 07",
+    turnLabel: "TURN 08",
     phase: "project_deep_dive",
     phaseBadge: "project_deep_dive · Arc 2 / L3 反事实收束",
     arcId: "arc2",
@@ -295,7 +312,7 @@ const TRANSCRIPT_TURNS: TranscriptTurn[] = [
     candidateText:
       "不能承诺外部大模型调用和扣费是 exactly-once，这一点我们在文档和设计上刻意划清了诚实边界：本地 lease_token 本质上是数据库持久化层的写围栏（local write fence），不可能跟第三方 LLM HTTP 网关做跨网络两阶段提交。如果上游已经推理返回，我们的 llm_usage_store 记账包装在结果返回点仍然会如实把这笔已发生的 Token 消耗落入成本账本，不掩盖真实开销；紧接着业务层尝试提交题组时，lease_token 校验失败会挡住过期业务结果，确保用户工作台和会话表绝对干净、不产生双份会话或脏覆盖。此外我们把租约有效窗口与共享 AI_TASK_TIMEOUT_SECONDS（600s）对齐，正常慢请求不会随意被抢占，只在进程崩溃或硬超时后才触发接管。",
     evalAnnotation: {
-      score: "9.2 / 10",
+      score: "9 / 10",
       shouldAdvance: true,
       nextPhase: "reverse_qa",
       claimCategory: "Architecture（架构权衡与诚实边界）",
@@ -307,7 +324,7 @@ const TRANSCRIPT_TURNS: TranscriptTurn[] = [
   },
   {
     id: "t-08",
-    turnLabel: "TURN 08",
+    turnLabel: "TURN 09",
     phase: "reverse_qa",
     phaseBadge: "reverse_qa · 候选人反问",
     interviewerText:
@@ -315,7 +332,7 @@ const TRANSCRIPT_TURNS: TranscriptTurn[] = [
     candidateText:
       "我想请教一个评测落地的取舍问题：我们在项目里把零 LLM 开销的在线嵌入健康度指标和带真值的离线冻结评测严格拆成了两套标尺；在你们更大规模的生产线上，是怎么在不明显增加在线请求延迟与 Token 成本的前提下，及时捕捉长尾 Bad Case 回流到离线回归集里的？",
     evalAnnotation: {
-      score: "8.2 / 10",
+      score: "8 / 10",
       shouldAdvance: true,
       nextPhase: "end",
       ladderStage: "WRAP-UP // 反问聚焦线上可观测与离线评测回流闭环，推进至 end 终态节点",
@@ -326,7 +343,7 @@ const TRANSCRIPT_TURNS: TranscriptTurn[] = [
   },
   {
     id: "t-09",
-    turnLabel: "TURN 09",
+    turnLabel: "TURN 10",
     phase: "end",
     phaseBadge: "end · 终态落库与 Outbox 同步",
     interviewerText:
@@ -335,7 +352,7 @@ const TRANSCRIPT_TURNS: TranscriptTurn[] = [
       score: "总评 7.8 / 10",
       shouldAdvance: false,
       ladderStage: "TERMINAL // SqliteSaver 写入终态检查点 → 触发受保护的 _persist_resume()",
-      cacheTelemetry: "8/8 后续轮次命中网关前缀缓存 · pending_memory_sync Outbox 已入队",
+      cacheTelemetry: "9/9 后续轮次命中网关前缀缓存 · pending_memory_sync Outbox 已入队",
       reasoning:
         "会话进入 InterviewPhase.END：即使客户端此刻关闭页面，_persist_resume() 仍受屏蔽保护完成复盘落库；若二阶段画像 LLM 合并异常，自动回退执行 save_review 保住完整复盘与得分，长期向量记忆由 pending_memory_sync 崩溃安全异步同步。",
     },
@@ -400,7 +417,7 @@ const THREE_HONEST_EXITS: {
     badgeClass: "sig-badge-info",
     when: "工作确实亲手做过，但现场被问懵忘掉基线或参数细节",
     action:
-      "回查代码库 PR、backend/eval/baseline.json、监控与提交记录，把样本量 n=55、Hit@8=98.2% 与 Wilson 95% 下界 90.4% 补实后再复练。",
+      "回查代码库 PR、backend/eval/reports/baseline.json、监控与提交记录，把样本量 n=55、Hit@8=98.2% 与 Wilson 95% 下界 90.4% 补实后再复练。",
   },
   {
     tag: "补知识",
@@ -419,7 +436,6 @@ const THREE_HONEST_EXITS: {
 ];
 
 export default function DemoInterviewRoom() {
-  const navigate = useNavigate();
   const [phaseFilter, setPhaseFilter] = useState<PhaseFilter>("all");
   const [arcFilter, setArcFilter] = useState<ArcFilter>("none");
   const [showEval, setShowEval] = useState<boolean>(true);
@@ -451,7 +467,7 @@ export default function DemoInterviewRoom() {
     phaseFilter === "all" ? null : PHASE_NODES.find((node) => node.id === phaseFilter) ?? null;
 
   return (
-    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-6 md:space-y-7 text-[color:var(--sig-fg)]">
+    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
       {/* ── 1. Top Header Strip ── */}
       <header className="sig-card p-5 sm:p-6 md:p-7 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -469,7 +485,7 @@ export default function DemoInterviewRoom() {
             <span className="sig-badge sig-mono">SqliteSaver · data/checkpoints.db</span>
             <span className="sig-badge sig-badge-success sig-mono">
               <Lock size={10} aria-hidden="true" />
-              system_prompt 冻结 · 前缀缓存 8/8 命中
+              system_prompt 冻结 · 前缀缓存 9/9 命中
             </span>
           </div>
         </div>
@@ -479,7 +495,7 @@ export default function DemoInterviewRoom() {
             实战模拟场：LangGraph 状态机与 5 类简历 Claim 压力追问
           </h1>
           <p className="text-[13.5px] leading-relaxed text-[color:var(--sig-dim)] max-w-4xl">
-            完整还原一场高级 AI Agent 后端简历深挖模拟面试：点击上方 6 阶段状态机节点可筛选对应轮次，打开内部{" "}
+            完整还原一场高级 AI Agent 后端简历深挖模拟面试：点击上方 5 个交互阶段（6 枚举态，含终态 end）节点可筛选对应轮次，打开内部{" "}
             <code className="sig-mono text-[12px] text-[color:var(--sig-fg)]">[EVAL]</code>{" "}
             推理图层可检视面试官如何在指标口径模糊时触发「连续 2 轮无新证据自动止损」，又如何在证据充分时「仅补 1 道反事实边界题收束」。
           </p>
@@ -495,7 +511,7 @@ export default function DemoInterviewRoom() {
               id="stategraph-heading"
               className="text-[15px] sm:text-base font-semibold text-[color:var(--sig-fg)]"
             >
-              LangGraph <code className="sig-mono text-[14px]">StateGraph</code> 六阶段状态机（点击节点过滤逐字稿）
+              LangGraph <code className="sig-mono text-[14px]">StateGraph</code> 5 个交互阶段（6 枚举态，含终态 end · 点击过滤）
             </h2>
           </div>
 
@@ -942,13 +958,13 @@ export default function DemoInterviewRoom() {
               <ul className="space-y-2 text-[12px] leading-relaxed text-[color:var(--sig-fg)]">
                 <li className="rounded-[3px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] p-2.5">
                   <span className="sig-mono text-[11px] font-semibold text-[color:var(--sig-success)] mr-1.5">
-                    [Turn 03]
+                    [Turn 03–04]
                   </span>
-                  精准剖析 <code className="sig-mono text-[11px]">asyncio.to_thread</code> 超时后底层线程与同步准入槽位持续占用的防雪崩围栏。
+                  精准剖析 <code className="sig-mono text-[11px]">asyncio.to_thread</code> 超时槽位持续占用与 5 层 ASGI 中间件洋葱顺序边界。
                 </li>
                 <li className="rounded-[3px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] p-2.5">
                   <span className="sig-mono text-[11px] font-semibold text-[color:var(--sig-success)] mr-1.5">
-                    [Turn 06–07]
+                    [Turn 07–08]
                   </span>
                   清晰讲透 <code className="sig-mono text-[11px]">ai_runs</code> 唯一键 +{" "}
                   <code className="sig-mono text-[11px]">lease_token</code> 单 SQLite 事务写围栏，并诚实区分上游 LLM 计费非{" "}
@@ -965,7 +981,7 @@ export default function DemoInterviewRoom() {
               <div className="rounded-[3px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] p-2.5 space-y-1.5 text-[12px] leading-relaxed">
                 <div className="flex flex-wrap items-center justify-between gap-1">
                   <span className="sig-mono text-[11px] font-semibold text-[color:var(--sig-warning)]">
-                    [Turn 04–05 · Arc 1 触发 2 轮止损]
+                    [Turn 05–06 · Arc 1 触发 2 轮止损]
                   </span>
                   <span className="sig-badge sig-badge-warning sig-mono">待核实</span>
                 </div>
@@ -1110,35 +1126,6 @@ export default function DemoInterviewRoom() {
           </section>
         </aside>
       </div>
-
-      {/* ── Bottom Cross-Showroom Navigation CTA ── */}
-      <footer className="sig-card p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="space-y-0.5">
-          <div className="sig-mono text-[11px] uppercase tracking-[0.12em] text-[color:var(--sig-dim)]">
-            SHOWROOM NAVIGATION // 展台联动
-          </div>
-          <p className="text-[13px] text-[color:var(--sig-fg)]">
-            可返回「岗位特训营」核对 JD 硬性门槛置顶与 10 题异步流水线回放，或登录体验真实简历与长期画像闭环。
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => navigate("/demo/job-prep")}
-            className="sig-btn sig-mono text-[12px]"
-          >
-            <ArrowLeft size={14} aria-hidden="true" />
-            返回岗位特训营展台
-          </button>
-          <button
-            type="button"
-            onClick={() => navigate("/login")}
-            className="sig-btn sig-btn-accent sig-mono text-[12px]"
-          >
-            登录开启真实简历模拟面试 <ArrowRight size={14} aria-hidden="true" />
-          </button>
-        </div>
-      </footer>
     </div>
   );
 }

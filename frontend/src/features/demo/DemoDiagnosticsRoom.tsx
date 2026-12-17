@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { KeyboardEvent } from "react";
+import { useLocation, useSearchParams } from "react-router-dom";
 import {
   Activity,
   Cpu,
@@ -144,7 +145,8 @@ const PROBE_CASES: ProbeGatewayCase[] = [
     verdict: "支持（已核验 low / medium / high）",
     verdictBadge: "sig-badge-success",
     requestsSent: 4,
-    step1Payload: '{ "model": "reasoning-pro", "max_tokens": 16, "reasoning_effort": "sparkoffer_invalid_effort_probe" }',
+    step1Payload:
+      '{\n  "model": "reasoning-pro",\n  "messages": [{ "role": "user", "content": "Reply with OK." }],\n  "reasoning_effort": "sparkoffer_invalid_effort_probe",\n  "max_completion_tokens": 16,\n  "stream": false\n}',
     step1HttpStatus: "HTTP 400 Bad Request",
     step1Code: "rejected_value (invalid_value)",
     step1Response: {
@@ -156,7 +158,8 @@ const PROBE_CASES: ProbeGatewayCase[] = [
     },
     step1Analysis: "阴性对照通过！网关显式校验并拒绝了非法枚举值，证明它确实在解析 reasoning_effort 字段而非静默丢弃。",
     step2Executed: true,
-    step2Summary: "Step 2 正向有界探测（max_tokens=16，15s 超时）：依次发送 low / medium / high 均返回 HTTP 200 OK → 解锁推理强度配置。",
+    step2Summary:
+      "Step 2 正向有界探测（max_completion_tokens=16，若网关不识别自动回退 max_tokens=16，15s 超时）：依次发送 low / medium / high 均返回 HTTP 200 OK → 解锁推理强度配置。",
     engineeringWhy: "只有先看到网关对非法枚举说『不』，随后的 200 OK 才能成为『支持』的真凭实据。",
   },
   {
@@ -166,7 +169,8 @@ const PROBE_CASES: ProbeGatewayCase[] = [
     verdict: "不支持（防虚假开关）",
     verdictBadge: "sig-badge-warning",
     requestsSent: 1,
-    step1Payload: '{ "model": "relay-compat-v1", "max_tokens": 16, "reasoning_effort": "sparkoffer_invalid_effort_probe" }',
+    step1Payload:
+      '{\n  "model": "relay-compat-v1",\n  "messages": [{ "role": "user", "content": "Reply with OK." }],\n  "reasoning_effort": "sparkoffer_invalid_effort_probe",\n  "max_completion_tokens": 16,\n  "stream": false\n}',
     step1HttpStatus: "HTTP 200 OK",
     step1Code: "silent_ignore_detected",
     step1Response: {
@@ -186,7 +190,8 @@ const PROBE_CASES: ProbeGatewayCase[] = [
     verdict: "不支持",
     verdictBadge: "sig-badge-danger",
     requestsSent: 1,
-    step1Payload: '{ "model": "standard-chat-v3", "max_tokens": 16, "reasoning_effort": "sparkoffer_invalid_effort_probe" }',
+    step1Payload:
+      '{\n  "model": "standard-chat-v3",\n  "messages": [{ "role": "user", "content": "Reply with OK." }],\n  "reasoning_effort": "sparkoffer_invalid_effort_probe",\n  "max_completion_tokens": 16,\n  "stream": false\n}',
     step1HttpStatus: "HTTP 400 Bad Request",
     step1Code: "unsupported_param (extra_forbidden)",
     step1Response: {
@@ -227,21 +232,31 @@ const ERROR_RING_SAMPLES: RingErrorSample[] = [
     propagationPath:
       "POST /knowledge/agent/upload (生成 req_id) → EmbeddingTaskQueue.submit() 捕获 EmbeddingTask.origin_request_id → 长驻 worker 执行前 bind(req_id, stage='bg:rebuild', route='') → ErrorCaptureHandler 入环",
     redactedPayload: {
-      ts: "2026-12-15T14:22:09.418Z",
+      seq: 184,
+      ts: 1765808529.418,
+      ts_iso: "2026-12-15T14:22:09.418+00:00",
       level: "WARNING",
+      logger_name: "backend.indexer",
+      message:
+        "Background embedding rate-limited (HTTP 429) on batch 2/4; stepping down workers 2->1 (isolated from interactive cooldown).",
       request_id: "9c41f08a2b7e11d3",
-      origin_request_id: "9c41f08a2b7e11d3",
-      stage: "bg:rebuild",
+      user_id: "u_8f31a2",
+      run_id: "",
+      session_id: "",
       route: "",
-      logger: "backend.indexer",
-      msg: "Background embedding rate-limited (HTTP 429) on batch 2/4; stepping down workers 2->1 (isolated from interactive cooldown).",
-      context: {
+      method: "",
+      stage: "bg:rebuild",
+      status: 429,
+      error_type: "",
+      traceback_tail: "",
+      extra: {
+        origin_request_id: "9c41f08a2b7e11d3",
         topic: "agent",
         collection: "kb_u8f31a2_agent",
         upstream_endpoint: "https://[REDACTED]@relay.example.com/v1/embeddings",
         api_key: "[REDACTED]",
-        authorization: "Bearer [REDACTED]",
-        payload_ref: "[CircularRefRedacted]",
+        authorization: "[REDACTED]",
+        payload_ref: "[CIRCULAR]",
         retry_after_seconds: 2.5,
       },
     },
@@ -251,20 +266,30 @@ const ERROR_RING_SAMPLES: RingErrorSample[] = [
     stage: "rerank",
     level: "WARNING",
     timestamp: "2026-12-15T13:58:41.105Z",
-    route: "POST /job-prep/stream",
+    route: "/job-prep/stream",
     badge: "DrillPipeline set_stage 定位",
     summary: "Reranker 上游超时回退 RRF 融合序，因标记 degraded 自动跳过 Redis 缓存写入防脏数据驻留",
     propagationPath:
       "RequestContextMiddleware 绑定 X-Request-Id → DrillPipeline.run 裸调用 set_stage('rerank')（无跨 yield contextvar token 失效风险）→ ErrorCaptureHandler 脱敏入环",
     redactedPayload: {
-      ts: "2026-12-15T13:58:41.105Z",
+      seq: 183,
+      ts: 1765807121.105,
+      ts_iso: "2026-12-15T13:58:41.105+00:00",
       level: "WARNING",
+      logger_name: "backend.reranker",
+      message:
+        "Reranker channel timed out after 8.0s; falling back to Dense+BM25 RRF ranking and skipping Redis cache persistence.",
       request_id: "4a19d3c08f21e604",
+      user_id: "u_8f31a2",
+      run_id: "run_9f2a",
+      session_id: "",
+      route: "/job-prep/stream",
+      method: "POST",
       stage: "rerank",
-      route: "POST /job-prep/stream",
-      logger: "backend.reranker",
-      msg: "Reranker channel timed out after 8.0s; falling back to Dense+BM25 RRF ranking and skipping Redis cache persistence.",
-      context: {
+      status: null,
+      error_type: "TimeoutException",
+      traceback_tail: "",
+      extra: {
         query_chars: 386,
         max_query_chars: 512,
         api_key: "[REDACTED]",
@@ -277,22 +302,31 @@ const ERROR_RING_SAMPLES: RingErrorSample[] = [
     stage: "body_limit",
     level: "ERROR",
     timestamp: "2026-12-15T12:11:03.892Z",
-    route: "POST /resume/upload",
+    route: "/resume/upload",
     badge: "5 层有序 ASGI 中间件兜底",
     summary: "超大请求体被 RequestBodyLimitMiddleware 拦截，因 RequestContext 在其外层且 CORS 在最外层，前端完整拿到带 CORS 头与诊断号的响应",
     propagationPath:
       "ServerErrorMiddleware → CORSMiddleware → RequestContextMiddleware (绑定 req_id) → RequestBodyLimitMiddleware (413 拒绝并带出 X-Request-Id)",
     redactedPayload: {
-      ts: "2026-12-15T12:11:03.892Z",
+      seq: 182,
+      ts: 1765800663.892,
+      ts_iso: "2026-12-15T12:11:03.892+00:00",
       level: "ERROR",
+      logger_name: "backend.utils.request_middleware",
+      message:
+        "Request body exceeded configured limit; returning structured JSON error with bound request_id and CORS headers.",
       request_id: "7e02b951c4d830a1",
+      user_id: "u_8f31a2",
+      run_id: "",
+      session_id: "",
+      route: "/resume/upload",
+      method: "POST",
       stage: "body_limit",
-      route: "POST /resume/upload",
-      logger: "backend.utils.request_middleware",
-      msg: "Request body exceeded configured limit; returning structured JSON error with bound request_id and CORS headers.",
-      context: {
-        status_code: 413,
-        authorization: "Bearer [REDACTED]",
+      status: 413,
+      error_type: "RequestBodyTooLargeError",
+      traceback_tail: "",
+      extra: {
+        authorization: "[REDACTED]",
         cors_header_preserved: true,
       },
     },
@@ -337,7 +371,7 @@ const ONLINE_RAG_GAUGES: {
     name: "diversity（片段多样性）",
     value: 0.76,
     band: "健康正常带 0.30 – 0.50（优秀 ≥ 0.50）",
-    excellent: 0.76,
+    excellent: 0.5,
     tierLabel: "优秀（无近重复坍缩）",
     badgeClass: "sig-badge-accent",
     compares: "召回片段两两之间语义距离",
@@ -372,95 +406,130 @@ const BASELINE_CAVEATS: { index: string; title: string; rawEn: string; detailZh:
   },
 ];
 
+function resolveDiagTabFromParams(searchParams: URLSearchParams): DiagTabId {
+  return searchParams.get("tab") === "rag" ? "rag" : "ops";
+}
+
 export default function DemoDiagnosticsRoom() {
-  const [activeTab, setActiveTab] = useState<DiagTabId>("ops");
+  const location = useLocation();
+  const [searchParams] = useSearchParams();
+  const routeKey = `${location.key}:${searchParams.toString()}`;
+
+  const [tabState, setTabState] = useState<{ forRoute: string; tab: DiagTabId }>(() => ({
+    forRoute: routeKey,
+    tab: resolveDiagTabFromParams(searchParams),
+  }));
   const [selectedGateway, setSelectedGateway] = useState<ProbeGatewayId>("gateway_b");
   const [selectedReqId, setSelectedReqId] = useState<string>("9c41f08a2b7e11d3");
   const [simulateWrongNullDenominator, setSimulateWrongNullDenominator] = useState<boolean>(false);
+
+  const activeTab: DiagTabId =
+    tabState.forRoute === routeKey ? tabState.tab : resolveDiagTabFromParams(searchParams);
+
+  const selectTab = (nextTab: DiagTabId) => {
+    setTabState({ forRoute: routeKey, tab: nextTab });
+  };
 
   const probe = PROBE_CASES.find((c) => c.id === selectedGateway) ?? PROBE_CASES[1];
   const activeError =
     ERROR_RING_SAMPLES.find((e) => e.reqId === selectedReqId) ?? ERROR_RING_SAMPLES[0];
 
-  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
-    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-    event.preventDefault();
-    setActiveTab((prev) => (prev === "ops" ? "rag" : "ops"));
+  const handleTabListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const idx = TABS.findIndex((t) => t.id === activeTab);
+    if (idx === -1) return;
+    let nextIdx: number | null = null;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % TABS.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + TABS.length) % TABS.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = TABS.length - 1;
+    if (nextIdx !== null) {
+      event.preventDefault();
+      selectTab(TABS[nextIdx].id);
+      const tabs = event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]');
+      tabs[nextIdx]?.focus();
+    }
   };
 
   const totalUsedMiB = CONTAINER_BUDGETS.reduce((acc, c) => acc + c.usedMiB, 0);
   const totalLimitMiB = CONTAINER_BUDGETS.reduce((acc, c) => acc + c.limitMiB, 0);
 
   return (
-    <div className="sig-root min-h-screen bg-[color:var(--sig-bg)] text-[color:var(--sig-fg)]">
+    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
       {/* Top Header Strip */}
-      <header className="border-b border-[color:var(--sig-line)] bg-[color:var(--sig-surface)]">
-        <div className="mx-auto max-w-[1400px] px-5 md:px-8 py-6 md:py-8">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="sig-kicker text-[color:var(--sig-accent)]">
-              DEMO / OPS &amp; RAG QUALITY · 脱敏示例快照 · 零后端调用
-            </span>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="sig-badge sig-badge-success sig-mono">2C2G 阿里云生产同构</span>
-              <span className="sig-badge sig-mono">零外部监控栈 (0MB Sidecar)</span>
-              <span className="sig-badge sig-badge-accent sig-mono">test_rag_baseline_guard.py</span>
-            </div>
+      <header className="sig-card p-6 md:p-8 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span className="sig-kicker text-[color:var(--sig-accent)]">
+            DEMO / OPS &amp; RAG QUALITY · 脱敏示例快照 · 零后端调用
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="sig-badge sig-badge-success sig-mono">2C2G 阿里云生产同构</span>
+            <span className="sig-badge sig-mono">零外部监控栈 (0MB Sidecar)</span>
+            <span className="sig-badge sig-badge-accent sig-mono">test_rag_baseline_guard.py</span>
           </div>
+        </div>
 
-          <h1 className="mt-3 text-xl md:text-3xl font-bold tracking-[-0.025em] leading-tight">
+        <div className="space-y-2">
+          <h1 className="sig-display text-2xl sm:text-3xl md:text-[32px] leading-[1.15] tracking-[-0.025em] text-[color:var(--sig-fg)]">
             生产底座：2C2G 零外部监控栈诊断面板、阴性对照探针与双轨 RAG 评测
           </h1>
-          <p className="mt-2 max-w-4xl text-[13.5px] md:text-sm text-[color:var(--sig-dim)] leading-relaxed">
+          <p className="max-w-4xl text-[13.5px] md:text-sm text-[color:var(--sig-dim)] leading-relaxed">
             在 2GB 内存宿主机上，一套 Prometheus + Grafana + ELK 自身就要吃掉 300–500MB，比它监控的业务更贵。SparkOffer 用
             60 行格式化器、内核 <code className="sig-mono text-[12.5px]">/proc/self/statm</code>、300 条脱敏内存错误环、NULL/0
             分离 Token 账本与双轨隔离 RAG 评测，实现零额外依赖的全链路可核验运维。
           </p>
+        </div>
 
-          {/* 2-Tab Switcher */}
-          <div
-            role="tablist"
-            aria-label="运维诊断与双轨 RAG 质量切换"
-            className="mt-6 grid grid-cols-1 md:grid-cols-2 gap-3"
-          >
-            {TABS.map((tab) => {
-              const selected = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  tabIndex={selected ? 0 : -1}
-                  onKeyDown={handleTabKeyDown}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`text-left rounded-[6px] border p-4 transition-all ${
-                    selected
-                      ? "border-[color:var(--sig-accent)] bg-[color:color-mix(in_srgb,var(--sig-accent)_9%,var(--sig-bg))] shadow-[2px_2px_0_var(--sig-fg)]"
-                      : "border-[color:var(--sig-line-2)] bg-[color:var(--sig-bg)] hover:border-[color:var(--sig-fg)]"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="sig-mono text-[13px] md:text-sm font-bold">{tab.label}</span>
-                    <span
-                      className={`sig-badge sig-mono ${
-                        selected ? "sig-badge-accent" : ""
-                      }`}
-                    >
-                      {selected ? "当前视图" : "点击切换"}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-[12px] text-[color:var(--sig-dim)]">{tab.sub}</p>
-                </button>
-              );
-            })}
-          </div>
+        {/* 2-Tab Switcher */}
+        <div
+          role="tablist"
+          aria-label="运维诊断与双轨 RAG 质量切换"
+          onKeyDown={handleTabListKeyDown}
+          className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1"
+        >
+          {TABS.map((tab) => {
+            const selected = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                id={`diag-tab-${tab.id}`}
+                aria-selected={selected}
+                aria-controls={`diag-panel-${tab.id}`}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => selectTab(tab.id)}
+                className={`text-left rounded-[6px] border p-4 transition-all cursor-pointer ${
+                  selected
+                    ? "border-[color:var(--sig-accent)] bg-[color:color-mix(in_srgb,var(--sig-accent)_9%,var(--sig-bg))] shadow-[2px_2px_0_var(--sig-fg)]"
+                    : "border-[color:var(--sig-line-2)] bg-[color:var(--sig-bg)] hover:border-[color:var(--sig-fg)]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="sig-mono text-[13px] md:text-sm font-bold">{tab.label}</span>
+                  <span
+                    className={`sig-badge sig-mono ${
+                      selected ? "sig-badge-accent" : ""
+                    }`}
+                  >
+                    {selected ? "当前视图" : "点击切换"}
+                  </span>
+                </div>
+                <p className="mt-1 text-[12px] text-[color:var(--sig-dim)]">{tab.sub}</p>
+              </button>
+            );
+          })}
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto max-w-[1400px] px-5 md:px-8 py-6 md:py-8">
+      <div>
         {activeTab === "ops" ? (
-          <div role="tabpanel" aria-label="01 · 运维诊断面板 (/diagnostics)" className="space-y-6">
+          <div
+            role="tabpanel"
+            id="diag-panel-ops"
+            aria-labelledby="diag-tab-ops"
+            className="space-y-6"
+          >
             {/* Owner-only & Fault Isolation Banner */}
             <div className="sig-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-[color:var(--sig-surface-2)]">
               <div className="flex items-center gap-2.5 text-[12.5px]">
@@ -468,10 +537,10 @@ export default function DemoDiagnosticsRoom() {
                 <span>
                   <strong className="font-semibold">Owner-Only 运维快照</strong> ·{" "}
                   <code className="sig-mono text-[11.5px]">routers/diagnostics.py:_collect()</code>{" "}
-                  为每个区块提供<strong>独立容错隔离</strong> —— 任一子系统（如 Qdrant 或 Redis）超时异常仅在该卡片局部标红降级，绝不导致整页 500 白屏。
+                  为全部 20 个分区提供<strong>独立容错隔离</strong> —— 任一子系统（如 Qdrant 或 Redis）超时异常仅在该卡片局部标红降级，绝不导致整页 500 白屏。
                 </span>
               </div>
-              <span className="sig-badge sig-badge-success sig-mono">8 / 8 Sections OK</span>
+              <span className="sig-badge sig-badge-success sig-mono">8 / 20 核心分区摘录</span>
             </div>
 
             {/* Section 1: 2C2G Container Memory Ceilings & RSS (/proc/self/statm) */}
@@ -628,18 +697,18 @@ export default function DemoDiagnosticsRoom() {
                         </div>
                         <div className="mt-1.5 sig-mono text-[12px] text-[color:var(--sig-dim)]">
                           {simulateWrongNullDenominator
-                            ? "❌ 失真分母：80 命中 / 138 总调用（把 36 条未上报网关误算为 0% 命中！）"
-                            : "✓ 真实分母：reported: 102 / total: 138 calls（cache_read_tokens IS NULL 的 36 条排除出分母）"}
+                            ? "❌ 失真 Token 分母：490,000 / 844,828 total_input_tokens（误将 36 条未上报网关调用当作 0 缓存命中压入分母）"
+                            : "✓ token_hit_rate = reported_cache_read_tokens (490,000) / reported_input_tokens (625,000) · 102 / 138 reported calls"}
                         </div>
                       </div>
                       <div className="flex flex-wrap gap-1.5">
                         <span className="sig-badge sig-badge-success sig-mono">
-                          reported: 102
+                          102 / 138 reported calls
                         </span>
                         <span className="sig-badge sig-badge-warning sig-mono">
                           NULL (36 条未上报网关)
                         </span>
-                        <span className="sig-badge sig-mono">total: 138</span>
+                        <span className="sig-badge sig-mono">490k / 625k tokens</span>
                       </div>
                     </div>
                   </div>
@@ -694,7 +763,9 @@ export default function DemoDiagnosticsRoom() {
                     揪出「静默吞参数」的伪兼容中转站。
                   </p>
                 </div>
-                <span className="sig-badge sig-mono">PROBE_MAX_TOKENS = 16 · TIMEOUT = 15s</span>
+                <span className="sig-badge sig-mono">
+                  max_completion_tokens = 16 · TIMEOUT = 15s
+                </span>
               </div>
 
               {/* 3 Clickable Gateway Behavior Selectors */}
@@ -884,7 +955,12 @@ export default function DemoDiagnosticsRoom() {
           </div>
         ) : (
           /* Tab 2: Dual-Track RAG Quality Dashboard (/rag-dashboard) */
-          <div role="tabpanel" aria-label="02 · 双轨 RAG 质量看板 (/rag-dashboard)" className="space-y-6">
+          <div
+            role="tabpanel"
+            id="diag-panel-rag"
+            aria-labelledby="diag-tab-rag"
+            className="space-y-6"
+          >
             {/* Non-Comparable Systems Banner */}
             <div className="sig-card p-4 border-[color:color-mix(in_srgb,var(--sig-accent)_40%,var(--sig-line))] bg-[color:var(--sig-surface-2)]">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1170,7 +1246,7 @@ export default function DemoDiagnosticsRoom() {
             </div>
           </div>
         )}
-      </main>
+      </div>
     </div>
   );
 }

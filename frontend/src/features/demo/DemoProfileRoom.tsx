@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
+import { useAuth } from "@/contexts/AuthContext";
 import {
   Activity,
   AlertTriangle,
@@ -23,16 +24,22 @@ import {
 
 type MergeOp = "ALL" | "ADD" | "UPDATE" | "IMPROVE" | "NOOP";
 
-interface RadarDomainItem {
+interface RadarDomainSeed {
   id: string;
   label: string;
-  score: number;
   prevMastery: number;
   lastDifficulty: number;
   lastLlmScore: number;
+  coverage: number;
   nextBand: string;
   activeWeakCount: number;
   note: string;
+}
+
+interface RadarDomainItem extends RadarDomainSeed {
+  sessionScore: number;
+  sessionWeight: number;
+  score: number;
 }
 
 interface SessionTrendPoint {
@@ -69,14 +76,14 @@ interface WeakPointCardItem {
   srSummary: string;
 }
 
-const RADAR_DOMAINS: RadarDomainItem[] = [
+const RAW_RADAR_DOMAINS: RadarDomainSeed[] = [
   {
     id: "agent",
     label: "Agent 编排",
-    score: 84,
-    prevMastery: 83,
+    prevMastery: 82,
     lastDifficulty: 5,
-    lastLlmScore: 8.6,
+    lastLlmScore: 8.7,
+    coverage: 1.0,
     nextBand: "L4-L5 架构边界与故障恢复压测",
     activeWeakCount: 0,
     note: "单进程有界工具循环、action_id 持久化绑定 ai_runs 与代际围栏推导扎实。",
@@ -84,10 +91,10 @@ const RADAR_DOMAINS: RadarDomainItem[] = [
   {
     id: "rag",
     label: "Hybrid RAG",
-    score: 88,
     prevMastery: 86,
     lastDifficulty: 5,
-    lastLlmScore: 9.2,
+    lastLlmScore: 9.1,
+    coverage: 1.0,
     nextBand: "L5 生产容量估算与评测置信下界深挖",
     activeWeakCount: 1,
     note: "熟悉共享种子 BM25 + Qdrant RRF 融合及 Wilson 95% 置信下界基准。",
@@ -95,10 +102,10 @@ const RADAR_DOMAINS: RadarDomainItem[] = [
   {
     id: "async",
     label: "Python 异步",
-    score: 76,
-    prevMastery: 74,
-    lastDifficulty: 4,
-    lastLlmScore: 8.0,
+    prevMastery: 72,
+    lastDifficulty: 5,
+    lastLlmScore: 8.2,
+    coverage: 1.0,
     nextBand: "L3-L4 事件循环阻塞与跨线程上下文传播",
     activeWeakCount: 1,
     note: "能区分 asyncio.to_thread 与长驻队列 worker 的 ContextVar 边界。",
@@ -106,10 +113,10 @@ const RADAR_DOMAINS: RadarDomainItem[] = [
   {
     id: "sqlite",
     label: "SQLite/事务",
-    score: 72,
     prevMastery: 73,
     lastDifficulty: 4,
-    lastLlmScore: 7.0,
+    lastLlmScore: 8.5,
+    coverage: 1.0,
     nextBand: "L3 并发写锁争用与崩溃恢复幂等",
     activeWeakCount: 1,
     note: "WAL 读写并发原理清晰，但 DEFERRED 读升级写锁快速失败细节仍需巩固。",
@@ -117,10 +124,10 @@ const RADAR_DOMAINS: RadarDomainItem[] = [
   {
     id: "security",
     label: "系统安全",
-    score: 81,
     prevMastery: 79,
-    lastDifficulty: 4,
-    lastLlmScore: 8.5,
+    lastDifficulty: 5,
+    lastLlmScore: 8.4,
+    coverage: 1.0,
     nextBand: "L4 多租户路径隔离与 Prompt 注入清洗",
     activeWeakCount: 0,
     note: "租户目录防穿越与动态检索 XML/评估标记转义边界回答完整。",
@@ -128,15 +135,32 @@ const RADAR_DOMAINS: RadarDomainItem[] = [
   {
     id: "distributed",
     label: "分布式设计",
-    score: 64,
-    prevMastery: 62,
+    prevMastery: 65,
     lastDifficulty: 4,
-    lastLlmScore: 6.8,
+    lastLlmScore: 7.5,
+    coverage: 1.0,
     nextBand: "L2-L3 分区重平衡、幂等消费与租约锁基础",
     activeWeakCount: 0,
     note: "单机架构取舍清楚，跨节点队列再均衡与死信治理实战案例较少。",
   },
 ];
+
+/** Derived directly via `backend/memory.py:1478` (`session_weight = coverage * 0.4`). */
+const RADAR_DOMAINS: RadarDomainItem[] = RAW_RADAR_DOMAINS.map((item) => {
+  const sessionScore = Number(
+    ((item.lastDifficulty / 5) * (item.lastLlmScore / 10) * 100).toFixed(1),
+  );
+  const sessionWeight = Number((item.coverage * 0.4).toFixed(2));
+  const score = Number(
+    (item.prevMastery * (1 - sessionWeight) + sessionScore * sessionWeight).toFixed(1),
+  );
+  return {
+    ...item,
+    sessionScore,
+    sessionWeight,
+    score,
+  };
+});
 
 const SESSION_TREND: SessionTrendPoint[] = [
   {
@@ -209,48 +233,48 @@ const MEM0_DIFF_ENTRIES: Mem0MergeEntry[] = [
   {
     id: "merge-add",
     op: "ADD",
-    targetField: "strong_points[+1] · topic: rag_vector",
-    beforeSnapshot: "（存量 profile.json 中尚无 Qdrant 量化存储布局相关强项记录）",
+    targetField: "strong_point_ops[0] → strong_points[+1] · topic: rag_vector",
+    beforeSnapshot: "（存量 profile.json strong_points 中尚无 Qdrant 量化存储布局条目）",
     stage1Extracted:
       "候选人完整推导出 2C2G 下 Qdrant int8 常驻 RAM 粗排 + on-disk 原向量 rescore 的延迟/内存交换，并说明存量分片需显式 retrofit。",
     stage2Merged:
-      '+ { "point": "掌握 Qdrant int8 RAM 粗排 + on-disk 原向量重打分与存量分片显式 retrofit", "topic": "rag_vector", "first_seen": "2026-12-16T14:20:00Z" }',
-    rationale: "全新验证通过的高阶工程强项，与既有条目余弦相似度 < 0.42，执行 ADD 入库。",
+      '+ { "action": "ADD", "point": "掌握 Qdrant int8 RAM 粗排 + on-disk 原向量重打分与存量分片显式 retrofit", "topic": "rag_vector", "first_seen": "2026-12-16T14:20:00Z" }',
+    rationale: "全新验证通过的高阶工程强项，不在 existing_strong 集合内，执行 strong_point_ops ADD 原子追加。",
   },
   {
     id: "merge-update",
     op: "UPDATE",
-    targetField: "topic_mastery.agent_orchestration",
+    targetField: "weak_point_ops[0] → weak_points[index=1] · topic: sqlite",
     beforeSnapshot:
-      '{ "level": 3, "notes": "理解单 Agent 工具循环，但对前端断连后后台运行归属权描述模糊" }',
+      '{ "id": "wp_042", "point": "SQLite WAL 写锁超时与事务隔离边界模糊", "topic": "sqlite", "times_seen": 1, "last_seen": "2026-12-10T09:15:00Z" }',
     stage1Extracted:
-      "准确回答了 action_id 原子绑定 ai_runs、观察者断连后双进程内 worker 继续推进及 generation fencing 拦截过期写回。",
+      "已掌握 WAL 读写并发，但在 DEFERRED 读快照升级写锁遇到并发已提交写事务时漏答立即抛 SQLITE_BUSY（跳过 busy_timeout）。",
     stage2Merged:
-      '~ { "level": 4, "notes": "掌握单进程有界工具循环（3 轮×4 调用）、ai_runs 归属绑定与断连恢复语义" }',
-    rationale: "同一能力维度出现更高置信度新证据，原位替换旧备注，避免 JSON 无界追加膨胀。",
+      '~ { "action": "UPDATE", "index": 1, "new_point": "SQLite WAL DEFERRED 读快照升级写锁冲突跳过 busy_timeout 边界" } → times_seen: 1 → 2, last_seen 已刷新',
+    rationale: "同领域（scope=\"sqlite\"）命中既有薄弱点语义，原位精炼 new_point 表述并递增 times_seen (+1)，避免 weak_points 无界重复膨胀。",
   },
   {
     id: "merge-improve",
     op: "IMPROVE",
-    targetField: "communication.habits[1]",
+    targetField: "weak_point_ops / improvements 门控 · topic: python_async",
     beforeSnapshot:
-      '"回答架构权衡题时背景铺垫偏长，核心结论出现较晚"',
+      '{ "id": "wp_031", "point": "Python ContextVar 跨长驻队列 worker 传播语义", "sr": { "consecutive_high": 1, "last_score": 8 } }',
     stage1Extracted:
-      "本次机制追问已稳定采用「结论先行 → 硬约束边界 → 折中方案」三段式，仅在离线样本量口述时仍偶用“大概几十条”等近似词。",
+      "候选人本场完整答出 EmbeddingTaskQueue.submit() 显式快照 origin_request_id，Stage-2 LLM 输出 IMPROVE 毕业提议。",
     stage2Merged:
-      '✦ "机制题已形成结论先行三段式；引用评测指标时需继续绑定精确样本量 n 与置信下界，避免模糊量词"',
-    rationale: "保留历史演进脉络并精细化收敛至当前真实短板，指导下一轮面试官针对性追问。",
+      "⊘ GATED BY memory.py:1366（拦截单次 LLM IMPROVE 直通毕业 · 保持活跃态 consecutive_high=1/3，毕业严格要求 SM-2 连续 3 次得分 ≥ 7）",
+    rationale: "memory.py 显式忽略模型单场 IMPROVE 提议，防止偶发单次发挥过早注销薄弱点；毕业权唯一归属 spaced_repetition.py 确定性三连 ≥7 分规则。",
   },
   {
     id: "merge-noop",
     op: "NOOP",
-    targetField: "strong_points[2] · topic: agent_orchestration",
+    targetField: "weak_point_ops[1] / strong_point_ops[1] · topic: agent_orchestration",
     beforeSnapshot:
-      '{ "point": "熟悉 LangGraph SqliteSaver 状态机跨重启持久化与 volatile turn_ctx 动态检索注入" }',
+      '{ "point": "熟悉 LangGraph SqliteSaver 状态机跨重启持久化与 volatile turn_ctx 动态检索注入", "topic": "agent_orchestration" }',
     stage1Extracted:
       "候选人熟悉 LangGraph 面试状态机 SQLite 持久化与固定系统前缀命中网关缓存。",
-    stage2Merged: "≡ NOOP（零文件改写 · 向量记忆侧余弦相似度 0.86 ≥ 0.75 自动合并时间权重）",
-    rationale: "语义已被存量条目完全覆盖，Stage 2 判定 NOOP 跳过写盘，杜绝重复同义句污染上下文窗口。",
+    stage2Merged: '≡ { "action": "NOOP" }（零文件改写 · 向量记忆侧余弦相似度 0.86 ≥ 0.75 自动走语义去重合并）',
+    rationale: "语义已被同领域存量条目完全覆盖，Stage-2 裁决 NOOP 跳过写盘亦不虚增 times_seen，杜绝重复同义句污染上下文。",
   },
 ];
 
@@ -325,6 +349,8 @@ function polarToCartesian(cx: number, cy: number, radius: number, index: number,
 }
 
 export default function DemoProfileRoom() {
+  const { token } = useAuth();
+  const isAuthenticated = Boolean(token);
   const [selectedDomainId, setSelectedDomainId] = useState<string>("rag");
   const [selectedSessionId, setSelectedSessionId] = useState<string>("S-19");
   const [mergeFilter, setMergeFilter] = useState<MergeOp>("ALL");
@@ -393,9 +419,7 @@ export default function DemoProfileRoom() {
   const trendPolyline = trendCoords.map((p) => `${p.x},${p.y}`).join(" ");
   const trendAreaPath = `${plotLeft},${plotBottom} ${trendPolyline} ${plotRight},${plotBottom}`;
 
-  const domainContribution = Number(
-    ((selectedDomain.lastDifficulty / 5) * (selectedDomain.lastLlmScore / 10) * 100).toFixed(1),
-  );
+  const priorWeight = Number((1 - selectedDomain.sessionWeight).toFixed(2));
 
   const toggleDispute = (wpId: string) => {
     setDisputedMap((prev) => ({
@@ -405,7 +429,7 @@ export default function DemoProfileRoom() {
   };
 
   return (
-    <div className="w-full space-y-8">
+    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
       {/* ── Top Editorial Header Strip ── */}
       <header className="sig-card p-6 md:p-8 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -444,10 +468,10 @@ export default function DemoProfileRoom() {
               <ArrowLeft size={13} aria-hidden="true" /> 知识训练场展台
             </Link>
             <Link
-              to="/login"
+              to={isAuthenticated ? "/profile" : "/login"}
               className="sig-btn sig-btn-accent sig-mono text-[12px]"
             >
-              登录建立我的长期画像 <ArrowRight size={13} aria-hidden="true" />
+              {isAuthenticated ? "进入真实对应页面" : "登录真实系统"} <ArrowRight size={13} aria-hidden="true" />
             </Link>
           </div>
         </div>
@@ -639,13 +663,22 @@ export default function DemoProfileRoom() {
                 评分输入由 LLM 评估产出；掌握度更新走确定性加权（难度/5 × 得分/10），决定下次出题难度带
               </div>
 
-              <div className="sig-mono text-[11.5px] text-[color:var(--sig-dim)] bg-[color:var(--sig-surface)] border border-[color:var(--sig-line)] rounded-[4px] px-3 py-2">
-                最近单次贡献 = ({selectedDomain.lastDifficulty}/5 × {selectedDomain.lastLlmScore}/10) × 100 ={" "}
-                <span className="text-[color:var(--sig-fg)] font-semibold">{domainContribution}</span>
-                {" "}→ EWMA(0.7×{selectedDomain.prevMastery} + 0.3×{domainContribution}) →{" "}
-                <span className="text-[color:var(--sig-accent)] font-semibold">
-                  {selectedDomain.score}
-                </span>
+              <div className="sig-mono text-[11.5px] text-[color:var(--sig-dim)] bg-[color:var(--sig-surface)] border border-[color:var(--sig-line)] rounded-[4px] px-3 py-2 space-y-1">
+                <div>
+                  本场领域表现分 = ({selectedDomain.lastDifficulty}/5 × {selectedDomain.lastLlmScore}/10) × 100 ={" "}
+                  <span className="text-[color:var(--sig-fg)] font-semibold">{selectedDomain.sessionScore}</span>
+                  {" "}（满覆盖 session_weight = coverage×0.4 = {selectedDomain.sessionWeight}）
+                </div>
+                <div>
+                  领域雷达更新（memory.py:1478）= round({priorWeight}×{selectedDomain.prevMastery} +{" "}
+                  {selectedDomain.sessionWeight}×{selectedDomain.sessionScore}, 1) ={" "}
+                  <span className="text-[color:var(--sig-accent)] font-semibold">
+                    {selectedDomain.score}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[color:var(--sig-faint)]">
+                  注：单条薄弱点掌握度（spaced_repetition.py:168）独立采用 round(0.7×prev + 0.3×contribution) 更新。
+                </div>
               </div>
 
               <p className="text-[12px] text-[color:var(--sig-dim)]">
@@ -725,9 +758,9 @@ export default function DemoProfileRoom() {
                         strokeDasharray="4 4"
                       />
                       <text
-                        x={plotRight - 2}
+                        x={plotLeft + 6}
                         y={y75 - 5}
-                        textAnchor="end"
+                        textAnchor="start"
                         fill="var(--sig-success)"
                         fontSize="9.5"
                         fontFamily="JetBrains Mono, ui-monospace, monospace"
@@ -929,10 +962,10 @@ export default function DemoProfileRoom() {
             </div>
             <div className="border border-[color:var(--sig-line)] rounded-[4px] bg-[color:var(--sig-bg)] p-3.5">
               <div className="sig-mono text-[11px] font-semibold text-[color:var(--sig-accent)]">
-                STAGE 02 // ADD / UPDATE / IMPROVE / NOOP
+                STAGE 02 // ADD / UPDATE / NOOP + IMPROVE GATE
               </div>
               <p className="mt-1 text-[12px] leading-relaxed text-[color:var(--sig-dim)]">
-                对照存量 <code className="sig-mono">profile.json</code> 逐条裁决：新强项 ADD、晋级覆盖 UPDATE、习惯精炼 IMPROVE、同义重复 NOOP。
+                对照同领域存量条目裁决 <code className="sig-mono">weak_point_ops</code> / <code className="sig-mono">strong_point_ops</code>：新增 ADD、精炼并递增 <code className="sig-mono">times_seen</code> 为 UPDATE、同义重复 NOOP；LLM IMPROVE 提议受门控拦截（严格要求 SM-2 三连 ≥7 分毕业）。
               </p>
             </div>
             <div className="border border-[color:var(--sig-line)] rounded-[4px] bg-[color:var(--sig-bg)] p-3.5">

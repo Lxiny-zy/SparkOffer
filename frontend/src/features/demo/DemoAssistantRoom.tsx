@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useLocation, useSearchParams } from "react-router-dom";
 import {
   Bot,
   ShieldAlert,
@@ -127,7 +128,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 18,
         status: "ok",
-        args: { include_projects: true },
+        args: {},
         result: {
           ok: true,
           summary: "2.5 年 Python/FastAPI 后端；已落地 LangGraph 状态机、Qdrant+BM25 RRF 混合检索与单进程双 worker 幂等队列。",
@@ -140,7 +141,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 24,
         status: "ok",
-        args: { limit: 4, exclude_disputed: true },
+        args: { include_improved: false },
         result: {
           ok: true,
           items: [
@@ -168,7 +169,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 142,
         status: "ok",
-        args: { topic: "agent", query: "长耗时工具调用幂等租约与崩溃恢复", top_k: 3 },
+        args: { topic: "agent", query: "长耗时工具调用幂等租约与崩溃恢复" },
         result: {
           ok: true,
           hits: 3,
@@ -222,7 +223,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 16,
         status: "ok",
-        args: { include_projects: true },
+        args: {},
         result: {
           ok: true,
           high_risk_claims: ["Metric: Hit@8 98.2%", "Architecture: 多路查询按路重排 vs 拼接重排"],
@@ -234,7 +235,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 21,
         status: "ok",
-        args: { topic: "rag", limit: 3 },
+        args: { topic: "rag" },
         result: {
           ok: true,
           items: [{ id: "wp_rerank_clip", point: "Reranker 512 字符截断对长 JD 的失真影响", avg_score: 6.1 }],
@@ -246,7 +247,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 19,
         status: "ok",
-        args: { mode: "resume_interview", limit: 2 },
+        args: { mode: "resume" },
         result: {
           ok: true,
           sessions: [{ session_id: "sess_804", overall_score: 7.2, summary: "项目深挖阶段对离线评测集负例构造回答偏模糊" }],
@@ -258,7 +259,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 27,
         status: "ok",
-        args: { session_id: "sess_804", max_turns: 4 },
+        args: { session_id: "sess_804" },
         result: {
           ok: true,
           excerpt: "Q: 98.2% 的样本量是多少？如果换正态近似置信区间有什么问题？ A: 55 条查询……具体区间公式当时没细算。",
@@ -308,7 +309,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 15,
         status: "ok",
-        args: { include_projects: true },
+        args: {},
         result: {
           ok: true,
           project_role: "独立完成单机 2C2G 部署架构、ToolPolicy 对称围栏与 llm_usage_store 前缀缓存账本。",
@@ -320,7 +321,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 18,
         status: "ok",
-        args: { topic: "agent", limit: 3 },
+        args: { topic: "agent", mode: "topic_drill" },
         result: {
           ok: true,
           sessions: [{ session_id: "sess_815", mode: "topic_drill", overall_score: 8.4 }],
@@ -344,10 +345,10 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 39,
         status: "ok",
-        args: { query: "2C2G 内存预算与前缀缓存命中率实测", top_k: 3 },
+        args: { query: "2C2G 内存预算与前缀缓存命中率实测" },
         result: {
           ok: true,
-          memories: ["backend 576MiB / qdrant 192MiB / redis 80MiB；resume_interview 字节级冻结前缀实测 reported 命中率 78.4% (102/138)。"],
+          memories: ["backend 576MiB / qdrant 192MiB / redis 80MiB；resume_interview 冻结前缀实测 token_hit_rate 78.4%（490k/625k tokens · 102/138 reported calls）。"],
         },
       },
     ],
@@ -363,7 +364,7 @@ const SCENARIOS: SkillScenario[] = [
         items: [
           "【原句问题】“大幅提升稳定性与缓存命中率”无宿主机约束、无工具并发边界、无统计分母，面试官无法判断复杂度。",
           "【改写 bullet 1（受限 Agent 围栏）】设计单 Agent + 19 工具渐进披露运行时（3 轮 × 4 调用、并发度 2、24k 字符预算），通过对称式 ToolPolicy 原子互斥 navigate 与写操作，消除同轮双重副作用。",
-          "【改写 bullet 2（2C2G 零依赖观测与缓存闭环）】在 2C2G 宿主机（后端上限 576MiB）落地零外部监控栈诊断与跨线程 request_id 错误环；冻结多轮面试系统前缀并构建 NULL/0 分离 Token 账本，实测已上报网关前缀缓存命中率 78.4%（102/138）。",
+          "【改写 bullet 2（2C2G 零依赖观测与缓存闭环）】在 2C2G 宿主机（后端上限 576MiB）落地零外部监控栈诊断与跨线程 request_id 错误环；冻结多轮面试系统前缀并构建 NULL/0 分离 Token 账本，实测已上报网关前缀缓存 Token 命中率 78.4%（490k/625k · 102/138 reported calls）。",
         ],
       },
     ],
@@ -388,7 +389,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 14,
         status: "ok",
-        args: { limit: 20 },
+        args: {},
         result: {
           ok: true,
           due_count: 11,
@@ -402,7 +403,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 17,
         status: "ok",
-        args: { days: 14 },
+        args: {},
         result: {
           ok: true,
           completed_sessions: 9,
@@ -416,7 +417,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 20,
         status: "ok",
-        args: { limit: 5 },
+        args: { include_improved: false },
         result: {
           ok: true,
           items: [
@@ -487,13 +488,11 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 16,
         status: "ok",
-        args: { topics: ["redis", "python_async"], limit: 8 },
+        args: { topic: "redis" },
         result: {
           ok: true,
-          series: {
-            redis: [5.8, 6.2, 6.1, 6.4],
-            python_async: [5.5, 6.0, 6.2, 6.1],
-          },
+          topic: "redis",
+          recent_scores: [5.8, 6.2, 6.1, 6.4],
           plateau_detected: true,
         },
       },
@@ -503,7 +502,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 26,
         status: "ok",
-        args: { session_id: "sess_811", max_turns: 4 },
+        args: { session_id: "sess_811" },
         result: {
           ok: true,
           excerpt: "sess_811#Q04 作答：正确讲了 allkeys-lru 淘汰近似采样，但完全漏答了 2C2G 下开启 RDB bgsave fork 导致 Copy-on-Write RSS 翻倍 OOM 的生产边界。",
@@ -515,7 +514,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 12,
         status: "ok",
-        args: { limit: 5 },
+        args: { topic: "python_async" },
         result: {
           ok: true,
           total: 7,
@@ -528,7 +527,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 21,
         status: "ok",
-        args: { query: "fork RSS asyncio cancel", limit: 2 },
+        args: { topic: "python_async", tag: "timeout" },
         result: {
           ok: true,
           items: [
@@ -606,7 +605,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 134,
         status: "ok",
-        args: { topic: "python_async", query: "ASGI 中间件顺序 CORS RequestContext BodyLimit", top_k: 3 },
+        args: { topic: "python_async", query: "ASGI 中间件顺序 CORS RequestContext BodyLimit" },
         result: {
           ok: true,
           hits: 0,
@@ -619,7 +618,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 15,
         status: "ok",
-        args: { query: "LRU 环形缓冲", limit: 2 },
+        args: { difficulty: "medium", search: "LRU" },
         result: {
           ok: true,
           cards: [{ id: "algo_19", title: "LRU Cache & 有界环形缓冲区复杂度对比", mastery: "familiar" }],
@@ -682,7 +681,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 16,
         status: "ok",
-        args: { include_projects: false },
+        args: {},
         result: {
           ok: true,
           career_preference: "重视未来 2 年可迁移的 AI 工程实战密度，同时希望税前固定现金流不低于每月刚性支出底线。",
@@ -694,7 +693,7 @@ const SCENARIOS: SkillScenario[] = [
         category: "read",
         durationMs: 14,
         status: "ok",
-        args: { days: 30 },
+        args: {},
         result: {
           ok: true,
           top_invested_topics: ["agent (42%)", "rag (36%)", "python_async (22%)"],
@@ -870,7 +869,7 @@ function buildPolicyConflictCalls(
           durationMs: 1,
           status: "denied",
           errorCode: "DUPLICATE_NAVIGATION",
-          args: { path: "/interview" },
+          args: { path: "/training" },
           result: {
             ok: false,
             applied: false,
@@ -891,7 +890,7 @@ function buildPolicyConflictCalls(
       finalTitle: "重复导航围栏生效（首个 navigate 占槽 → 次个拒绝 DUPLICATE_NAVIGATION）",
       finalBullets: [
         "首个 `navigate(\"/job-prep\")` 在 `PolicyContext._lock` 下原子抢占 `_reserved_navigate = True` 并成功交接。",
-        "并发的第二个 `navigate(\"/interview\")` 被立即拦截为 `DUPLICATE_NAVIGATION`（`applied: false`），防止客户端连续闪跳两个路由。",
+        "并发的第二个 `navigate(\"/training\")` 被立即拦截为 `DUPLICATE_NAVIGATION`（`applied: false`），防止客户端连续闪跳两个路由。",
       ],
     };
   }
@@ -1015,42 +1014,125 @@ function buildPolicyConflictCalls(
   };
 }
 
+function resolveScenarioIdFromParams(searchParams: URLSearchParams): string {
+  const scenarioParam = searchParams.get("scenario");
+  if (scenarioParam === "guardrail" || scenarioParam === "policy") {
+    return "s08";
+  }
+  const skillParam = searchParams.get("skill");
+  if (skillParam) {
+    if (skillParam === "guardrail" || skillParam === "tool-policy-fence") {
+      return "s08";
+    }
+    const matched = SCENARIOS.find((s) => s.slug === skillParam || s.id === skillParam);
+    if (matched) return matched.id;
+  }
+  return "s01";
+}
+
+function buildDefaultExpandedCalls(scenarioId: string): Record<string, boolean> {
+  const target = SCENARIOS.find((s) => s.id === scenarioId) ?? SCENARIOS[0];
+  if (target.kind === "policy") {
+    return {
+      "s08-r1": true,
+      "s08-na-1": true,
+      "s08-na-2": true,
+      "s08-an-1": true,
+      "s08-an-2": true,
+      "s08-dn-1": true,
+      "s08-dn-2": true,
+      "s08-ro-1": true,
+      "s08-ro-2": true,
+    };
+  }
+  const firstCall = target.round2Calls[0];
+  return firstCall ? { [firstCall.id]: true } : {};
+}
+
+interface ScenarioViewState {
+  forRoute: string;
+  activeId: string;
+  loadRound3Ref: boolean;
+  expandedCalls: Record<string, boolean>;
+}
+
 export default function DemoAssistantRoom() {
-  const [activeId, setActiveId] = useState<string>("s01");
-  const [expandedCalls, setExpandedCalls] = useState<Record<string, boolean>>({
-    "s01-c1": true,
-    "s01-c2": true,
-    "s08-na-1": true,
-    "s08-na-2": true,
-    "s08-an-1": true,
-    "s08-an-2": true,
-    "s08-dn-1": true,
-    "s08-dn-2": true,
-    "s08-ro-1": true,
-    "s08-ro-2": true,
+  const location = useLocation();
+  const [searchParams] = useSearchParams();
+  const routeKey = `${location.key}:${searchParams.toString()}`;
+
+  const [viewState, setViewState] = useState<ScenarioViewState>(() => {
+    const initialId = resolveScenarioIdFromParams(searchParams);
+    return {
+      forRoute: routeKey,
+      activeId: initialId,
+      loadRound3Ref: true,
+      expandedCalls: buildDefaultExpandedCalls(initialId),
+    };
   });
-  const [loadRound3Ref, setLoadRound3Ref] = useState<boolean>(true);
   const [turnPurpose, setTurnPurpose] = useState<TurnPurposeMode>("general");
   const [conflictPreset, setConflictPreset] = useState<ConflictPreset>("nav_then_action");
   const [showAllTools, setShowAllTools] = useState<boolean>(false);
 
+  const effectiveView: ScenarioViewState =
+    viewState.forRoute === routeKey
+      ? viewState
+      : (() => {
+          const derivedId = resolveScenarioIdFromParams(searchParams);
+          return {
+            forRoute: routeKey,
+            activeId: derivedId,
+            loadRound3Ref: true,
+            expandedCalls: buildDefaultExpandedCalls(derivedId),
+          };
+        })();
+
+  const { activeId, loadRound3Ref, expandedCalls } = effectiveView;
   const scenario = SCENARIOS.find((s) => s.id === activeId) ?? SCENARIOS[0];
   const isPolicyScenario = scenario.kind === "policy";
   const policySim = buildPolicyConflictCalls(turnPurpose, conflictPreset);
 
+  const selectScenario = (nextId: string) => {
+    setViewState({
+      forRoute: routeKey,
+      activeId: nextId,
+      loadRound3Ref: true,
+      expandedCalls: buildDefaultExpandedCalls(nextId),
+    });
+  };
+
+  const toggleRound3Ref = () => {
+    setViewState({
+      ...effectiveView,
+      forRoute: routeKey,
+      loadRound3Ref: !effectiveView.loadRound3Ref,
+    });
+  };
+
   const toggleCall = (callId: string) => {
-    setExpandedCalls((prev) => ({ ...prev, [callId]: !prev[callId] }));
+    setViewState({
+      ...effectiveView,
+      forRoute: routeKey,
+      expandedCalls: {
+        ...effectiveView.expandedCalls,
+        [callId]: !effectiveView.expandedCalls[callId],
+      },
+    });
   };
 
   const setAllCallsOpen = (open: boolean) => {
     const calls = isPolicyScenario
       ? [policySim.round1Read, ...policySim.round2Conflict]
       : scenario.round2Calls;
-    const next: Record<string, boolean> = { ...expandedCalls };
+    const next: Record<string, boolean> = { ...effectiveView.expandedCalls };
     for (const c of calls) {
       next[c.id] = open;
     }
-    setExpandedCalls(next);
+    setViewState({
+      ...effectiveView,
+      forRoute: routeKey,
+      expandedCalls: next,
+    });
   };
 
   // Compute dynamic TurnContextLedger (`assistant_turns.context_loads`) metadata preview
@@ -1105,89 +1187,90 @@ export default function DemoAssistantRoom() {
   const activeRoundsCount = isPolicyScenario ? 2 : loadRound3Ref ? 3 : 2;
 
   return (
-    <div className="sig-root min-h-screen bg-[color:var(--sig-bg)] text-[color:var(--sig-fg)]">
+    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
       {/* Top Header Strip */}
-      <header className="border-b border-[color:var(--sig-line)] bg-[color:var(--sig-surface)]">
-        <div className="mx-auto max-w-[1400px] px-5 md:px-8 py-6 md:py-8">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="sig-kicker text-[color:var(--sig-accent)]">
-              DEMO / COACH AGENT &amp; SKILLS · 脱敏示例快照 · 零后端调用
-            </span>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="sig-badge sig-badge-accent sig-mono">单 Agent · 非重型多智能体</span>
-              <span className="sig-badge sig-mono">19 Verified Tools</span>
-              <span className="sig-badge sig-badge-success sig-mono">7 Built-in Skills</span>
-            </div>
+      <header className="sig-card p-6 md:p-8 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span className="sig-kicker text-[color:var(--sig-accent)]">
+            DEMO / COACH AGENT &amp; SKILLS · 脱敏示例快照 · 零后端调用
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="sig-badge sig-badge-accent sig-mono">单 Agent · 非重型多智能体</span>
+            <span className="sig-badge sig-mono">19 Verified Tools</span>
+            <span className="sig-badge sig-badge-success sig-mono">7 Built-in Skills</span>
           </div>
+        </div>
 
-          <h1 className="mt-3 text-xl md:text-3xl font-bold tracking-[-0.025em] leading-tight">
+        <div className="space-y-2">
+          <h1 className="sig-display text-2xl sm:text-3xl md:text-[32px] leading-[1.15] tracking-[-0.025em] text-[color:var(--sig-fg)]">
             悬浮教练助手：单 Agent + 19 工具 + 7 套渐进披露技能与 ToolPolicy 围栏
           </h1>
-          <p className="mt-2 max-w-4xl text-[13.5px] md:text-sm text-[color:var(--sig-dim)] leading-relaxed">
-            拒绝把所有规则一次性塞爆系统提示词，也拒绝无边界的自由工具循环 —— 首轮仅注入极简技能目录，命中意图后分阶段按需加载{" "}
-            <code className="sig-mono text-[12.5px] text-[color:var(--sig-accent)]">SKILL.md</code> 与{" "}
-            <code className="sig-mono text-[12.5px] text-[color:var(--sig-accent)]">references/*.md</code>，全程受{" "}
-            <code className="sig-mono text-[12.5px]">TurnBudget (3+1 轮 / 4 调用 / 2 并发)</code> 与{" "}
+          <p className="max-w-4xl text-[13.5px] md:text-sm text-[color:var(--sig-dim)] leading-relaxed">
+            拒绝把所有规则一次性塞爆系统提示词，也拒绝无边界的自由工具循环 —— 采用{" "}
+            <strong className="text-[color:var(--sig-fg)]">
+              7 套三层渐进披露技能（首轮目录 → SKILL.md → references/*.md）
+            </strong>
+            ，全程受 <code className="sig-mono text-[12.5px]">TurnBudget (3+1 轮 / 4 调用 / 2 并发)</code> 与{" "}
             <code className="sig-mono text-[12.5px]">PolicyContext.try_acquire</code> 对称互斥锁约束。
           </p>
+        </div>
 
-          {/* Verified 19 Tools Collapsible Strip */}
-          <div className="mt-4 pt-4 border-t border-[color:var(--sig-line)]">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2 text-[12px] text-[color:var(--sig-dim)]">
-                <Terminal size={14} className="text-[color:var(--sig-accent)]" />
-                <span className="sig-mono font-semibold text-[color:var(--sig-fg)]">
-                  backend/assistant.py:TOOLS (19)
-                </span>
-                <span>·</span>
-                <span className="sig-mono">17 read / 1 navigate / 1 action</span>
-                <span>·</span>
-                <span>未知工具默认 fail-closed 归入 action</span>
-              </div>
-              <button
-                type="button"
-                aria-expanded={showAllTools}
-                onClick={() => setShowAllTools((v) => !v)}
-                className="sig-btn sig-mono text-[12px] py-1.5 px-3"
-              >
-                {showAllTools ? "收起 19 工具清单" : "核验全部 19 个真实工具"}
-                <ChevronDown
-                  size={14}
-                  className={`transition-transform ${showAllTools ? "rotate-180" : ""}`}
-                />
-              </button>
+        {/* Verified 19 Tools Collapsible Strip */}
+        <div className="pt-4 border-t border-[color:var(--sig-line)]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 text-[12px] text-[color:var(--sig-dim)]">
+              <Terminal size={14} className="text-[color:var(--sig-accent)]" />
+              <span className="sig-mono font-semibold text-[color:var(--sig-fg)]">
+                backend/assistant.py:TOOLS (19)
+              </span>
+              <span>·</span>
+              <span className="sig-mono">17 read / 1 navigate / 1 action</span>
+              <span>·</span>
+              <span>未知工具默认 fail-closed 归入 action</span>
             </div>
+            <button
+              type="button"
+              aria-expanded={showAllTools}
+              onClick={() => setShowAllTools((v) => !v)}
+              className="sig-btn sig-mono text-[12px] py-1.5 px-3"
+            >
+              {showAllTools ? "收起 19 工具清单" : "核验全部 19 个真实工具"}
+              <ChevronDown
+                size={14}
+                className={`transition-transform ${showAllTools ? "rotate-180" : ""}`}
+              />
+            </button>
+          </div>
 
-            <div className="sig-collapse-grid" data-open={showAllTools ? "true" : "false"}>
-              <div>
-                <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1">
-                  {VERIFIED_TOOLS_CATALOG.map((item) => {
-                    const catBadge =
-                      item.category === "action"
-                        ? "sig-badge-danger"
-                        : item.category === "navigate"
-                          ? "sig-badge-warning"
-                          : "sig-badge-info";
-                    return (
-                      <div
-                        key={item.name}
-                        className="flex items-center justify-between gap-2 rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] px-2.5 py-2"
-                      >
-                        <div className="min-w-0">
-                          <div className="sig-mono text-[11.5px] font-semibold truncate">
-                            {item.name}
-                          </div>
-                          <div className="text-[11px] text-[color:var(--sig-dim)] truncate">
-                            {item.desc}
-                          </div>
+          <div className="sig-collapse-grid" data-open={showAllTools ? "true" : "false"}>
+            <div>
+              <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1">
+                {VERIFIED_TOOLS_CATALOG.map((item) => {
+                  const catBadge =
+                    item.category === "action"
+                      ? "sig-badge-danger"
+                      : item.category === "navigate"
+                        ? "sig-badge-warning"
+                        : "sig-badge-info";
+                  return (
+                    <div
+                      key={item.name}
+                      className="flex items-center justify-between gap-2 rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] px-2.5 py-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="sig-mono text-[11.5px] font-semibold truncate">
+                          {item.name}
                         </div>
-                        <span className={`sig-badge sig-mono shrink-0 ${catBadge}`}>
-                          {item.category}
-                        </span>
+                        <div className="text-[11px] text-[color:var(--sig-dim)] truncate">
+                          {item.desc}
+                        </div>
                       </div>
-                    );
-                  })}
-                </div>
+                      <span className={`sig-badge sig-mono shrink-0 ${catBadge}`}>
+                        {item.category}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           </div>
@@ -1195,8 +1278,7 @@ export default function DemoAssistantRoom() {
       </header>
 
       {/* Main 3-Column Blueprint Grid */}
-      <main className="mx-auto max-w-[1400px] px-5 md:px-8 py-6 md:py-8">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left Column: 8 Interactive Scenarios Switcher */}
           <aside className="lg:col-span-3 sig-card overflow-hidden">
             <div className="px-4 py-3 border-b border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] flex items-center justify-between">
@@ -1212,7 +1294,7 @@ export default function DemoAssistantRoom() {
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setActiveId(item.id)}
+                    onClick={() => selectScenario(item.id)}
                     aria-pressed={selected}
                     className={`w-full text-left px-4 py-3.5 transition-colors flex items-start gap-3 ${
                       selected
@@ -1510,7 +1592,7 @@ export default function DemoAssistantRoom() {
                       </div>
                       <button
                         type="button"
-                        onClick={() => setLoadRound3Ref((v) => !v)}
+                        onClick={toggleRound3Ref}
                         className="sig-btn sig-mono text-[11.5px] py-1 px-2.5"
                       >
                         {loadRound3Ref ? "模拟跳过细则（省预算）" : "恢复按需加载细则"}
@@ -1561,6 +1643,12 @@ export default function DemoAssistantRoom() {
                   <h3 className="mt-2.5 text-[15px] font-bold leading-snug">
                     {scenario.coachHeadline}
                   </h3>
+
+                  {!loadRound3Ref && (
+                    <div className="mt-2.5 rounded-[4px] border border-dashed border-[color:var(--sig-warning)] bg-[color:color-mix(in_srgb,var(--sig-warning)_7%,var(--sig-bg))] px-3 py-2 sig-mono text-[11.5px] text-[color:var(--sig-warning)]">
+                      已跳过细则文件，仅基于 SKILL.md 核心框架输出精简结论
+                    </div>
+                  )}
 
                   <div className="mt-3 space-y-3">
                     {scenario.coachSections.map((sec) => (
@@ -1904,7 +1992,6 @@ export default function DemoAssistantRoom() {
             </div>
           </aside>
         </div>
-      </main>
     </div>
   );
 }
