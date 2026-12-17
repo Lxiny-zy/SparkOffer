@@ -202,7 +202,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
   const resumeDraftKey = sessionId ? userDraftKey(user?.id, `resume:draft:${sessionId}`) : null;
 
   const { saveStatus, lastSavedAt, persistNow, disableAndClearDraft, acceptRestored } = useBatchDraftSync({
-    enabled: isBatchMode && batchReconciled && !finished && !restoredMeta?.hasReview && !initialAutoEval,
+    enabled: isBatchMode && batchReconciled && !submitting && !restoredMeta?.hasReview && !initialAutoEval,
     sessionId,
     draftKey,
     currentIndex,
@@ -211,6 +211,10 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
   });
 
   const resumeDraftRestoredRef = useRef(false);
+  const resumeInputRef = useRef(input);
+  resumeInputRef.current = input;
+  const resumeEndedRef = useRef(false);
+
   useEffect(() => {
     if (effectiveInit.mode !== "resume" || !resumeDraftKey || resumeDraftRestoredRef.current) return;
     resumeDraftRestoredRef.current = true;
@@ -221,6 +225,13 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
       /* storage unavailable */
     }
   }, [resumeDraftKey, effectiveInit.mode]);
+
+  useEffect(() => {
+    if (effectiveInit.mode === "resume" && finished) {
+      resumeEndedRef.current = true;
+      if (resumeDraftKey) safeStorageRemove(resumeDraftKey);
+    }
+  }, [effectiveInit.mode, finished, resumeDraftKey]);
 
   useEffect(() => {
     if (effectiveInit.mode !== "resume" || !resumeDraftKey || finished) return;
@@ -234,6 +245,33 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
     }, 300);
     return () => window.clearTimeout(timer);
   }, [input, effectiveInit.mode, resumeDraftKey, finished]);
+
+  useEffect(() => {
+    if (effectiveInit.mode !== "resume" || !resumeDraftKey) return;
+    const flushResumeDraft = () => {
+      try {
+        if (resumeEndedRef.current) {
+          safeStorageRemove(resumeDraftKey);
+          return;
+        }
+        const latest = resumeInputRef.current;
+        if (latest) safeStorageSet(resumeDraftKey, latest);
+        else safeStorageRemove(resumeDraftKey);
+      } catch {
+        /* quota / private mode */
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flushResumeDraft();
+    };
+    window.addEventListener("pagehide", flushResumeDraft);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", flushResumeDraft);
+      document.removeEventListener("visibilitychange", onVisibility);
+      flushResumeDraft();
+    };
+  }, [effectiveInit.mode, resumeDraftKey]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -303,6 +341,11 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
           ...transcriptFallbackAnswers,
           ...(prog.partial_answers || {}),
         };
+        const qList = sess.questions || [];
+        const maxQuestionIndex = Math.max(0, qList.length - 1);
+        const clampQuestionIndex = (idx: number) =>
+          Number.isFinite(idx) ? Math.min(Math.max(0, Math.trunc(idx)), maxQuestionIndex) : 0;
+
         let restoredIndex = typeof prog.current_index === "number" ? prog.current_index : 0;
         let restoredHints = { ...(prog.hints || {}) };
         let localDraft: any = null;
@@ -322,6 +365,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
             if (typeof localDraft.current_index === "number") {
               restoredIndex = Math.max(restoredIndex, localDraft.current_index);
             }
+            restoredIndex = clampQuestionIndex(restoredIndex);
             restoredHints = { ...restoredHints, ...(localDraft.hints || {}) };
             try {
               await saveDrillProgress(sessionId, {
@@ -336,6 +380,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
             }
           }
         }
+        restoredIndex = clampQuestionIndex(restoredIndex);
         setAnswers(restoredAnswers);
         setCurrentIndex(restoredIndex);
         setHints(restoredHints);
@@ -344,12 +389,9 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
           setBatchReconciled(true);
         }
 
-        const qList = sess.questions || [];
         const idx = restoredIndex;
         const qid = qList[idx]?.id;
-        if (qid != null && restoredAnswers[String(qid)]) {
-          setDrillInput(restoredAnswers[String(qid)]);
-        }
+        setDrillInput(qid != null ? restoredAnswers[String(qid)] || "" : "");
 
         if (sess.mode === "resume" && Array.isArray(sess.transcript)) {
           if (sendingRef.current) return;
@@ -493,6 +535,19 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
     persistNow(idx, answers, hints);
   };
 
+  const handleReturnToEdit = (targetIndex?: number) => {
+    if (restoredMeta?.hasReview && !allowReplaceEvalRef.current) return;
+    const rawIdx = typeof targetIndex === "number" ? targetIndex : currentIndex;
+    const clampedIdx = Math.min(Math.max(0, rawIdx), Math.max(0, totalQ - 1));
+    const targetQ = questions[clampedIdx];
+    setFinished(false);
+    setCurrentIndex(clampedIdx);
+    setDrillInput(targetQ ? answers[targetQ.id] || "" : "");
+    if (clampedIdx !== currentIndex) {
+      persistNow(clampedIdx, answers, hints);
+    }
+  };
+
   const handleHint = async () => {
     if (!currentQ || !sessionId) return;
     const qid = currentQ.id;
@@ -596,7 +651,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
           topic_name: resolvedTopicName || effectiveInit.topic_name,
           company: effectiveInit.company,
           position: effectiveInit.position,
-          meta: data.meta || effectiveInit.meta,
+          meta: data.meta ? { ...effectiveInit.meta, ...data.meta } : effectiveInit.meta,
           ragEvalMetrics: ragMetrics,
         },
       });
@@ -846,6 +901,8 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
         },
       }, controller.signal);
       if (!mounted.current || controller.signal.aborted) return;
+      resumeEndedRef.current = true;
+      if (resumeDraftKey) safeStorageRemove(resumeDraftKey);
       navigate(`/review/${sessionId}`, {
         replace: true,
         state: {
@@ -985,6 +1042,7 @@ function InterviewSession({ sessionId }: { sessionId: string }) {
           onSkip={handleSkip}
           onPrev={handlePrev}
           onSelectQuestion={handleSelectQuestion}
+          onReturnToEdit={!restoredMeta?.hasReview || allowReplaceEvalRef.current ? handleReturnToEdit : undefined}
           onHint={() => void handleHint()}
           onEndBatch={() => void handleEndBatch()}
           onRequestEndConfirm={() => setShowEndConfirm(true)}

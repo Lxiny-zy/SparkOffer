@@ -3,6 +3,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Archive, ArrowRight, BriefcaseBusiness, CalendarDays, Check, Loader2, Plus, RefreshCw, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { ApiError } from "../api/client";
 import { archiveTarget, getTarget, getTargets, setCurrentTarget, type JobTarget, type TargetSummary } from "../api/workspace";
 import JobPrep from "./JobPrep";
 
@@ -23,21 +24,36 @@ export default function JobTargets() {
     const controller = new AbortController();
     setLoading(true);
     setError("");
-    Promise.all([getTargets(controller.signal), targetId ? getTarget(targetId, controller.signal) : Promise.resolve(undefined)])
+    const detailPromise = targetId
+      ? getTarget(targetId, controller.signal).catch((err: unknown) => {
+          if (err instanceof ApiError && err.status === 404) return null;
+          throw err;
+        })
+      : Promise.resolve(undefined);
+
+    Promise.all([getTargets(controller.signal), detailPromise])
       .then(([list, detail]) => {
         if (controller.signal.aborted) return;
         setItems(list.items);
+        if (targetId && detail === null) {
+          setTarget(undefined);
+          setSearchParams({}, { replace: true });
+          return;
+        }
         if (!targetId && !isNew && list.items.length > 0) {
           const preferred =
-            list.items.find((i) => i.is_current && i.status === "active") ??
-            list.items.find((i) => i.status === "active") ??
+            list.items.find((i) => i.is_current && i.status !== "archived") ??
+            list.items.find((i) => i.status !== "archived") ??
             list.items[0];
           if (preferred?.id) {
             setSearchParams({ target: preferred.id }, { replace: true });
             return;
           }
         }
-        setTarget(detail);
+        if (detail?.status === "archived" || (targetId && list.items.some((i) => i.id === targetId && i.status === "archived"))) {
+          setShowArchived(true);
+        }
+        setTarget(detail ?? undefined);
         setLoading(false);
       })
       .catch((err: Error) => {
@@ -68,13 +84,24 @@ export default function JobTargets() {
     <header className="workspace-heading"><div><p className="workspace-date"><BriefcaseBusiness size={14} />岗位备战</p><h1>目标岗位</h1></div><Button asChild><Link to="/job-prep?new=1"><Plus size={16} />新建岗位</Link></Button></header>
     {loading ? <div role="status" className="flex items-center gap-2 py-12 text-sm text-dim"><Loader2 size={18} className="animate-spin" />正在加载岗位...</div> : error ? <div className="workspace-error" role="alert"><span>{error}</span><Button size="sm" variant="ghost" onClick={() => setRetry((value) => value + 1)}><RefreshCw size={14} />重试</Button></div> : <div className="job-target-layout">
       <aside className="job-target-index" aria-label="已保存岗位">
-        <div className="workspace-section-heading"><h2>已保存岗位</h2><span className="text-xs text-dim">{items.filter((item) => item.status === "active").length}</span></div>
-        <div className="job-target-list">{items.filter((item) => showArchived || item.status === "active").map((item) => <Link key={item.id} to={`/job-prep?target=${item.id}`} className={`job-target-item ${item.id === targetId ? "is-selected" : ""}`} aria-current={item.id === targetId ? "page" : undefined}>
-          <span className="flex justify-between gap-2 text-xs text-dim"><span>{item.company || "未填写公司"}</span>{!!item.is_current && <Check size={14} className="text-[color:var(--sig-success)]" />}</span>
-          <strong>{item.position}</strong><span className="text-xs text-dim">{item.status === "archived" ? "已归档" : `${item.completed} 次已完成 · ${item.sessions - item.completed} 次进行中`}</span>
-          {item.interview_date && <span className="flex items-center gap-1.5 text-xs text-dim mt-2"><CalendarDays size={12} />{item.interview_date}</span>}
-        </Link>)}</div>
-        {items.length === 0 && <p className="text-sm text-dim py-4">暂无目标岗位</p>}
+        <div className="workspace-section-heading"><h2>已保存岗位</h2><span className="text-xs text-dim">{items.filter((item) => item.status !== "archived").length}</span></div>
+        {(() => {
+          const visibleItems = items.filter((item) => showArchived || item.status !== "archived");
+          return (
+            <>
+              <div className="job-target-list">{visibleItems.map((item) => <Link key={item.id} to={`/job-prep?target=${item.id}`} className={`job-target-item ${item.id === targetId ? "is-selected" : ""}`} aria-current={item.id === targetId ? "page" : undefined}>
+                <span className="flex justify-between gap-2 text-xs text-dim"><span>{item.company || "未填写公司"}</span>{!!item.is_current && <Check size={14} className="text-[color:var(--sig-success)]" />}</span>
+                <strong>{item.position}</strong><span className="text-xs text-dim">{item.status === "archived" ? "已归档" : `${item.completed} 次已完成 · ${item.sessions - item.completed} 次进行中`}</span>
+                {item.interview_date && <span className="flex items-center gap-1.5 text-xs text-dim mt-2"><CalendarDays size={12} />{item.interview_date}</span>}
+              </Link>)}</div>
+              {items.length === 0 ? (
+                <p className="text-sm text-dim py-4">暂无目标岗位</p>
+              ) : visibleItems.length === 0 ? (
+                <p className="text-xs text-dim py-3">当前暂无进行中岗位（勾选下方可查看 {items.length} 个已归档岗位）</p>
+              ) : null}
+            </>
+          );
+        })()}
         <label className="flex items-center gap-2 mt-4 text-xs text-dim"><input type="checkbox" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)} />显示已归档</label>
       </aside>
       <div className="min-w-0">

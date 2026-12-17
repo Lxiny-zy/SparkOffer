@@ -8,6 +8,7 @@ import {
   clearAssistantHistory,
   fetchWelcomeMessage,
   reportAssistantAction,
+  type AssistantActionReceipt,
   type AssistantToolStatus,
   type AssistantTurnStatus,
 } from "../../api/assistant";
@@ -23,7 +24,16 @@ const Markdown = lazy(() => import("../ChatBubble").then((module) => ({ default:
 interface Message {
   role: "user" | "assistant";
   content: string;
+  streamKey?: number;
 }
+
+const ACTION_STAGE_LABELS: Record<string, string> = {
+  prepare: "准备上下文",
+  retrieve: "检索知识库",
+  generate: "AI 生成题目",
+  validate: "校验题组",
+  finalize: "保存训练会话",
+};
 
 interface AssistantAction {
   action: string;
@@ -38,9 +48,17 @@ export interface FloatingAssistantPanelProps {
   isOpen: boolean;
   isMobile: boolean;
   onClose: () => void;
+  pendingPrompt?: { id: number; text: string } | null;
+  onConsumePendingPrompt?: () => void;
 }
 
-export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: FloatingAssistantPanelProps) {
+export default function FloatingAssistantPanel({
+  isOpen,
+  isMobile,
+  onClose,
+  pendingPrompt,
+  onConsumePendingPrompt,
+}: FloatingAssistantPanelProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
@@ -61,6 +79,7 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const rafRef = useRef<number | null>(null);
   const isStreamingRef = useRef(false);
+  const streamSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(false);
   const isOpenRef = useRef(isOpen);
@@ -113,6 +132,33 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
   }, [isOpen]);
 
   useEffect(() => {
+    if (!pendingPrompt) return;
+    setInput(pendingPrompt.text);
+    onConsumePendingPrompt?.();
+    requestAnimationFrame(() => {
+      if (inputRef.current) {
+        inputRef.current.focus();
+        const len = pendingPrompt.text.length;
+        inputRef.current.setSelectionRange(len, len);
+      }
+    });
+  }, [pendingPrompt, onConsumePendingPrompt]);
+
+  useEffect(() => {
+    if (onConsumePendingPrompt) return;
+    const handleOpenEvent = (event: Event) => {
+      const detail = (event as CustomEvent<{ prompt?: string }>).detail;
+      const promptText = typeof detail?.prompt === "string" ? detail.prompt.trim() : "";
+      if (promptText) {
+        setInput(promptText);
+        requestAnimationFrame(() => inputRef.current?.focus());
+      }
+    };
+    window.addEventListener("sparkoffer:open-assistant", handleOpenEvent);
+    return () => window.removeEventListener("sparkoffer:open-assistant", handleOpenEvent);
+  }, [onConsumePendingPrompt]);
+
+  useEffect(() => {
     if (!isOpen || !scrollRef.current || isStreamingRef.current) return;
     scrollRef.current.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
   }, [messages, isStreaming, actionProgress, isOpen]);
@@ -147,6 +193,16 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
 
   const handleStop = useCallback(() => {
     abortRef.current?.abort();
+    actionAbortRef.current?.abort();
+  }, []);
+
+  const appendReceiptMessage = useCallback((rawMessage?: string, reused?: boolean) => {
+    const trimmed = typeof rawMessage === "string" ? rawMessage.trim() : "";
+    if (!trimmed || reused) return;
+    setMessages((prev) => {
+      if (prev.some((m) => m.role === "assistant" && m.content.includes(trimmed))) return prev;
+      return [...prev, { role: "assistant", content: trimmed }];
+    });
   }, []);
 
   const handleAction = useCallback(
@@ -166,6 +222,7 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
         setActionProgress("正在为你准备面试...");
         let createdSessionId: string | undefined;
         let receiptPending = false;
+        const seenQuestionIds = new Set<string>();
         try {
           const data = await startInterview(
             action.mode || "topic_drill",
@@ -176,42 +233,100 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
                   setActionProgress(msg || "正在为你准备面试...");
                 }
               },
+              onStage: (evt) => {
+                if (!mountedRef.current || controller.signal.aborted) return;
+                const label = evt.label || ACTION_STAGE_LABELS[evt.stage] || evt.stage;
+                if (evt.status === "start") {
+                  setActionProgress(`正在${label}…`);
+                } else if (evt.status === "ok" && evt.detail) {
+                  setActionProgress(`${label}：${evt.detail}`);
+                }
+              },
+              onQuestion: (question) => {
+                if (!mountedRef.current || controller.signal.aborted) return;
+                if (question?.id != null) seenQuestionIds.add(String(question.id));
+                setActionProgress(`已生成 ${seenQuestionIds.size || 1} 道题目…`);
+              },
             },
             action.action_id,
             controller.signal,
           );
           createdSessionId = data.session_id;
+          let receipt: AssistantActionReceipt | null = null;
           if (action.action_id) {
             try {
-              await reportAssistantAction(action.action_id, true, data.session_id);
+              receipt = await reportAssistantAction(action.action_id, true, data.session_id);
             } catch (receiptError) {
               receiptPending = true;
               console.warn("Assistant action receipt failed", receiptError);
             }
           }
           if (!mountedRef.current) return;
-          setActionState({ status: "succeeded", sessionId: data.session_id, receiptPending });
-          if (isOpenRef.current) {
-            navigate(`/interview/${data.session_id}`, { state: data });
+          appendReceiptMessage(receipt?.message, receipt?.reused);
+          const finalSessionId = receipt?.session_id || data.session_id;
+          if (receipt?.status === "pending" && !finalSessionId) {
+            setActionState({ status: "unknown" });
+            return;
+          }
+          if (receipt?.status === "failed" && !finalSessionId) {
+            setActionState({ status: "failed", error: receipt.message || "训练创建失败，请稍后重试" });
+            return;
+          }
+          setActionState({ status: "succeeded", sessionId: finalSessionId, receiptPending });
+          if (isOpenRef.current && finalSessionId) {
+            navigate(`/interview/${finalSessionId}`, { state: data });
             onClose();
           }
         } catch (err: any) {
-          if (controller.signal.aborted || err?.name === "AbortError") return;
+          if (controller.signal.aborted || err?.name === "AbortError") {
+            if (mountedRef.current) {
+              setActionState((prev) =>
+                prev?.status === "running"
+                  ? { status: "unknown", error: "已停止当前等待，后台任务若在运行可在工作台查看" }
+                  : prev,
+              );
+            }
+            return;
+          }
           const errorMessage = err instanceof Error && err.message ? err.message : "训练创建失败，请稍后重试";
-          let reportedFailure = false;
+          let receipt: AssistantActionReceipt | null = null;
+          let receiptFailed = false;
           if (action.action_id && !createdSessionId) {
             try {
-              await reportAssistantAction(action.action_id, false);
-              reportedFailure = true;
+              receipt = await reportAssistantAction(action.action_id, false);
             } catch (receiptError) {
+              receiptFailed = true;
               console.warn("Assistant action receipt failed", receiptError);
             }
           }
           if (!mountedRef.current) return;
-          setActionState({
-            status: reportedFailure || !action.action_id ? "failed" : "unknown",
-            error: errorMessage,
-          });
+          appendReceiptMessage(receipt?.message, receipt?.reused);
+          if (receipt?.status === "succeeded" && receipt.session_id) {
+            setActionState({ status: "succeeded", sessionId: receipt.session_id });
+            if (isOpenRef.current) {
+              navigate(`/interview/${receipt.session_id}`);
+              onClose();
+            }
+          } else if (receipt?.status === "pending") {
+            setActionState({
+              status: "unknown",
+              error: errorMessage,
+            });
+          } else if (
+            receipt?.status === "failed" ||
+            !action.action_id ||
+            (!receiptFailed && receipt !== null && !receipt.status)
+          ) {
+            setActionState({
+              status: "failed",
+              error: errorMessage,
+            });
+          } else {
+            setActionState({
+              status: "unknown",
+              error: errorMessage,
+            });
+          }
         } finally {
           if (actionAbortRef.current === controller) actionAbortRef.current = null;
           actionRunning.current = false;
@@ -219,15 +334,16 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
         }
       }
     },
-    [navigate, onClose]
+    [appendReceiptMessage, navigate, onClose]
   );
 
   const handleSend = async () => {
     const text = input.trim();
     if (!text || isStreamingRef.current || actionRunning.current) return;
 
+    const streamKey = ++streamSeqRef.current;
     const userMsg: Message = { role: "user", content: text };
-    setMessages((prev) => [...prev, userMsg, { role: "assistant", content: "" }]);
+    setMessages((prev) => [...prev, userMsg, { role: "assistant", content: "", streamKey }]);
     setInput("");
     setIsStreaming(true);
     isStreamingRef.current = true;
@@ -247,7 +363,11 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
       pendingUpdate = false;
       setMessages((prev) => {
         const updated = [...prev];
-        updated[updated.length - 1] = { role: "assistant", content: assistantContent };
+        const targetIdx = updated.findIndex((m) => m.streamKey === streamKey);
+        const idx = targetIdx >= 0 ? targetIdx : updated.length - 1;
+        if (idx >= 0) {
+          updated[idx] = { role: "assistant", content: assistantContent, streamKey };
+        }
         return updated;
       });
       if (scrollRef.current) {
@@ -289,7 +409,15 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
         setTools((previous) =>
           previous.map((tool) => (tool.status === "running" ? { ...tool, status: "failed" } : tool))
         );
-        if (!assistantContent.includes(message)) {
+        const diagMatch = message.match(/（诊断号\s*([^）]+)）\s*$/);
+        const diagId = diagMatch ? diagMatch[1].trim() : "";
+        const diagNote = diagId ? `（诊断号 ${diagId}）` : "";
+        const baseMessage = (diagMatch ? message.slice(0, diagMatch.index) : message).trim();
+        if (baseMessage && assistantContent.includes(baseMessage)) {
+          if (diagId && !assistantContent.includes(diagId)) {
+            assistantContent = `${assistantContent}\n\n${diagNote}`;
+          }
+        } else if (!assistantContent.includes(message)) {
           assistantContent = assistantContent
             ? `${assistantContent}\n\n> **注意 · 本轮未完成**：${message}`
             : `出错了: ${message}`;
@@ -304,10 +432,14 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
       if (mountedRef.current && isCurrent) {
         setMessages((prev) => {
           const updated = [...prev];
-          if (controller.signal.aborted && !assistantContent && updated[updated.length - 1]?.role === "assistant") {
-            return updated.slice(0, -1);
+          const targetIdx = updated.findIndex((m) => m.streamKey === streamKey);
+          const idx = targetIdx >= 0 ? targetIdx : updated.length - 1;
+          if (controller.signal.aborted && !assistantContent && idx >= 0 && updated[idx]?.role === "assistant") {
+            return updated.filter((_, i) => i !== idx);
           }
-          updated[updated.length - 1] = { role: "assistant", content: assistantContent };
+          if (idx >= 0) {
+            updated[idx] = { role: "assistant", content: assistantContent };
+          }
           return updated;
         });
         isStreamingRef.current = false;
@@ -476,11 +608,11 @@ export default function FloatingAssistantPanel({ isOpen, isMobile, onClose }: Fl
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder="和小鱼聊聊吧～"
-            rows={1}
-            className="sig-textarea flex-1 max-h-[80px]"
+            rows={input.includes("\n") ? Math.min(3, input.split("\n").length) : 1}
+            className="sig-textarea flex-1 max-h-[110px]"
             aria-label="Assistant message"
           />
-          {isStreaming ? (
+          {isStreaming || actionState?.status === "running" ? (
             <button
               type="button"
               onClick={handleStop}

@@ -456,6 +456,9 @@ export default function Training() {
     const isCurrent = () => streamGenRef.current === gen;
     try {
       const data = await startInterview(mode, selectedTopic, {
+        onRun: (id) => {
+          if (isCurrent()) setRunId(id);
+        },
         onProgress: (msg) => {
           if (isCurrent()) setStartProgress(msg);
         },

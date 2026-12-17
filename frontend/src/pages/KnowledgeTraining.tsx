@@ -14,14 +14,15 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
-import { cn } from "@/lib/utils";
+import { cn, safeStorageRemove, safeStorageSet } from "@/lib/utils";
 import { getTopicIcon } from "../utils/topicIcons";
 import { VectorEmojiText } from "../components/VectorEmoji";
 import useDraftPersist, { readDraft } from "../hooks/useDraftPersist";
 import { userDraftKey } from "../lib/userDrafts";
 import { useAuth } from "../contexts/AuthContext";
 import ResumeCardIndexPanel, { type ResumeScope } from "../components/ResumeCardIndexPanel";
-import { uploadResume } from "../api/interview";
+import { hasMemoryAuthToken } from "../api/client";
+import { resolveTopicDisplayName, uploadResume } from "../api/interview";
 import KnowledgeCardStage from "../features/knowledge-training/KnowledgeCardStage";
 import {
   familiarityLabel,
@@ -352,6 +353,29 @@ export default function KnowledgeTraining() {
   const sessionKey = userDraftKey(user?.id, isResume
     ? RESUME_SESSION_KEY
     : selected ? `knowledge-training:session:${selected}` : "");
+  const activeDeckKeyRef = useRef<string | null>(null);
+
+  const persistSessionForKey = useCallback(
+    (targetKey: string | null, nextCards: KnowledgeTrainingCard[], nextIndex = 0) => {
+      if (!targetKey || !nextCards.length) return;
+      if (targetKey.startsWith("draft:v2:") && !hasMemoryAuthToken()) return;
+      try {
+        safeStorageSet(
+          targetKey,
+          JSON.stringify({
+            value: {
+              cards: nextCards,
+              currentIndex: Math.max(0, Math.min(nextCards.length - 1, nextIndex)),
+            },
+            savedAt: Date.now(),
+          }),
+        );
+      } catch {
+        /* storage unavailable */
+      }
+    },
+    [],
+  );
 
   // Familiarity now lives server-side on each card (SM-2 state). Build the
   // in-view lookup from the cards' own familiarity field.
@@ -380,6 +404,7 @@ export default function KnowledgeTraining() {
     setCurrentIndex(0);
     setNavDir("next");
     setSavedFilter("all");
+    activeDeckKeyRef.current = studyMode === "new" ? sessionKey : null;
     if (studyMode === "new") {
       const saved = readDraft<{ cards: KnowledgeTrainingCard[]; currentIndex: number }>(sessionKey);
       if (saved?.cards?.length) {
@@ -401,7 +426,7 @@ export default function KnowledgeTraining() {
   );
 
   // Persist the generated card session per topic (new mode only).
-  useDraftPersist({
+  const { clear: clearDraft } = useDraftPersist({
     key: studyMode === "new" && cards.length > 0 ? sessionKey : null,
     value: draftSessionValue,
     isEmpty: (s) => !s.cards.length,
@@ -437,8 +462,17 @@ export default function KnowledgeTraining() {
       }
       currentIndexRef.current = clamped;
       setCurrentIndex(clamped);
+      if (
+        studyMode === "new" &&
+        retryWeakIds === null &&
+        sessionKey &&
+        activeDeckKeyRef.current === sessionKey &&
+        cards.length > 0
+      ) {
+        persistSessionForKey(sessionKey, cards, clamped);
+      }
     },
-    [stageCards.length],
+    [cards, persistSessionForKey, retryWeakIds, sessionKey, stageCards.length, studyMode],
   );
 
   useEffect(() => {
@@ -459,6 +493,9 @@ export default function KnowledgeTraining() {
 
   const startTraining = useCallback(async () => {
     if ((!isResume && !selected) || generating || generatingRef.current || uploading) return;
+    const targetSessionKey = sessionKey;
+    clearDraft();
+    if (targetSessionKey) safeStorageRemove(targetSessionKey);
     generatingRef.current = true;
     setGenerating(true);
     setShowResumeIndex(false);
@@ -503,6 +540,8 @@ export default function KnowledgeTraining() {
       currentIndexRef.current = 0;
       setCurrentIndex(0);
       hydrateFamiliarity(result.cards);
+      activeDeckKeyRef.current = targetSessionKey;
+      persistSessionForKey(targetSessionKey, result.cards, 0);
       setProgress("");
       toast.success(`已生成 ${result.total} 张训练卡片`);
       loadAvailability(); // refresh saved/due badges
@@ -518,7 +557,7 @@ export default function KnowledgeTraining() {
         setGenerating(false);
       }
     }
-  }, [count, depth, generating, hydrateFamiliarity, isResume, loadAvailability, loadResumeIndex, mode, scope, selected, uploading]);
+  }, [clearDraft, count, depth, generating, hydrateFamiliarity, isResume, loadAvailability, loadResumeIndex, mode, persistSessionForKey, scope, selected, sessionKey, uploading]);
 
   const startReview = useCallback(async () => {
     if ((!isResume && !selected) || generating || generatingRef.current || uploading) return;
@@ -1033,7 +1072,7 @@ export default function KnowledgeTraining() {
               >
                 {topicKeys.map((key) => (
                   <option key={key} value={key}>
-                    {availability[key]?.name || key}
+                    {resolveTopicDisplayName(key, availability[key]?.name)}
                     {availability[key]?.enabled === false ? "（未启用训练）" : ""}
                     {availability[key]?.due_count ? ` · ${availability[key]?.due_count} 到期` : ""}
                   </option>
@@ -1119,7 +1158,7 @@ export default function KnowledgeTraining() {
             <>
               <span className="flex items-center gap-1.5 text-text">
                 <span className="text-dim">{getTopicIcon(selectedInfo.icon, 14)}</span>
-                {selectedInfo.name}
+                {resolveTopicDisplayName(selected, selectedInfo.name)}
               </span>
               <span className="flex items-center gap-1"><FileText size={13} /> {selectedInfo.file_count} 文件</span>
               <span className="flex items-center gap-1"><Layers size={13} /> {selectedInfo.chunk_count} chunks</span>
@@ -1330,7 +1369,7 @@ export default function KnowledgeTraining() {
               canNext={effectiveIndex < stageCards.length - 1}
               isResume={isResume}
               studyMode={studyMode}
-              topicName={availability[currentCard.topic]?.name}
+              topicName={resolveTopicDisplayName(currentCard.topic, availability[currentCard.topic]?.name)}
               generating={generating}
               canStart={canStart}
               onShowResumeIndex={() => setShowResumeIndex(true)}

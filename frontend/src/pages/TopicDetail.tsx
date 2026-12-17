@@ -5,7 +5,14 @@ import { ArrowLeft, AlertTriangle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { getTopicIcon } from "../utils/topicIcons";
 import { getScoreBand } from "@/lib/badge-presets";
-import { getProfile, getTopics, getTopicRetrospective, getTopicHistory } from "../api/interview";
+import {
+  extractTopicNameMap,
+  getProfile,
+  getTopicHistory,
+  getTopicRetrospective,
+  getTopics,
+  resolveTopicDisplayName,
+} from "../api/interview";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -50,7 +57,16 @@ export default function TopicDetail() {
       .then(([prof, topics, hist]) => {
         if (loadGenRef.current !== gen) return;
         setProfile(prof);
-        setTopicInfo(topics[topic] || { name: topic, icon: "" });
+        const topicMap = extractTopicNameMap(topics);
+        const rawTopic = topics?.[topic];
+        setTopicInfo({
+          name: resolveTopicDisplayName(
+            topic,
+            rawTopic && typeof rawTopic === "object" ? rawTopic.name : undefined,
+            { ...topicMap, ...(prof?.topic_names || {}) },
+          ),
+          icon: rawTopic && typeof rawTopic === "object" ? rawTopic.icon || "" : "",
+        });
         setSessions(hist);
         const cached = prof?.topic_mastery?.[topic]?.retrospective;
         setRetrospective(cached || null);
@@ -154,7 +170,9 @@ export default function TopicDetail() {
       <div className="flex items-center gap-3 md:gap-4 mb-8 animate-fade-in">
         <div className="text-[color:var(--sig-accent)]">{getTopicIcon(topicInfo?.icon, 36)}</div>
         <div className="flex-1">
-          <h1 className="sig-display text-2xl md:text-[28px]">{topicInfo?.name || topic}</h1>
+          <h1 className="sig-display text-2xl md:text-[28px]">
+            {resolveTopicDisplayName(topic, topicInfo?.name, profile?.topic_names)}
+          </h1>
           <div className="sig-num text-sm text-dim mt-1.5">
             {sessions.length} 次训练记录
             {mastery.last_assessed && ` · 上次评估 ${mastery.last_assessed.slice(0, 10)}`}

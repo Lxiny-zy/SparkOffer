@@ -294,7 +294,7 @@ export default function Home() {
 
           <div className="workspace-layout">
             <section className="workspace-tasks" aria-labelledby="today-tasks">
-              <TrainingRunsPanel />
+              <TrainingRunsPanel onRunCompleted={() => { void refresh(true); }} />
               <div className="workspace-section-heading"><h2 id="today-tasks">今日任务</h2><span className="text-xs text-dim">{data.plan ? `${completed} / ${scheduled} 已完成` : "待安排"}</span></div>
               {data.plan ? <>
                 <div className="workspace-task-list">

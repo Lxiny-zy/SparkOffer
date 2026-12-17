@@ -677,7 +677,7 @@ export default function Diagnostics() {
         <Button variant="outline" size="sm" onClick={() => void searchErrors()} disabled={searching}>
           <Search size={14} />查询
         </Button>
-        {(requestIdQuery || levelFilter) && (
+        {Boolean(requestIdQuery || levelFilter || appliedFilters.requestId || appliedFilters.level) && (
           <Button variant="ghost" size="sm" onClick={clearFilters} disabled={searching}>
             清除筛选
           </Button>

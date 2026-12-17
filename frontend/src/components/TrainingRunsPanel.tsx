@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Loader2, Play, RefreshCw } from "lucide-react";
 import { getTrainingRuns, retryTrainingRun, type TrainingRun } from "../api/trainingRuns";
@@ -6,11 +6,15 @@ import { Button } from "./ui/button";
 import { QuestionQualityNotice } from "./QuestionQualityNotice";
 import TrainingRunReplay from "./TrainingRunReplay";
 
-export default function TrainingRunsPanel() {
+export default function TrainingRunsPanel({ onRunCompleted }: { onRunCompleted?: () => void } = {}) {
   const [runs, setRuns] = useState<TrainingRun[]>([]);
   const [error, setError] = useState("");
   const [retrying, setRetrying] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
+  const observedStatusesRef = useRef<Map<string, TrainingRun["status"]>>(new Map());
+  const onRunCompletedRef = useRef(onRunCompleted);
+  onRunCompletedRef.current = onRunCompleted;
+
   useEffect(() => {
     let active = true;
     let controller: AbortController | null = null;
@@ -24,7 +28,22 @@ export default function TrainingRunsPanel() {
       try {
         const items = await getTrainingRuns(current.signal);
         if (active && !current.signal.aborted) {
-          setRuns(items); setError("");
+          let sawCompletionTransition = false;
+          const prevMap = observedStatusesRef.current;
+          const nextMap = new Map<string, TrainingRun["status"]>();
+          for (const item of items) {
+            const prevStatus = prevMap.get(item.run_id);
+            if ((prevStatus === "queued" || prevStatus === "running") && item.status === "succeeded") {
+              sawCompletionTransition = true;
+            }
+            nextMap.set(item.run_id, item.status);
+          }
+          observedStatusesRef.current = nextMap;
+          setRuns(items);
+          setError("");
+          if (sawCompletionTransition) {
+            onRunCompletedRef.current?.();
+          }
           if (items.some(item => ["queued", "running"].includes(item.status))) timer = window.setTimeout(() => void load(), 5000);
         }
       } catch (err) {

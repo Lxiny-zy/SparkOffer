@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { BriefcaseBusiness, ChevronDown, ClipboardCheck, Loader2, Pencil, Sparkles, FileText, Target, ShieldAlert, ArrowRight, Save, Play } from "lucide-react";
+import { BriefcaseBusiness, ChevronDown, ClipboardCheck, Loader2, MessageSquareText, Pencil, Sparkles, FileText, Target, ShieldAlert, ArrowRight, Save, Play } from "lucide-react";
 import { ApiError } from "../api/client";
-import { getResumeStatus, previewJobPrep, startJobPrep } from "../api/interview";
+import { getResumeStatus, getTopics, previewJobPrep, startJobPrep } from "../api/interview";
 import { saveTarget, type JobTarget } from "../api/workspace";
-import type { HardRequirement, JobPreview } from "../types/api";
+import type { HardRequirement, JobPreview, TopicInfo } from "../types/api";
 import { useAuth } from "../contexts/AuthContext";
 import { userDraftKey } from "../lib/userDrafts";
 import { toast } from "sonner";
@@ -101,6 +101,96 @@ function isTerminalStartError(err: unknown): boolean {
   return msg.includes("已删除");
 }
 
+const GENERIC_TOPIC_WORDS = new Set([
+  "核心", "工程", "基础", "后端", "前端", "开发", "面试", "进阶", "实战", "知识", "专题", "技术", "原理", "系统",
+]);
+
+const TOPIC_KEYWORD_ALIASES: Record<string, string[]> = {
+  cpp: ["c++", "cpp"],
+  golang: ["golang", "go"],
+  kubernetes: ["kubernetes", "k8s"],
+  k8s: ["kubernetes", "k8s"],
+  javascript: ["javascript", "js"],
+  typescript: ["typescript", "ts"],
+  agent: ["agent", "智能体", "langgraph", "tool-use", "function calling"],
+  rag: ["rag", "检索增强", "混合检索", "向量检索", "qdrant", "llamaindex"],
+  llm: ["llm", "大模型", "prompt"],
+  system_design: ["系统设计", "分布式", "高并发", "微服务", "架构设计"],
+};
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function textContainsToken(haystackLower: string, tokenLower: string): boolean {
+  if (!tokenLower || !haystackLower) return false;
+  if (/^[a-z0-9+#.-]+$/.test(tokenLower) && tokenLower.length <= 4) {
+    const re = new RegExp(`(?<![a-z0-9])${escapeRegExp(tokenLower)}(?![a-z0-9])`, "i");
+    return re.test(haystackLower);
+  }
+  return haystackLower.includes(tokenLower);
+}
+
+function matchBestEnabledTopic(
+  topics: Record<string, TopicInfo>,
+  capabilityGaps: string[],
+  prepPriorities: string[],
+  focusAreas: Array<{ area?: string; reason?: string }>,
+): string | null {
+  const entries = Object.entries(topics).filter(
+    ([key, info]) => key !== "resume_gaps" && info && info.enabled !== false,
+  );
+  if (entries.length === 0) return null;
+
+  const primaryText = capabilityGaps.join("\n").toLowerCase();
+  const secondaryText = prepPriorities.join("\n").toLowerCase();
+  const tertiaryText = focusAreas
+    .map((f) => `${f.area || ""} ${f.reason || ""}`)
+    .join("\n")
+    .toLowerCase();
+
+  let bestKey: string | null = null;
+  let bestScore = 0;
+
+  for (const [key, info] of entries) {
+    const tokens = new Set<string>();
+    const keyLower = key.trim().toLowerCase();
+    if (keyLower.length >= 2) tokens.add(keyLower.replace(/_/g, " "));
+    for (const part of keyLower.split(/[_-]+/)) {
+      if (part.length >= 2 && !GENERIC_TOPIC_WORDS.has(part)) tokens.add(part);
+      for (const alias of TOPIC_KEYWORD_ALIASES[part] || []) tokens.add(alias.toLowerCase());
+    }
+    for (const alias of TOPIC_KEYWORD_ALIASES[keyLower] || []) tokens.add(alias.toLowerCase());
+
+    const rawName = (info.name || "").trim().toLowerCase();
+    if (rawName.length >= 2) tokens.add(rawName);
+    for (const part of rawName.split(/[\s·/、,，()（）\-_]+/)) {
+      if (part.length >= 2 && !GENERIC_TOPIC_WORDS.has(part)) tokens.add(part);
+    }
+
+    let score = 0;
+    for (const token of tokens) {
+      if (textContainsToken(primaryText, token)) score += 3;
+      else if (textContainsToken(secondaryText, token)) score += 2;
+      else if (textContainsToken(tertiaryText, token)) score += 1;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestKey = key;
+    }
+  }
+
+  return bestScore > 0 ? bestKey : null;
+}
+
+function dispatchOpenCoachAssistant(prompt: string) {
+  window.dispatchEvent(
+    new CustomEvent("sparkoffer:open-assistant", {
+      detail: { prompt },
+    }),
+  );
+}
+
 export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: JobTarget; onSaved: (target: JobTarget) => void }) {
   const navigate = useNavigate();
   const { user } = useAuth();
@@ -109,8 +199,11 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   const [position, setPosition] = useState(initialTarget?.position ?? "");
   const [jdText, setJdText] = useState(initialTarget?.jd_text ?? "");
   const [interviewDate, setInterviewDate] = useState(initialTarget?.interview_date ?? "");
-  const [dailyMinutes, setDailyMinutes] = useState(initialTarget?.daily_minutes ?? 30);
+  const [dailyMinutesInput, setDailyMinutesInput] = useState<string>(() =>
+    String(initialTarget?.daily_minutes ?? 30),
+  );
   const [saving, setSaving] = useState(false);
+  const [topics, setTopics] = useState<Record<string, TopicInfo>>({});
   const [resumeFile, setResumeFile] = useState<ResumeFile | null>(null);
   const [useResume, setUseResume] = useState(initialTarget?.use_resume ?? false);
   const [preview, setPreview] = useState<JobPreview | null>(initialTarget?.preview ?? null);
@@ -121,6 +214,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   const [previewProgress, setPreviewProgress] = useState<string>("");
   const [starting, setStarting] = useState<boolean>(false);
   const [startProgress, setStartProgress] = useState<string>("");
+  const [runId, setRunId] = useState<string | null>(null);
   const [retrievalNotice, setRetrievalNotice] = useState<string>("");
   const [pipelineStages, setPipelineStages] = useState<PipelineStages>({});
   const [error, setError] = useState<string>("");
@@ -148,8 +242,24 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
     };
   }, []);
 
+  const parsedDailyMinutes =
+    dailyMinutesInput.trim() === "" ? Number.NaN : Number(dailyMinutesInput);
+  const dailyMinutesValid =
+    Number.isFinite(parsedDailyMinutes) && parsedDailyMinutes >= 15 && parsedDailyMinutes <= 180;
+  const dailyMinutes = Number.isFinite(parsedDailyMinutes) ? Math.trunc(parsedDailyMinutes) : 0;
+
   const draftValue = useMemo<JobPrepDraft>(
-    () => ({ company, position, jdText, preview, previewSignature, interviewDate, dailyMinutes, useResume, targetVersion: savedTarget?.version }),
+    () => ({
+      company,
+      position,
+      jdText,
+      preview,
+      previewSignature,
+      interviewDate,
+      dailyMinutes: dailyMinutes > 0 ? dailyMinutes : 30,
+      useResume,
+      targetVersion: savedTarget?.version,
+    }),
     [company, position, jdText, preview, previewSignature, interviewDate, dailyMinutes, useResume, savedTarget?.version],
   );
 
@@ -162,25 +272,45 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
       setPosition(d.position || "");
       setJdText(d.jdText || "");
       setInterviewDate(d.interviewDate || "");
-      setDailyMinutes(d.dailyMinutes || 30);
+      const restoredMinutes =
+        typeof d.dailyMinutes === "number" && Number.isFinite(d.dailyMinutes) && d.dailyMinutes > 0
+          ? Math.trunc(d.dailyMinutes)
+          : 30;
+      setDailyMinutesInput(String(restoredMinutes));
       setUseResume(d.useResume ?? false);
       if (d.preview) {
         setPreview(d.preview);
         setPreviewSignature(d.previewSignature || "");
+        setFormExpanded(false);
       }
     },
     isEmpty: (d) => !d.jdText.trim() && !d.company.trim() && !d.position.trim() && !d.preview,
   });
 
   useEffect(() => {
+    let active = true;
+    getTopics()
+      .then((raw: unknown) => {
+        if (active && raw && typeof raw === "object" && !Array.isArray(raw)) {
+          setTopics(raw as Record<string, TopicInfo>);
+        }
+      })
+      .catch(() => {});
     getResumeStatus()
       .then((data: any) => {
-        if (data.has_resume) {
+        if (active && data.has_resume) {
           setResumeFile({ filename: data.filename, size: data.size });
         }
       })
-      .catch(() => setError("简历状态加载失败，请刷新后重试。"))
-      .finally(() => setLoadingResume(false));
+      .catch(() => {
+        if (active) setError("简历状态加载失败，请刷新后重试。");
+      })
+      .finally(() => {
+        if (active) setLoadingResume(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const payload = useMemo(() => ({
@@ -193,7 +323,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   const signature = JSON.stringify(payload);
   const previewStale = !!preview && previewSignature !== signature;
   const busy = previewing || starting || saving;
-  const canSave = payload.jd_text.length >= 50 && !!position.trim() && dailyMinutes >= 15 && dailyMinutes <= 180 && !busy && savedTarget?.status !== "archived";
+  const canSave = payload.jd_text.length >= 50 && !!position.trim() && dailyMinutesValid && !busy && savedTarget?.status !== "archived";
   const canPreview = canSave && !loadingResume && (!useResume || !!resumeFile);
   const canStart = canPreview && !!preview && !previewStale;
 
@@ -277,6 +407,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
     busyRef.current = true;
     setStarting(true);
     setStartProgress("");
+    setRunId(null);
     setRetrievalNotice("");
     setPipelineStages({});
     setError("");
@@ -324,6 +455,11 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
       startRequestRef.current = pendingRequest;
       writePendingJobPrepStart(startRequestStorageKey, pendingRequest);
       const data = await startJobPrep({ ...payload, preview_data: preview, job_target_id: persisted.id, job_target_version: persisted.version }, {
+        onRun: (id) => {
+          if (mountedRef.current && startAbortRef.current === controller) {
+            setRunId(id);
+          }
+        },
         onProgress: (msg) => {
           if (mountedRef.current && startAbortRef.current === controller) {
             setStartProgress(msg);
@@ -351,6 +487,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
         startRequestRef.current = null;
         writePendingJobPrepStart(startRequestStorageKey, null);
       }
+      setRunId(null);
       const msg = "启动失败: " + err.message;
       setError(msg);
       // If persistTarget already created/updated the target on the server, sync
@@ -379,6 +516,34 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
   const hardRequirements = (alignment?.hard_requirements || []).filter(
     (item): item is HardRequirement => !!item && typeof item.requirement === "string" && !!item.requirement.trim(),
   );
+  const matchedTopic = useMemo(
+    () =>
+      preview
+        ? matchBestEnabledTopic(
+            topics,
+            capabilityGaps,
+            preview.prep_priorities || [],
+            preview.focus_areas || [],
+          )
+        : null,
+    [capabilityGaps, preview, topics],
+  );
+  const targetRoleLabel =
+    [company.trim(), (preview?.position || position).trim()].filter(Boolean).join(" · ") || "目标岗位";
+
+  const handleOpenRewriteCoach = () => {
+    const items = expressionGaps.slice(0, 3).map((g, i) => `${i + 1}. ${g}`).join("\n");
+    dispatchOpenCoachAssistant(
+      `我正在准备「${targetRoleLabel}」，JD 分析指出以下简历表达缺口：\n${items}\n请参考 resume-evidence-audit 教练指南，帮我把对应经历改写为紧扣 JD、具备清晰动作与结果证据的简历表述。`,
+    );
+  };
+
+  const handleOpenGrillCoach = () => {
+    const items = evidenceGaps.slice(0, 3).map((g, i) => `${i + 1}. ${g}`).join("\n");
+    dispatchOpenCoachAssistant(
+      `我正在准备「${targetRoleLabel}」，目前简历在以下方面证据不足：\n${items}\n请参考 resume-claim-grill 教练指南，按面试官追问标准对我逐项压测核验，帮我补齐指标口径、个人职责边界和故障案例。`,
+    );
+  };
 
   const jdFormFields = (
     <fieldset disabled={busy || savedTarget?.status === "archived"} className="space-y-5 min-w-0">
@@ -395,7 +560,23 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="space-y-1.5"><Label htmlFor="target-date" className="text-xs">面试日期（可选）</Label><Input id="target-date" type="date" value={interviewDate} onChange={(event) => setInterviewDate(event.target.value)} /></div>
-        <div className="space-y-1.5"><Label htmlFor="target-budget" className="text-xs">每日预算（分钟）</Label><Input id="target-budget" type="number" min={15} max={180} step={15} value={dailyMinutes} onChange={(event) => setDailyMinutes(Number(event.target.value))} /></div>
+        <div className="space-y-1.5">
+          <Label htmlFor="target-budget" className="text-xs">每日预算（分钟）</Label>
+          <Input
+            id="target-budget"
+            type="number"
+            min={15}
+            max={180}
+            step={15}
+            value={dailyMinutesInput}
+            onChange={(event) => setDailyMinutesInput(event.target.value)}
+            onBlur={() => {
+              if (Number.isFinite(parsedDailyMinutes) && dailyMinutesInput.trim() !== "") {
+                setDailyMinutesInput(String(Math.trunc(parsedDailyMinutes)));
+              }
+            }}
+          />
+        </div>
       </div>
       <div className="space-y-1.5">
         <Label htmlFor="target-jd" className="text-xs">岗位 JD</Label>
@@ -460,6 +641,12 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
         {error && (
           <div className="mb-4 px-4 py-3 rounded-md border text-sm animate-fade-in" style={{ borderColor: "color-mix(in srgb, var(--sig-danger) 35%, transparent)", background: "color-mix(in srgb, var(--sig-danger) 8%, transparent)", color: "var(--sig-danger)" }}>
             {error}
+          </div>
+        )}
+
+        {!savedTarget && preview && !previewStale && (
+          <div className="mb-4 px-4 py-3 rounded-md border border-border/70 bg-secondary/40 text-xs text-dim flex flex-wrap items-center justify-between gap-2 animate-fade-in">
+            <span>当前岗位分析已暂存于本地草稿；点击「保存岗位」或「开始定向训练」后将正式写入目标岗位列表。</span>
           </div>
         )}
 
@@ -572,9 +759,21 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                       <div className="space-y-3 pt-1">
                         {expressionGaps.length > 0 && (
                           <div className="space-y-2">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <Badge variant="blue">表达缺口</Badge>
-                              <span className="text-xs text-dim">做过但简历未写清 · 建议优化简历表述</span>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Badge variant="blue">表达缺口</Badge>
+                                <span className="text-xs text-dim">做过但简历未写清 · 建议优化简历表述</span>
+                              </div>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 px-2.5 text-xs gap-1"
+                                onClick={handleOpenRewriteCoach}
+                              >
+                                <MessageSquareText size={12} />
+                                唤起教练改写
+                              </Button>
                             </div>
                             {expressionGaps.map((item, idx) => (
                               <div key={`expr-gap-${idx}`} className="rounded-xl bg-tertiary/8 border border-tertiary/15 px-3.5 py-2.5 text-sm leading-relaxed">
@@ -586,9 +785,21 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
 
                         {evidenceGaps.length > 0 && (
                           <div className="space-y-2">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <Badge variant="warning">证据不足</Badge>
-                              <span className="text-xs text-dim">需补充指标口径、个人边界或故障案例</span>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Badge variant="warning">证据不足</Badge>
+                                <span className="text-xs text-dim">需补充指标口径、个人边界或故障案例</span>
+                              </div>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 px-2.5 text-xs gap-1"
+                                onClick={handleOpenGrillCoach}
+                              >
+                                <MessageSquareText size={12} />
+                                唤起教练压测
+                              </Button>
                             </div>
                             {evidenceGaps.map((item, idx) => (
                               <div key={`evid-gap-${idx}`} className="rounded-xl bg-warning/8 border border-warning/15 px-3.5 py-2.5 text-sm leading-relaxed">
@@ -611,7 +822,11 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                                   variant="outline"
                                   size="sm"
                                   className="h-7 px-2.5 text-xs"
-                                  onClick={() => navigate("/training")}
+                                  onClick={() =>
+                                    navigate(
+                                      `/training?mode=topic_drill${matchedTopic ? `&topic=${encodeURIComponent(matchedTopic)}` : ""}`,
+                                    )
+                                  }
                                 >
                                   专项训练
                                   <ArrowRight size={12} />
@@ -621,7 +836,17 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                                   variant="ghost"
                                   size="sm"
                                   className="h-7 px-2.5 text-xs"
-                                  onClick={() => navigate("/knowledge-training")}
+                                  onClick={() =>
+                                    navigate(
+                                      `/knowledge-training?${
+                                        alignment?.resume_used
+                                          ? "source=resume"
+                                          : matchedTopic
+                                            ? `topic=${encodeURIComponent(matchedTopic)}`
+                                            : "source=scatter"
+                                      }`,
+                                    )
+                                  }
                                 >
                                   知识卡片
                                   <ArrowRight size={12} />
@@ -726,7 +951,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                   <span className="text-sm font-semibold text-text">编辑岗位与 JD 原文</span>
                   <span className="text-xs text-dim font-mono">
                     {company.trim() ? `${company.trim()} · ` : ""}
-                    {jdText.trim().length} 字 · {dailyMinutes} 分钟/天
+                    {jdText.trim().length} 字 · {dailyMinutesValid ? dailyMinutes : "—"} 分钟/天
                     {useResume ? " · 结合简历" : ""}
                   </span>
                 </div>
@@ -756,6 +981,14 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
           </Button>
         </div>
         {(previewing || starting) && <p role="status" className="text-sm text-dim mt-3 break-words">{previewing ? previewProgress || "正在分析岗位..." : startProgress || "正在准备训练..."}</p>}
+        {runId && starting && (
+          <div className="mt-3 text-xs text-dim flex flex-wrap items-center justify-between gap-3">
+            <span>训练已登记，离开页面后仍会继续准备。</span>
+            <Button type="button" size="sm" variant="outline" onClick={() => navigate("/workspace")}>
+              去工作台查看结果
+            </Button>
+          </div>
+        )}
         {retrievalNotice && (
           <div className="mt-3 rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs flex flex-wrap items-center gap-2">
             <span className="text-dim font-mono">{retrievalNotice}</span>

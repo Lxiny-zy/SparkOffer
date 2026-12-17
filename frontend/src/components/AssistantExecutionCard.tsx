@@ -8,6 +8,7 @@ const toolLabels: Record<string, string> = {
   search_favorites_detail: "检索收藏内容", list_trained_topics: "查询已练领域", get_due_reviews: "查询到期复习",
   search_algorithm_cards: "检索算法题", get_full_profile: "读取能力画像", search_knowledge_memory: "检索训练记忆",
   get_session_transcript: "读取训练对话", get_weak_points_detail: "查询薄弱点依据", query_knowledge_base: "检索知识库",
+  read_coach_guide: "查阅教练方法指南",
 };
 
 export interface AssistantActionState {

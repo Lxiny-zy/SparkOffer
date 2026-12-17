@@ -341,7 +341,7 @@ export default function Settings() {
           </div>
         </CardHeader>
         <CardContent>
-          <ChannelManager section="llm" />
+          <ChannelManager section="llm" onSaved={loadHealth} />
         </CardContent>
       </Card>
 
@@ -359,7 +359,7 @@ export default function Settings() {
           </div>
         </CardHeader>
         <CardContent>
-          <ChannelManager section="embedding" />
+          <ChannelManager section="embedding" onSaved={loadHealth} />
         </CardContent>
       </Card>
 
@@ -377,7 +377,7 @@ export default function Settings() {
           </div>
         </CardHeader>
         <CardContent>
-          <ChannelManager section="reranker" />
+          <ChannelManager section="reranker" onSaved={loadHealth} />
         </CardContent>
       </Card>
 

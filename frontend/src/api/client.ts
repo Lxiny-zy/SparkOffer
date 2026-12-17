@@ -75,6 +75,8 @@ const EXACT_ERROR_MAP: Record<string, string> = {
   "A message is required.": "请输入回答内容",
   "A different interview turn is pending.": "当前有另一轮回答正在处理中，请稍候",
   "Evaluation is already in progress for this session.": "该会话正在生成评估报告，请勿重复提交",
+  "Interview not yet reviewed.": "该场训练尚未完成评估，无法查看复盘",
+  "Interview not yet reviewed": "该场训练尚未完成评估，无法查看复盘",
   "No topics configured": "尚未配置训练领域",
   "Invalid enabled channel configuration": "已启用渠道的配置不完整",
   "Embedding rebuild queue is full; index was not invalidated.": "向量索引重建队列已满，原索引已保留，请稍后重试",

@@ -21,6 +21,7 @@ const TOOL_LABELS: Record<string, string> = {
   get_session_transcript: "读取训练对话",
   get_weak_points_detail: "查询薄弱点依据",
   query_knowledge_base: "检索知识库",
+  read_coach_guide: "查阅教练方法指南",
 };
 
 const STATUS_LABELS: Record<string, string> = {
@@ -70,7 +71,10 @@ export default function AssistantRunHistory({ refreshKey }: { refreshKey: string
       const response = await authFetch(`${API_BASE}${path}`, { method, signal: controller.signal });
       if (!response.ok) throw await readApiError(response);
       const data = await response.json();
-      if (!controller.signal.aborted) { setDetail(data); setRevision(n => n + 1); }
+      if (!controller.signal.aborted) {
+        setDetail(data);
+        if (method !== "GET") setRevision(n => n + 1);
+      }
     } catch (err: any) { if (!controller.signal.aborted) setError(err.message); }
     finally { if (!controller.signal.aborted) setBusy(false); }
   }

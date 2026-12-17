@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
+import { formatQuestionLabel } from "@/lib/question";
 import { getTrainingReplay, type TrainingReplay, type TrainingRun } from "../api/trainingRuns";
 import { Button } from "./ui/button";
 import { PipelineTimeline, applyStageEvent, type PipelineStages } from "./PipelineTimeline";
@@ -43,6 +44,34 @@ export default function TrainingRunReplay({ run }: { run: TrainingRun }) {
       });
     return () => controller.abort();
   }, [open, run.run_id, requestKey]);
+
+  const isActiveRun = run.status === "queued" || run.status === "running";
+  const replayStillActive =
+    !replay || replay.run.status === "queued" || replay.run.status === "running";
+
+  useEffect(() => {
+    if (!open || !isActiveRun || !replayStillActive) return;
+    let pollController: AbortController | null = null;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      pollController?.abort();
+      const current = new AbortController();
+      pollController = current;
+      getTrainingReplay(run.run_id, current.signal)
+        .then((value) => {
+          if (!current.signal.aborted) {
+            setLoaded({ key: requestKey, replay: value, error: "" });
+          }
+        })
+        .catch(() => {
+          // Keep existing snapshot during transient background poll errors
+        });
+    }, 4000);
+    return () => {
+      window.clearInterval(timer);
+      pollController?.abort();
+    };
+  }, [open, isActiveRun, replayStillActive, run.run_id, requestKey]);
 
   const stages = Object.values(replay?.snapshot.stages || {}).reduce(applyStageEvent, {} as PipelineStages);
   const succeeded = replay?.run.status === "succeeded";
@@ -99,7 +128,8 @@ export default function TrainingRunReplay({ run }: { run: TrainingRun }) {
                       {replay.snapshot.questions.map((question) => (
                         <article key={String(question.id)} className="rounded bg-secondary/50 p-3 text-sm break-words">
                           <p className="text-xs text-dim mb-1">
-                            第 {question.id} 题 · 难度 {question.difficulty}/5
+                            {formatQuestionLabel(question.id)}
+                            {question.difficulty != null ? ` · 难度 ${question.difficulty}/5` : ""}
                           </p>
                           <p className="whitespace-pre-wrap">{question.question}</p>
                         </article>

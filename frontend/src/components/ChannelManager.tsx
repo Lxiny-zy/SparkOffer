@@ -40,6 +40,7 @@ function embeddingIdentitySnapshot(list: ChannelData[]): string {
 interface ChannelManagerProps {
   section: "llm" | "embedding" | "reranker";
   onDirty?: (dirty: boolean) => void;
+  onSaved?: () => void;
 }
 
 const SECTION_DEFAULTS: Record<string, () => ChannelData> = {
@@ -108,7 +109,7 @@ function getReasoningProbeDisplay(result: ReasoningProbeResult): { label: string
   }
 }
 
-export default function ChannelManager({ section, onDirty }: ChannelManagerProps) {
+export default function ChannelManager({ section, onDirty, onSaved }: ChannelManagerProps) {
   const [channels, setChannels] = useState<ChannelData[]>([]);
   const modelDefaults = useRef<ChannelData>({ context_window: 1000000, max_output_tokens: 128000 });
   const [healthMap, setHealthMap] = useState<Record<string, ChannelHealth>>({});
@@ -391,6 +392,14 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
         cleaned.priority = index + 1;
         if (section === "llm") {
           if (cleaned.temperature === "") cleaned.temperature = null;
+          const cw = cleaned.context_window === "" || cleaned.context_window == null ? Number.NaN : Number(cleaned.context_window);
+          cleaned.context_window = Number.isFinite(cw) && cw > 0
+            ? Math.trunc(cw)
+            : Number(modelDefaults.current.context_window) || 1000000;
+          const mot = cleaned.max_output_tokens === "" || cleaned.max_output_tokens == null ? Number.NaN : Number(cleaned.max_output_tokens);
+          cleaned.max_output_tokens = Number.isFinite(mot) && mot > 0
+            ? Math.trunc(mot)
+            : Number(modelDefaults.current.max_output_tokens) || 128000;
         }
         if (cleaned.temperature !== "" && cleaned.temperature != null) {
           const temperature = Number(cleaned.temperature);
@@ -410,6 +419,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
       );
       onDirty?.(false);
       await load();
+      onSaved?.();
     } catch (e: any) {
       toast.error("保存失败: " + e.message);
     } finally {
@@ -481,6 +491,9 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
         const probeDisplay = probeResult ? getReasoningProbeDisplay(probeResult) : null;
         const fieldId = (name: string, keyIndex?: number) =>
           `channel-${section}-${idx}-${name}${keyIndex == null ? "" : `-${keyIndex}`}`;
+        const nonEmptyKeyCount = (ch.keys || []).filter(
+          (k: unknown): k is string => typeof k === "string" && k.trim().length > 0,
+        ).length;
 
         return (
           <Card
@@ -510,7 +523,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
               <span className="font-medium text-sm flex-1">{ch.name || `Channel ${idx + 1}`}</span>
               {(ch.model || ch.api_model) && <Badge variant="secondary" className="text-[10px]">{ch.model || ch.api_model}</Badge>}
               <Badge variant="outline" className="text-[10px]">P{ch.priority}</Badge>
-              <span className="text-[10px] text-dim">{(ch.keys || []).length} key{(ch.keys || []).length !== 1 ? "s" : ""}</span>
+              <span className="text-[10px] text-dim">{nonEmptyKeyCount} key{nonEmptyKeyCount !== 1 ? "s" : ""}</span>
             </div>
 
             {isOpen && (
@@ -643,11 +656,35 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <Label htmlFor={fieldId("context-window")} className="text-xs">上下文容量（tokens）</Label>
-                      <Input id={fieldId("context-window")} type="number" min={1} step={1000} value={ch.context_window ?? modelDefaults.current.context_window} onChange={event => updateChannel(idx, { context_window: Number(event.target.value) })} className="h-8 text-sm" />
+                      <Input
+                        id={fieldId("context-window")}
+                        type="number"
+                        min={1}
+                        step={1000}
+                        value={ch.context_window === "" ? "" : (ch.context_window ?? modelDefaults.current.context_window)}
+                        onChange={event =>
+                          updateChannel(idx, {
+                            context_window: event.target.value === "" ? "" : Number(event.target.value),
+                          })
+                        }
+                        className="h-8 text-sm"
+                      />
                     </div>
                     <div>
                       <Label htmlFor={fieldId("max-output")} className="text-xs">最大输出（tokens）</Label>
-                      <Input id={fieldId("max-output")} type="number" min={1} step={1000} value={ch.max_output_tokens ?? modelDefaults.current.max_output_tokens} onChange={event => updateChannel(idx, { max_output_tokens: Number(event.target.value) })} className="h-8 text-sm" />
+                      <Input
+                        id={fieldId("max-output")}
+                        type="number"
+                        min={1}
+                        step={1000}
+                        value={ch.max_output_tokens === "" ? "" : (ch.max_output_tokens ?? modelDefaults.current.max_output_tokens)}
+                        onChange={event =>
+                          updateChannel(idx, {
+                            max_output_tokens: event.target.value === "" ? "" : Number(event.target.value),
+                          })
+                        }
+                        className="h-8 text-sm"
+                      />
                     </div>
                   </div>
                   <p className="text-[11px] text-dim">新模型默认 1M / 128K，按供应商实际能力填写。这两个容量用于本地预算，不作为请求参数发送。</p>
@@ -656,7 +693,7 @@ export default function ChannelManager({ section, onDirty }: ChannelManagerProps
                     <summary className="cursor-pointer text-xs text-dim">供应商可选参数与能力</summary>
                     <div className="mt-3">
                       <Label htmlFor={fieldId("provider-max-tokens")} className="text-xs">发送给供应商的输出上限（tokens，可留空）</Label>
-                      <Input id={fieldId("provider-max-tokens")} type="number" min={1} max={ch.max_output_tokens} value={ch.provider_max_tokens ?? ""} placeholder="留空使用供应商默认值" onChange={event => updateChannel(idx, { provider_max_tokens: event.target.value === "" ? null : Number(event.target.value) })} className="h-8 text-sm" />
+                      <Input id={fieldId("provider-max-tokens")} type="number" min={1} max={typeof ch.max_output_tokens === "number" ? ch.max_output_tokens : undefined} value={ch.provider_max_tokens ?? ""} placeholder="留空使用供应商默认值" onChange={event => updateChannel(idx, { provider_max_tokens: event.target.value === "" ? null : Number(event.target.value) })} className="h-8 text-sm" />
                     </div>
                     <div className="grid grid-cols-2 gap-3 mt-3">
                       <div>

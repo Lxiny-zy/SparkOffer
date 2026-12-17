@@ -72,6 +72,7 @@ export interface BatchInterviewStageProps {
   onSkip: () => void;
   onPrev: () => void;
   onSelectQuestion?: (index: number) => void;
+  onReturnToEdit?: (index?: number) => void;
   onHint: () => void;
   onEndBatch: () => void;
   onRequestEndConfirm: () => void;
@@ -103,6 +104,7 @@ export function BatchInterviewStage({
   onSkip,
   onPrev,
   onSelectQuestion,
+  onReturnToEdit,
   onHint,
   onEndBatch,
   onRequestEndConfirm,
@@ -226,24 +228,58 @@ export function BatchInterviewStage({
                 <div className="text-[15px] text-dim mb-6 leading-relaxed">
                   共 {totalQ} 题，已回答 {answeredCount} 题，跳过 {totalQ - answeredCount} 题
                 </div>
-                <Button variant="default" size="lg" className="px-10" onClick={onEndBatch}>
-                  提交评估
-                </Button>
+                <div className="flex flex-wrap items-center justify-center gap-3">
+                  {onReturnToEdit && (
+                    <Button type="button" variant="outline" size="lg" onClick={() => onReturnToEdit()}>
+                      返回检查 / 修改答案
+                    </Button>
+                  )}
+                  <Button type="button" variant="default" size="lg" className="px-10" onClick={onEndBatch}>
+                    提交评估
+                  </Button>
+                </div>
               </CardContent>
             </Card>
             <div className="flex flex-col gap-1.5">
-              {questions.map((q) => (
-                <div key={q.id} className="flex items-center gap-2 px-3 py-2 bg-secondary rounded-md text-[13px] text-dim">
-                  {(answers[q.id] || "").trim().length > 0 ? (
-                    <Check size={14} className="text-green shrink-0" />
-                  ) : (
-                    <Minus size={14} className="text-dim opacity-50 shrink-0" />
-                  )}
-                  <span className="truncate">
-                    {formatQuestionLabel(q.id)}: {q.question}
-                  </span>
-                </div>
-              ))}
+              {questions.map((q, idx) => {
+                const answered = (answers[q.id] || "").trim().length > 0;
+                if (onReturnToEdit) {
+                  return (
+                    <button
+                      key={q.id}
+                      type="button"
+                      onClick={() => onReturnToEdit(idx)}
+                      className="w-full text-left flex items-center justify-between gap-2 px-3 py-2 bg-secondary hover:bg-secondary/80 border border-transparent hover:border-border/70 rounded-md text-[13px] text-dim hover:text-text transition-colors cursor-pointer group"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        {answered ? (
+                          <Check size={14} className="text-green shrink-0" />
+                        ) : (
+                          <Minus size={14} className="text-dim opacity-50 shrink-0" />
+                        )}
+                        <span className="truncate">
+                          {formatQuestionLabel(q.id)}: {q.question}
+                        </span>
+                      </span>
+                      <span className="text-[11px] text-dim group-hover:text-primary shrink-0">
+                        {answered ? "修改" : "补答"}
+                      </span>
+                    </button>
+                  );
+                }
+                return (
+                  <div key={q.id} className="flex items-center gap-2 px-3 py-2 bg-secondary rounded-md text-[13px] text-dim">
+                    {answered ? (
+                      <Check size={14} className="text-green shrink-0" />
+                    ) : (
+                      <Minus size={14} className="text-dim opacity-50 shrink-0" />
+                    )}
+                    <span className="truncate">
+                      {formatQuestionLabel(q.id)}: {q.question}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           </div>
         ) : currentQ ? (

@@ -28,7 +28,7 @@ export function WeakPointEvidence({ point, onChanged }: { point: WeakPoint; onCh
         <Button size="sm" variant="outline" disabled={busy} onClick={async () => {
           setBusy(true); setError("");
           try {
-            const response = await authFetch(`${API_BASE}/profile/weak-points/${point.id}/review`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ disputed: !disputed, note, expected_point: point.point }) });
+            const response = await authFetch(`${API_BASE}/profile/weak-points/${encodeURIComponent(point.id!)}/review`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ disputed: !disputed, note, expected_point: point.point }) });
             if (!response.ok) throw await readApiError(response);
             onChanged();
           } catch (err) { setError(err instanceof Error ? err.message : "反馈保存失败"); }

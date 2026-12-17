@@ -146,6 +146,31 @@ export default function Review() {
 
   useEffect(() => {
     const locState = (location.state as Record<string, any>) || {};
+    if (!sessionId || !locState.review || !locState.scores || locState.meta?.synced_at) return;
+    const requestSessionId = sessionId;
+    const requestLocationKey = location.key;
+    let cancelled = false;
+    const isCurrent = () =>
+      !cancelled &&
+      reviewRouteRef.current.sessionId === requestSessionId &&
+      reviewRouteRef.current.locationKey === requestLocationKey;
+
+    getReview(requestSessionId)
+      .then((res: any) => {
+        if (!isCurrent() || !res?.meta?.synced_at) return;
+        setMeta((prev) => ({ ...prev, ...res.meta }));
+      })
+      .catch(() => {
+        // Ignore transient or unmocked GET /review/:id errors during background sync check
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, location.key, location.state]);
+
+  useEffect(() => {
+    const locState = (location.state as Record<string, any>) || {};
     if (!sessionId || review || scores) return;
     if (locState.review || locState.scores) return;
     if (fetchedRef.current === sessionId) return;

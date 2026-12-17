@@ -170,7 +170,7 @@ export default function Profile() {
   const stats = profile!.stats ?? ({} as NonNullable<typeof profile.stats>);
   const weakActive = (profile!.weak_points || []).filter((w) => !w.improved && w.review_status !== "disputed");
   const weakDisputed = (profile!.weak_points || []).filter((w) => w.review_status === "disputed");
-  const weakImproved = (profile!.weak_points || []).filter((w) => w.improved);
+  const weakImproved = (profile!.weak_points || []).filter((w) => w.improved && w.review_status !== "disputed");
   const hasScoreTrend = (stats.score_history || []).length >= 2;
   const hasDimensionTrend = (stats.score_history || []).some((h: any) => h.dimension_scores);
   const masteryEntries = Object.entries(profile!.topic_mastery || {});
@@ -450,8 +450,8 @@ export default function Profile() {
               <div className="flex items-center gap-2 text-base font-semibold mb-3">
                 待改进 <Badge variant="destructive">{weakActive.length}</Badge>
               </div>
-              <CollapsibleList items={weakActive} limit={3} renderItem={(w, i) => (
-                <Card key={i} interactive={false} className="border-l-[3px] border-l-red">
+              <CollapsibleList items={weakActive} limit={3} renderItem={(w) => (
+                <Card key={w.id ?? `${w.topic ?? ""}:${w.point}`} interactive={false} className="border-l-[3px] border-l-red">
                   <CardContent className="p-3.5 flex justify-between items-start gap-3">
                     <div className="flex-1 min-w-0">
                       <span className="text-sm block mb-1">{w.point}</span>
@@ -463,7 +463,9 @@ export default function Profile() {
                     </div>
                     {w.topic && (
                       <Button asChild variant="outline" size="sm" className="shrink-0 h-8 text-xs">
-                        <Link to={`/knowledge-training?topic=${encodeURIComponent(w.topic)}`}>
+                        <Link
+                          to={`/training?mode=topic_drill${w.topic ? `&topic=${encodeURIComponent(w.topic)}` : ""}${w.id ? `&weak_point_id=${encodeURIComponent(w.id)}` : ""}`}
+                        >
                           <Brain size={12} /> 去训练
                         </Link>
                       </Button>
@@ -476,8 +478,8 @@ export default function Profile() {
           {(profile!.strong_points || []).length > 0 && (
             <div>
               <div className="text-base font-semibold mb-3">强项</div>
-              <CollapsibleList items={profile!.strong_points!} limit={3} renderItem={(s, i) => (
-                <Card key={i} interactive={false} className="border-l-[3px] border-l-green">
+              <CollapsibleList items={profile!.strong_points!} limit={3} renderItem={(s) => (
+                <Card key={s.id ?? `${s.topic ?? ""}:${s.point}`} interactive={false} className="border-l-[3px] border-l-green">
                   <CardContent className="p-3.5 flex justify-between items-center">
                     <span className="text-sm">{s.point}</span>
                     {s.topic && <Badge variant="default">{resolveTopicName(s.topic)}</Badge>}
@@ -490,7 +492,7 @@ export default function Profile() {
       )}
 
       {weakDisputed.length > 0 && <section className="mb-7"><h2 className="text-base font-semibold mb-3">已标记不准确 · {weakDisputed.length}</h2>
-        {weakDisputed.map(point => <Card key={point.id} interactive={false} className="mb-3 border-l-[3px] border-l-orange/70"><CardContent className="p-4"><p className="text-sm">{point.point}</p><WeakPointEvidence point={point} onChanged={loadProfile} /></CardContent></Card>)}
+        {weakDisputed.map(point => <Card key={point.id ?? `${point.topic ?? ""}:${point.point}`} interactive={false} className="mb-3 border-l-[3px] border-l-orange/70"><CardContent className="p-4"><p className="text-sm">{point.point}</p><WeakPointEvidence point={point} onChanged={loadProfile} /></CardContent></Card>)}
       </section>}
       {weakImproved.length > 0 && (
         <div className="mb-7 animate-fade-in-up [animation-delay:0.25s]">
@@ -498,8 +500,8 @@ export default function Profile() {
             已改善 <Badge variant="success">{weakImproved.length}</Badge>
           </div>
           <div className="flex flex-col gap-2">
-            {weakImproved.map((w, i) => (
-              <Card key={i} interactive={false} className="opacity-70">
+            {weakImproved.map((w) => (
+              <Card key={w.id ?? `${w.topic ?? ""}:${w.point}`} interactive={false} className="opacity-70">
                 <CardContent className="p-3.5 flex justify-between items-center">
                   <span className="flex-1 line-through text-sm">{w.point}</span>
                   <Badge variant="success">已改善</Badge>

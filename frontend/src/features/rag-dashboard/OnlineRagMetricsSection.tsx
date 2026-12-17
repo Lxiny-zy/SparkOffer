@@ -33,7 +33,7 @@ export interface OnlineRagMetricsSectionProps {
   records: RAGMetricsRecord[];
   selectedTopic: string;
   topics: Record<string, any>;
-  onOpenSessionReview: (sessionId: string) => void;
+  onOpenSessionReview: (sessionId: string, evaluated?: boolean) => void;
 }
 
 function splitTopicKeys(raw?: string | null): string[] {
@@ -44,12 +44,16 @@ function splitTopicKeys(raw?: string | null): string[] {
     .filter(Boolean);
 }
 
+function formatSingleTopicName(key: string, topics: Record<string, any>): string {
+  if (key === "jd_prep") return "JD 备面";
+  if (key === "resume_gaps") return topics[key]?.name || "简历补充知识";
+  return topics[key]?.name || key;
+}
+
 function formatTopicLabel(raw: string | null | undefined, topics: Record<string, any>): string {
   const keys = splitTopicKeys(raw);
   if (keys.length === 0) return "--";
-  return keys
-    .map((k) => (k === "jd_prep" ? "JD 备面" : topics[k]?.name || k))
-    .join(" / ");
+  return keys.map((k) => formatSingleTopicName(k, topics)).join(" / ");
 }
 
 function QualityDistTooltip({
@@ -188,7 +192,7 @@ export function OnlineRagMetricsSection({
       }
     }
     return Object.entries(byTopic).map(([topic, vals]) => ({
-      topic: topic === "jd_prep" ? "JD 备面" : topics[topic]?.name || topic,
+      topic: formatSingleTopicName(topic, topics),
       relevance: Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 100),
     }));
   }, [retrievalRecords, selectedTopic, topics]);
@@ -214,7 +218,7 @@ export function OnlineRagMetricsSection({
       }
     }
     return Object.entries(byTopic).map(([topic, d]) => ({
-      topic: topic === "jd_prep" ? "JD 备面" : topics[topic]?.name || topic,
+      topic: formatSingleTopicName(topic, topics),
       ...d,
     }));
   }, [retrievalRecords, selectedTopic, topics]);
@@ -505,9 +509,10 @@ export function OnlineRagMetricsSection({
                             <td className="py-2 px-2">
                               <button
                                 type="button"
-                                onClick={() => onOpenSessionReview(session_id)}
+                                onClick={() => onOpenSessionReview(session_id, Boolean(evalR))}
                                 className="text-primary hover:text-primary/80 transition-colors"
-                                title="查看复盘"
+                                title={evalR ? "查看复盘" : "继续训练（尚未完成评估）"}
+                                aria-label={evalR ? "查看复盘" : "继续训练"}
                               >
                                 <ExternalLink size={13} />
                               </button>

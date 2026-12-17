@@ -18,13 +18,32 @@ export type AssistantEvent =
   | { type: "action"; action: string; action_id?: string; path?: string; mode?: string; topic?: string }
   | { type: "done"; terminal: "success" | "error"; status: AssistantTurnStatus };
 
-export async function reportAssistantAction(actionId: string, succeeded: boolean, sessionId?: string): Promise<void> {
+export interface AssistantActionReceipt {
+  status?: string;
+  session_id?: string;
+  message?: string;
+  reused?: boolean;
+}
+
+export async function reportAssistantAction(
+  actionId: string,
+  succeeded: boolean,
+  sessionId?: string,
+): Promise<AssistantActionReceipt> {
   const res = await authFetch(`${API_BASE}/assistant/actions/${encodeURIComponent(actionId)}/result`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ succeeded, session_id: sessionId }),
   });
   if (!res.ok) throw await readApiError(res, "执行结果回写失败，请在工作台中确认。");
+  try {
+    const raw = await res.text();
+    if (!raw.trim()) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as AssistantActionReceipt) : {};
+  } catch {
+    return {};
+  }
 }
 
 /**

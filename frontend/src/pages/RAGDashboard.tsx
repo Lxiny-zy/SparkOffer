@@ -446,8 +446,8 @@ export default function RAGDashboard() {
         pending = null;
       }
     }
-    if (!pending && !selectedTopic) {
-      setEvalError("请先在上方选择一个具体 Topic（非\"全部\"）再运行评测。");
+    if (!pending && (!selectedTopic || (selectedTopic === "jd_prep" && !topics[selectedTopic]))) {
+      setEvalError("请先在上方选择一个具体知识库 Topic（非\"全部\"或\"JD 备面\"）再运行评测。");
       return;
     }
     stopEvalPolling();
@@ -503,11 +503,24 @@ export default function RAGDashboard() {
     selectedTopic,
     startEvalRequest,
     stopEvalPolling,
+    topics,
   ]);
 
-  const openSessionReview = useCallback((sessionId: string) => {
-    navigate(`/review/${sessionId}`);
+  const openSessionReview = useCallback((sessionId: string, evaluated = true) => {
+    navigate(evaluated ? `/review/${sessionId}` : `/interview/${sessionId}`);
   }, [navigate]);
+
+  const topicKeys = useMemo(() => {
+    const seen = new Set<string>(Object.keys(topics || {}));
+    for (const rec of records) {
+      if (!rec.topic) continue;
+      for (const part of rec.topic.split(",")) {
+        const trimmed = part.trim();
+        if (trimmed) seen.add(trimmed);
+      }
+    }
+    return Array.from(seen);
+  }, [records, topics]);
 
   if (loading) {
     return (
@@ -523,8 +536,6 @@ export default function RAGDashboard() {
       </div>
     );
   }
-
-  const topicKeys = Object.keys(topics);
 
   return (
     <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-5xl mx-auto w-full space-y-6">
@@ -577,7 +588,8 @@ export default function RAGDashboard() {
           const info = topics[k];
           const isDisabled = info?.enabled === false;
           const isResumeGap = k === "resume_gaps";
-          const displayName = info?.name || (isResumeGap ? "简历补充知识" : k);
+          const displayName =
+            info?.name || (k === "jd_prep" ? "JD 备面" : isResumeGap ? "简历补充知识" : k);
           return (
             <button
               type="button"

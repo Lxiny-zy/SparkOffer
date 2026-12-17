@@ -51,6 +51,8 @@ export default function FloatingAssistant() {
     const p = loadSavedPosition();
     return { x: p.x, y: p.y };
   });
+  const [pendingPrompt, setPendingPrompt] = useState<{ id: number; text: string } | null>(null);
+  const promptSeqRef = useRef(0);
 
   const dragStartRef = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
   const didDragRef = useRef(false);
@@ -95,6 +97,26 @@ export default function FloatingAssistant() {
   const closePanel = useCallback(() => {
     setIsOpen(false);
     setIsPeeking(false);
+  }, []);
+
+  const consumePendingPrompt = useCallback(() => {
+    setPendingPrompt(null);
+  }, []);
+
+  useEffect(() => {
+    const handleOpenEvent = (event: Event) => {
+      const detail = (event as CustomEvent<{ prompt?: string }>).detail;
+      const promptText = typeof detail?.prompt === "string" ? detail.prompt.trim() : "";
+      setIsPeeking(false);
+      setHasActivated(true);
+      setIsOpen(true);
+      if (promptText) {
+        promptSeqRef.current += 1;
+        setPendingPrompt({ id: promptSeqRef.current, text: promptText });
+      }
+    };
+    window.addEventListener("sparkoffer:open-assistant", handleOpenEvent);
+    return () => window.removeEventListener("sparkoffer:open-assistant", handleOpenEvent);
   }, []);
 
   const handlePointerDown = useCallback(
@@ -178,7 +200,13 @@ export default function FloatingAssistant() {
             ) : null
           }
         >
-          <FloatingAssistantPanel isOpen={isOpen} isMobile={isMobile} onClose={closePanel} />
+          <FloatingAssistantPanel
+            isOpen={isOpen}
+            isMobile={isMobile}
+            onClose={closePanel}
+            pendingPrompt={pendingPrompt}
+            onConsumePendingPrompt={consumePendingPrompt}
+          />
         </Suspense>
       )}
 
