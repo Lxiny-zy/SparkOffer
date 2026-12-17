@@ -168,7 +168,7 @@ def test_only_one_frontend_action_per_turn(monkeypatch, isolated_assistant):
 def test_turn_timeout_cancels_tool_children(monkeypatch, isolated_assistant):
     model = Model([calls()])
     monkeypatch.setattr(assistant, "get_langchain_llm", lambda: model)
-    monkeypatch.setattr(assistant.settings, "ai_task_timeout_seconds", 0.03)
+    monkeypatch.setattr(assistant.settings, "ai_task_timeout_seconds", 0.15)
     finished = []
     async def blocked(*a):
         try: await asyncio.Event().wait()

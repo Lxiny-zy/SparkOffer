@@ -306,6 +306,11 @@ def _extract_usage(result: object) -> dict:
                 nested = raw.get("prompt_tokens_details")
                 if isinstance(nested, dict):
                     out["cache_read_tokens"] = nested.get("cached_tokens")
+            if out["reasoning_tokens"] is None:
+                # OpenAI-compatible gateways nest this under completion_tokens_details.
+                comp_details = raw.get("completion_tokens_details")
+                if isinstance(comp_details, dict):
+                    out["reasoning_tokens"] = comp_details.get("reasoning_tokens")
     return out
 
 

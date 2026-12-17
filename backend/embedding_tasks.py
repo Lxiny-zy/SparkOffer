@@ -256,6 +256,8 @@ class TaskSubmitResult:
 
 def _redact_task_error(exc: BaseException) -> str:
     """Redact API keys, proxy credentials, and URL query tokens from task logs."""
+    from backend.utils.safe_logging import redact_secrets
+
     text = str(exc)
     try:
         from backend.ai_config import get_effective
@@ -267,6 +269,7 @@ def _redact_task_error(exc: BaseException) -> str:
         env_key = get_effective("embedding", "api_key")
         if env_key:
             text = text.replace(str(env_key), "[redacted]")
+        text = _redact_channel_error(text)
     except Exception:
         pass
     text = re.sub(
@@ -281,6 +284,8 @@ def _redact_task_error(exc: BaseException) -> str:
         flags=re.IGNORECASE,
     )
     text = re.sub(r"(Bearer\s+)[^\s,;\"')\]]+", r"\1[redacted]", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[redacted]", text)
+    text = redact_secrets(text)
     return text[:400]
 
 

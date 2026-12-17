@@ -47,6 +47,28 @@ router = APIRouter(prefix="/api/diagnostics", tags=["diagnostics"])
 _STARTED_AT = time.time()
 
 
+def _redact_diag_error(exc: BaseException) -> str:
+    """Redact API keys, bearer tokens, and URL credentials from diagnostics logs."""
+    from backend.utils.safe_logging import redact_secrets
+
+    text = str(exc)
+    try:
+        from backend.ai_config import get_effective
+        from backend.channel_manager import get_all_channels
+        from backend.llm_provider import _redact_channel_error
+
+        for section in ("embedding", "llm", "reranker"):
+            for ch in get_all_channels(section):
+                text = _redact_channel_error(text, ch)
+            env_key = get_effective(section, "api_key")
+            if env_key:
+                text = text.replace(str(env_key), "[redacted]")
+        text = _redact_channel_error(text)
+    except Exception:
+        pass
+    return redact_secrets(text)[:400]
+
+
 def _process_memory() -> dict:
     """Resident set size, read from /proc — no psutil dependency.
 
@@ -271,7 +293,13 @@ def _shared_seed_state() -> dict:
             try:
                 info = client.get_collection(name)
                 points = int(getattr(info, "points_count", 0) or 0)
-            except (OSError, RuntimeError, ValueError, TypeError):
+            except Exception as exc:
+                logger.warning(
+                    "Shared seed collection inspect failed for %s (%s): %s",
+                    name,
+                    type(exc).__name__,
+                    _redact_diag_error(exc),
+                )
                 points = 0
             collections.append({
                 "name": name,
@@ -372,8 +400,9 @@ def diagnostics_summary(_owner: str = Depends(require_owner)):
         try:
             sections[name] = producer()
         except Exception as exc:
-            logger.warning("Diagnostics section %s failed: %s", name, exc)
-            sections[name] = {"error": f"{type(exc).__name__}: {exc}"}
+            safe_err = _redact_diag_error(exc)
+            logger.warning("Diagnostics section %s failed: %s", name, safe_err)
+            sections[name] = {"error": f"{type(exc).__name__}: {safe_err}"}
 
     _collect("process", lambda: {
         "git_sha": os.getenv("APP_GIT_SHA", "unknown"),
@@ -459,8 +488,13 @@ def _run_rebuild_shared_seed(topics: list[str], origin_request_id: str) -> None:
                         "Shared seed rebuild skipped for %s: build_shared_seed_topic_index unavailable",
                         dir_name,
                     )
-            except (OSError, RuntimeError, ValueError, TypeError) as exc:
-                logger.warning("Shared seed rebuild failed for %s: %s", dir_name, exc)
+            except Exception as exc:
+                logger.warning(
+                    "Shared seed rebuild failed for %s (%s): %s",
+                    dir_name,
+                    type(exc).__name__,
+                    _redact_diag_error(exc),
+                )
     finally:
         with _rebuild_shared_seed_lock:
             _rebuild_shared_seed_running = False

@@ -27,30 +27,88 @@ def assistant_turn_detail(turn_id: str, user_id: str = Depends(get_current_user)
 async def assistant_step_retry(turn_id: str, step_id: str, user_id: str = Depends(get_current_user)):
     import asyncio
     import time
+    from backend import ai_runtime
+    from backend.assistant import (
+        TOOL_VALIDATORS,
+        _execute_tool,
+        _get_assistant_turn_lock,
+        _turn_context_ledger,
+        _turn_tool_call_id,
+    )
+    from backend.assistant_runtime import TOOL_CONCURRENCY, execute_checked
+    from backend.assistant_skills_loader import TURN_RESOURCE_CHAR_BUDGET, TurnContextLedger
+    from backend.config import settings
     from backend.storage import assistant_turns
-    from backend.assistant import _get_assistant_turn_lock, _execute_tool, TOOL_VALIDATORS
-    from backend.assistant_runtime import execute_checked, TOOL_CONCURRENCY
-    async with _get_assistant_turn_lock(user_id):
+    from backend.utils import request_context
+
+    prev_run = request_context.get_run_id()
+    deadline_token = ai_runtime.bind_deadline(settings.ai_task_timeout_seconds)
+    new_turn: str | None = None
+    status = "interrupted"
+    finished = False
+    ledger = TurnContextLedger(char_budget=TURN_RESOURCE_CHAR_BUDGET)
+    try:
+        async with asyncio.timeout(settings.ai_task_timeout_seconds):
+            async with _get_assistant_turn_lock(user_id):
+                try:
+                    tool, args = assistant_turns.retry_arguments(turn_id, step_id, user_id)
+                except LookupError as exc:
+                    raise HTTPException(404, str(exc)) from exc
+                except ValueError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+                # A fresh read under current user scope; no cached historical results
+                # are fed to a new model turn and no side-effecting tool is retried.
+                new_turn = assistant_turns.create(user_id)
+                request_context.set_run_id(new_turn)
+                assistant_turns.start_step(
+                    new_turn, user_id, "retry", tool, args, retry_of=f"{turn_id}/{step_id}",
+                )
+                prev_ledger = _turn_context_ledger.get()
+                prev_call_id = _turn_tool_call_id.get()
+                _turn_context_ledger.set(ledger)
+                _turn_tool_call_id.set("retry")
+                try:
+                    started = time.monotonic()
+                    result = await execute_checked(
+                        {"name": tool, "args": args},
+                        user_id,
+                        TOOL_VALIDATORS,
+                        _execute_tool,
+                        asyncio.Semaphore(TOOL_CONCURRENCY),
+                    )
+                finally:
+                    _turn_tool_call_id.set(prev_call_id)
+                    _turn_context_ledger.set(prev_ledger)
+                if not assistant_turns.complete_step(
+                    new_turn, user_id, "retry", result, (time.monotonic() - started) * 1000,
+                ):
+                    raise HTTPException(409, "执行记录已清除")
+                status = "completed" if result["ok"] else "failed"
+                if ledger.total_characters > 0 or ledger.budget_exceeded:
+                    assistant_turns.record_context_loads(
+                        new_turn, user_id, ledger.to_metadata(),
+                    )
+                assistant_turns.finish(new_turn, user_id, status)
+                finished = True
+                return assistant_turns.detail(new_turn, user_id)
+    except (ai_runtime.AIDeadlineExceeded, TimeoutError) as exc:
+        status = "timed_out"
+        raise HTTPException(504, "本轮处理超时，尚未全部完成，请稍后重试。") from exc
+    finally:
+        if new_turn is not None and not finished:
+            if ledger.total_characters > 0 or ledger.budget_exceeded:
+                try:
+                    assistant_turns.record_context_loads(
+                        new_turn, user_id, ledger.to_metadata(),
+                    )
+                except Exception:
+                    pass
+            assistant_turns.finish(new_turn, user_id, status)
+        request_context.set_run_id(prev_run)
         try:
-            tool,args=assistant_turns.retry_arguments(turn_id,step_id,user_id)
-        except LookupError as exc:
-            raise HTTPException(404,str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(409,str(exc)) from exc
-        # A fresh read under current user scope; no cached historical results
-        # are fed to a new model turn and no side-effecting tool is retried.
-        new_turn=assistant_turns.create(user_id)
-        assistant_turns.start_step(new_turn,user_id,"retry",tool,args,retry_of=f"{turn_id}/{step_id}")
-        status="interrupted"
-        try:
-            started=time.monotonic()
-            result=await execute_checked({"name":tool,"args":args},user_id,TOOL_VALIDATORS,_execute_tool,asyncio.Semaphore(TOOL_CONCURRENCY))
-            if not assistant_turns.complete_step(new_turn,user_id,"retry",result,(time.monotonic()-started)*1000):
-                raise HTTPException(409,"执行记录已清除")
-            status="completed" if result["ok"] else "failed"
-        finally:
-            assistant_turns.finish(new_turn,user_id,status)
-        return assistant_turns.detail(new_turn,user_id)
+            ai_runtime.reset_deadline(deadline_token)
+        except ValueError:
+            pass
 
 
 class ActionResultRequest(BaseModel):

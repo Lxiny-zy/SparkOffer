@@ -53,16 +53,34 @@ def _session_result(session, extra=None):
     return result
 
 
+def _is_pending_resume_session(mode: object, raw_meta: object) -> bool:
+    if mode != "resume":
+        return False
+    if isinstance(raw_meta, dict):
+        meta = raw_meta
+    else:
+        try:
+            meta = json.loads(raw_meta or "{}")
+        except (TypeError, ValueError):
+            return False
+    return isinstance(meta, dict) and meta.get("initialization_status") == "pending"
+
+
 def _public_run(conn, row):
     out = dict(row)
     out["result"] = json.loads(out["result"]) if out["result"] else None
     for key in ("payload", "payload_hash", "claim_token", "claim_until", "request_key", "snapshot", "attempt_start"):
         out.pop(key, None)
-    if out["session_id"] and conn.execute(
-        "SELECT 1 FROM sessions WHERE session_id=? AND user_id=?",
-        (out["session_id"], out["user_id"]),
-    ).fetchone() is None:
-        out.update(status="deleted", session_id=None, result=None, error="该训练记录已删除")
+    if out["session_id"]:
+        sess = conn.execute(
+            "SELECT mode, meta FROM sessions WHERE session_id=? AND user_id=?",
+            (out["session_id"], out["user_id"]),
+        ).fetchone()
+        if sess is None:
+            out.update(status="deleted", session_id=None, result=None, error="该训练记录已删除")
+        elif _is_pending_resume_session(sess["mode"], sess["meta"]):
+            out["session_id"] = None
+            out["result"] = None
     return out
 
 
@@ -262,7 +280,9 @@ def get_run(run_id, user_id, *, private=False, reconcile=False):
 
 def list_summaries(user_id):
     sql = """SELECT r.run_id,r.kind,r.status,r.session_id,r.error,r.created_at,r.attempt,r.claim_until,
-        s.session_id AS existing_session,s.topic,s.review IS NOT NULL AND s.review!='' AS reviewed,
+        s.session_id AS existing_session,s.mode AS session_mode,s.topic,
+        s.review IS NOT NULL AND s.review!='' AS reviewed,
+        COALESCE(json_extract(COALESCE(NULLIF(s.meta,''),'{}'),'$.initialization_status'),'') AS init_status,
         json_extract(s.meta,'$.question_quality') AS quality
         FROM ai_runs r LEFT JOIN sessions s ON s.session_id=r.session_id AND s.user_id=r.user_id
         WHERE r.user_id=? ORDER BY r.created_at DESC,r.rowid DESC LIMIT 20"""
@@ -280,10 +300,20 @@ def list_summaries(user_id):
         item = dict(row)
         item.pop("claim_until", None)
         existing = item.pop("existing_session")
+        session_mode = item.pop("session_mode", None)
+        init_status = item.pop("init_status", "")
         quality = item.pop("quality")
+        pending_resume = bool(existing and session_mode == "resume" and init_status == "pending")
         if item["session_id"] and not existing:
             item.update(status="deleted", session_id=None)
-        item["result"] = {"session_id": item["session_id"], "quality": json.loads(quality) if quality else None} if existing else None
+        elif pending_resume:
+            item["session_id"] = None
+            item["reviewed"] = 0
+        item["result"] = (
+            {"session_id": item["session_id"], "quality": json.loads(quality) if quality else None}
+            if (existing and not pending_resume)
+            else None
+        )
         result.append(item)
     return result
 

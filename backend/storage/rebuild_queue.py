@@ -23,6 +23,7 @@ show *why* a topic has no index instead of leaving the operator to guess.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -39,6 +40,40 @@ logger = logging.getLogger("uvicorn")
 MAX_ATTEMPTS = 5
 
 _MAX_ERROR_CHARS = 500
+
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
+_URL_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:api[-_]?key|key|access[-_]?token|auth[-_]?token|token|secret|password|passwd|sig|signature)=)([^&#\s\"']+)",
+    flags=re.IGNORECASE,
+)
+_BEARER_SECRET_RE = re.compile(r"(Bearer\s+)[^\s,;\"')\]]+", flags=re.IGNORECASE)
+_SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
+
+
+def _sanitize_rebuild_error(error: object) -> str:
+    """Redact API keys, bearer tokens, and URL credentials before persisting last_error."""
+    from backend.utils.safe_logging import redact_secrets
+
+    text = str(error or "")
+    try:
+        from backend.ai_config import get_effective
+        from backend.channel_manager import get_all_channels
+        from backend.llm_provider import _redact_channel_error
+
+        for ch in get_all_channels("embedding"):
+            text = _redact_channel_error(text, ch)
+        env_key = get_effective("embedding", "api_key")
+        if env_key:
+            text = text.replace(str(env_key), "[redacted]")
+        text = _redact_channel_error(text)
+    except Exception:
+        pass
+    text = _URL_USERINFO_RE.sub(r"\1[redacted]@", text)
+    text = _URL_QUERY_SECRET_RE.sub(r"\1[redacted]", text)
+    text = _BEARER_SECRET_RE.sub(r"\1[redacted]", text)
+    text = _SK_TOKEN_RE.sub("[redacted]", text)
+    text = redact_secrets(text)
+    return text[:_MAX_ERROR_CHARS]
 
 
 @dataclass(frozen=True)
@@ -173,7 +208,7 @@ def record_failure(user_id: str, topic: str, error: str, *, generation: str | No
                        status     = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END
                  WHERE user_id = ? AND topic = ? AND generation = ? AND status = 'pending'
                 """,
-                (str(error)[:_MAX_ERROR_CHARS], now, MAX_ATTEMPTS, user_id, topic, generation),
+                (_sanitize_rebuild_error(error), now, MAX_ATTEMPTS, user_id, topic, generation),
             )
     except Exception as exc:
         logger.warning("Could not record rebuild failure %s/%s: %s", user_id, topic, exc)

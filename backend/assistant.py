@@ -172,7 +172,10 @@ TOOLS = [
                 "type": "object",
                 "properties": {
                     "topic": {"type": "string"},
-                    "mode": {"type": "string"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["resume", "topic_drill", "jd_prep", "job_prep", "drill"],
+                    },
                 },
             },
         },
@@ -467,7 +470,14 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         return {"data": summary}
 
     elif name == "search_history":
-        result = list_sessions(user_id=user_id, topic=args.get("topic"), mode=args.get("mode"), limit=5)
+        raw_mode = args.get("mode")
+        if raw_mode == "job_prep":
+            normalized_mode = "jd_prep"
+        elif raw_mode == "drill":
+            normalized_mode = "topic_drill"
+        else:
+            normalized_mode = raw_mode
+        result = list_sessions(user_id=user_id, topic=args.get("topic"), mode=normalized_mode, limit=5)
         sessions = result.get("items", []) if isinstance(result, dict) else result
         if not sessions:
             return {"data": "没有找到匹配的面试记录。"}
@@ -528,16 +538,53 @@ async def _execute_tool(name: str, args: dict, user_id: str) -> dict:
         questions = session.get("questions", [])
         scores = session.get("scores", [])
         if questions:
+            scores_by_qid: dict[str, dict] = {}
+            if isinstance(scores, list):
+                for s in scores:
+                    if isinstance(s, dict) and s.get("question_id") is not None:
+                        scores_by_qid.setdefault(str(s["question_id"]), s)
             lines.append(f"\n共 {len(questions)} 道题:")
             for i, q in enumerate(questions):
-                q_text = q.get("question", str(q))
+                q_text = q.get("question", str(q)) if isinstance(q, dict) else str(q)
+                qid = q.get("id") if isinstance(q, dict) else None
                 score_info = ""
-                if i < len(scores) and isinstance(scores[i], dict):
-                    raw_sc = scores[i].get("score")
+                if qid is not None and str(qid) in scores_by_qid:
+                    raw_sc = scores_by_qid[str(qid)].get("score")
                     score_info = f" (得分: {raw_sc if raw_sc is not None else '-'})"
-                elif i < len(scores):
-                    score_info = f" (得分: {scores[i] if scores[i] is not None else '-'})"
+                elif isinstance(scores, list) and i < len(scores):
+                    if isinstance(scores[i], dict):
+                        if qid is None or scores[i].get("question_id") is None:
+                            raw_sc = scores[i].get("score")
+                            score_info = f" (得分: {raw_sc if raw_sc is not None else '-'})"
+                    else:
+                        score_info = f" (得分: {scores[i] if scores[i] is not None else '-'})"
                 lines.append(f"  {i+1}. {q_text}{score_info}")
+        elif scores:
+            lines.append(f"\n共 {len(scores)} 轮评估:")
+            for i, entry in enumerate(scores):
+                if isinstance(entry, dict):
+                    phase = str(entry.get("phase") or "").strip()
+                    phase_prefix = f"[{phase}] " if phase else ""
+                    q_raw = " ".join(str(entry.get("question") or "").split())
+                    q_snip = (
+                        (q_raw[:120] + "...")
+                        if len(q_raw) > 120
+                        else (q_raw or "（未关联原题）")
+                    )
+                    raw_sc = entry.get("score")
+                    sc_disp = raw_sc if raw_sc is not None else "-"
+                    assess_raw = " ".join(str(entry.get("assessment") or "").split())
+                    assess_snip = (
+                        (assess_raw[:120] + "...")
+                        if len(assess_raw) > 120
+                        else assess_raw
+                    )
+                    turn_line = f"  {i+1}. {phase_prefix}{q_snip} (得分: {sc_disp})"
+                    if assess_snip:
+                        turn_line += f" — 评价: {assess_snip}"
+                    lines.append(turn_line)
+                else:
+                    lines.append(f"  {i+1}. 得分: {entry if entry is not None else '-'}")
         weak = session.get("weak_points", [])
         if weak:
             pts = [w.get("point", str(w)) if isinstance(w, dict) else str(w) for w in weak[:5]]
@@ -1028,8 +1075,7 @@ async def _stream_assistant_chat_unlocked(
         lc_messages = [{"role": "system", "content": dynamic_prompt}]
         lc_messages.extend({"role": m["role"], "content": m["content"]} for m in history)
         lc_messages.append({"role": "user", "content": message})
-        if message:
-            save_message(user_id, "user", message)
+        user_persisted = False
 
         final_content = ""
         failures: dict[str, tuple[str, str]] = {}
@@ -1052,6 +1098,9 @@ async def _stream_assistant_chat_unlocked(
             current_messages, budget_report = pack_tool_messages(
                 current_messages, [] if summary_only else active_tools, resolve_input_budget(),
             )
+            if round_idx == 0 and message and not user_persisted:
+                save_message(user_id, "user", message)
+                user_persisted = True
             yield sse_event({"type": "context_budget", "round": round_idx + 1, **budget_report})
             full_response = None
             has_tool_chunks = False

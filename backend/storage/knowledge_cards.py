@@ -4,6 +4,7 @@
 所以重复生成同一张卡是 INSERT OR IGNORE 的空操作（精确去重）。熟悉度标记驱动
 SM-2 间隔重复：到期（next_review <= 今天）的卡进入「到期复习」队列，遗忘曲线由此生效。
 """
+from collections.abc import Collection
 import json
 
 from backend.storage.database import get_db, write_tx
@@ -93,20 +94,33 @@ def upsert_cards(user_id: str, topic: str, depth: str, cards: list[dict]) -> lis
 CARD_ORIGINS = {"resume"}
 
 
+def _normalize_topics_filter(topics: Collection[str] | None) -> list[str] | None:
+    if topics is None:
+        return None
+    return sorted({t for t in topics if isinstance(t, str) and t})
+
+
 def list_cards(
-    *, user_id: str, topic: str | None = None, familiarity: str | None = None,
-    due_only: bool = False, origin: str | None = None,
+    *, user_id: str, topic: str | None = None, topics: Collection[str] | None = None,
+    familiarity: str | None = None, due_only: bool = False, origin: str | None = None,
     limit: int = 200, offset: int = 0,
 ) -> dict:
     """List cards. ``origin="resume"`` keeps only resume-linked cards (any topic)."""
     if origin is not None and origin not in CARD_ORIGINS:
         raise ValueError(f"unknown card origin: {origin}")
+    topic_list = _normalize_topics_filter(topics)
+    if topic_list is not None and not topic_list:
+        return {"items": [], "total": 0}
     conn = get_db()
     where = ["user_id = ?"]
     params: list = [user_id]
     if topic:
         where.append("topic = ?")
         params.append(topic)
+    if topic_list is not None:
+        placeholders = ",".join("?" for _ in topic_list)
+        where.append(f"topic IN ({placeholders})")
+        params.extend(topic_list)
     if origin == "resume":
         where.append("COALESCE(resume_point_id, '') <> ''")
     if familiarity:
@@ -129,10 +143,11 @@ def list_cards(
 
 
 def get_due_cards(
-    *, user_id: str, topic: str | None = None, origin: str | None = None, limit: int = 50,
+    *, user_id: str, topic: str | None = None, topics: Collection[str] | None = None,
+    origin: str | None = None, limit: int = 50,
 ) -> list[dict]:
     return list_cards(
-        user_id=user_id, topic=topic, origin=origin, due_only=True, limit=limit,
+        user_id=user_id, topic=topic, topics=topics, origin=origin, due_only=True, limit=limit,
     )["items"]
 
 
@@ -251,16 +266,28 @@ def covered_section_keys_all(user_id: str) -> set[tuple[str, ...]]:
     return keys
 
 
-def resume_point_stats(user_id: str) -> dict[str, dict[str, int]]:
+def resume_point_stats(
+    user_id: str, topics: Collection[str] | None = None,
+) -> dict[str, dict[str, int]]:
     """Per resume knowledge point: generated / mastered / due card counts."""
+    topic_list = _normalize_topics_filter(topics)
+    if topic_list is not None and not topic_list:
+        return {}
     conn = get_db()
+    where = ["user_id = ?", "COALESCE(resume_point_id, '') <> ''"]
+    params: list = [_sr.review_today_iso(), user_id]
+    if topic_list is not None:
+        placeholders = ",".join("?" for _ in topic_list)
+        where.append(f"topic IN ({placeholders})")
+        params.extend(topic_list)
+    where_sql = " AND ".join(where)
     rows = conn.execute(
         "SELECT resume_point_id AS pid, COUNT(*) AS total, "
         " SUM(CASE WHEN familiarity = 'known' THEN 1 ELSE 0 END) AS known, "
         " SUM(CASE WHEN next_review IS NOT NULL AND next_review <= ? THEN 1 ELSE 0 END) AS due "
-        "FROM knowledge_cards WHERE user_id = ? AND COALESCE(resume_point_id, '') <> '' "
+        f"FROM knowledge_cards WHERE {where_sql} "
         "GROUP BY resume_point_id",
-        (_sr.review_today_iso(), user_id),
+        params,
     ).fetchall()
     return {
         r["pid"]: {"cards": r["total"], "known": r["known"] or 0, "due": r["due"] or 0}

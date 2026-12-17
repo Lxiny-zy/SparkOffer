@@ -806,6 +806,13 @@ async def get_interview_session(session_id: str, user_id: str = Depends(get_curr
     session = await asyncio.to_thread(get_session, session_id, user_id=user_id)
     if not session:
         raise HTTPException(404, "Session not found.")
+    raw_meta = session.get("meta")
+    if (
+        session.get("mode") == "resume"
+        and isinstance(raw_meta, dict)
+        and raw_meta.get("initialization_status") == "pending"
+    ):
+        raise HTTPException(status_code=404, detail="Session not found.")
     session = dict(session)
     topic_key = session.get("topic")
     if topic_key:

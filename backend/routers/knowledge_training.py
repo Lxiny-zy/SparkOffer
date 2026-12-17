@@ -82,6 +82,13 @@ def _check_origin(origin: str | None) -> None:
         raise HTTPException(400, "未知卡片来源")
 
 
+def _enabled_topics_filter(user_id: str) -> set[str] | None:
+    topics_map = load_topics(user_id)
+    if topics_map or settings.user_topics_path(user_id).exists():
+        return set(filter_enabled_topics(topics_map))
+    return None
+
+
 @router.get("/cards/saved")
 async def get_saved_cards(
     topic: str | None = None,
@@ -105,15 +112,10 @@ async def get_due(
     _check_origin(origin)
     if topic is None:
         def _load_enabled_due():
-            topics_map = load_topics(user_id)
-            if topics_map or settings.user_topics_path(user_id).exists():
-                enabled_keys = set(filter_enabled_topics(topics_map))
-                raw_cards = get_due_cards(
-                    user_id=user_id, topic=None, origin=origin, limit=500,
-                )
-                return [c for c in raw_cards if c.get("topic") in enabled_keys][:100]
+            enabled_keys = _enabled_topics_filter(user_id)
             return get_due_cards(
-                user_id=user_id, topic=None, origin=origin, limit=100,
+                user_id=user_id, topic=None, topics=enabled_keys,
+                origin=origin, limit=100,
             )
 
         cards = await asyncio.to_thread(_load_enabled_due)
@@ -237,6 +239,7 @@ def _resume_index_state(user_id: str) -> dict:
         status = index_store.BUILD_RUNNING
     else:
         status = row["build_status"] if row else index_store.BUILD_IDLE
+    enabled_keys = _enabled_topics_filter(user_id)
     return {
         "resume": {"filename": fingerprint[0]} if fingerprint else None,
         "build": {
@@ -247,7 +250,7 @@ def _resume_index_state(user_id: str) -> dict:
         },
         "built_at": (row or {}).get("built_at"),
         "stale": stale,
-        "index": rci.decorate_index(index, resume_point_stats(user_id)),
+        "index": rci.decorate_index(index, resume_point_stats(user_id, topics=enabled_keys)),
     }
 
 

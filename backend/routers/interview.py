@@ -386,6 +386,32 @@ class _SyncClaimLost(RuntimeError):
     pass
 
 
+_INTERNAL_LEASE_META_KEYS = frozenset({
+    "evaluation_claim_token",
+    "evaluation_claimed_at",
+    "sync_claim_token",
+    "sync_claimed_at",
+})
+
+
+async def _load_public_session_meta(
+    session_id: str,
+    user_id: str,
+    fallback: dict | None = None,
+) -> dict:
+    """Reload persisted session meta (including ``synced_at``) without transient lease tokens."""
+    latest = await asyncio.to_thread(get_session, session_id, user_id=user_id)
+    merged: dict = {}
+    if isinstance(fallback, dict):
+        merged.update(fallback)
+    raw_meta = (latest or {}).get("meta")
+    if isinstance(raw_meta, dict):
+        merged.update(raw_meta)
+    for key in _INTERNAL_LEASE_META_KEYS:
+        merged.pop(key, None)
+    return merged
+
+
 async def _evaluation_generation_is_current(
     session_id: str,
     user_id: str,
@@ -2151,6 +2177,7 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                 return
 
             topic_name = await asyncio.to_thread(_resolve_topic_name, user_id, topic)
+            updated_meta = await _load_public_session_meta(session_id, user_id)
             result = {
                 "session_id": session_id,
                 "mode": "topic_drill",
@@ -2159,6 +2186,7 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                 "review": review,
                 "scores": scores,
                 "overall": overall,
+                "meta": updated_meta,
             }
             yield sse_event({"type": "complete", "data": result})
             yield sse_event({"type": "done"})
@@ -2304,15 +2332,18 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
                 yield sse_event({"type": "done"})
                 return
 
+            updated_meta = await _load_public_session_meta(
+                session_id, user_id, fallback=meta,
+            )
             result = {
                 "session_id": session_id,
                 "mode": InterviewMode.JD_PREP.value,
                 "review": review,
                 "scores": scores,
                 "overall": overall,
-                "meta": meta,
-                "position": meta.get("position"),
-                "company": meta.get("company"),
+                "meta": updated_meta,
+                "position": updated_meta.get("position", meta.get("position")),
+                "company": updated_meta.get("company", meta.get("company")),
             }
             yield sse_event({"type": "complete", "data": result})
             yield sse_event({"type": "done"})
@@ -2572,10 +2603,12 @@ async def end_interview(session_id: str, body: EndDrillRequest = None,
             yield sse_event({"type": "done"})
             return
 
+        updated_meta = await _load_public_session_meta(session_id, user_id)
         result = {
             "session_id": session_id,
             "mode": "resume",
             "review": review_text,
+            "meta": updated_meta,
             "profile_update": {
                 "new_weak_points": extraction.get("weak_points", []),
                 "new_strong_points": extraction.get("strong_points", []),

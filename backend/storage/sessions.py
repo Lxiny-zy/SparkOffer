@@ -1152,12 +1152,16 @@ def list_sessions(
 ) -> dict:
     conn = get_db()
 
+    not_pending_resume = (
+        "NOT (mode = 'resume' AND COALESCE(json_extract(COALESCE(NULLIF(meta, ''), '{}'), "
+        "'$.initialization_status'), '') = 'pending')"
+    )
     if status == "in_progress":
-        where = ["review IS NULL", "user_id = ?"]
+        where = ["review IS NULL", "user_id = ?", not_pending_resume]
     elif status == "all":
-        where = ["user_id = ?"]
+        where = ["user_id = ?", not_pending_resume]
     else:
-        where = ["review IS NOT NULL", "user_id = ?"]
+        where = ["review IS NOT NULL", "user_id = ?", not_pending_resume]
     params: list = [user_id]
     if mode:
         where.append("mode = ?")

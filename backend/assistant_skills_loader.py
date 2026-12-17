@@ -768,3 +768,7 @@ class TurnContextLedger:
                 "by_name": {k: dict(v) for k, v in self.by_name.items()},
                 "loads": [dict(item) for item in self.loads],
             }
+
+    def to_metadata(self) -> dict[str, Any]:
+        """Alias for ``summary()`` returning pure-metadata context load statistics."""
+        return self.summary()

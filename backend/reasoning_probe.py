@@ -17,13 +17,22 @@ This module implements a two-step bounded probe:
 """
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 
-from backend.utils.outbound import OutboundTargetError, redact_url_credentials, validate_probe_targets
+from backend.llm_provider import _normalize_proxy_url
+from backend.utils.outbound import (
+    OutboundTargetError,
+    _host_ips,
+    _is_public_ip,
+    redact_url_credentials,
+    validate_probe_targets,
+)
 from backend.utils.safe_logging import redact_secrets
 
 INVALID_EFFORT = "sparkoffer_invalid_effort_probe"
@@ -266,6 +275,79 @@ def _http_failure_detail(resp: httpx.Response, data: Any, secrets: list[str]) ->
     return f"HTTP {resp.status_code}"
 
 
+class _ProbePublicOnlyNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Connect-time SSRF guard preventing DNS rebinding TOCTOU on direct probes."""
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend, *, resolver=None) -> None:
+        self._inner = inner
+        self._resolver = resolver
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options=None,
+    ):
+        addresses = await asyncio.to_thread(_host_ips, host, port, resolver=self._resolver)
+        for address in addresses:
+            if not _is_public_ip(address):
+                raise OutboundTargetError(
+                    "probe target resolves to a private or non-public address"
+                )
+        last_exc: Exception | None = None
+        for address in addresses:
+            try:
+                return await self._inner.connect_tcp(
+                    str(address),
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options=None,
+    ):
+        raise OutboundTargetError("unix sockets are not permitted for public probes")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def _build_default_probe_client(
+    proxy_url: str | None = None,
+    *,
+    timeout: float = PROBE_TIMEOUT_SECONDS,
+    resolver=None,
+) -> httpx.AsyncClient:
+    normalized_proxy = _normalize_proxy_url(proxy_url) if proxy_url else None
+    transport = httpx.AsyncHTTPTransport(
+        proxy=normalized_proxy,
+        trust_env=False,
+    )
+    pool = getattr(transport, "_pool", None)
+    inner_backend = getattr(pool, "_network_backend", None)
+    if pool is not None and inner_backend is not None:
+        pool._network_backend = _ProbePublicOnlyNetworkBackend(
+            inner_backend, resolver=resolver,
+        )
+    return httpx.AsyncClient(
+        transport=transport,
+        timeout=timeout,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
 async def probe_reasoning_effort(
     *,
     api_base: str,
@@ -281,7 +363,10 @@ async def probe_reasoning_effort(
     model = (api_model or "").strip()
     key = str(api_key or "").strip()
     proxy_url = (proxy or "").strip()
+    normalized_proxy_url = _normalize_proxy_url(proxy_url) if proxy_url else ""
     secrets = _collect_secrets(key, proxy_url)
+    if normalized_proxy_url and normalized_proxy_url not in secrets:
+        secrets.extend(_collect_secrets("", normalized_proxy_url))
 
     if not base:
         return {"status": "failed", "values": [], "requests": 0, "detail": "API Base URL 不能为空"}
@@ -501,13 +586,12 @@ async def probe_reasoning_effort(
 
     try:
         owned_client = (
-            client_factory(proxy_url or None, timeout=PROBE_TIMEOUT_SECONDS)
+            client_factory(normalized_proxy_url or None, timeout=PROBE_TIMEOUT_SECONDS)
             if client_factory is not None
-            else httpx.AsyncClient(
-                proxy=proxy_url or None,
+            else _build_default_probe_client(
+                normalized_proxy_url or None,
                 timeout=PROBE_TIMEOUT_SECONDS,
-                follow_redirects=False,
-                trust_env=False,
+                resolver=resolver,
             )
         )
         async with owned_client as active_client:
