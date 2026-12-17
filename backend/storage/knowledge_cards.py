@@ -5,7 +5,9 @@
 SM-2 间隔重复：到期（next_review <= 今天）的卡进入「到期复习」队列，遗忘曲线由此生效。
 """
 from collections.abc import Collection
+from datetime import datetime, timezone
 import json
+import uuid
 
 from backend.storage.database import get_db, write_tx
 from backend import spaced_repetition as _sr
@@ -18,12 +20,25 @@ from backend.spaced_repetition import sm2_update
 FAMILIARITY_SCORE = {"known": 9.0, "uncertain": 6.0, "unknown": 2.0}
 
 
+def _parse_follow_ups(raw) -> list[dict]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, dict) and item.get("id")]
+
+
 def _row_to_dict(row) -> dict:
     d = dict(row)
     d["tags"] = json.loads(d.get("tags") or "[]")
     d["source_refs"] = json.loads(d.get("source_refs") or "[]")
     d["sr_state"] = json.loads(d.get("sr_state") or "{}")
     d["resume_link"] = json.loads(d.get("resume_link") or "null")
+    d["follow_ups"] = _parse_follow_ups(d.get("follow_ups"))
     d["review_source"] = "self_report"
     return d
 
@@ -102,7 +117,8 @@ def _normalize_topics_filter(topics: Collection[str] | None) -> list[str] | None
 
 def list_cards(
     *, user_id: str, topic: str | None = None, topics: Collection[str] | None = None,
-    familiarity: str | None = None, due_only: bool = False, origin: str | None = None,
+    familiarity: str | None = None, depth: str | None = None,
+    due_only: bool = False, origin: str | None = None,
     limit: int = 200, offset: int = 0,
 ) -> dict:
     """List cards. ``origin="resume"`` keeps only resume-linked cards (any topic)."""
@@ -126,6 +142,9 @@ def list_cards(
     if familiarity:
         where.append("familiarity = ?")
         params.append(familiarity)
+    if depth:
+        where.append("COALESCE(NULLIF(depth, ''), 'understand') = ?")
+        params.append(depth)
     if due_only:
         where.append("next_review IS NOT NULL AND next_review <= ?")
         params.append(_sr.review_today_iso())
@@ -221,19 +240,91 @@ def _coverage_refs(
     return out
 
 
-def covered_section_keys(user_id: str, topic: str) -> set[tuple[str, ...]]:
+def get_card(*, user_id: str, card_id: str) -> dict | None:
+    row = get_db().execute(
+        "SELECT * FROM knowledge_cards WHERE user_id = ? AND id = ?",
+        (user_id, card_id),
+    ).fetchone()
+    return _row_to_dict(row) if row is not None else None
+
+
+def append_card_followup(
+    *, user_id: str, card_id: str, question: str, answer: str, max_items: int = 12,
+) -> tuple[dict, dict] | None:
+    """Atomically append one follow-up Q&A note to a card, keeping the latest ``max_items``."""
+    entry = {
+        "id": f"fu-{uuid.uuid4().hex[:8]}",
+        "question": question.strip(),
+        "answer": answer.strip(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with write_tx(get_db(), immediate=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM knowledge_cards WHERE user_id = ? AND id = ?",
+            (user_id, card_id),
+        ).fetchone()
+        if row is None:
+            return None
+        items = _parse_follow_ups(row["follow_ups"])
+        items.append(entry)
+        if max_items > 0 and len(items) > max_items:
+            items = items[-max_items:]
+        conn.execute(
+            "UPDATE knowledge_cards SET follow_ups = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE user_id = ? AND id = ?",
+            (json.dumps(items, ensure_ascii=False), user_id, card_id),
+        )
+        updated = conn.execute(
+            "SELECT * FROM knowledge_cards WHERE user_id = ? AND id = ?",
+            (user_id, card_id),
+        ).fetchone()
+        return entry, _row_to_dict(updated)
+
+
+def delete_card_followup(
+    *, user_id: str, card_id: str, followup_id: str,
+) -> tuple[dict | None, bool]:
+    """Delete one follow-up Q&A note from a card. Returns ``(updated_card, deleted)``."""
+    with write_tx(get_db(), immediate=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM knowledge_cards WHERE user_id = ? AND id = ?",
+            (user_id, card_id),
+        ).fetchone()
+        if row is None:
+            return None, False
+        items = _parse_follow_ups(row["follow_ups"])
+        kept = [item for item in items if item.get("id") != followup_id]
+        if len(kept) == len(items):
+            return _row_to_dict(row), False
+        conn.execute(
+            "UPDATE knowledge_cards SET follow_ups = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE user_id = ? AND id = ?",
+            (json.dumps(kept, ensure_ascii=False), user_id, card_id),
+        )
+        updated = conn.execute(
+            "SELECT * FROM knowledge_cards WHERE user_id = ? AND id = ?",
+            (user_id, card_id),
+        ).fetchone()
+        return _row_to_dict(updated), True
+
+
+def covered_section_keys(user_id: str, topic: str, *, depth: str | None = None) -> set[tuple[str, ...]]:
     """Coverage keys for one topic: exact IDs for new cards, old path pairs otherwise.
 
-    Old records are intentionally interpreted by filename/header_path. Because
-    they have no section identity, a legacy covered pair covers that old path;
-    new records remain distinguishable by their section_id.
+    When ``depth`` is provided, only cards of that depth mark a section covered so
+    users can progress from ``basic`` to ``understand`` to ``interview_expression``
+    on the same knowledge sections.
     """
     conn = get_db()
-    rows = conn.execute(
+    sql = (
         "SELECT source_file, source_header, source_refs FROM knowledge_cards "
-        "WHERE user_id = ? AND topic = ?",
-        (user_id, topic),
-    ).fetchall()
+        "WHERE user_id = ? AND topic = ?"
+    )
+    params: list = [user_id, topic]
+    if depth:
+        sql += " AND COALESCE(NULLIF(depth, ''), 'understand') = ?"
+        params.append(depth)
+    rows = conn.execute(sql, params).fetchall()
     keys: set[tuple[str, ...]] = set()
     for row in rows:
         for filename, header, section_id in _coverage_refs(
@@ -244,17 +335,18 @@ def covered_section_keys(user_id: str, topic: str) -> set[tuple[str, ...]]:
     return keys
 
 
-def covered_section_keys_all(user_id: str) -> set[tuple[str, ...]]:
+def covered_section_keys_all(user_id: str, *, depth: str | None = None) -> set[tuple[str, ...]]:
     """Coverage across topics, exact by section ID for new cards.
 
-    Legacy records continue to yield (topic, filename, header_path); new ones
-    yield that triple plus section_id so duplicate headings do not collapse.
+    When ``depth`` is provided, restricts coverage to cards generated at that depth.
     """
     conn = get_db()
-    rows = conn.execute(
-        "SELECT topic, source_file, source_header, source_refs FROM knowledge_cards WHERE user_id = ?",
-        (user_id,),
-    ).fetchall()
+    sql = "SELECT topic, source_file, source_header, source_refs FROM knowledge_cards WHERE user_id = ?"
+    params: list = [user_id]
+    if depth:
+        sql += " AND COALESCE(NULLIF(depth, ''), 'understand') = ?"
+        params.append(depth)
+    rows = conn.execute(sql, params).fetchall()
     keys: set[tuple[str, ...]] = set()
     for row in rows:
         topic = row["topic"] or ""
@@ -331,4 +423,22 @@ def delete_topic_cards(*, user_id: str, topic: str) -> int:
             "DELETE FROM knowledge_cards WHERE user_id = ? AND topic = ?",
             (user_id, topic),
         )
+    return max(cur.rowcount, 0)
+
+
+def delete_all_cards(*, user_id: str, origin: str | None = None) -> int:
+    """Explicitly delete a user's saved cards (all, or ``origin='resume'`` only)."""
+    if origin is not None and origin not in CARD_ORIGINS:
+        raise ValueError(f"unknown card origin: {origin}")
+    with write_tx(get_db()) as conn:
+        if origin == "resume":
+            cur = conn.execute(
+                "DELETE FROM knowledge_cards WHERE user_id = ? AND COALESCE(resume_point_id, '') <> ''",
+                (user_id,),
+            )
+        else:
+            cur = conn.execute(
+                "DELETE FROM knowledge_cards WHERE user_id = ?",
+                (user_id,),
+            )
     return max(cur.rowcount, 0)

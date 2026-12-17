@@ -746,6 +746,10 @@ def init_all_tables():
             conn.execute(f"SELECT {column} FROM knowledge_cards LIMIT 1")
         except sqlite3.OperationalError:
             conn.execute(f"ALTER TABLE knowledge_cards ADD COLUMN {column} TEXT DEFAULT ''")
+    try:
+        conn.execute("SELECT follow_ups FROM knowledge_cards LIMIT 1")
+    except sqlite3.OperationalError:
+        conn.execute("ALTER TABLE knowledge_cards ADD COLUMN follow_ups TEXT DEFAULT '[]'")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_cards_topic ON knowledge_cards(user_id, topic, created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_cards_resume_point ON knowledge_cards(user_id, resume_point_id)")
     # Due-review queue lookup: cards whose next_review has elapsed, per (user, topic).

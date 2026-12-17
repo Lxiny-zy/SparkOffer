@@ -20,6 +20,13 @@ export interface KnowledgeCardSrState {
   last_reviewed_at?: string | null;
 }
 
+export interface KnowledgeCardFollowUp {
+  id: string;
+  question: string;
+  answer: string;
+  created_at: string;
+}
+
 export interface KnowledgeTrainingCard {
   id: string;
   topic: string;
@@ -41,6 +48,8 @@ export interface KnowledgeTrainingCard {
   depth?: KnowledgeTrainingDepth;
   // Set on cards generated in aggregated (resume) mode.
   resume_link?: ResumeLink | null;
+  // Persisted brief follow-up Q&A notes attached to this card.
+  follow_ups?: KnowledgeCardFollowUp[];
 }
 
 /** Which resume item / knowledge point a card was generated for. */
@@ -343,10 +352,12 @@ export async function getSavedKnowledgeCards(
   familiarity?: Familiarity,
   origin?: CardOrigin,
   signal?: AbortSignal,
+  depth?: KnowledgeTrainingDepth,
 ): Promise<{ items: KnowledgeTrainingCard[]; total: number }> {
   const params = new URLSearchParams();
   if (topic) params.set("topic", topic);
   if (familiarity) params.set("familiarity", familiarity);
+  if (depth) params.set("depth", depth);
   if (origin) params.set("origin", origin);
   const qs = params.toString() ? `?${params.toString()}` : "";
   const res = await authFetch(`${API_BASE}/knowledge-training/cards/saved${qs}`, { signal });
@@ -363,6 +374,97 @@ export async function reviewKnowledgeCard(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ card_id: cardId, familiarity }),
   });
+  if (!res.ok) throw await readApiError(res);
+  return res.json();
+}
+
+export async function deleteKnowledgeCard(
+  cardId: string,
+): Promise<{ deleted: boolean; card_id: string }> {
+  const res = await authFetch(
+    `${API_BASE}/knowledge-training/cards/${encodeURIComponent(cardId)}`,
+    { method: "DELETE" },
+  );
+  if (!res.ok) throw await readApiError(res);
+  return res.json();
+}
+
+export async function clearKnowledgeCards(options: {
+  topic?: string;
+  origin?: CardOrigin;
+  scope?: "all";
+}): Promise<{ deleted: number }> {
+  const params = new URLSearchParams();
+  if (options.scope === "all") params.set("scope", "all");
+  else if (options.origin) params.set("origin", options.origin);
+  else if (options.topic) params.set("topic", options.topic);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  const res = await authFetch(`${API_BASE}/knowledge-training/cards${qs}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) throw await readApiError(res);
+  return res.json();
+}
+
+interface CardFollowUpCallbacks {
+  onDelta?: (delta: string) => void;
+  onProgress?: (message: string) => void;
+}
+
+export async function askCardFollowUp(
+  cardId: string,
+  question: string,
+  callbacks?: CardFollowUpCallbacks,
+  externalSignal?: AbortSignal,
+): Promise<{ followup: KnowledgeCardFollowUp; card: KnowledgeTrainingCard }> {
+  return withSSETimeout(async (signal) => {
+    const res = await authFetch(
+      `${API_BASE}/knowledge-training/cards/${encodeURIComponent(cardId)}/followup`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question }),
+        signal,
+      },
+    );
+    if (!res.ok) throw await readApiError(res, "追问发送失败");
+
+    let result: { followup: KnowledgeCardFollowUp; card: KnowledgeTrainingCard } | null = null;
+    let sawDone = false;
+    let errorMessage: string | null = null;
+    let streamRequestId = "";
+    for await (const event of iterSSEFrames(res)) {
+      if (!streamRequestId && typeof event.request_id === "string") streamRequestId = event.request_id;
+      if (event.type === "content" && typeof event.delta === "string") {
+        callbacks?.onDelta?.(event.delta);
+      } else if (event.type === "progress" && typeof event.message === "string") {
+        callbacks?.onProgress?.(event.message);
+      } else if (event.type === "complete" && event.data) {
+        result = event.data as { followup: KnowledgeCardFollowUp; card: KnowledgeTrainingCard };
+      } else if (event.type === "error") {
+        errorMessage = event.message || "追问回复失败";
+      } else if (event.type === "done") {
+        sawDone = true;
+        if (event.terminal === "error" && !errorMessage) errorMessage = "追问回复失败";
+      }
+    }
+    const requestId = streamRequestId || requestIdOf(res);
+    if (errorMessage) throw new SSETerminalError(errorMessage, "error", requestId);
+    if (!sawDone || !result) {
+      throw new SSETerminalError("追问连接提前关闭，未收到完整回复，请重试", "incomplete", requestId);
+    }
+    return result;
+  }, undefined, externalSignal);
+}
+
+export async function deleteCardFollowUp(
+  cardId: string,
+  followupId: string,
+): Promise<{ card: KnowledgeTrainingCard }> {
+  const res = await authFetch(
+    `${API_BASE}/knowledge-training/cards/${encodeURIComponent(cardId)}/followup/${encodeURIComponent(followupId)}`,
+    { method: "DELETE" },
+  );
   if (!res.ok) throw await readApiError(res);
   return res.json();
 }

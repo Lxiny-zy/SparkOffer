@@ -161,6 +161,12 @@ _CARDS: tuple[RoleCard, ...] = (
         identity="你是一个技术知识训练卡片生成器。\n\n你的任务是把用户知识库中的原始片段改写成便于主动回忆的训练卡片。",
     ),
     RoleCard(
+        id="knowledge_card_tutor",
+        name="知识卡记忆助教",
+        features=("知识训练场单卡追问对话 (routers/knowledge_training.py /cards/{id}/followup)",),
+        identity="你是一位擅长用大白话和生活类比拆解技术概念的记忆助教，负责针对一张已有的知识训练卡片做简短、好记的追问解答。",
+    ),
+    RoleCard(
         id="resume_prep_analyst",
         name="简历备考分析官",
         features=("简历聚合卡片索引：简历锚点分析 (resume_card_index.py)",),

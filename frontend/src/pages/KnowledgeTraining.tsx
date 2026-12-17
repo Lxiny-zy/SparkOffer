@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
   Brain,
+  Download,
   FileText,
   Layers,
   Loader2,
   Play,
   RotateCcw,
   Target,
+  Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -24,6 +27,13 @@ import ResumeCardIndexPanel, { type ResumeScope } from "../components/ResumeCard
 import { hasMemoryAuthToken } from "../api/client";
 import { resolveTopicDisplayName, uploadResume } from "../api/interview";
 import KnowledgeCardStage from "../features/knowledge-training/KnowledgeCardStage";
+import { DEPTH_META, resolveDepthMeta } from "../features/knowledge-training/depthMeta";
+import {
+  buildExportFilename,
+  exportCardsToAnkiTsv,
+  exportCardsToMarkdown,
+  triggerTextDownload,
+} from "../features/knowledge-training/cardExport";
 import {
   familiarityLabel,
   formatReviewToast,
@@ -32,6 +42,8 @@ import {
 } from "../features/knowledge-training/sm2Preview";
 import {
   buildResumeIndex,
+  clearKnowledgeCards,
+  deleteKnowledgeCard,
   generateKnowledgeTrainingCards,
   generateResumeCards,
   getDueKnowledgeCards,
@@ -52,6 +64,7 @@ const MAX_RESUME_SIZE_BYTES = 30 * 1024 * 1024;
 
 type StudyMode = "new" | "review" | "saved";
 type SavedFilter = "all" | Familiarity | "unmarked";
+type SavedDepthFilter = "all" | KnowledgeTrainingDepth;
 /** 按领域抽卡 (scatter) = one user-picked topic; 按简历出卡 (resume) = resume-anchored index across all topics. */
 type CardSource = "scatter" | "resume";
 type ResumeIndexJob = { kind: "build" } | { kind: "supplement"; pointIds?: string[] };
@@ -133,6 +146,21 @@ export default function KnowledgeTraining() {
   const [navDir, setNavDir] = useState<"next" | "prev">("next");
   const [autoAdvance, setAutoAdvance] = useState(false);
   const [savedFilter, setSavedFilter] = useState<SavedFilter>("all");
+  const [savedDepthFilter, setSavedDepthFilter] = useState<SavedDepthFilter>("all");
+  const [deletingCardId, setDeletingCardId] = useState<string | null>(null);
+  const [clearDialogOpen, setClearDialogOpen] = useState(false);
+  const [clearingCards, setClearingCards] = useState(false);
+
+  useEffect(() => {
+    if (!clearDialogOpen) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !clearingCards) {
+        setClearDialogOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [clearDialogOpen, clearingCards]);
   // Aggregated (resume) mode state.
   const [source, setSource] = useState<CardSource>(() => resolveInitialSource(searchParams));
   const [resumeState, setResumeState] = useState<ResumeIndexState | null>(null);
@@ -175,14 +203,21 @@ export default function KnowledgeTraining() {
       const weakSet = new Set(retryWeakIds);
       return cards.filter((card) => weakSet.has(card.id));
     }
-    if (studyMode === "saved" && savedFilter !== "all") {
-      if (savedFilter === "unmarked") {
-        return cards.filter((card) => !familiarity[card.id]);
-      }
-      return cards.filter((card) => familiarity[card.id] === savedFilter);
+    if (studyMode === "saved") {
+      return cards.filter((card) => {
+        if (savedFilter === "unmarked" && familiarity[card.id]) return false;
+        if (savedFilter !== "all" && savedFilter !== "unmarked" && familiarity[card.id] !== savedFilter) {
+          return false;
+        }
+        if (savedDepthFilter !== "all" && (card.depth || "understand") !== savedDepthFilter) {
+          return false;
+        }
+        return true;
+      });
     }
     return cards;
-  }, [cards, familiarity, retryWeakIds, savedFilter, studyMode]);
+  }, [cards, familiarity, retryWeakIds, savedDepthFilter, savedFilter, studyMode]);
+  const hasActiveSavedFilter = savedFilter !== "all" || savedDepthFilter !== "all";
   const effectiveIndex = stageCards.length > 0 ? Math.min(currentIndex, stageCards.length - 1) : 0;
   currentIndexRef.current = effectiveIndex;
   const currentCard = stageCards[effectiveIndex] || null;
@@ -404,6 +439,7 @@ export default function KnowledgeTraining() {
     setCurrentIndex(0);
     setNavDir("next");
     setSavedFilter("all");
+    setSavedDepthFilter("all");
     activeDeckKeyRef.current = studyMode === "new" ? sessionKey : null;
     if (studyMode === "new") {
       const saved = readDraft<{ cards: KnowledgeTrainingCard[]; currentIndex: number }>(sessionKey);
@@ -832,6 +868,155 @@ export default function KnowledgeTraining() {
     setCurrentIndex(0);
   }, []);
 
+  const handleSavedDepthFilterChange = useCallback((nextDepth: SavedDepthFilter) => {
+    setRetryWeakIds(null);
+    setSavedDepthFilter(nextDepth);
+    setNavDir("next");
+    currentIndexRef.current = 0;
+    setCurrentIndex(0);
+  }, []);
+
+  const handleResetSavedFilters = useCallback(() => {
+    setRetryWeakIds(null);
+    setSavedFilter("all");
+    setSavedDepthFilter("all");
+    setNavDir("next");
+    currentIndexRef.current = 0;
+    setCurrentIndex(0);
+  }, []);
+
+  const handleCardUpdated = useCallback(
+    (updated: KnowledgeTrainingCard) => {
+      setCards((prev) => {
+        const next = prev.map((c) => (c.id === updated.id ? { ...c, ...updated } : c));
+        if (
+          studyMode === "new" &&
+          sessionKey &&
+          activeDeckKeyRef.current === sessionKey &&
+          next.length > 0
+        ) {
+          persistSessionForKey(sessionKey, next, currentIndexRef.current);
+        }
+        return next;
+      });
+    },
+    [persistSessionForKey, sessionKey, studyMode],
+  );
+
+  const handleDeleteCard = useCallback(
+    async (card: KnowledgeTrainingCard) => {
+      if (deletingCardId) return;
+      const gen = deckGenRef.current;
+      setDeletingCardId(card.id);
+      try {
+        await deleteKnowledgeCard(card.id);
+        if (deckGenRef.current !== gen) return;
+        setCards((prev) => {
+          const next = prev.filter((c) => c.id !== card.id);
+          if (studyMode === "new" && sessionKey && activeDeckKeyRef.current === sessionKey) {
+            if (next.length > 0) {
+              persistSessionForKey(sessionKey, next, Math.min(currentIndexRef.current, next.length - 1));
+            } else {
+              safeStorageRemove(sessionKey);
+            }
+          }
+          return next;
+        });
+        setRetryWeakIds((prev) => {
+          if (!prev) return null;
+          const next = prev.filter((id) => id !== card.id);
+          return next.length > 0 ? next : null;
+        });
+        toast.success("已删除该卡片");
+        loadAvailability();
+        if (isResume || card.resume_link) loadResumeIndex();
+      } catch (e: unknown) {
+        if (deckGenRef.current !== gen) return;
+        toast.error(e instanceof Error ? e.message : "删除卡片失败");
+      } finally {
+        if (deckGenRef.current === gen) setDeletingCardId(null);
+      }
+    },
+    [deletingCardId, isResume, loadAvailability, loadResumeIndex, persistSessionForKey, sessionKey, studyMode],
+  );
+
+  const handleClearCards = useCallback(
+    async (modeKind: "current" | "all") => {
+      if (clearingCards) return;
+      setClearingCards(true);
+      try {
+        const res =
+          modeKind === "all"
+            ? await clearKnowledgeCards({ scope: "all" })
+            : isResume
+              ? await clearKnowledgeCards({ origin: "resume" })
+              : await clearKnowledgeCards({ topic: selected });
+        setClearDialogOpen(false);
+        setCards([]);
+        setFamiliarity({});
+        setSessionRatedIds({});
+        setRetryWeakIds(null);
+        setRevealedAnswers({});
+        setRevealedHints({});
+        currentIndexRef.current = 0;
+        setCurrentIndex(0);
+        if (sessionKey) safeStorageRemove(sessionKey);
+        if (modeKind === "all") {
+          for (const key of Object.keys(availability)) {
+            const k = userDraftKey(user?.id, `knowledge-training:session:${key}`);
+            if (k) safeStorageRemove(k);
+          }
+          const rk = userDraftKey(user?.id, RESUME_SESSION_KEY);
+          if (rk) safeStorageRemove(rk);
+        }
+        toast.success(`已清空 ${res.deleted} 张已保存卡片`);
+        loadAvailability();
+        if (isResume || modeKind === "all") loadResumeIndex();
+      } catch (e: unknown) {
+        toast.error(e instanceof Error ? e.message : "清空卡片失败");
+      } finally {
+        setClearingCards(false);
+      }
+    },
+    [availability, clearingCards, isResume, loadAvailability, loadResumeIndex, selected, sessionKey, user?.id],
+  );
+
+  const exportScopeLabel = isResume
+    ? "简历关联"
+    : resolveTopicDisplayName(selected, selectedInfo?.name) || selected || "全部";
+  const exportScopeSlug = isResume ? "resume" : selected || "cards";
+
+  const handleExportMarkdown = useCallback(
+    (list: KnowledgeTrainingCard[], customSlug?: string) => {
+      if (list.length === 0) return;
+      const md = exportCardsToMarkdown(list, {
+        scopeLabel: customSlug ? list[0]?.title || exportScopeLabel : exportScopeLabel,
+        resolveTopicName: (t) => resolveTopicDisplayName(t, availability[t]?.name),
+      });
+      triggerTextDownload(
+        buildExportFilename(customSlug || exportScopeSlug, "md"),
+        md,
+        "text/markdown;charset=utf-8",
+      );
+      toast.success(`已导出 ${list.length} 张卡片为 Markdown 笔记`);
+    },
+    [availability, exportScopeLabel, exportScopeSlug],
+  );
+
+  const handleExportAnki = useCallback(
+    (list: KnowledgeTrainingCard[]) => {
+      if (list.length === 0) return;
+      const tsv = exportCardsToAnkiTsv(list);
+      triggerTextDownload(
+        buildExportFilename(`${exportScopeSlug}-anki`, "tsv"),
+        tsv,
+        "text/tab-separated-values;charset=utf-8",
+      );
+      toast.success(`已导出 ${list.length} 张卡片为 Anki (.tsv)`);
+    },
+    [exportScopeSlug],
+  );
+
   useEffect(() => {
     const isCardStageActive = !!currentCard && !(isResume && studyMode === "new" && showResumeIndex);
     if (!isCardStageActive) return;
@@ -1103,6 +1288,7 @@ export default function KnowledgeTraining() {
                 )}
                 <select
                   aria-label="Training depth"
+                  title={DEPTH_META[depth].summary}
                   className="h-9 max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
                   value={depth}
                   onChange={(e) => setDepth(e.target.value as KnowledgeTrainingDepth)}
@@ -1122,7 +1308,13 @@ export default function KnowledgeTraining() {
               ) : (
                 <Play />
               )}
-              {studyMode === "review" ? "开始复习" : studyMode === "saved" ? "刷新已保存" : "开始训练"}
+              {studyMode === "review"
+                ? "开始复习"
+                : studyMode === "saved"
+                  ? "刷新已保存"
+                  : currentCard && currentCard.depth && currentCard.depth !== depth
+                    ? `按「${DEPTH_META[depth].label}」生成`
+                    : "开始训练"}
             </Button>
           </div>
         </div>
@@ -1173,6 +1365,17 @@ export default function KnowledgeTraining() {
             </>
           ) : (
             <span>暂无知识库模块</span>
+          )}
+          {studyMode === "new" && (
+            <span className="flex flex-wrap items-center gap-1.5 md:ml-auto">
+              <Badge variant="outline" className={cn("text-[10px] font-medium", DEPTH_META[depth].badgeClass)}>
+                {DEPTH_META[depth].label} · {DEPTH_META[depth].shortTag}
+              </Badge>
+              <span>{DEPTH_META[depth].summary}</span>
+              {currentCard && currentCard.depth && currentCard.depth !== depth && (
+                <span className="text-primary">（切换后点击生成生效）</span>
+              )}
+            </span>
           )}
           {progress && <span className="flex items-center gap-1 text-primary"><Loader2 size={13} className="animate-spin" /> {progress}</span>}
         </div>
@@ -1256,12 +1459,12 @@ export default function KnowledgeTraining() {
                 <Layers className="mb-3 h-9 w-9 text-dim" />
                 <h2 className="mb-2 text-base font-semibold">当前筛选条件下暂无卡片</h2>
                 <p className="max-w-md text-sm leading-6 text-dim">
-                  当前共有 {cards.length} 张卡片，但没有匹配所选熟悉度筛选的卡片。
+                  当前共有 {cards.length} 张卡片，但没有匹配当前筛选条件的卡片。
                 </p>
                 <Button
                   variant="outline"
                   className="mt-5"
-                  onClick={() => handleSavedFilterChange("all")}
+                  onClick={handleResetSavedFilters}
                 >
                   显示全部卡片
                 </Button>
@@ -1307,12 +1510,41 @@ export default function KnowledgeTraining() {
                     <Brain className="mb-3 h-9 w-9 text-primary" />
                     <h2 className="mb-2 text-base font-semibold">选择配置后开始本轮记忆训练</h2>
                     <p className="max-w-md text-sm leading-6 text-dim">
-                      卡片从当前知识库原文抽样生成（自动避开已出过的知识点），答案默认隐藏，
-                      熟悉度标记会保存并按遗忘曲线安排复习。
+                      卡片从当前知识库原文抽样生成，按所选深度独立统计覆盖率（同一知识点可依次进阶生成），
+                      默认用大白话拆解术语，标记后按遗忘曲线安排复习。
                     </p>
+                    <div className="mt-5 grid w-full max-w-2xl gap-2.5 text-left sm:grid-cols-3" role="group" aria-label="选择训练深度卡片样式">
+                      {DEPTH_OPTIONS.map((item) => {
+                        const meta = DEPTH_META[item.value];
+                        const active = depth === item.value;
+                        return (
+                          <button
+                            key={item.value}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => setDepth(item.value)}
+                            className={cn(
+                              "rounded-md border p-3 transition-colors cursor-pointer",
+                              active
+                                ? "border-primary bg-primary/[0.06]"
+                                : "border-border bg-secondary/20 hover:border-primary/40",
+                            )}
+                          >
+                            <div className="mb-1 flex items-center justify-between gap-1.5">
+                              <span className="text-xs font-semibold text-text">{meta.label}</span>
+                              <Badge variant="outline" className={cn("text-[10px]", meta.badgeClass)}>
+                                {meta.shortTag}
+                              </Badge>
+                            </div>
+                            <p className="text-[11px] leading-5 text-dim">{meta.summary}</p>
+                            <div className="mt-1.5 sig-mono text-[10px] text-dim/80">{meta.pace}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
                     <Button className="mt-5" onClick={startTraining} disabled={!canStart}>
                       {generating ? <Loader2 className="animate-spin" /> : <Play />}
-                      开始训练
+                      按「{DEPTH_META[depth].label}」开始训练
                     </Button>
                   </>
                 ) : selectedInfo?.enabled === false ? (
@@ -1379,6 +1611,15 @@ export default function KnowledgeTraining() {
               onRetryWeak={handleRetryWeak}
               isRetryWeak={retryWeakIds !== null}
               onExitRetryWeak={handleExitRetryWeak}
+              onCardUpdated={handleCardUpdated}
+              onDeleteCard={(card) => void handleDeleteCard(card)}
+              deletingCard={deletingCardId === currentCard.id}
+              onExportCard={(card) => handleExportMarkdown([card], `${card.topic || "card"}-${card.id}`)}
+              refreshLabel={
+                studyMode === "new" && currentCard.depth && currentCard.depth !== depth
+                  ? `按「${DEPTH_META[depth].label}」生成`
+                  : undefined
+              }
             />
           )}
         </section>
@@ -1401,7 +1642,7 @@ export default function KnowledgeTraining() {
                     ? `${stageCards.length}/${cards.length}`
                     : studyMode === "new"
                       ? `${cards.length}/${count}`
-                      : studyMode === "saved" && savedFilter !== "all"
+                      : studyMode === "saved" && hasActiveSavedFilter
                         ? `${stageCards.length}/${cards.length}`
                         : cards.length}
                 </Badge>
@@ -1434,32 +1675,99 @@ export default function KnowledgeTraining() {
                 </div>
               </div>
 
-              {studyMode === "saved" && cards.length > 0 && (
-                <div role="group" aria-label="熟悉度筛选" className="mb-3 flex flex-wrap gap-1.5">
-                  {(
-                    [
-                      { value: "all", label: "全部" },
-                      { value: "known", label: "已掌握" },
-                      { value: "uncertain", label: "模糊" },
-                      { value: "unknown", label: "不会" },
-                      { value: "unmarked", label: "未标记" },
-                    ] as const
-                  ).map((item) => (
-                    <button
-                      key={item.value}
+              {(stageCards.length > 0 || (studyMode === "saved" && (cards.length > 0 || savedCount > 0))) && (
+                <div className="mb-3 flex flex-wrap items-center gap-1.5">
+                  {stageCards.length > 0 && (
+                    <>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2 text-[11px]"
+                        onClick={() => handleExportMarkdown(stageCards)}
+                      >
+                        <Download size={12} />
+                        导出 .md
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2 text-[11px]"
+                        onClick={() => handleExportAnki(stageCards)}
+                      >
+                        <Download size={12} />
+                        Anki .tsv
+                      </Button>
+                    </>
+                  )}
+                  {studyMode === "saved" && (cards.length > 0 || savedCount > 0) && (
+                    <Button
                       type="button"
-                      onClick={() => handleSavedFilterChange(item.value)}
-                      aria-pressed={savedFilter === item.value && retryWeakIds === null}
-                      className={cn(
-                        "rounded border px-2 py-0.5 text-[11px] transition-colors cursor-pointer",
-                        savedFilter === item.value && retryWeakIds === null
-                          ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
-                          : "border-border text-dim hover:text-text",
-                      )}
+                      variant="outline"
+                      size="sm"
+                      className="ml-auto h-7 border-red/35 px-2 text-[11px] text-red hover:border-red hover:bg-red/10"
+                      onClick={() => setClearDialogOpen(true)}
+                      disabled={generating || clearingCards}
                     >
-                      {item.label}
-                    </button>
-                  ))}
+                      <Trash2 size={12} />
+                      清空旧卡
+                    </Button>
+                  )}
+                </div>
+              )}
+
+              {studyMode === "saved" && cards.length > 0 && (
+                <div className="mb-3 space-y-2">
+                  <div role="group" aria-label="熟悉度筛选" className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { value: "all", label: "全部" },
+                        { value: "known", label: "已掌握" },
+                        { value: "uncertain", label: "模糊" },
+                        { value: "unknown", label: "不会" },
+                        { value: "unmarked", label: "未标记" },
+                      ] as const
+                    ).map((item) => (
+                      <button
+                        key={item.value}
+                        type="button"
+                        onClick={() => handleSavedFilterChange(item.value)}
+                        aria-pressed={savedFilter === item.value && retryWeakIds === null}
+                        className={cn(
+                          "rounded border px-2 py-0.5 text-[11px] transition-colors cursor-pointer",
+                          savedFilter === item.value && retryWeakIds === null
+                            ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
+                            : "border-border text-dim hover:text-text",
+                        )}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div role="group" aria-label="深度筛选" className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { value: "all", label: "全部深度" },
+                        ...DEPTH_OPTIONS,
+                      ] as const
+                    ).map((item) => (
+                      <button
+                        key={item.value}
+                        type="button"
+                        onClick={() => handleSavedDepthFilterChange(item.value)}
+                        aria-pressed={savedDepthFilter === item.value && retryWeakIds === null}
+                        className={cn(
+                          "rounded border px-2 py-0.5 text-[11px] transition-colors cursor-pointer",
+                          savedDepthFilter === item.value && retryWeakIds === null
+                            ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
+                            : "border-border text-dim hover:text-text",
+                        )}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -1503,7 +1811,19 @@ export default function KnowledgeTraining() {
                             </span>
                           )}
                         </div>
-                        <div className="mt-1 pl-4 text-[11px] text-dim">{familiarityLabel(cardFam)}</div>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 pl-4 text-[11px] text-dim">
+                          <span>{familiarityLabel(cardFam)}</span>
+                          {resolveDepthMeta(card.depth).shortTag && (
+                            <span className="rounded border border-border/70 px-1 py-0 text-[10px]">
+                              {resolveDepthMeta(card.depth).shortTag}
+                            </span>
+                          )}
+                          {(card.follow_ups?.length ?? 0) > 0 && (
+                            <span className="text-[10px] text-primary">
+                              · {card.follow_ups?.length} 条追问
+                            </span>
+                          )}
+                        </div>
                       </button>
                     );
                   })}
@@ -1513,6 +1833,64 @@ export default function KnowledgeTraining() {
           </Card>
         </aside>
       </main>
+      {clearDialogOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="clear-cards-dialog-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
+            onClick={() => {
+              if (!clearingCards) setClearDialogOpen(false);
+            }}
+          >
+            <div
+              className="w-full max-w-md rounded-lg border border-border bg-card p-5 shadow-xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h2 id="clear-cards-dialog-title" className="text-base font-semibold text-text">
+                清空已保存的知识卡片
+              </h2>
+              <p className="mt-2 text-xs leading-6 text-dim">
+                此操作会永久删除所选范围内的卡片、SM-2 复习进度以及卡片上的追问笔记，无法撤销。
+                如需留底，建议先点击右侧「导出 .md」或「Anki .tsv」。
+              </p>
+              <div className="mt-4 flex flex-col gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="justify-start border-red/40 text-red hover:border-red hover:bg-red/10"
+                  disabled={clearingCards}
+                  onClick={() => void handleClearCards("current")}
+                >
+                  {clearingCards ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
+                  仅清空{isResume ? "简历关联卡片" : `「${exportScopeLabel}」模块`}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="justify-start border-red/60 bg-red/5 text-red hover:bg-red/15"
+                  disabled={clearingCards}
+                  onClick={() => void handleClearCards("all")}
+                >
+                  {clearingCards ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
+                  清空全部已保存卡片（所有模块与简历）
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  className="mt-1 self-end"
+                  disabled={clearingCards}
+                  onClick={() => setClearDialogOpen(false)}
+                >
+                  取消
+                </Button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

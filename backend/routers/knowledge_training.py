@@ -8,6 +8,7 @@ Two card-generation modes share persistence and SM-2 review:
 
 import asyncio
 import logging
+import weakref
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -20,17 +21,26 @@ from backend.knowledge_training import (
     SUPPORTED_MODES,
     build_llm_messages,
     normalize_training_cards,
+    resolve_card_source_excerpt,
     sample_topic_sections,
+    strip_leading_think,
     topic_availability,
 )
+from backend.prompts.knowledge_training import build_card_followup_prompt
 from backend import resume_card_index as rci
 from backend import resume_index_jobs
 from backend.storage import resume_card_index as index_store
 from backend.storage.knowledge_cards import (
     CARD_ORIGINS,
     FAMILIARITY_SCORE,
+    append_card_followup,
     covered_section_keys,
     covered_section_keys_all,
+    delete_all_cards,
+    delete_card,
+    delete_card_followup,
+    delete_topic_cards,
+    get_card,
     get_due_cards,
     list_cards,
     record_review,
@@ -39,10 +49,21 @@ from backend.storage.knowledge_cards import (
     topic_saved_counts,
     upsert_cards,
 )
+from backend.utils.request_context import set_stage
 from backend.utils.sse_helpers import sse_event, stream_llm_sse, streaming_response
 
 router = APIRouter(prefix="/api/knowledge-training", tags=["knowledge-training"])
 logger = logging.getLogger("uvicorn")
+_followup_locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+def _get_followup_lock(user_id: str, card_id: str) -> asyncio.Lock:
+    key = (user_id, card_id)
+    lock = _followup_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _followup_locks[key] = lock
+    return lock
 
 
 class KnowledgeTrainingCardsRequest(BaseModel):
@@ -64,6 +85,10 @@ class ResumeCardsRequest(BaseModel):
 class ReviewRequest(BaseModel):
     card_id: str
     familiarity: str
+
+
+class CardFollowupRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=600)
 
 
 @router.get("/availability")
@@ -93,13 +118,16 @@ def _enabled_topics_filter(user_id: str) -> set[str] | None:
 async def get_saved_cards(
     topic: str | None = None,
     familiarity: str | None = None,
+    depth: str | None = None,
     origin: str | None = None,
     user_id: str = Depends(get_current_user),
 ):
     _check_origin(origin)
+    if depth is not None and depth not in SUPPORTED_DEPTHS:
+        raise HTTPException(400, "未知训练深度")
     return await asyncio.to_thread(
         list_cards, user_id=user_id, topic=topic, familiarity=familiarity,
-        origin=origin, limit=500,
+        depth=depth, origin=origin, limit=500,
     )
 
 
@@ -138,6 +166,123 @@ async def submit_review(body: ReviewRequest, user_id: str = Depends(get_current_
     return {"card": card}
 
 
+@router.delete("/cards/{card_id}")
+async def remove_card(card_id: str, user_id: str = Depends(get_current_user)):
+    deleted = await asyncio.to_thread(delete_card, user_id=user_id, card_id=card_id)
+    if not deleted:
+        raise HTTPException(404, "卡片不存在")
+    return {"deleted": True, "card_id": card_id}
+
+
+@router.delete("/cards")
+async def clear_cards(
+    topic: str | None = None,
+    origin: str | None = None,
+    scope: str | None = None,
+    user_id: str = Depends(get_current_user),
+):
+    """Explicit bulk deletion of saved cards (requires explicit topic, origin, or scope=all)."""
+    _check_origin(origin)
+    if scope == "all":
+        count = await asyncio.to_thread(delete_all_cards, user_id=user_id)
+        return {"deleted": count}
+    if origin == "resume":
+        count = await asyncio.to_thread(delete_all_cards, user_id=user_id, origin="resume")
+        return {"deleted": count}
+    if topic:
+        count = await asyncio.to_thread(delete_topic_cards, user_id=user_id, topic=topic)
+        return {"deleted": count}
+    raise HTTPException(400, "请明确指定要清空的模块（topic）、来源（origin）或 scope=all")
+
+
+@router.post("/cards/{card_id}/followup")
+async def followup_card(
+    card_id: str,
+    body: CardFollowupRequest,
+    user_id: str = Depends(get_current_user),
+):
+    question = body.question.strip()
+    if not question:
+        raise HTTPException(400, "请输入追问内容")
+    existing = await asyncio.to_thread(get_card, user_id=user_id, card_id=card_id)
+    if existing is None:
+        raise HTTPException(404, "卡片不存在")
+
+    async def _gen():
+        set_stage("knowledge:followup")
+        try:
+            async with _get_followup_lock(user_id, card_id):
+                card = await asyncio.to_thread(get_card, user_id=user_id, card_id=card_id)
+                if card is None:
+                    yield sse_event({"type": "error", "message": "卡片不存在或已被删除"})
+                    yield sse_event({"type": "done", "terminal": "error"})
+                    return
+                excerpt = await asyncio.to_thread(resolve_card_source_excerpt, user_id, card)
+                messages = build_card_followup_prompt(
+                    title=card.get("title", ""),
+                    depth=card.get("depth") or "understand",
+                    question=card.get("question", ""),
+                    knowledge=card.get("knowledge", ""),
+                    example=card.get("example", ""),
+                    answer=card.get("answer", ""),
+                    mnemonic=card.get("mnemonic", ""),
+                    source_excerpt=excerpt,
+                    history=card.get("follow_ups") or [],
+                    user_question=question,
+                )
+                raw = ""
+                async for kind, value in stream_llm_sse(
+                    messages, progress_prefix="助教思考中", stream_content=True,
+                ):
+                    if kind == "sse":
+                        yield value
+                    elif kind == "error":
+                        return
+                    else:
+                        raw = value
+
+                cleaned = strip_leading_think(raw).strip()
+                if not cleaned:
+                    yield sse_event({"type": "error", "message": "追问回复为空，请稍后重试。"})
+                    yield sse_event({"type": "done", "terminal": "error"})
+                    return
+
+                saved = await asyncio.to_thread(
+                    append_card_followup,
+                    user_id=user_id,
+                    card_id=card_id,
+                    question=question,
+                    answer=cleaned,
+                )
+                if saved is None:
+                    yield sse_event({"type": "error", "message": "卡片已被删除，未能保存追问笔记"})
+                    yield sse_event({"type": "done", "terminal": "error"})
+                    return
+                entry, updated_card = saved
+                yield sse_event({"type": "complete", "data": {"followup": entry, "card": updated_card}})
+                yield sse_event({"type": "done"})
+        finally:
+            set_stage("")
+
+    return streaming_response(_gen())
+
+
+@router.delete("/cards/{card_id}/followup/{followup_id}")
+async def remove_card_followup(
+    card_id: str,
+    followup_id: str,
+    user_id: str = Depends(get_current_user),
+):
+    updated_card, deleted = await asyncio.to_thread(
+        delete_card_followup, user_id=user_id, card_id=card_id, followup_id=followup_id,
+    )
+    if updated_card is None:
+        raise HTTPException(404, "卡片不存在")
+    if not deleted:
+        raise HTTPException(404, "追问笔记不存在")
+    return {"card": updated_card}
+
+
 @router.post("/cards")
 async def generate_cards(
     body: KnowledgeTrainingCardsRequest,
@@ -163,7 +308,9 @@ async def generate_cards(
         try:
             # Steer sampling away from sections already turned into cards, so a new
             # round covers fresh knowledge rather than re-carding the same areas.
-            covered = await asyncio.to_thread(covered_section_keys, user_id, body.topic)
+            covered = await asyncio.to_thread(
+                covered_section_keys, user_id, body.topic, depth=body.depth,
+            )
             candidate_count = min(20, int(body.count * 1.5) + 3)
             sections, effective_seed = await asyncio.to_thread(
                 sample_topic_sections,
@@ -200,7 +347,9 @@ async def generate_cards(
             else:
                 raw = value
 
-        cards = normalize_training_cards(raw, topic=body.topic, sections=sections)[:body.count]
+        cards = normalize_training_cards(
+            raw, topic=body.topic, sections=sections, depth=body.depth,
+        )[:body.count]
         if not cards:
             yield sse_event({"type": "error", "message": "训练卡片解析失败，请稍后重试。"})
             return
@@ -342,7 +491,7 @@ async def generate_resume_cards(
 
         yield sse_event({"type": "progress", "message": "正在按简历索引挑选知识点..."})
         stats = await asyncio.to_thread(resume_point_stats, user_id)
-        covered = await asyncio.to_thread(covered_section_keys_all, user_id)
+        covered = await asyncio.to_thread(covered_section_keys_all, user_id, depth=body.depth)
         names = await asyncio.to_thread(rci.topic_names, user_id)
         try:
             # Use one live source snapshot for legacy-key disambiguation,
@@ -402,7 +551,7 @@ async def generate_resume_cards(
             else:
                 raw = value
 
-        cards = normalize_training_cards(raw, topic="", sections=sections)
+        cards = normalize_training_cards(raw, topic="", sections=sections, depth=body.depth)
         cards = rci.attach_resume_links(cards, owner)[:body.count]
         if not cards:
             yield sse_event({"type": "error", "message": "训练卡片解析失败，请稍后重试。"})

@@ -363,6 +363,7 @@ CREATE TABLE IF NOT EXISTS knowledge_cards (
     -- (text, because SQLite stores '' for scattered cards).
     resume_point_id  text NOT NULL DEFAULT '',
     resume_link      text NOT NULL DEFAULT '',
+    follow_ups       jsonb NOT NULL DEFAULT '[]'::jsonb,
     PRIMARY KEY (user_id, id)
 );
 

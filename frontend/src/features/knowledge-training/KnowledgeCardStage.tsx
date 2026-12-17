@@ -1,19 +1,25 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   Brain,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  Clock,
   Code2,
+  Download,
   Eye,
   EyeOff,
   FileText,
   HelpCircle,
   Lightbulb,
+  MessageSquareQuote,
   RefreshCw,
   RotateCcw,
   Target,
+  Trash2,
   XCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -26,10 +32,12 @@ import {
   RESUME_SUPPLEMENT_TOPIC,
   type Familiarity,
   type KnowledgeTrainingCard,
-  type KnowledgeTrainingDepth,
   type ResumePointPriority,
 } from "@/api/knowledgeTraining";
+import { resolveDepthMeta } from "./depthMeta";
+import CardFollowUpPanel from "./CardFollowUpPanel";
 import {
+  estimateSpeakSeconds,
   familiarityClass,
   familiarityLabel,
   formatReviewStatus,
@@ -62,13 +70,6 @@ function CardMarkdown({ children, className }: { children: string; className?: s
   );
 }
 
-function depthLabel(depth?: KnowledgeTrainingDepth): string | null {
-  if (depth === "basic") return "基础记忆";
-  if (depth === "understand") return "例子理解";
-  if (depth === "interview_expression") return "面试表达";
-  return null;
-}
-
 function priorityMeta(priority: ResumePointPriority): { label: string; className: string } {
   if (priority === "high") {
     return { label: "必问", className: "border-red/40 bg-red/10 text-red" };
@@ -90,6 +91,12 @@ function layerAccentStyles(kind: AnswerLayer["kind"]) {
     return {
       border: "border-l-[color:var(--sig-info)] bg-secondary/20",
       kicker: "text-[color:var(--sig-info)]",
+    };
+  }
+  if (kind === "followup") {
+    return {
+      border: "border-l-violet-500 bg-violet-500/[0.04]",
+      kicker: "text-violet-600 dark:text-violet-400",
     };
   }
   return {
@@ -131,6 +138,11 @@ export interface KnowledgeCardStageProps {
   onRetryWeak?: () => void;
   isRetryWeak?: boolean;
   onExitRetryWeak?: () => void;
+  onCardUpdated?: (updated: KnowledgeTrainingCard) => void;
+  onDeleteCard?: (card: KnowledgeTrainingCard) => void;
+  deletingCard?: boolean;
+  onExportCard?: (card: KnowledgeTrainingCard) => void;
+  refreshLabel?: string;
 }
 
 export default function KnowledgeCardStage({
@@ -166,11 +178,32 @@ export default function KnowledgeCardStage({
   onRetryWeak,
   isRetryWeak,
   onExitRetryWeak,
+  onCardUpdated,
+  onDeleteCard,
+  deletingCard,
+  onExportCard,
+  refreshLabel,
 }: KnowledgeCardStageProps) {
+  const [followupLayerOpenForId, setFollowupLayerOpenForId] = useState<string | null>(null);
+  const [confirmDeleteForId, setConfirmDeleteForId] = useState<string | null>(null);
   const parsedLayers = useMemo(() => parseLayeredAnswer(card.answer), [card.answer]);
+  const mainLayers = useMemo(
+    () => (parsedLayers ? parsedLayers.filter((layer) => layer.kind !== "followup") : null),
+    [parsedLayers],
+  );
+  const followupLayers = useMemo(
+    () => (parsedLayers ? parsedLayers.filter((layer) => layer.kind === "followup") : []),
+    [parsedLayers],
+  );
   const reviewStatus = useMemo(() => formatReviewStatus(card), [card]);
-  const depthText = depthLabel(card.depth);
+  const depthMeta = resolveDepthMeta(card.depth);
+  const speakSeconds = useMemo(
+    () => (depthMeta.showSpeakDuration ? estimateSpeakSeconds(card.answer) : null),
+    [card.answer, depthMeta.showSpeakDuration],
+  );
   const progressPct = cardsCount > 0 ? Math.round(((currentIndex + 1) / cardsCount) * 100) : 0;
+  const followupLayerOpen = followupLayerOpenForId === card.id;
+  const confirmDelete = confirmDeleteForId === card.id;
 
   const knownPreview = useMemo(() => previewCardRating(card, "known"), [card]);
   const uncertainPreview = useMemo(() => previewCardRating(card, "uncertain"), [card]);
@@ -220,7 +253,7 @@ export default function KnowledgeCardStage({
             )}
             <Button variant="outline" size="sm" onClick={onRefreshSession} disabled={generating || !canStart}>
               <RefreshCw />
-              {studyMode === "review" ? "刷新到期" : studyMode === "saved" ? "刷新" : "换一组"}
+              {refreshLabel || (studyMode === "review" ? "刷新到期" : studyMode === "saved" ? "刷新" : "换一组")}
             </Button>
           </div>
         </div>
@@ -254,9 +287,15 @@ export default function KnowledgeCardStage({
                   已复习 {card.review_count} 次
                 </Badge>
               )}
-              {depthText && (
-                <Badge variant="outline" className="text-[10px] text-dim">
-                  {depthText}
+              {depthMeta.label && (
+                <Badge variant="outline" className={cn("text-[10px] font-medium", depthMeta.badgeClass)}>
+                  {depthMeta.label}
+                </Badge>
+              )}
+              {speakSeconds !== null && (
+                <Badge variant="outline" className="sig-num gap-1 border-violet-500/30 bg-violet-500/[0.06] text-[10px] text-violet-600 dark:text-violet-400">
+                  <Clock size={10} />
+                  建议口述 ~{speakSeconds}s
                 </Badge>
               )}
               {visibleTags.map((tag) => (
@@ -296,10 +335,10 @@ export default function KnowledgeCardStage({
           </div>
 
           <div className="space-y-4">
-            <section className="rounded-md border border-border/70 border-l-2 border-l-primary bg-primary/[0.04] p-3.5 md:p-4">
+            <section className={cn("rounded-md border border-border/70 border-l-2 p-3.5 md:p-4", depthMeta.questionAccentClass)}>
               <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-primary">
                 <HelpCircle size={14} />
-                自测问题
+                {depthMeta.questionHeading}
               </div>
               <CardMarkdown className="text-[15px] leading-7 text-text">{card.question}</CardMarkdown>
               {presentation === "test" && (
@@ -310,7 +349,7 @@ export default function KnowledgeCardStage({
                   aria-expanded={hintsRevealed}
                   onClick={onToggleHints}
                 >
-                  {hintsRevealed ? "收起知识提示" : "展开知识提示"}
+                  {hintsRevealed ? depthMeta.hintCollapseLabel : depthMeta.hintExpandLabel}
                 </Button>
               )}
             </section>
@@ -327,28 +366,45 @@ export default function KnowledgeCardStage({
                   </section>
                 )}
 
-                <section className="rounded-md border border-border/70 bg-secondary/20 p-3.5">
-                  <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-dim">
-                    <Brain size={14} className="text-primary" />
-                    核心知识
-                  </div>
-                  <CardMarkdown>{normalizeKnowledgeMarkdown(card.knowledge)}</CardMarkdown>
-                </section>
-
-                <section className="rounded-md border border-border/70 bg-secondary/20 p-3.5">
-                  <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-dim">
-                    <Code2 size={14} className="text-primary" />
-                    例子
-                  </div>
-                  <CardMarkdown>{card.example}</CardMarkdown>
-                </section>
+                {(() => {
+                  const knowledgeEl = (
+                    <section key="knowledge" className="rounded-md border border-border/70 bg-secondary/20 p-3.5">
+                      <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-dim">
+                        <Brain size={14} className="text-primary" />
+                        {depthMeta.knowledgeHeading}
+                      </div>
+                      <CardMarkdown>{normalizeKnowledgeMarkdown(card.knowledge)}</CardMarkdown>
+                    </section>
+                  );
+                  const exampleEl = (
+                    <section
+                      key="example"
+                      className={cn(
+                        "rounded-md border p-3.5",
+                        depthMeta.exampleFirst
+                          ? "border-amber-500/35 border-l-2 border-l-amber-500 bg-amber-500/[0.04]"
+                          : "border-border/70 bg-secondary/20",
+                      )}
+                    >
+                      <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-dim">
+                        <Code2 size={14} className={depthMeta.exampleFirst ? "text-amber-600 dark:text-amber-400" : "text-primary"} />
+                        {depthMeta.exampleHeading}
+                      </div>
+                      <CardMarkdown>{card.example}</CardMarkdown>
+                    </section>
+                  );
+                  return depthMeta.exampleFirst ? [exampleEl, knowledgeEl] : [knowledgeEl, exampleEl];
+                })()}
               </div>
             )}
 
             <section className="rounded-md border border-border/80 bg-card p-3.5 md:p-4">
               <div className="mb-3 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-dim">
-                  参考答案
+                  <span>{depthMeta.answerHeading}</span>
+                  {speakSeconds !== null && showAnswer && (
+                    <span className="sig-mono text-[10px] font-normal text-dim">~{speakSeconds}s</span>
+                  )}
                 </div>
                 <Button
                   variant="outline"
@@ -363,9 +419,9 @@ export default function KnowledgeCardStage({
 
               {showAnswer ? (
                 <div className="animate-fade-in">
-                  {parsedLayers ? (
+                  {mainLayers && mainLayers.length > 0 ? (
                     <div className="space-y-3">
-                      {parsedLayers.map((layer) => {
+                      {mainLayers.map((layer) => {
                         const styles = layerAccentStyles(layer.kind);
                         return (
                           <div
@@ -383,8 +439,32 @@ export default function KnowledgeCardStage({
                         );
                       })}
                     </div>
-                  ) : (
+                  ) : followupLayers.length === 0 ? (
                     <CardMarkdown>{card.answer}</CardMarkdown>
+                  ) : null}
+
+                  {followupLayers.length > 0 && (
+                    <div className="mt-3 rounded-md border border-violet-500/35 bg-violet-500/[0.04]">
+                      <button
+                        type="button"
+                        aria-expanded={followupLayerOpen}
+                        onClick={() => setFollowupLayerOpenForId(followupLayerOpen ? null : card.id)}
+                        className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left text-xs font-medium text-violet-700 transition-colors hover:bg-violet-500/[0.08] dark:text-violet-300 cursor-pointer"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <MessageSquareQuote size={13} />
+                          二阶自测：面试官可能这样追问（点击{followupLayerOpen ? "收起" : "展开"}）
+                        </span>
+                        {followupLayerOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                      </button>
+                      {followupLayerOpen && (
+                        <div className="space-y-2 border-t border-violet-500/20 px-3.5 py-2.5 animate-fade-in">
+                          {followupLayers.map((layer) => (
+                            <CardMarkdown key={`${layer.index}-${layer.label}`}>{layer.content}</CardMarkdown>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   )}
 
                   {presentation === "test" && !showHints && (
@@ -392,10 +472,10 @@ export default function KnowledgeCardStage({
                       <button
                         type="button"
                         onClick={onToggleHints}
-                        className="inline-flex items-center gap-1.5 text-xs text-dim underline-offset-4 transition-colors hover:text-text hover:underline"
+                        className="inline-flex items-center gap-1.5 text-xs text-dim underline-offset-4 transition-colors hover:text-text hover:underline cursor-pointer"
                       >
                         <Lightbulb size={12} />
-                        展开核心知识与例子
+                        {depthMeta.hintAfterAnswerLabel}
                       </button>
                     </div>
                   )}
@@ -415,43 +495,102 @@ export default function KnowledgeCardStage({
                   className="group cursor-pointer rounded-md border border-dashed border-[color:var(--sig-line-2)] bg-secondary/30 px-4 py-6 text-center transition-colors hover:border-[color:var(--sig-accent)] hover:bg-primary/[0.04]"
                 >
                   <div className="sig-mono text-[11px] tracking-widest text-dim group-hover:text-primary">
-                    // RECALL CHECK
+                    {depthMeta.recallKicker}
                   </div>
                   <div className="mt-1 text-sm text-dim group-hover:text-text">
-                    答案已隐藏，先在脑中复述后再点击揭晓
+                    {depthMeta.recallHint}
                   </div>
                 </div>
               )}
             </section>
+
+            {onCardUpdated && (
+              <CardFollowUpPanel key={card.id} card={card} onCardUpdated={onCardUpdated} />
+            )}
           </div>
 
-          <footer className="mt-4 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-3 text-xs text-dim">
-            <FileText size={13} className="shrink-0" />
-            {isResume && topicName && (
-              <Badge variant="outline" className="text-[10px]">
-                {topicName}
-              </Badge>
-            )}
-            {card.source_refs && card.source_refs.length > 0 ? (
-              card.source_refs.map((ref, idx) => {
-                const full = ref.header_path ? `${ref.filename} / ${ref.header_path}` : ref.filename;
-                return (
-                  <span
-                    key={`${ref.filename}-${ref.header_path || idx}`}
-                    title={full}
-                    className="inline-flex max-w-full items-center truncate rounded border border-border/70 bg-secondary/30 px-2 py-0.5 text-[11px] text-dim"
+          <footer className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3 text-xs text-dim">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <FileText size={13} className="shrink-0" />
+              {isResume && topicName && (
+                <Badge variant="outline" className="text-[10px]">
+                  {topicName}
+                </Badge>
+              )}
+              {card.source_refs && card.source_refs.length > 0 ? (
+                card.source_refs.map((ref, idx) => {
+                  const full = ref.header_path ? `${ref.filename} / ${ref.header_path}` : ref.filename;
+                  return (
+                    <span
+                      key={`${ref.filename}-${ref.header_path || idx}`}
+                      title={full}
+                      className="inline-flex max-w-full items-center truncate rounded border border-border/70 bg-secondary/30 px-2 py-0.5 text-[11px] text-dim"
+                    >
+                      {full}
+                    </span>
+                  );
+                })
+              ) : (
+                <span>无来源</span>
+              )}
+              {!card.resume_link && card.topic === RESUME_SUPPLEMENT_TOPIC && (
+                <Badge variant="outline" className="shrink-0 border-orange/40 text-[10px] text-orange">
+                  AI 补写知识 · 建议核对
+                </Badge>
+              )}
+            </div>
+            {(onExportCard || onDeleteCard) && (
+              <div className="flex shrink-0 items-center gap-1.5">
+                {onExportCard && (
+                  <button
+                    type="button"
+                    aria-label="导出此卡 Markdown"
+                    title="导出此卡为 Markdown"
+                    onClick={() => onExportCard(card)}
+                    className="inline-flex items-center gap-1 rounded border border-border/70 px-2 py-0.5 text-[11px] text-dim transition-colors hover:border-primary/40 hover:text-text cursor-pointer"
                   >
-                    {full}
-                  </span>
-                );
-              })
-            ) : (
-              <span>无来源</span>
-            )}
-            {!card.resume_link && card.topic === RESUME_SUPPLEMENT_TOPIC && (
-              <Badge variant="outline" className="shrink-0 border-orange/40 text-[10px] text-orange">
-                AI 补写知识 · 建议核对
-              </Badge>
+                    <Download size={11} />
+                    导出此卡
+                  </button>
+                )}
+                {onDeleteCard && (
+                  confirmDelete ? (
+                    <span className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={deletingCard}
+                        onClick={() => {
+                          setConfirmDeleteForId(null);
+                          onDeleteCard(card);
+                        }}
+                        className="rounded border border-red/50 bg-red/10 px-2 py-0.5 text-[11px] text-red hover:bg-red/20 disabled:opacity-50 cursor-pointer"
+                      >
+                        确认删除
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingCard}
+                        onClick={() => setConfirmDeleteForId(null)}
+                        className="rounded border border-border px-2 py-0.5 text-[11px] text-dim hover:text-text cursor-pointer"
+                      >
+                        取消
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label="删除此卡片"
+                      title="删除这张卡片"
+                      disabled={deletingCard}
+                      onClick={() => setConfirmDeleteForId(card.id)}
+                      className="inline-flex items-center gap-1 rounded border border-border/70 px-2 py-0.5 text-[11px] text-dim transition-colors hover:border-red/40 hover:text-red disabled:opacity-50 cursor-pointer"
+                    >
+                      <Trash2 size={11} />
+                      删除
+                    </button>
+                  )
+                )}
+              </div>
             )}
           </footer>
         </div>

@@ -153,23 +153,24 @@ test("Knowledge card session state, ordered-list & display KaTeX, stage filter, 
   await expect(page.getByRole("heading", { name: "透视投影与齐次除法" })).toBeVisible();
   await expect(page.getByText("01 / 02")).toBeVisible();
 
-  await expect(page.getByText("// RECALL CHECK")).toBeVisible();
-  await expect(page.getByText("核心知识", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("// CONCEPT CHECK")).toBeVisible();
+  await expect(page.getByText("原理链条", { exact: true })).toHaveCount(0);
 
   // Ordered-list 3-layer answer parses cleanly without dangling "2." / "3." markers
   await page.getByRole("button", { name: "查看答案" }).click();
-  const answerSection = page.locator("section", { hasText: "参考答案" }).last();
+  const answerSection = page.locator("section", { hasText: "推演答案" }).last();
   await expect(page.getByText("01 结论")).toBeVisible();
   await expect(page.getByText("02 机制")).toBeVisible();
   await expect(page.getByText("03 易错点")).toBeVisible();
   await expect(answerSection).not.toContainText("2.");
   await expect(answerSection).not.toContainText("3.");
   await expect(page.locator(".katex").first()).toBeVisible();
-  await expect(page.getByText("核心知识", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("原理链条", { exact: true })).toHaveCount(0);
 
-  // Multi-line $$...$$ in 核心知识 renders .katex-display instead of splitting into bullet lines
-  await page.getByRole("button", { name: "展开核心知识与例子" }).click();
-  await expect(page.getByText("核心知识", { exact: true })).toBeVisible();
+  // Multi-line $$...$$ in 原理链条 renders .katex-display instead of splitting into bullet lines
+  await page.getByRole("button", { name: "展开场景推演与原理链条" }).click();
+  await expect(page.getByText("场景与推演", { exact: true })).toBeVisible();
+  await expect(page.getByText("原理链条", { exact: true })).toBeVisible();
   await expect(page.getByText("// 记忆口诀")).toBeVisible();
   await expect(page.locator(".katex-display")).toBeVisible();
 
@@ -199,11 +200,151 @@ test("Knowledge card session state, ordered-list & display KaTeX, stage filter, 
   await page.getByRole("button", { name: "重练未掌握" }).click();
   await expect(page.getByRole("heading", { name: "透视投影与齐次除法" })).toBeVisible();
   await expect(page.getByText("01 / 01")).toBeVisible();
-  await expect(page.getByText("// RECALL CHECK")).toBeVisible();
+  await expect(page.getByText("// CONCEPT CHECK")).toBeVisible();
   await expect(page.getByText("本轮卡片已全部标记")).toHaveCount(0);
   await expect(page.locator("aside.sig-workspace-rail")).toContainText("0/1");
   await page.getByRole("button", { name: "返回本轮全部卡片" }).click();
   await expect(page.getByText("01 / 02")).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("Knowledge training depth modes, follow-up tutor, export, and clear dialog", async ({ page }) => {
+  const savedCards = [
+    {
+      id: "kt-basic-1",
+      topic: "docker",
+      title: "tmpfs 速记区分",
+      question: "volume、bind mount、tmpfs 哪个容器停止即丢失？",
+      answer: "**一句话定义**：tmpfs 是内存临时盘。\n**关键区分**：只有 tmpfs 存在内存里，停即清空。\n**易混点**：不要放持久化数据库。",
+      knowledge: "- **tmpfs**：内存临时盘\n- **volume**：磁盘持久卷",
+      example: "✅ 适合：临时缓存\n❌ 误用：数据库文件",
+      mnemonic: "volume 传家、bind 借用、tmpfs 草稿",
+      tags: ["Docker"],
+      depth: "basic",
+      familiarity: "",
+      follow_ups: [],
+      source_refs: [{ filename: "docker.md", header_path: "Docker > tmpfs" }],
+    },
+    {
+      id: "kt-iv-1",
+      topic: "docker",
+      title: "面试如何答 tmpfs 选型",
+      question: "容器临时缓存你会怎么选挂载方式？",
+      answer:
+        "**开场定调**：我会选 tmpfs，直接存内存且停即清空。\n" +
+        "**展开阐述**：相比 volume 落盘，它绕过 overlayfs 写层，读写更快也不会脏镜像层。\n" +
+        "**取舍与踩坑**：上线必须设 tmpfs-size 上限防止吃光内存。\n" +
+        "**追问预判**：面试官可能接着问：--tmpfs 和 --mount 区别？ → 后者能显式声明大小上限。",
+      knowledge: "- 1. 先定调：临时用 tmpfs\n- 2. 讲原理：绕开写层\n- 3. 补避坑：设大小上限",
+      example: "“线上我会用 `--mount type=tmpfs,target=/app/cache,tmpfs-size=100m` 显式锁死上限。”",
+      mnemonic: "先说不落盘，再讲快，最后补上限",
+      tags: ["Docker", "面试表达"],
+      depth: "interview_expression",
+      familiarity: "",
+      follow_ups: [],
+      source_refs: [{ filename: "docker.md", header_path: "Docker > tmpfs" }],
+    },
+  ];
+  let clearedQuery = "";
+  let deletedFollowupId = "";
+  const errors = await mockApi(page, async (path, route, method) => {
+    if (path === "/api/knowledge-training/availability") {
+      await json(route, {
+        topics: {
+          docker: { name: "Docker", icon: "Box", enabled: true, file_count: 1, chunk_count: 4, available: true, due_count: 0, saved_count: 2 },
+        },
+      });
+      return true;
+    }
+    if (path.startsWith("/api/knowledge-training/cards/saved")) {
+      await json(route, { items: savedCards, total: savedCards.length });
+      return true;
+    }
+    if (path === "/api/knowledge-training/cards/kt-iv-1/followup" && method === "POST") {
+      const body = route.request().postDataJSON() as { question: string };
+      const entry = {
+        id: "fu-abc12345",
+        question: body.question,
+        answer: "就像桌面上的**草稿纸**，写起来快但下课就收走。\n\n**一句话记法**：草稿纸进内存，档案进硬盘。",
+        created_at: "2026-12-17T11:30:00+00:00",
+      };
+      const updated = { ...savedCards[1], follow_ups: [entry] };
+      const sseBody = [
+        `data: ${JSON.stringify({ type: "content", delta: "就像桌面上的**草稿纸**" })}`,
+        `data: ${JSON.stringify({ type: "complete", terminal: "success", data: { followup: entry, card: updated } })}`,
+        `data: ${JSON.stringify({ type: "done", terminal: "success" })}`,
+        "",
+      ].join("\n\n");
+      await route.fulfill({ status: 200, contentType: "text/event-stream", body: sseBody });
+      return true;
+    }
+    if (path.startsWith("/api/knowledge-training/cards/kt-iv-1/followup/") && method === "DELETE") {
+      deletedFollowupId = path.split("/").pop() || "";
+      await json(route, { card: { ...savedCards[1], follow_ups: [] } });
+      return true;
+    }
+    if ((path === "/api/knowledge-training/cards" || path.startsWith("/api/knowledge-training/cards?")) && method === "DELETE") {
+      clearedQuery = new URL(route.request().url()).search;
+      await json(route, { deleted: 2 });
+      return true;
+    }
+    return false;
+  });
+
+  await page.goto("/knowledge-training?source=scatter&topic=docker");
+  // Empty state exposes 3 selectable depth preview cards and updates context bar & CTA
+  await expect(page.getByRole("group", { name: "选择训练深度卡片样式" })).toBeVisible();
+  await page.getByRole("button", { name: /面试表达/ }).first().click();
+  await expect(page.getByRole("button", { name: "按「面试表达」开始训练" })).toBeVisible();
+
+  await page.getByRole("button", { name: /已保存/ }).click();
+  // Basic card renders quick-recall headings
+  await expect(page.getByText("速记提问", { exact: true })).toBeVisible();
+  await expect(page.getByText("// QUICK RECALL")).toBeVisible();
+
+  // Filter by depth -> 面试表达
+  await page.getByRole("group", { name: "深度筛选" }).getByRole("button", { name: "面试表达" }).click();
+  await expect(page.getByText("面试官提问", { exact: true })).toBeVisible();
+  await expect(page.getByText(/建议口述 ~\d+s/)).toBeVisible();
+  await page.getByRole("button", { name: "查看 3 步提词卡" }).click();
+  await expect(page.getByText("3 步提词骨架", { exact: true })).toBeVisible();
+  await expect(page.getByText("工程取舍句", { exact: true })).toBeVisible();
+
+  // Answer reveals spoken layers and keeps 追问预判 collapsed until clicked
+  await page.getByRole("button", { name: "查看答案" }).click();
+  await expect(page.getByText("01 开场定调")).toBeVisible();
+  await expect(page.getByText("--tmpfs 和 --mount 区别")).toHaveCount(0);
+  await page.getByRole("button", { name: /二阶自测：面试官可能这样追问/ }).click();
+  await expect(page.getByText(/--tmpfs 和 --mount 区别/)).toBeVisible();
+
+  // Follow-up streaming tutor + quick chip + delete
+  await page.getByRole("button", { name: /追问记忆助教/ }).click();
+  await page.getByRole("button", { name: "打个日常生活中的比方帮我理解" }).click();
+  await expect(page.getByText(/草稿纸进内存，档案进硬盘/)).toBeVisible();
+  await expect(page.locator("aside.sig-workspace-rail")).toContainText("1 条追问");
+
+  // Export Markdown & Anki TSV trigger downloads without error
+  const mdDownloadPromise = page.waitForEvent("download");
+  await page.getByRole("button", { name: "导出 .md" }).click();
+  const mdDownload = await mdDownloadPromise;
+  expect(mdDownload.suggestedFilename()).toMatch(/\.md$/);
+
+  const tsvDownloadPromise = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Anki .tsv" }).click();
+  const tsvDownload = await tsvDownloadPromise;
+  expect(tsvDownload.suggestedFilename()).toMatch(/\.tsv$/);
+
+  // Delete follow-up note
+  await page.getByRole("button", { name: "删除追问笔记" }).click();
+  await expect(page.getByText(/草稿纸进内存，档案进硬盘/)).toHaveCount(0);
+  expect(deletedFollowupId).toBe("fu-abc12345");
+
+  // Explicit clear dialog deletes only after user clicks confirmation
+  await page.getByRole("button", { name: "清空旧卡" }).click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.getByRole("button", { name: /仅清空「Docker」模块/ }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(clearedQuery).toBe("?topic=docker");
   expect(errors).toEqual([]);
 });
 

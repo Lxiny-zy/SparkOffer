@@ -115,6 +115,7 @@ class KnowledgeTrainingCard:
     # exempt from the source-only rule; empty when the LLM couldn't produce a
     # natural one.
     mnemonic: str = ""
+    depth: str = "understand"
 
 
 def _knowledge_files(topic_dir: Path) -> list[Path]:
@@ -508,9 +509,19 @@ def build_llm_messages(
     ]
 
 
-def strip_reasoning_and_fences(raw: str) -> str:
+def strip_leading_think(raw: str) -> str:
+    """Remove leading reasoning ``<think>...</think>`` blocks while keeping Markdown intact."""
     text = (raw or "").strip()
     text = _LEADING_THINK_RE.sub("", text).strip()
+    if text.lower().startswith("<think>"):
+        close_idx = text.lower().find("</think>")
+        if close_idx >= 0:
+            text = text[close_idx + len("</think>"):].strip()
+    return text
+
+
+def strip_reasoning_and_fences(raw: str) -> str:
+    text = strip_leading_think(raw)
     if text.lower().startswith("<think>"):
         idx = next((i for i, ch in enumerate(text) if ch in "[{"), -1)
         text = text[idx:] if idx >= 0 else ""
@@ -698,45 +709,81 @@ def _fallback_section(
     return positional, False
 
 
-def _answer_lacks_depth(answer: str) -> bool:
-    """讲清原理的硬校验：answer 必须呈现分层结构，不能是单层结论。
+def _answer_lacks_depth(answer: str, depth: str = "understand") -> bool:
+    """按训练深度校验 answer 是否具备应有的分层结构，避免一刀切误杀速记卡。
 
-    兼容中文标记（结论/机制/推导/边界/易错/原理）、英文分层标记
-    （Conclusion/Mechanism/Boundary/Edge case/Pitfall）以及多句段展开回答。
+    - ``basic``：允许精炼（定义/结论 + 区分/易混/边界/记忆），或 >=55 字且 >=2 句段。
+    - ``understand``：结论 + 推演/机制/推导/原理/反例/边界/易错，或 >=120 字且 >=3 句段。
+    - ``interview_expression``：开场定调/结论 + 展开阐述/取舍/踩坑/追问/机制/边界，或 >=120 字且 >=3 句段。
     """
     low = answer.lower()
-    has_conclusion = "结论" in answer or any(
-        k in low for k in ("conclusion", "summary", "takeaway", "short answer", "tl;dr")
-    )
-    has_depth = any(k in answer for k in ("机制", "推导", "边界", "易错", "原理")) or any(
-        k in low
-        for k in (
-            "mechanism", "how it works", "under the hood", "derivation",
-            "rationale", "boundary", "edge case", "pitfall", "caveat",
-            "trade-off", "tradeoff",
-        )
-    )
-    if has_conclusion and has_depth:
-        return False
     segments = [
         s for s in re.split(r"\n+|(?<=[。；;！？])|(?<=[.!?])\s+", answer)
         if s.strip()
     ]
+    if depth == "basic":
+        has_head = any(k in answer for k in ("一句话定义", "定义", "结论", "核心")) or any(
+            k in low for k in ("definition", "conclusion", "summary", "takeaway", "tl;dr")
+        )
+        has_body = any(k in answer for k in ("关键区分", "区分", "易混", "易错", "边界", "记忆", "对比", "适用", "机制")) or any(
+            k in low for k in ("difference", "distinction", "pitfall", "boundary", "vs", "caveat")
+        )
+        if has_head and has_body:
+            return False
+        return not (len(answer) >= 55 and len(segments) >= 2)
+
+    if depth == "interview_expression":
+        has_head = any(k in answer for k in ("开场定调", "开场", "定调", "结论")) or any(
+            k in low for k in ("opening", "conclusion", "summary", "takeaway", "short answer")
+        )
+        has_body = any(
+            k in answer for k in ("展开阐述", "展开", "阐述", "取舍与踩坑", "取舍", "踩坑", "追问预判", "追问", "机制", "推导", "边界", "易错", "原理")
+        ) or any(
+            k in low for k in ("mechanism", "rationale", "trade-off", "tradeoff", "pitfall", "follow-up", "boundary")
+        )
+        if has_head and has_body:
+            return False
+        return not (len(answer) >= 120 and len(segments) >= 3)
+
+    has_conclusion = "结论" in answer or any(
+        k in low for k in ("conclusion", "summary", "takeaway", "short answer", "tl;dr")
+    )
+    has_depth = any(
+        k in answer for k in ("推演过程", "推演", "机制", "推导", "反例与边界", "反例", "边界", "易错", "原理")
+    ) or any(
+        k in low
+        for k in (
+            "mechanism", "how it works", "under the hood", "derivation",
+            "rationale", "boundary", "edge case", "pitfall", "caveat",
+            "trade-off", "tradeoff", "walkthrough", "counterexample",
+        )
+    )
+    if has_conclusion and has_depth:
+        return False
     return not (len(answer) >= 120 and len(segments) >= 3)
 
 
-def _looks_like_low_quality_card(title: str, knowledge: str, example: str, question: str, answer: str) -> bool:
+def _looks_like_low_quality_card(
+    title: str,
+    knowledge: str,
+    example: str,
+    question: str,
+    answer: str,
+    depth: str = "understand",
+) -> bool:
     text = "\n".join([title, knowledge, example, question, answer])
     if NON_KNOWLEDGE_HEADING_RE.search(title):
         return True
     if len(SCHEDULE_CONTENT_RE.findall(text)) >= 2:
         return True
-    if len(answer) < 40 or len(question) < 10:
+    min_answer_len = 28 if depth == "basic" else 40
+    min_question_len = 8 if depth == "basic" else 10
+    if len(answer) < min_answer_len or len(question) < min_question_len:
         return True
-    if _answer_lacks_depth(answer):
+    if _answer_lacks_depth(answer, depth=depth):
         return True
 
-    # 完整过滤代码块（兼容 ```、```` 与 ~~~）
+    # 完整过滤代码块与 Markdown 表格分隔行（兼容 ```、```` 与 ~~~）
     fence_char: str | None = None
     fence_len = 0
     lines = []
@@ -745,15 +792,20 @@ def _looks_like_low_quality_card(title: str, knowledge: str, example: str, quest
         is_delim, fence_char, fence_len = _advance_fence_state(line, fence_char, fence_len)
         if is_delim or fence_char is not None:
             continue
-        if not stripped:
+        if not stripped or re.fullmatch(r"[\s|:-]+", stripped):
             continue
         lines.append(stripped)
 
     if lines:
+        min_line_len = 10 if depth == "basic" else (8 if depth == "interview_expression" else 22)
         complete = 0
         for line in lines:
             clean_line = re.sub(r"^\s*[-*+]\s+", "", line)
-            if len(clean_line) >= 22 or re.search(r"[，。；：、,.!?！？;:()（）]", clean_line):
+            if (
+                len(clean_line) >= min_line_len
+                or re.search(r"[，。；：、,.!?！？;:()（）→|]", clean_line)
+                or "**" in clean_line
+            ):
                 complete += 1
         if complete / len(lines) < 0.5:
             return True
@@ -802,9 +854,11 @@ def normalize_training_cards(
     *,
     topic: str,
     sections: list[KnowledgeSection],
+    depth: str = "understand",
 ) -> list[dict[str, Any]]:
     if not sections:
         return []
+    effective_depth = depth if depth in SUPPORTED_DEPTHS else "understand"
     # Collectors set this for aggregated batches. Single-topic sections also
     # receive it here before their source identities are serialized.
     for section in sections:
@@ -825,7 +879,7 @@ def normalize_training_cards(
         mnemonic = _coerce_text(item.get("mnemonic"))[:80]
         if not all([title, knowledge, example, question, answer]):
             continue
-        if _looks_like_low_quality_card(title, knowledge, example, question, answer):
+        if _looks_like_low_quality_card(title, knowledge, example, question, answer, depth=effective_depth):
             continue
 
         raw_tags = item.get("tags")
@@ -840,6 +894,11 @@ def normalize_training_cards(
         card_topic = fallback.topic or topic
         first_ref = source_refs[0]
         card_seed = f"{card_topic}|{title}|{first_ref['filename']}|{first_ref.get('header_path', '')}"
+        # Keep existing `understand` IDs byte-identical for compatibility;
+        # namespace other depths so one concept can hold basic -> understand ->
+        # interview_expression progression cards without colliding on upsert.
+        if effective_depth != "understand":
+            card_seed += f"|depth={effective_depth}"
         # Preserve existing IDs for ordinary unique headings. When headings are
         # duplicated, include the exact section identity to prevent distinct
         # source sections with the same title/path from colliding.
@@ -860,8 +919,38 @@ def normalize_training_cards(
             tags=tags,
             source_refs=source_refs,
             mnemonic=mnemonic,
+            depth=effective_depth,
         ))
     return [asdict(card) for card in cards]
+
+
+def resolve_card_source_excerpt(user_id: str, card: dict[str, Any], max_chars: int = 2400) -> str:
+    """Best-effort read-only lookup of the source section(s) backing one card for follow-up Q&A."""
+    topic = str(card.get("topic") or "").strip()
+    refs = card.get("source_refs") or []
+    if not topic or not isinstance(refs, list):
+        return ""
+    try:
+        sections = collect_topic_sections(user_id, topic)
+    except Exception:
+        return ""
+    by_ref = _sections_by_ref(sections)
+    chunks: list[str] = []
+    total = 0
+    for ref in refs:
+        if not isinstance(ref, dict):
+            continue
+        sec = _section_by_identity(ref, sections, by_ref)
+        if sec is None or not sec.content:
+            continue
+        header = f"[{sec.filename} / {sec.header_path}]\n"
+        budget = max_chars - total - len(header)
+        if budget <= 80:
+            break
+        body = sec.content[:budget].strip()
+        chunks.append(header + body)
+        total += len(header) + len(body)
+    return "\n\n".join(chunks)
 
 
 def topic_availability(user_id: str) -> dict[str, Any]:

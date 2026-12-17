@@ -235,12 +235,12 @@ export function familiarityClass(value?: Familiarity | ""): string {
 export interface AnswerLayer {
   index: string;
   label: string;
-  kind: "conclusion" | "mechanism" | "pitfall";
+  kind: "conclusion" | "mechanism" | "pitfall" | "followup";
   content: string;
 }
 
 const LAYER_MARKER_RE =
-  /(^|[\s。！？；.!?;）)`])\s*(?:(?:[-*+]\s+|#{1,6}\s+)?\d+(?:[.)]\s+|、\s*)|[-*+]\s+|#{1,6}\s+)?\*\*(结论|机制|推导|易错点|边界)\s*[:：]?\*\*\s*[:：]?/g;
+  /(^|[\s。！？；.!?;）)`])\s*(?:(?:[-*+]\s+|#{1,6}\s+)?\d+(?:[.)]\s+|、\s*)|[-*+]\s+|#{1,6}\s+)?\*\*(一句话定义|开场定调|推演过程|反例与边界|关键区分|记忆要点|展开阐述|取舍与踩坑|追问预判|易混点|易错点|定义|结论|机制|推导|边界)\s*[:：]?\*\*\s*[:：]?/g;
 
 function findFencedRanges(text: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
@@ -257,9 +257,39 @@ function isInsideRanges(index: number, ranges: Array<[number, number]>): boolean
 }
 
 function classifyLayerKind(label: string): AnswerLayer["kind"] {
-  if (label === "结论") return "conclusion";
-  if (label === "机制" || label === "推导") return "mechanism";
+  if (label === "追问预判") return "followup";
+  if (label === "结论" || label === "一句话定义" || label === "定义" || label === "开场定调") {
+    return "conclusion";
+  }
+  if (
+    label === "机制" ||
+    label === "推导" ||
+    label === "推演过程" ||
+    label === "关键区分" ||
+    label === "记忆要点" ||
+    label === "展开阐述"
+  ) {
+    return "mechanism";
+  }
   return "pitfall";
+}
+
+/**
+ * Rough spoken duration estimate (seconds) for interview-expression cards.
+ * Uses ~210 Chinese chars/min after stripping Markdown formatting and inline code ticks.
+ */
+export function estimateSpeakSeconds(answer: string): number {
+  const plain = answer
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/[#>*_|~[\]()]/g, " ")
+    .replace(/\s+/g, "");
+  const count = plain.length;
+  if (count === 0) return 30;
+  const raw = Math.round((count / 210) * 60);
+  const rounded = Math.round(raw / 5) * 5;
+  return Math.max(15, Math.min(180, rounded));
 }
 
 /**

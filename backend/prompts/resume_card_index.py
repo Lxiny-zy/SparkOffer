@@ -118,17 +118,24 @@ def build_gap_knowledge_prompt(points_json: str, candidate_summary: str) -> str:
 RESUME_CARD_GUIDANCE ="""本批卡片属于「简历聚合」训练：每个知识库片段都附带 resume_link，说明它对应候选人简历里的哪条经历、以及面试官为什么会追问。
 
 额外要求（在下方通用要求之上）：
-- question 要写成面试官围绕这条简历经历的追问口吻，例如「你在 XX 项目里用了 Redis 做缓存，如何保证缓存和数据库一致？」，让候选人练习把知识和自己的经历连起来。
-- question 中提到的经历只能使用 resume_link.anchor / resume_link.evidence 中给出的信息，不得编造候选人的项目细节、数字或职责。
-- knowledge / example / answer 的事实依然只能来自片段原文；answer 是知识层面的标准回答，不要替候选人虚构项目经历。
 - 每张卡片聚焦 resume_link.point 所述知识点；片段与该知识点无关时跳过，不要硬凑。
+- question 中若提到候选人经历，只能使用 resume_link.anchor / resume_link.evidence 中给出的信息，不得编造候选人的项目细节、数字或职责。
+- knowledge / example / answer 的事实性断言依然只能来自片段原文（允许通俗转述与生活类比辅助理解）；不要替候选人虚构项目经历。
 """
+
+_RESUME_DEPTH_GUIDANCE = {
+    "basic": "本轮深度为「基础记忆」：question 保持短平快，围绕 resume_link.point 的核心定义、关键词或易混区分发问，不必硬塞冗长的简历背景句。",
+    "understand": "本轮深度为「例子理解」：question 围绕 resume_link.point 设计具体场景推演或对比题，帮候选人真正吃透原理，无需编造简历项目细节。",
+    "interview_expression": "本轮深度为「面试表达」：question 写成面试官围绕 resume_link.anchor 这条简历经历的真实追问口吻（例如「你在 XX 项目里用了 Redis 做缓存，如何保证缓存和数据库一致？」），帮候选人把知识和自己的经历连起来口述。",
+}
 
 
 def build_resume_card_prompt(depth: str, sections_json: str, target_count: int, candidate_summary: str) -> str:
     summary = candidate_summary.strip() or "（无）"
+    depth_note = _RESUME_DEPTH_GUIDANCE.get(depth, _RESUME_DEPTH_GUIDANCE["understand"])
     base = build_knowledge_training_prompt("简历关联知识", depth, sections_json, target_count)
     return f"""{RESUME_CARD_GUIDANCE}
+{depth_note}
 候选人概况：{summary}
 
 {base}"""
