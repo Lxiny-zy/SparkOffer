@@ -150,6 +150,36 @@
   font-size: 13px;
 }
 
+/* Cloze recall mode (挖空默背): masks inline code & bold keywords outside fenced blocks */
+.kt-cloze-active .kt-prose [data-cloze-target="true"] {
+  cursor: pointer;
+  border-radius: 4px;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.kt-cloze-active .kt-prose [data-cloze-target="true"]:not([data-cloze-open="true"]) {
+  color: transparent !important;
+  background: color-mix(in srgb, var(--sig-accent) 17%, var(--sig-bg-2, #e5e7eb));
+  border-bottom: 1.5px dashed color-mix(in srgb, var(--sig-accent) 55%, transparent);
+  user-select: none;
+  padding: 0 5px;
+}
+.kt-cloze-active .kt-prose [data-cloze-target="true"]:not([data-cloze-open="true"]) * {
+  color: transparent !important;
+  background: transparent !important;
+}
+.kt-cloze-active .kt-prose [data-cloze-target="true"]:not([data-cloze-open="true"]):hover {
+  background: color-mix(in srgb, var(--sig-accent) 26%, var(--sig-bg-2, #e5e7eb));
+}
+.kt-cloze-active .kt-prose [data-cloze-target="true"]:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--sig-accent) 70%, transparent);
+  outline-offset: 1px;
+}
+.kt-cloze-active .kt-prose [data-cloze-target="true"][data-cloze-open="true"] {
+  background: color-mix(in srgb, var(--sig-accent) 10%, transparent);
+  border-bottom: 1.5px solid color-mix(in srgb, var(--sig-accent) 40%, transparent);
+  padding: 0 4px;
+}
+
 /* Headings */
 .md-content h1,
 .md-content h2,

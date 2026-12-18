@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Brain,
@@ -11,6 +11,7 @@ import {
   Clock,
   Code2,
   Download,
+  Eraser,
   Eye,
   EyeOff,
   FileText,
@@ -39,6 +40,7 @@ import {
 import { parseCueSteps, parseDoDontPair, resolveCardMeta } from "./depthMeta";
 import CardFollowUpPanel from "./CardFollowUpPanel";
 import {
+  countClozeTargets,
   estimateSpeakSeconds,
   familiarityClass,
   familiarityLabel,
@@ -188,7 +190,8 @@ export default function KnowledgeCardStage({
 }: KnowledgeCardStageProps) {
   const [followupLayerOpenForId, setFollowupLayerOpenForId] = useState<string | null>(null);
   const [confirmDeleteForId, setConfirmDeleteForId] = useState<string | null>(null);
-  const [spokenMode, setSpokenMode] = useState<"layered" | "continuous">("layered");
+  const [clozeForCardId, setClozeForCardId] = useState<string | null>(null);
+  const answerBodyRef = useRef<HTMLDivElement | null>(null);
 
   const { meta: depthMeta, isLegacy } = useMemo(() => resolveCardMeta(card), [card]);
   const parsedLayers = useMemo(() => parseLayeredAnswer(card.answer), [card.answer]);
@@ -200,10 +203,68 @@ export default function KnowledgeCardStage({
     () => (parsedLayers ? parsedLayers.filter((layer) => layer.kind === "followup") : []),
     [parsedLayers],
   );
-  const continuousSpokenText = useMemo(() => {
-    if (!mainLayers || mainLayers.length === 0) return card.answer;
-    return mainLayers.map((layer) => layer.content.trim()).filter(Boolean).join("\n\n");
-  }, [card.answer, mainLayers]);
+  const clozeCount = useMemo(() => countClozeTargets(card.answer), [card.answer]);
+  const clozeActive = clozeCount > 0 && clozeForCardId === card.id;
+
+  const getClozeElements = useCallback((): HTMLElement[] => {
+    const root = answerBodyRef.current;
+    if (!root) return [];
+    const nodes = Array.from(
+      root.querySelectorAll<HTMLElement>(".kt-prose strong, .kt-prose :not(pre) > code"),
+    );
+    // Avoid double-tagging a <code> nested directly inside a <strong> (e.g. **`tmpfs`**).
+    return nodes.filter((el) => {
+      if (el.closest("pre, .katex")) return false;
+      if (el.tagName === "CODE" && el.parentElement?.closest("strong")) return false;
+      return (el.textContent || "").trim().length > 0;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!showAnswer) return;
+    const targets = getClozeElements();
+    if (clozeActive) {
+      for (const el of targets) {
+        el.dataset.clozeTarget = "true";
+        delete el.dataset.clozeOpen;
+        el.setAttribute("role", "button");
+        el.setAttribute("tabindex", "0");
+        el.setAttribute("aria-label", "点击显示遮挡关键词");
+        el.setAttribute("aria-pressed", "false");
+      }
+      return;
+    }
+    for (const el of targets) {
+      delete el.dataset.clozeTarget;
+      delete el.dataset.clozeOpen;
+      el.removeAttribute("role");
+      el.removeAttribute("tabindex");
+      el.removeAttribute("aria-label");
+      el.removeAttribute("aria-pressed");
+    }
+  }, [card.id, clozeActive, getClozeElements, showAnswer]);
+
+  const toggleClozeElement = useCallback((el: HTMLElement | null) => {
+    if (!el || el.dataset.clozeTarget !== "true") return;
+    const nextOpen = el.dataset.clozeOpen !== "true";
+    if (nextOpen) {
+      el.dataset.clozeOpen = "true";
+      el.setAttribute("aria-pressed", "true");
+      el.setAttribute("aria-label", "点击重新遮挡关键词");
+    } else {
+      delete el.dataset.clozeOpen;
+      el.setAttribute("aria-pressed", "false");
+      el.setAttribute("aria-label", "点击显示遮挡关键词");
+    }
+  }, []);
+
+  const resetAllCloze = useCallback(() => {
+    for (const el of getClozeElements()) {
+      delete el.dataset.clozeOpen;
+      el.setAttribute("aria-pressed", "false");
+      el.setAttribute("aria-label", "点击显示遮挡关键词");
+    }
+  }, [getClozeElements]);
 
   const cueSteps = useMemo(
     () => (!isLegacy && card.depth === "interview_expression" ? parseCueSteps(card.knowledge) : null),
@@ -222,9 +283,6 @@ export default function KnowledgeCardStage({
   const progressPct = cardsCount > 0 ? Math.round(((currentIndex + 1) / cardsCount) * 100) : 0;
   const followupLayerOpen = followupLayerOpenForId === card.id;
   const confirmDelete = confirmDeleteForId === card.id;
-  const canToggleContinuous =
-    !isLegacy && card.depth === "interview_expression" && !!mainLayers && mainLayers.length >= 2;
-  const activeSpokenMode = canToggleContinuous ? spokenMode : "layered";
 
   const knownPreview = useMemo(() => previewCardRating(card, "known"), [card]);
   const uncertainPreview = useMemo(() => previewCardRating(card, "uncertain"), [card]);
@@ -535,36 +593,31 @@ export default function KnowledgeCardStage({
                       <span className="sig-num text-[11px] text-dim">约 {speakSeconds} 秒</span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
-                    {canToggleContinuous && (
-                      <div role="group" aria-label="口述显示方式" className="inline-flex rounded-md border border-border/70 p-0.5">
-                        <button
-                          type="button"
-                          aria-pressed={activeSpokenMode === "layered"}
-                          onClick={() => setSpokenMode("layered")}
-                          className={cn(
-                            "rounded px-2 py-0.5 text-[11px] transition-colors cursor-pointer",
-                            activeSpokenMode === "layered"
-                              ? "bg-secondary text-text font-medium"
-                              : "text-dim hover:text-text",
-                          )}
-                        >
-                          分段记忆
-                        </button>
-                        <button
-                          type="button"
-                          aria-pressed={activeSpokenMode === "continuous"}
-                          onClick={() => setSpokenMode("continuous")}
-                          className={cn(
-                            "rounded px-2 py-0.5 text-[11px] transition-colors cursor-pointer",
-                            activeSpokenMode === "continuous"
-                              ? "bg-secondary text-text font-medium"
-                              : "text-dim hover:text-text",
-                          )}
-                        >
-                          连贯口述
-                        </button>
-                      </div>
+                  <div className="flex items-center gap-1.5">
+                    {clozeActive && (
+                      <button
+                        type="button"
+                        onClick={resetAllCloze}
+                        className="rounded px-2 py-1 text-[11px] text-dim transition-colors hover:bg-secondary/60 hover:text-text cursor-pointer"
+                      >
+                        全部重遮
+                      </button>
+                    )}
+                    {clozeCount > 0 && (
+                      <Button
+                        type="button"
+                        variant={clozeActive ? "secondary" : "outline"}
+                        size="xs"
+                        aria-pressed={clozeActive}
+                        onClick={() => setClozeForCardId(clozeActive ? null : card.id)}
+                        className={cn(
+                          "gap-1 px-2 text-[11px]",
+                          clozeActive && "border border-primary/40 bg-primary/10 text-primary hover:bg-primary/15",
+                        )}
+                      >
+                        <Eraser size={12} />
+                        {clozeActive ? "退出挖空" : "挖空默背"}
+                      </Button>
                     )}
                     <Button
                       type="button"
@@ -580,30 +633,52 @@ export default function KnowledgeCardStage({
                   </div>
                 </div>
 
-                {activeSpokenMode === "continuous" ? (
-                  <CardMarkdown className="text-[15.5px] leading-[1.9] text-text">
-                    {continuousSpokenText}
-                  </CardMarkdown>
-                ) : mainLayers && mainLayers.length > 0 ? (
-                  <div className="space-y-4">
-                    {mainLayers.map((layer) => {
-                      const styles = layerRailStyles(layer.kind);
-                      return (
-                        <div
-                          key={`${layer.index}-${layer.label}`}
-                          className={cn("border-l-2 pl-4", styles.rail)}
-                        >
-                          <div className={cn("mb-1 sig-mono text-[11px] font-semibold", styles.kicker)}>
-                            {layer.index} {layer.label}
+                {clozeActive && (
+                  <p className="text-[11px] text-dim">
+                    已遮挡关键术语与加粗词，点击色块可逐个翻开或重新遮挡。
+                  </p>
+                )}
+
+                <div
+                  ref={answerBodyRef}
+                  className={cn(clozeActive && "kt-cloze-active")}
+                  onClick={(e) => {
+                    if (!clozeActive) return;
+                    const hit = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-cloze-target="true"]');
+                    if (hit && answerBodyRef.current?.contains(hit)) {
+                      toggleClozeElement(hit);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (!clozeActive || (e.key !== "Enter" && e.key !== " ")) return;
+                    const hit = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-cloze-target="true"]');
+                    if (hit && answerBodyRef.current?.contains(hit)) {
+                      e.preventDefault();
+                      toggleClozeElement(hit);
+                    }
+                  }}
+                >
+                  {mainLayers && mainLayers.length > 0 ? (
+                    <div className="space-y-4">
+                      {mainLayers.map((layer) => {
+                        const styles = layerRailStyles(layer.kind);
+                        return (
+                          <div
+                            key={`${layer.index}-${layer.label}`}
+                            className={cn("border-l-2 pl-4", styles.rail)}
+                          >
+                            <div className={cn("mb-1 sig-mono text-[11px] font-semibold", styles.kicker)}>
+                              {layer.index} {layer.label}
+                            </div>
+                            <CardMarkdown>{layer.content}</CardMarkdown>
                           </div>
-                          <CardMarkdown>{layer.content}</CardMarkdown>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : followupLayers.length === 0 ? (
-                  <CardMarkdown>{card.answer}</CardMarkdown>
-                ) : null}
+                        );
+                      })}
+                    </div>
+                  ) : followupLayers.length === 0 ? (
+                    <CardMarkdown>{card.answer}</CardMarkdown>
+                  ) : null}
+                </div>
 
                 {followupLayers.length > 0 && (
                   <div className="rounded-md border border-violet-500/20 bg-violet-500/[0.04]">

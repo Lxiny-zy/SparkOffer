@@ -231,9 +231,9 @@ test("Knowledge training depth modes, follow-up tutor, export, and clear dialog"
       title: "面试如何答 tmpfs 选型",
       question: "容器临时缓存你会怎么选挂载方式？",
       answer:
-        "**开场定调**：我会选 tmpfs，直接存内存且停即清空。\n" +
-        "**展开阐述**：相比 volume 落盘，它绕过 overlayfs 写层，读写更快也不会脏镜像层。\n" +
-        "**取舍与踩坑**：上线必须设 tmpfs-size 上限防止吃光内存。\n" +
+        "**开场定调**：我会选 `tmpfs`，直接存内存且停即清空。\n" +
+        "**展开阐述**：相比 `volume` 落盘，它绕过 `overlayfs` 写层，读写更快也不会脏镜像层。\n" +
+        "**取舍与踩坑**：上线必须设 `tmpfs-size` 上限防止吃光内存。\n" +
         "**追问预判**：面试官可能接着问：--tmpfs 和 --mount 区别？ → 后者能显式声明大小上限。",
       knowledge: "- 1. 先定调：临时用 tmpfs\n- 2. 讲原理：绕开写层\n- 3. 补避坑：设大小上限",
       example: "“线上我会用 `--mount type=tmpfs,target=/app/cache,tmpfs-size=100m` 显式锁死上限。”",
@@ -329,16 +329,22 @@ test("Knowledge training depth modes, follow-up tutor, export, and clear dialog"
   await expect(page.getByText("01 · 先定调", { exact: true })).toBeVisible();
   await expect(page.getByText("加分衔接句", { exact: true })).toBeVisible();
 
-  // Answer auto-collapses hints in test mode, reveals spoken layers, supports continuous spoken toggle, and keeps 追问预判 collapsed
+  // Answer auto-collapses hints in test mode, reveals spoken layers, supports 挖空默背 cloze recall, and keeps 追问预判 collapsed
   await page.getByRole("button", { name: "查看答案" }).click();
   await expect(page.getByText("3 步提词骨架", { exact: true })).toHaveCount(0);
   await expect(page.getByText("01 开场定调")).toBeVisible();
   await expect(page.getByText("--tmpfs 和 --mount 区别")).toHaveCount(0);
-  await page.getByRole("button", { name: "连贯口述" }).click();
-  await expect(page.getByText("01 开场定调")).toHaveCount(0);
-  await expect(page.getByText(/我会选 tmpfs，直接存内存且停即清空/)).toBeVisible();
-  await page.getByRole("button", { name: "分段记忆" }).click();
-  await expect(page.getByText("01 开场定调")).toBeVisible();
+
+  await page.getByRole("button", { name: "挖空默背" }).click();
+  const clozeTargets = page.locator('[data-cloze-target="true"]');
+  expect(await clozeTargets.count()).toBeGreaterThanOrEqual(4);
+  await clozeTargets.first().click();
+  await expect(clozeTargets.first()).toHaveAttribute("data-cloze-open", "true");
+  await page.getByRole("button", { name: "全部重遮" }).click();
+  await expect(clozeTargets.first()).not.toHaveAttribute("data-cloze-open", "true");
+  await page.getByRole("button", { name: "退出挖空" }).click();
+  await expect(clozeTargets).toHaveCount(0);
+
   await page.getByRole("button", { name: /二阶自测：面试官可能这样追问/ }).click();
   await expect(page.getByText(/--tmpfs 和 --mount 区别/)).toBeVisible();
 

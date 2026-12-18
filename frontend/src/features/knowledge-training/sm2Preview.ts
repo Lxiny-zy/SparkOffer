@@ -297,6 +297,25 @@ export function estimateSpeakSeconds(answer: string): number {
 }
 
 /**
+ * Counts maskable inline-code and bold keyword spans in the main answer body
+ * (excluding fenced code blocks, layer headers, and the optional follow-up section)
+ * so the 「挖空默背」 toggle is only shown when there is at least one target to hide.
+ */
+export function countClozeTargets(answer: string): number {
+  const withoutFollowup = answer.split(/\*\*追问预判\s*[:：]?\*\*/)[0] || answer;
+  const cleaned = withoutFollowup
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(LAYER_MARKER_RE, " ");
+  let count = 0;
+  const tokenRe = /\*\*(?:`[^`\n]+`|[^*\n])+\*\*|`[^`\n]+`/g;
+  while (tokenRe.exec(cleaned) !== null) {
+    count += 1;
+  }
+  return count;
+}
+
+/**
  * Parses structured card answers marked with **结论** / **机制** (or **推导**) /
  * **易错点** (or **边界**), even when inline in one paragraph.
  * Returns null when no layer markers exist so callers render raw Markdown verbatim.

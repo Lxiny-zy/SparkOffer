@@ -1392,7 +1392,7 @@ export default function KnowledgeTraining() {
         ref={scrollContainerRef}
         className="sig-workspace-scroll flex-1 min-h-0 overflow-y-auto px-4 py-5 md:px-6 md:py-7"
       >
-        <div className="mx-auto grid w-full max-w-[1116px] items-start gap-6 xl:grid-cols-[minmax(0,780px)_308px] xl:justify-center">
+        <div className="mx-auto grid w-full max-w-[1128px] items-start gap-6 xl:grid-cols-[minmax(0,780px)_320px] xl:justify-center">
         <section className="min-w-0 w-full">
           {error && (
             <div className="mb-4 flex items-start gap-2 rounded-md border border-red/30 bg-red/10 px-3 py-2 text-sm text-red">
@@ -1690,8 +1690,8 @@ export default function KnowledgeTraining() {
                       <Button
                         type="button"
                         variant="outline"
-                        size="sm"
-                        className="h-7 shrink-0 px-2 text-[11px]"
+                        size="xs"
+                        className="shrink-0 gap-1 px-2 text-[11px]"
                         onClick={() => handleExportMarkdown(stageCards)}
                       >
                         <Download size={12} />
@@ -1700,8 +1700,8 @@ export default function KnowledgeTraining() {
                       <Button
                         type="button"
                         variant="outline"
-                        size="sm"
-                        className="h-7 shrink-0 px-2 text-[11px]"
+                        size="xs"
+                        className="shrink-0 gap-1 px-2 text-[11px]"
                         onClick={() => handleExportAnki(stageCards)}
                       >
                         <Download size={12} />
@@ -1713,8 +1713,8 @@ export default function KnowledgeTraining() {
                     <Button
                       type="button"
                       variant="outline"
-                      size="sm"
-                      className="ml-auto h-7 shrink-0 border-red/35 px-2 text-[11px] text-red hover:border-red hover:bg-red/10"
+                      size="xs"
+                      className="ml-auto shrink-0 gap-1 border-red/35 px-2 text-[11px] text-red hover:border-red hover:bg-red/10"
                       onClick={() => setClearDialogOpen(true)}
                       disabled={generating || clearingCards}
                     >

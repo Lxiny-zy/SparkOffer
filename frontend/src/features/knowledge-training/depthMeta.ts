@@ -65,7 +65,7 @@ export const DEPTH_META: Record<KnowledgeTrainingDepth, DepthPresentationMeta> =
   interview_expression: {
     label: "面试表达",
     shortTag: "口述",
-    summary: "45–90 秒自然口述：横向 3 步提词 + 顺口回答 + 可切换连贯口述稿",
+    summary: "45–90 秒自然口述：横向 3 步提词 + 顺口回答 + 追问预判",
     pace: "45–90s / 张",
     badgeClass: "border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300",
     accentTextClass: "text-violet-700 dark:text-violet-300",
