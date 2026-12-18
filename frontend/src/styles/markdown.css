@@ -5,6 +5,8 @@
 .md-content {
   contain: content;
   word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .md-content p { margin: 0 0 10px; }
@@ -52,6 +54,7 @@
 .md-code-wrapper {
   position: relative;
   margin: 12px 0;
+  max-width: 100%;
 }
 
 .md-code-toolbar {
@@ -244,6 +247,7 @@
   font-weight: 600;
   border: 1px solid var(--md-table-border);
   color: var(--sig-fg);
+  white-space: nowrap;
 }
 .md-content td {
   padding: 6px 12px;
@@ -345,4 +349,18 @@
 .md-mermaid-body svg {
   max-width: 100%;
   height: auto;
+}
+
+@media (max-width: 639px) {
+  .md-content td {
+    min-width: 68px;
+  }
+  .md-content pre {
+    padding: 30px 12px 12px;
+    font-size: 12px;
+  }
+  .md-code-copy {
+    min-height: 28px;
+    padding: 3px 8px;
+  }
 }

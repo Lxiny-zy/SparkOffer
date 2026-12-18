@@ -167,7 +167,9 @@ export default function QAArena() {
   }, [messages]);
 
   useEffect(() => {
-    if (activeId) inputRef.current?.focus();
+    if (activeId && window.matchMedia?.("(min-width: 768px) and (hover: hover)").matches) {
+      inputRef.current?.focus();
+    }
   }, [activeId]);
 
   const { clear: clearDraft } = useDraftPersist({
@@ -295,7 +297,9 @@ export default function QAArena() {
       setIngesting(false);
       setSessionLoadError(null);
       setStreamError(null);
-      inputRef.current?.focus();
+      if (window.matchMedia?.("(min-width: 768px) and (hover: hover)").matches) {
+        inputRef.current?.focus();
+      }
     } catch (error: unknown) {
       if (!mountedRef.current || sessionLoadGenerationRef.current !== requestGeneration) return;
       switchReqRef.current = previousId;
@@ -859,7 +863,7 @@ export default function QAArena() {
       />
 
       <div className="sig-workspace-main flex-1 flex flex-col min-w-0 min-h-0">
-        <div className="sig-workspace-header px-3 py-2.5 md:px-4 border-b border-border flex items-center gap-2">
+        <div className="sig-workspace-header px-3 py-2.5 md:px-4 border-b border-border flex flex-nowrap items-center gap-2">
           <button
             type="button"
             onClick={() => setSidebarOpen(!sidebarOpen)}
@@ -873,7 +877,7 @@ export default function QAArena() {
             <h2 className="sig-workspace-title truncate">{activeSession?.title || "问答演练场"}</h2>
           </div>
           {activeId && (
-            <div className="sig-workspace-toolbar flex items-center gap-1 shrink-0">
+            <div className="sig-workspace-toolbar flex items-center gap-1 shrink-0 w-auto ml-auto justify-end">
               <Button
                 variant="ghost"
                 size="sm"
@@ -886,9 +890,10 @@ export default function QAArena() {
               <Button
                 variant="ghost"
                 size="icon"
-                className="sm:hidden h-8 w-8 text-dim"
+                className="sm:hidden h-9 w-9 text-dim"
                 onClick={() => void handleClearMessages()}
                 disabled={sessionLoading || isStreaming || messages.length === 0}
+                aria-label="清空消息"
                 title="清空消息"
               >
                 <Eraser className="w-4 h-4" />
@@ -906,9 +911,10 @@ export default function QAArena() {
               <Button
                 variant="outline"
                 size="icon"
-                className="sm:hidden h-8 w-8"
+                className="sm:hidden h-9 w-9"
                 onClick={() => void handleGenerateSummary()}
                 disabled={sessionLoading || isStreaming || isSummarizing || messages.length < 2}
+                aria-label="生成知识卡片"
                 title="生成知识卡片"
               >
                 {isSummarizing ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileText className="w-4 h-4" />}

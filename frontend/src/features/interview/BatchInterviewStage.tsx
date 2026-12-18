@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef } from "react";
-import { AlertTriangle, Check, Eye, Lightbulb, Loader2, Minus, RefreshCw, Star } from "lucide-react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AlertTriangle, Check, ChevronDown, ChevronUp, Eye, Lightbulb, Loader2, Minus, RefreshCw, Star } from "lucide-react";
 import { Markdown } from "../../components/ChatBubble";
 import { QuestionQualityNotice } from "../../components/QuestionQualityNotice";
 import { formatQuestionLabel } from "@/lib/question";
@@ -21,7 +21,7 @@ export function SaveIndicator({
   if (status === "idle") return null;
   if (status === "saving") {
     return (
-      <span className="text-[11px] text-dim flex items-center gap-1 whitespace-nowrap">
+      <span className="text-[11px] text-dim flex items-center gap-1 whitespace-nowrap shrink-0">
         <Loader2 size={11} className="animate-spin" />
         保存中
       </span>
@@ -30,7 +30,7 @@ export function SaveIndicator({
   if (status === "saved") {
     const title = lastSavedAt ? `保存于 ${new Date(lastSavedAt).toLocaleTimeString()}` : "";
     return (
-      <span className="text-[11px] text-green flex items-center gap-1 whitespace-nowrap" title={title}>
+      <span className="text-[11px] text-green flex items-center gap-1 whitespace-nowrap shrink-0" title={title}>
         <Check size={11} />
         已保存
       </span>
@@ -38,7 +38,7 @@ export function SaveIndicator({
   }
   return (
     <span
-      className="text-[11px] text-orange flex items-center gap-1 whitespace-nowrap"
+      className="text-[11px] text-orange flex items-center gap-1 whitespace-nowrap shrink-0"
       title="本地已缓存，云端连接恢复后会自动同步"
     >
       <AlertTriangle size={11} aria-hidden="true" /> 云端失败
@@ -109,21 +109,29 @@ export function BatchInterviewStage({
   onEndBatch,
   onRequestEndConfirm,
 }: BatchInterviewStageProps) {
+  const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [collapsedHints, setCollapsedHints] = useState<Record<string, boolean>>({});
   const currentQ = questions[currentIndex];
   const totalQ = questions.length;
   const answeredCount = questions.filter((q) => (answers[q.id] || "").trim().length > 0).length;
   const allAnswered = questions.length > 0 && answeredCount === questions.length;
 
   useEffect(() => {
-    textareaRef.current?.focus();
+    scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    if (window.matchMedia?.("(min-width: 768px) and (hover: hover)").matches) {
+      textareaRef.current?.focus();
+    }
   }, [currentIndex]);
 
   const autoResizeDrill = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    const cap = Math.round(window.innerHeight * 0.6);
+    const cap =
+      window.innerWidth < 768
+        ? Math.round(window.innerHeight * 0.38)
+        : Math.round(window.innerHeight * 0.6);
     if (el.scrollHeight > cap) {
       el.style.height = `${cap}px`;
       el.style.overflowY = "auto";
@@ -152,18 +160,18 @@ export function BatchInterviewStage({
 
   return (
     <div className="sig-page sig-workspace flex-1 flex flex-col h-full">
-      <div className="sig-workspace-header flex items-center justify-between px-3 py-2.5 md:px-6 md:py-3 border-b border-border/50 flex-wrap gap-2">
-        <div className="flex items-center gap-2 md:gap-3 flex-wrap min-w-0">
-          <Badge variant={modeBadge.variant as any}>{modeBadge.text}</Badge>
+      <div className="sig-workspace-header flex flex-nowrap items-center justify-between gap-2 px-3 py-2.5 md:px-6 md:py-3 border-b border-border/50">
+        <div className="flex-1 min-w-0 flex items-center gap-2 md:gap-3 flex-nowrap overflow-hidden">
+          <Badge variant={modeBadge.variant as any} className="shrink-0">{modeBadge.text}</Badge>
           {isJobPrep ? (
-            <span className="text-sm text-dim truncate">
+            <span className="text-sm text-dim truncate min-w-0">
               {company ? `${company} · ` : ""}
               {position || "目标岗位"}
             </span>
           ) : (
-            (topicName || topic) && <span className="text-sm text-dim truncate">{topicName || topic}</span>
+            (topicName || topic) && <span className="text-sm text-dim truncate min-w-0">{topicName || topic}</span>
           )}
-          <span className="text-[13px] text-dim whitespace-nowrap">
+          <span className="text-[13px] text-dim whitespace-nowrap shrink-0">
             {answeredCount}/{totalQ} 已答
           </span>
           <SaveIndicator status={saveStatus} lastSavedAt={lastSavedAt} />
@@ -179,7 +187,10 @@ export function BatchInterviewStage({
         </Button>
       </div>
 
-      <div className="sig-workspace-scroll flex-1 overflow-y-auto px-3 py-4 md:px-6 md:py-8 flex flex-col items-center gap-4 md:gap-5">
+      <div
+        ref={scrollRef}
+        className="sig-workspace-scroll flex-1 overflow-y-auto px-3 pt-4 pb-[max(2rem,calc(env(safe-area-inset-bottom,0px)+1.5rem))] md:px-6 md:py-8 flex flex-col items-center gap-4 md:gap-5"
+      >
         <div className="w-full max-w-[720px]">
           <QuestionQualityNotice quality={quality} />
         </div>
@@ -230,11 +241,11 @@ export function BatchInterviewStage({
                 </div>
                 <div className="flex flex-wrap items-center justify-center gap-3">
                   {onReturnToEdit && (
-                    <Button type="button" variant="outline" size="lg" onClick={() => onReturnToEdit()}>
+                    <Button type="button" variant="outline" size="lg" className="w-full sm:w-auto" onClick={() => onReturnToEdit()}>
                       返回检查 / 修改答案
                     </Button>
                   )}
-                  <Button type="button" variant="default" size="lg" className="px-10" onClick={onEndBatch}>
+                  <Button type="button" variant="default" size="lg" className="w-full sm:w-auto px-10" onClick={onEndBatch}>
                     提交评估
                   </Button>
                 </div>
@@ -294,7 +305,10 @@ export function BatchInterviewStage({
                 </span>
               </div>
               {totalQ > 1 && (
-                <nav aria-label="题目导航" className="flex flex-wrap items-center gap-1.5">
+                <nav
+                  aria-label="题目导航"
+                  className="flex flex-nowrap items-center overflow-x-auto py-0.5 -mx-1 px-1 gap-1.5 md:flex-wrap md:overflow-visible md:mx-0 md:px-0"
+                >
                   {questions.map((q, idx) => {
                     const isCurrent = idx === currentIndex;
                     const isAnswered = (answers[q.id] || "").trim().length > 0;
@@ -305,7 +319,7 @@ export function BatchInterviewStage({
                         aria-current={isCurrent ? "step" : undefined}
                         aria-label={`第 ${idx + 1} 题（${isCurrent ? "当前" : isAnswered ? "已作答" : "未作答"}）`}
                         onClick={() => onSelectQuestion?.(idx)}
-                        className={`sig-num px-2 py-0.5 text-[11px] rounded border transition-colors cursor-pointer ${
+                        className={`sig-num shrink-0 min-h-[34px] min-w-[38px] md:min-h-0 md:min-w-0 px-2.5 md:px-2 py-1 md:py-0.5 text-xs md:text-[11px] rounded border transition-colors cursor-pointer ${
                           isCurrent
                             ? "border-primary bg-primary text-primary-foreground font-semibold"
                             : isAnswered
@@ -384,6 +398,8 @@ export function BatchInterviewStage({
             {(() => {
               const hintState: HintState = hints[currentQ.id] || { stage: "none" };
               const content = hintState.stage === "full" ? hintState.full : hintState.hint;
+              const hintCollapseKey = `${currentQ.id}:${hintState.stage}`;
+              const isHintCollapsed = !!collapsedHints[hintCollapseKey];
               return (
                 <div className="w-full max-w-[720px] flex flex-col gap-2">
                   <div className="flex items-center gap-2">
@@ -416,20 +432,45 @@ export function BatchInterviewStage({
                           : "bg-primary/8 border border-primary/20"
                       }`}
                     >
-                      <div className="flex items-center gap-1.5 text-xs font-semibold mb-1.5 opacity-70">
-                        {hintState.stage === "hint" ? (
-                          <>
-                            <Lightbulb size={12} /> 提示
-                          </>
-                        ) : (
-                          <>
-                            <Eye size={12} /> 参考答案
-                          </>
-                        )}
+                      <div className={`flex items-center justify-between gap-2 text-xs font-semibold ${isHintCollapsed ? "" : "mb-1.5"}`}>
+                        <span className="flex items-center gap-1.5 opacity-70">
+                          {hintState.stage === "hint" ? (
+                            <>
+                              <Lightbulb size={12} /> 提示
+                            </>
+                          ) : (
+                            <>
+                              <Eye size={12} /> 参考答案
+                            </>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          aria-expanded={!isHintCollapsed}
+                          onClick={() =>
+                            setCollapsedHints((prev) => ({
+                              ...prev,
+                              [hintCollapseKey]: !prev[hintCollapseKey],
+                            }))
+                          }
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-normal text-dim hover:bg-secondary/60 hover:text-text transition-colors cursor-pointer"
+                        >
+                          {isHintCollapsed ? (
+                            <>
+                              展开 <ChevronDown size={13} />
+                            </>
+                          ) : (
+                            <>
+                              收起 <ChevronUp size={13} />
+                            </>
+                          )}
+                        </button>
                       </div>
-                      <div className="md-content">
-                        <Markdown>{content}</Markdown>
-                      </div>
+                      {!isHintCollapsed && (
+                        <div className="md-content">
+                          <Markdown>{content}</Markdown>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -440,7 +481,7 @@ export function BatchInterviewStage({
               <div className="flex-1 relative">
                 <textarea
                   ref={textareaRef}
-                  className="sig-textarea w-full min-h-[100px] md:min-h-[80px] text-[15px] md:text-sm resize-none"
+                  className="sig-textarea w-full min-h-[100px] md:min-h-[80px] text-base md:text-sm resize-none"
                   value={drillInput}
                   onChange={(e) => onDrillInputChange(e.target.value)}
                   onKeyDown={handleKeyDown}
@@ -448,31 +489,31 @@ export function BatchInterviewStage({
                   rows={3}
                 />
               </div>
-              <div className="flex items-center justify-between sm:justify-end gap-3">
-                <Button variant="ghost" size="sm" onClick={onSkip} className="text-[13px]">
-                  跳过
-                </Button>
-                <Button
-                  variant="default"
-                  className="px-6 py-3 md:px-7 md:py-3.5 text-[14px] md:text-[15px] flex-1 sm:flex-none"
-                  disabled={!drillInput.trim()}
-                  onClick={onSubmitAnswer}
-                >
-                  {currentIndex < totalQ - 1 ? "下一题" : "完成"}
-                </Button>
+              <div className="flex items-center gap-2 sm:gap-3">
+                {currentIndex > 0 && (
+                  <button
+                    type="button"
+                    className="shrink-0 py-1.5 pr-1 text-dim text-[13px] hover:text-text transition-colors cursor-pointer"
+                    onClick={onPrev}
+                  >
+                    ← 上一题
+                  </button>
+                )}
+                <div className="ml-auto flex flex-1 sm:flex-none items-center justify-end gap-2 sm:gap-3">
+                  <Button variant="ghost" size="sm" onClick={onSkip} className="shrink-0 text-[13px]">
+                    跳过
+                  </Button>
+                  <Button
+                    variant="default"
+                    className="px-6 py-3 md:px-7 md:py-3.5 text-[14px] md:text-[15px] flex-1 sm:flex-none"
+                    disabled={!drillInput.trim()}
+                    onClick={onSubmitAnswer}
+                  >
+                    {currentIndex < totalQ - 1 ? "下一题" : "完成"}
+                  </Button>
+                </div>
               </div>
             </div>
-
-            {currentIndex > 0 && (
-              <div className="w-full max-w-[720px]">
-                <button
-                  className="py-1.5 text-dim text-[13px] hover:text-text transition-colors cursor-pointer"
-                  onClick={onPrev}
-                >
-                  ← 上一题
-                </button>
-              </div>
-            )}
           </>
         ) : null}
       </div>

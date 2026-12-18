@@ -559,7 +559,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div className="space-y-1.5"><Label htmlFor="target-date" className="text-xs">面试日期（可选）</Label><Input id="target-date" type="date" value={interviewDate} onChange={(event) => setInterviewDate(event.target.value)} /></div>
+        <div className="space-y-1.5 min-w-0"><Label htmlFor="target-date" className="text-xs">面试日期（可选）</Label><Input id="target-date" type="date" className="min-w-0 max-w-full" value={interviewDate} onChange={(event) => setInterviewDate(event.target.value)} /></div>
         <div className="space-y-1.5">
           <Label htmlFor="target-budget" className="text-xs">每日预算（分钟）</Label>
           <Input
@@ -581,7 +581,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
       <div className="space-y-1.5">
         <Label htmlFor="target-jd" className="text-xs">岗位 JD</Label>
         <Textarea
-          id="target-jd" maxLength={200000} className="min-h-[200px] resize-y"
+          id="target-jd" maxLength={200000} className="min-h-[150px] sm:min-h-[200px] resize-y"
           placeholder="粘贴完整 JD。内容越完整，问题预测和岗位匹配分析越准。"
           value={jdText}
           onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setJdText(e.target.value)}
@@ -605,7 +605,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                 {loadingResume ? "检查中" : resumeFile ? "已可用" : "未上传简历"}
               </Badge>
             </div>
-            <div className="text-[13px] text-dim leading-relaxed">
+            <div className="text-[13px] text-dim leading-relaxed break-words [overflow-wrap:anywhere]">
               {resumeFile
                 ? `已检测到简历：${resumeFile.filename}。开启后，问题会直接对照你的项目和岗位要求。`
                 : "当前没有可用简历。你仍然可以只基于 JD 做岗位拆解和定向训练。"}
@@ -661,7 +661,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
         {preview && (
           <div className="space-y-6 animate-fade-in mb-6">
             <Card>
-              <CardContent className="p-5 md:p-6">
+              <CardContent className="p-4 md:p-6">
                 <div className="flex items-start justify-between gap-4 flex-wrap mb-4">
                   <div>
                     <div className="flex items-center gap-2 mb-2">
@@ -700,9 +700,9 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                             className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-border bg-secondary/40 px-3.5 py-2.5"
                           >
                             <div className="min-w-0 flex-1">
-                              <div className="text-sm font-medium leading-snug">{item.requirement}</div>
+                              <div className="text-sm font-medium leading-snug break-words">{item.requirement}</div>
                               {item.evidence && (
-                                <div className="text-xs text-dim leading-relaxed mt-0.5">{item.evidence}</div>
+                                <div className="text-xs text-dim leading-relaxed mt-0.5 break-words">{item.evidence}</div>
                               )}
                             </div>
                             <Badge variant={meta.variant} className="shrink-0">
@@ -719,7 +719,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <Card>
-                <CardContent className="p-5 md:p-6">
+                <CardContent className="p-4 md:p-6">
                   <div className="flex items-center gap-2 mb-4">
                     <Target size={17} className="text-primary" />
                     <span className="font-semibold">核心考察点</span>
@@ -739,7 +739,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
               </Card>
 
               <Card>
-                <CardContent className="p-5 md:p-6">
+                <CardContent className="p-4 md:p-6">
                   <div className="flex items-center gap-2 mb-4">
                     <ShieldAlert size={17} className="text-red" />
                     <span className="font-semibold">面试前优先补强</span>
@@ -768,7 +768,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                                 type="button"
                                 variant="outline"
                                 size="sm"
-                                className="h-7 px-2.5 text-xs gap-1"
+                                className="h-9 md:h-7 px-3 md:px-2.5 text-xs gap-1"
                                 onClick={handleOpenRewriteCoach}
                               >
                                 <MessageSquareText size={12} />
@@ -794,7 +794,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                                 type="button"
                                 variant="outline"
                                 size="sm"
-                                className="h-7 px-2.5 text-xs gap-1"
+                                className="h-9 md:h-7 px-3 md:px-2.5 text-xs gap-1"
                                 onClick={handleOpenGrillCoach}
                               >
                                 <MessageSquareText size={12} />
@@ -821,7 +821,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                                   type="button"
                                   variant="outline"
                                   size="sm"
-                                  className="h-7 px-2.5 text-xs"
+                                  className="h-9 md:h-7 px-3 md:px-2.5 text-xs"
                                   onClick={() =>
                                     navigate(
                                       `/training?mode=topic_drill${matchedTopic ? `&topic=${encodeURIComponent(matchedTopic)}` : ""}`,
@@ -835,7 +835,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
                                   type="button"
                                   variant="ghost"
                                   size="sm"
-                                  className="h-7 px-2.5 text-xs"
+                                  className="h-9 md:h-7 px-3 md:px-2.5 text-xs"
                                   onClick={() =>
                                     navigate(
                                       `/knowledge-training?${
@@ -879,7 +879,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
 
             {(preview.resume_alignment?.matching_evidence?.length > 0 || preview.resume_alignment?.recommended_stories?.length > 0) && (
               <Card>
-                <CardContent className="p-5 md:p-6">
+                <CardContent className="p-4 md:p-6">
                   <div className="flex items-center gap-2 mb-4">
                     <FileText size={17} className="text-green" />
                     <span className="font-semibold">简历对位建议</span>
@@ -912,7 +912,7 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
             )}
 
             <Card>
-              <CardContent className="p-5 md:p-6">
+              <CardContent className="p-4 md:p-6">
                 <div className="flex items-center gap-2 mb-4">
                   <Sparkles size={17} className="text-primary" />
                   <span className="font-semibold">高概率提问方向</span>
@@ -969,22 +969,11 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
           </Card>
         )}
 
-        <div className="job-editor-actions">
-          <Button variant="outline" disabled={!canSave} onClick={handleSave}>
-            {saving ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}保存岗位
-          </Button>
-          <Button variant="outline" disabled={!canPreview} onClick={handlePreview}>
-            {previewing ? <Loader2 size={16} className="animate-spin" /> : <Sparkles size={16} />}{preview ? "重新分析" : "分析岗位"}
-          </Button>
-          <Button disabled={!canStart} onClick={handleStart}>
-            {starting ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}开始定向训练
-          </Button>
-        </div>
         {(previewing || starting) && <p role="status" className="text-sm text-dim mt-3 break-words">{previewing ? previewProgress || "正在分析岗位..." : startProgress || "正在准备训练..."}</p>}
         {runId && starting && (
           <div className="mt-3 text-xs text-dim flex flex-wrap items-center justify-between gap-3">
             <span>训练已登记，离开页面后仍会继续准备。</span>
-            <Button type="button" size="sm" variant="outline" onClick={() => navigate("/workspace")}>
+            <Button type="button" size="sm" variant="outline" className="min-h-9 md:min-h-8" onClick={() => navigate("/workspace")}>
               去工作台查看结果
             </Button>
           </div>
@@ -1012,6 +1001,18 @@ export default function JobPrep({ initialTarget, onSaved }: { initialTarget?: Jo
             )}
           </div>
         )}
+
+        <div className="job-editor-actions">
+          <Button variant="outline" disabled={!canSave} onClick={handleSave}>
+            {saving ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}保存岗位
+          </Button>
+          <Button variant="outline" disabled={!canPreview} onClick={handlePreview}>
+            {previewing ? <Loader2 size={16} className="animate-spin" /> : <Sparkles size={16} />}{preview ? "重新分析" : "分析岗位"}
+          </Button>
+          <Button disabled={!canStart} onClick={handleStart}>
+            {starting ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}开始定向训练
+          </Button>
+        </div>
         {savedTarget?.recent_sessions && savedTarget.recent_sessions.length > 0 && <section className="mt-8 border-t border-border pt-5">
           <h3 className="text-base font-semibold mb-3">关联训练</h3>
           {savedTarget.recent_sessions.map((session) => <button key={session.session_id} className="workspace-session-row w-full text-left" onClick={() => navigate(`/${session.status === "completed" ? "review" : "interview"}/${session.session_id}`)}>

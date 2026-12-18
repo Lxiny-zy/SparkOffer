@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ScoreHistoryEntry } from "../../types/api";
 
 const WEEKS = 52;
@@ -29,6 +29,17 @@ interface LearningHeatmapProps {
 }
 
 export default function LearningHeatmap({ history }: LearningHeatmapProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [activeCell, setActiveCell] = useState<CellData | null>(null);
+  const hasHistory = Boolean(history && history.length > 0);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollLeft = el.scrollWidth;
+    }
+  }, [hasHistory]);
+
   const { grid, months } = useMemo(() => {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -90,7 +101,7 @@ export default function LearningHeatmap({ history }: LearningHeatmapProps) {
 
   return (
     <div>
-      <div className="overflow-x-auto pb-1 sig-workspace-scroll">
+      <div ref={scrollRef} className="overflow-x-auto pb-1 sig-workspace-scroll">
         <div className="flex items-stretch gap-1.5 min-w-[660px] w-full">
           <div className="flex flex-col shrink-0 pt-6">
             <div className="flex-1 grid grid-rows-7 gap-[3px]">
@@ -132,7 +143,10 @@ export default function LearningHeatmap({ history }: LearningHeatmapProps) {
                     return (
                       <div
                         key={d}
-                        className="aspect-square w-full min-w-[10px] rounded-[2px] transition-colors group relative"
+                        onClick={() => cell.count >= 0 && setActiveCell(cell)}
+                        className={`aspect-square w-full min-w-[10px] rounded-[2px] transition-colors group relative ${
+                          cell.count >= 0 ? "cursor-pointer" : ""
+                        } ${activeCell?.date === cell.date ? "ring-1 ring-primary" : ""}`}
                         style={{
                           backgroundColor: cell.count < 0 ? "transparent" : getColor(cell.count),
                           opacity: cell.count < 0 ? 0.2 : 1,
@@ -159,16 +173,31 @@ export default function LearningHeatmap({ history }: LearningHeatmapProps) {
           </div>
         </div>
       </div>
-      <div className="flex items-center gap-1.5 mt-2 text-[10px] text-dim justify-end">
-        <span>少</span>
-        {[0, 1, 2, 3].map((level) => (
-          <div
-            key={level}
-            className="w-[11px] h-[11px] rounded-[2px]"
-            style={{ backgroundColor: getColor(level) }}
-          />
-        ))}
-        <span>多</span>
+      <div className="flex items-center justify-between gap-2 mt-2 text-[10px] text-dim">
+        <div className="min-w-0 truncate">
+          {activeCell ? (
+            <span>
+              <span className="font-mono font-medium text-foreground">{activeCell.date}</span>
+              {" · "}
+              {activeCell.count > 0
+                ? `${activeCell.count} 次训练${activeCell.avgScore != null ? ` · 均分 ${activeCell.avgScore}` : ""}`
+                : "无训练"}
+            </span>
+          ) : (
+            <span className="md:hidden">点击方格查看当日明细</span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <span>少</span>
+          {[0, 1, 2, 3].map((level) => (
+            <div
+              key={level}
+              className="w-[11px] h-[11px] rounded-[2px]"
+              style={{ backgroundColor: getColor(level) }}
+            />
+          ))}
+          <span>多</span>
+        </div>
       </div>
     </div>
   );

@@ -290,7 +290,7 @@ function ShowroomOverview({
   const navigate = useNavigate();
 
   return (
-    <div className="max-w-[1160px] mx-auto px-5 sm:px-8 py-8 md:py-12 space-y-10">
+    <div className="max-w-[1160px] mx-auto px-4 sm:px-8 py-6 sm:py-8 md:py-12 space-y-8 sm:space-y-10">
       {/* Hero Banner */}
       <section className="border border-[color:var(--sig-line-2)] rounded-[6px] bg-[color:var(--sig-surface)] p-6 md:p-9 relative overflow-hidden">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -743,7 +743,7 @@ export default function DemoShowroom() {
                 />
                 READ-ONLY SNAPSHOT
               </div>
-              <p className="mt-1 text-[11px] leading-snug text-[color:var(--sig-dim)]">
+              <p className="hidden sm:block mt-1 text-[11px] leading-snug text-[color:var(--sig-dim)]">
                 脱敏静态数据演示，不发送网络请求、不消耗模型额度。
               </p>
             </div>
@@ -919,56 +919,6 @@ export default function DemoShowroom() {
           </div>
         </div>
 
-        {/* Active 90-second Role Tour quick-step bar */}
-        {activeTour && currentRoom && (
-          <div
-            aria-label="岗位 90 秒速览路线进度条"
-            className="border-b bg-[color:var(--sig-surface-2)] px-5 sm:px-8 py-2.5 shrink-0 z-10"
-            style={{ borderColor: "var(--sig-line)" }}
-          >
-            <div className="max-w-[1160px] mx-auto flex flex-wrap items-center justify-between gap-2.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="sig-badge sig-badge-accent sig-mono text-[10.5px]">
-                  <Sparkles size={11} aria-hidden="true" />
-                  {activeTour.shortRole}
-                </span>
-                {activeTour.steps.map((step, idx) => {
-                  const active = normalizedPath === step.path;
-                  return (
-                    <span key={step.path} className="inline-flex items-center gap-1.5">
-                      {idx > 0 && (
-                        <span className="sig-mono text-[11px] text-[color:var(--sig-faint)]">
-                          →
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => navigate(step.path)}
-                        aria-current={active ? "step" : undefined}
-                        className={cn(
-                          "sig-mono text-[11.5px] px-2.5 py-1 rounded-[4px] border transition-colors cursor-pointer",
-                          active
-                            ? "border-[color:var(--sig-accent)] bg-[color:color-mix(in_srgb,var(--sig-accent)_12%,transparent)] text-[color:var(--sig-accent)] font-semibold"
-                            : "border-[color:var(--sig-line-2)] text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)]",
-                        )}
-                      >
-                        {idx + 1}/3 · {step.label}
-                      </button>
-                    </span>
-                  );
-                })}
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveTourId(null)}
-                className="sig-mono text-[11px] text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)] cursor-pointer"
-              >
-                退出速览条
-              </button>
-            </div>
-          </div>
-        )}
-
         {/* Subtle blueprint grid backdrop */}
         <div className="hidden md:block sticky top-0 left-0 h-0 w-full z-0 pointer-events-none">
           <div className="absolute top-0 left-0 right-0 h-screen overflow-hidden">
@@ -981,6 +931,56 @@ export default function DemoShowroom() {
           ref={mainScrollRef}
           className="sig-app-content relative z-[1] flex-1 overflow-y-auto flex flex-col min-h-0"
         >
+          {/* Active 90-second Role Tour quick-step bar (scrolls away on mobile, sticky on md:+) */}
+          {activeTour && currentRoom && (
+            <div
+              aria-label="岗位 90 秒速览路线进度条"
+              className="border-b bg-[color:var(--sig-surface-2)] px-4 sm:px-8 py-1.5 md:py-2.5 shrink-0 md:sticky md:top-0 md:z-10"
+              style={{ borderColor: "var(--sig-line)" }}
+            >
+              <div className="max-w-[1160px] mx-auto flex flex-nowrap md:flex-wrap items-center justify-between gap-2 overflow-x-auto md:overflow-visible sig-workspace-scroll">
+                <div className="flex flex-nowrap md:flex-wrap items-center gap-1.5 md:gap-2 shrink-0 md:shrink">
+                  <span className="sig-badge sig-badge-accent sig-mono text-[10.5px] shrink-0 whitespace-nowrap">
+                    <Sparkles size={11} aria-hidden="true" />
+                    {activeTour.shortRole}
+                  </span>
+                  {activeTour.steps.map((step, idx) => {
+                    const active = normalizedPath === step.path;
+                    return (
+                      <span key={step.path} className="inline-flex items-center gap-1.5 shrink-0">
+                        {idx > 0 && (
+                          <span className="sig-mono text-[11px] text-[color:var(--sig-faint)]">
+                            →
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => navigate(step.path)}
+                          aria-current={active ? "step" : undefined}
+                          className={cn(
+                            "sig-mono text-[11.5px] px-2.5 py-1 rounded-[4px] border transition-colors cursor-pointer whitespace-nowrap",
+                            active
+                              ? "border-[color:var(--sig-accent)] bg-[color:color-mix(in_srgb,var(--sig-accent)_12%,transparent)] text-[color:var(--sig-accent)] font-semibold"
+                              : "border-[color:var(--sig-line-2)] text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)]",
+                          )}
+                        >
+                          {idx + 1}/3 · {step.label}
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTourId(null)}
+                  className="sig-mono text-[11px] text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)] cursor-pointer shrink-0 whitespace-nowrap pl-2"
+                >
+                  退出速览条
+                </button>
+              </div>
+            </div>
+          )}
+
           <div key={normalizedPath} className="sig-page-enter flex-1">
             <Suspense fallback={<RoomLoadingFallback />}>
               {renderActiveView()}
@@ -991,7 +991,7 @@ export default function DemoShowroom() {
           {currentRoom && (
             <section
               aria-label="后端源码与自动化契约核验锚点"
-              className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-4 shrink-0"
+              className="w-full max-w-[1160px] mx-auto px-4 sm:px-8 pt-4 shrink-0"
             >
               <div className="rounded-[6px] border border-[color:var(--sig-line-2)] bg-[color:var(--sig-surface)] p-4 sm:p-5 space-y-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[color:var(--sig-line)]">
@@ -1017,7 +1017,7 @@ export default function DemoShowroom() {
                       {currentRoom.backendModules.map((mod) => (
                         <code
                           key={mod}
-                          className="sig-badge sig-mono text-[11px] bg-[color:var(--sig-bg)] text-[color:var(--sig-fg)]"
+                          className="sig-badge sig-mono text-[11px] bg-[color:var(--sig-bg)] text-[color:var(--sig-fg)] break-all"
                         >
                           {mod}
                         </code>
@@ -1034,7 +1034,7 @@ export default function DemoShowroom() {
                       {currentRoom.contractTests.map((testPath) => (
                         <code
                           key={testPath}
-                          className="sig-badge sig-badge-accent sig-mono text-[11px]"
+                          className="sig-badge sig-badge-accent sig-mono text-[11px] break-all"
                         >
                           {testPath}
                         </code>
@@ -1050,16 +1050,16 @@ export default function DemoShowroom() {
           {currentRoom && (
             <footer
               aria-label="展台巡览切换"
-              className="border-t bg-[color:var(--sig-surface)] px-5 sm:px-8 py-4 mt-6 shrink-0"
+              className="border-t bg-[color:var(--sig-surface)] px-4 sm:px-8 py-4 mt-6 shrink-0"
               style={{ borderColor: "var(--sig-line)" }}
             >
               <div className="max-w-[1160px] mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 w-full sm:w-auto">
                   {prevRoom ? (
                     <button
                       type="button"
                       onClick={() => navigate(prevRoom.path)}
-                      className="sig-btn sig-mono text-[12px] cursor-pointer"
+                      className="sig-btn sig-mono text-[12px] w-full sm:w-auto justify-center cursor-pointer"
                     >
                       <ArrowLeft size={13} aria-hidden="true" />
                       {prevRoom.index} · {prevRoom.shortLabel}
@@ -1068,7 +1068,7 @@ export default function DemoShowroom() {
                     <button
                       type="button"
                       onClick={() => navigate("/demo")}
-                      className="sig-btn sig-mono text-[12px] cursor-pointer"
+                      className="sig-btn sig-mono text-[12px] w-full sm:w-auto justify-center cursor-pointer"
                     >
                       <ArrowLeft size={13} aria-hidden="true" />
                       返回展厅总览
@@ -1076,19 +1076,19 @@ export default function DemoShowroom() {
                   )}
                 </div>
 
-                <div className="sig-mono text-[11px] text-[color:var(--sig-dim)]">
+                <div className="sig-mono text-[11px] text-[color:var(--sig-dim)] text-center sm:text-left">
                   ROOM {currentRoom.index} / 06 ·{" "}
                   <Link to="/demo" className="underline underline-offset-4 hover:text-[color:var(--sig-fg)]">
                     全部展台目录
                   </Link>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 w-full sm:w-auto">
                   {nextRoom ? (
                     <button
                       type="button"
                       onClick={() => navigate(nextRoom.path)}
-                      className="sig-btn sig-btn-accent sig-mono text-[12px] cursor-pointer"
+                      className="sig-btn sig-btn-accent sig-mono text-[12px] w-full sm:w-auto justify-center cursor-pointer"
                     >
                       下一展台：{nextRoom.index} · {nextRoom.shortLabel}
                       <ArrowRight size={13} aria-hidden="true" />
@@ -1097,7 +1097,7 @@ export default function DemoShowroom() {
                     <button
                       type="button"
                       onClick={() => navigate(isAuthenticated ? currentRoom.realPath : "/login")}
-                      className="sig-btn sig-btn-accent sig-mono text-[12px] cursor-pointer"
+                      className="sig-btn sig-btn-accent sig-mono text-[12px] w-full sm:w-auto justify-center cursor-pointer"
                     >
                       {isAuthenticated ? "巡览完毕 · 进入真实对应页面" : "巡览完毕 · 登录真实系统"}
                       <ArrowRight size={13} aria-hidden="true" />

@@ -307,12 +307,12 @@ export default function Home() {
                       {busy === task.id && Object.keys(stages).length > 0 && <details className="mt-3 text-xs text-dim"><summary className="cursor-pointer">查看准备进度</summary><div className="mt-2"><PipelineTimeline stages={stages} totalHighlight={false} /></div></details>}
                       {task.status === "generating" && busy !== task.id && <p role="status">正在另一处准备训练，状态会自动更新。</p>}
                       {readyTask?.id === task.id && <div className="mt-3 space-y-3"><p role="status">训练已准备好，可以开始作答。</p><QuestionQualityNotice quality={readyTask.result.quality} />
-                        <Button size="sm" disabled={!!busy} onClick={() => navigate(`/interview/${readyTask.result.session_id}`)}><Play size={14} />进入本次训练</Button></div>}
+                        <Button size="sm" className="min-h-9 md:min-h-8" disabled={!!busy} onClick={() => navigate(`/interview/${readyTask.result.session_id}`)}><Play size={14} />进入本次训练</Button></div>}
                       <div className="workspace-task-actions">
-                        {task.status !== "skipped" && readyTask?.id !== task.id && <Button size="sm" variant="outline" disabled={!!busy || loading || task.status === "generating"} onClick={() => void openTask(task)}>
+                        {task.status !== "skipped" && readyTask?.id !== task.id && <Button size="sm" variant="outline" className="min-h-9 md:min-h-8" disabled={!!busy || loading || task.status === "generating"} onClick={() => void openTask(task)}>
                           {task.status === "completed" ? <FileText size={14} /> : <Play size={14} />}{task.status === "completed" ? "查看复盘" : task.status === "in_progress" ? "继续训练" : task.status === "generating" ? "生成中" : "开始训练"}
                         </Button>}
-                        {(task.status === "planned" || task.status === "skipped") && <Button size="icon" variant="ghost" aria-label={`${task.status === "skipped" ? "恢复" : "跳过"}${task.title}`} title={task.status === "skipped" ? "恢复任务" : "跳过任务"} disabled={!!busy} onClick={() => void act(task.id, () => updateTask(task.id, task.status === "skipped" ? "planned" : "skipped"))}>{task.status === "skipped" ? <RotateCcw size={15} /> : <SkipForward size={15} />}</Button>}
+                        {(task.status === "planned" || task.status === "skipped") && <Button size="icon" variant="ghost" className="min-h-9 min-w-9 md:min-h-8 md:min-w-8" aria-label={`${task.status === "skipped" ? "恢复" : "跳过"}${task.title}`} title={task.status === "skipped" ? "恢复任务" : "跳过任务"} disabled={!!busy} onClick={() => void act(task.id, () => updateTask(task.id, task.status === "skipped" ? "planned" : "skipped"))}>{task.status === "skipped" ? <RotateCcw size={15} /> : <SkipForward size={15} />}</Button>}
                       </div>
                     </div>
                   </article>)}

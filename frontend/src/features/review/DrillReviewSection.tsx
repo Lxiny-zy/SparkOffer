@@ -230,7 +230,7 @@ export function DrillReviewSection({
                         <Button
                           variant="ghost"
                           size="sm"
-                          className="text-primary"
+                          className="min-h-9 md:min-h-8 text-primary"
                           onClick={() => void handleRefAnswer(q.id, q.question)}
                           disabled={refLoading[q.id]}
                         >
@@ -241,7 +241,7 @@ export function DrillReviewSection({
                       <Button
                         variant="ghost"
                         size="sm"
-                        className={favorited[q.id] ? "text-orange" : "text-dim"}
+                        className={`min-h-9 md:min-h-8 ${favorited[q.id] ? "text-orange" : "text-dim"}`}
                         onClick={() => void handleFavorite(q, s)}
                         disabled={favLoading[q.id] || favorited[q.id]}
                       >
@@ -259,7 +259,7 @@ export function DrillReviewSection({
                           <Button
                             variant="ghost"
                             size="sm"
-                            className="text-dim h-6 px-2 text-xs"
+                            className="text-dim h-8 md:h-6 px-2.5 md:px-2 text-xs"
                             onClick={() => void handleRefAnswer(q.id, q.question, true)}
                             disabled={refLoading[q.id]}
                           >

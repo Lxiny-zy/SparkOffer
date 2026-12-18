@@ -78,7 +78,7 @@ export function ArenaComposer({
                 <button
                   type="button"
                   onClick={() => onRemoveAttachment(i)}
-                  className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded bg-bg border border-border flex items-center justify-center text-dim hover:text-destructive shadow-sm"
+                  className="absolute -top-2 -right-2 w-6 h-6 rounded bg-bg border border-border flex items-center justify-center text-dim hover:text-destructive shadow-sm"
                   aria-label={`移除附件 ${i + 1}`}
                   title="移除"
                 >
@@ -113,9 +113,9 @@ export function ArenaComposer({
           </Button>
           <textarea
             ref={inputRef}
-            className="sig-textarea flex-1 text-[15px] md:text-sm min-h-[44px]"
+            className="sig-textarea flex-1 text-base md:text-sm min-h-[44px] py-2.5 leading-snug"
             rows={1}
-            placeholder="输入你的问题，或上传/粘贴图片... (Enter 发送)"
+            placeholder="输入问题，支持上传图片…"
             value={input}
             onChange={(e) => onInputChange(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -196,34 +196,35 @@ export function ArenaSummaryDrawer({
         className="w-full max-w-2xl bg-bg h-full overflow-y-auto shadow-2xl animate-slide-in-right flex flex-col border-l border-border"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-3 sm:px-5 py-3 sm:py-4 border-b border-border flex items-center justify-between gap-2 sticky top-0 bg-bg z-10">
-          <h3 className="font-medium text-base">知识卡片预览</h3>
+        <div className="px-3.5 sm:px-5 py-3 sm:py-4 border-b border-border flex items-center justify-between gap-2 sticky top-0 bg-bg z-10">
+          <h3 className="font-medium text-base truncate min-w-0">知识卡片预览</h3>
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
             <Button
               variant="outline"
               size="sm"
-              className="gap-1 h-9 px-2 sm:h-8 sm:px-3 text-[0px] sm:text-xs"
+              className="gap-1 h-9 w-9 px-0 sm:h-8 sm:w-auto sm:px-3 text-xs"
               onClick={onIngestKnowledge}
               disabled={sessionLoading || ingesting || !!ingestResult?.ok}
               aria-label="收录到知识库"
               title="把卡片中确定的知识清洗后收录进知识库，供今后出题检索（自我进化）"
             >
               {ingesting ? <Loader2 className="w-4 h-4 animate-spin" /> : <BookPlus className="w-4 h-4" />}
-              {ingestResult?.ok ? "已收录" : "收录进知识库"}
+              <span className="hidden sm:inline">{ingestResult?.ok ? "已收录" : "收录进知识库"}</span>
             </Button>
             <Button
               variant="outline"
               size="sm"
-              className="gap-1 h-9 px-2 sm:h-8 sm:px-3 text-[0px] sm:text-xs"
+              className="gap-1 h-9 w-9 px-0 sm:h-8 sm:w-auto sm:px-3 text-xs"
               onClick={() => downloadMarkdown(summaryResult.content, summaryResult.filename)}
               aria-label="下载 Markdown"
             >
-              <Download className="w-4 h-4" /> 下载 Markdown
+              <Download className="w-4 h-4" />
+              <span className="hidden sm:inline">下载 Markdown</span>
             </Button>
             <button
               type="button"
               onClick={onClose}
-              className="p-1 rounded hover:bg-secondary text-dim"
+              className="p-2 -mr-1 rounded hover:bg-secondary text-dim"
               aria-label="关闭知识卡片预览"
             >
               <X className="w-5 h-5" />
@@ -232,7 +233,7 @@ export function ArenaSummaryDrawer({
         </div>
         {ingestResult && (
           <div
-            className="px-5 py-2 text-xs border-b border-border/50 flex items-center gap-1.5"
+            className="px-3.5 sm:px-5 py-2 text-xs border-b border-border/50 flex items-center gap-1.5"
             style={{ color: ingestResult.ok ? "var(--sig-accent)" : "var(--sig-dim)" }}
           >
             {ingestResult.ok ? (
@@ -244,7 +245,7 @@ export function ArenaSummaryDrawer({
             )}
           </div>
         )}
-        <div className="px-5 py-4 flex-1">
+        <div className="px-3.5 sm:px-5 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] flex-1">
           <div className="md-content text-sm leading-[1.8]">
             <Markdown>{summaryResult.content}</Markdown>
           </div>

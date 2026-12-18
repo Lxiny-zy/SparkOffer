@@ -82,13 +82,13 @@ export default function AssistantRunHistory({ refreshKey }: { refreshKey: string
     <summary className="cursor-pointer text-primary">已保存的助手执行记录</summary>
     {error && <p role="alert" className="my-2">{error}</p>}
     <Button size="sm" variant="ghost" disabled={busy} onClick={() => setRevision(n => n + 1)}>刷新执行记录</Button>
-    {runs.slice(0, 5).map(run => <button type="button" disabled={busy} key={run.turn_id} className="block text-left py-2 text-dim" onClick={() => load(`/assistant/turns/${run.turn_id}`)}>{run.created_at} · {STATUS_LABELS[run.status] || run.status}</button>)}
+    {runs.slice(0, 5).map(run => <button type="button" disabled={busy} key={run.turn_id} className="block w-full truncate text-left py-2 text-dim" onClick={() => load(`/assistant/turns/${run.turn_id}`)}>{run.created_at} · {STATUS_LABELS[run.status] || run.status}</button>)}
     {detail && <div className="space-y-3 border-t border-border pt-3">
       <p>{STATUS_LABELS[detail.status] || detail.status} · 工具耗时包含等待执行槽位的时间</p>
       {detail.steps?.map((step: any) => <article key={step.step_id} className="rounded bg-secondary/40 p-2 space-y-1">
         <p>{TOOL_LABELS[step.tool] || step.tool} · {STATUS_LABELS[step.status] || step.status} · {step.duration_ms == null ? "无完整耗时" : `${Math.round(step.duration_ms)} ms`}</p>
         <p className="text-dim">参数字段：{step.argument_fields.join("、") || "无"}</p>
-        {step.result?.data && <details><summary className="cursor-pointer">查看当时的查询结果</summary><p className="whitespace-pre-wrap break-words">{typeof step.result.data === "string" ? step.result.data : JSON.stringify(step.result.data)}</p></details>}
+        {step.result?.data && <details><summary className="cursor-pointer">查看当时的查询结果</summary><p className="whitespace-pre-wrap break-all overflow-x-auto">{typeof step.result.data === "string" ? step.result.data : JSON.stringify(step.result.data)}</p></details>}
         {step.result?.action && <p className="text-dim">业务动作请到工作台查看训练准备记录。</p>}
         {step.effect === "read" && ["failed", "interrupted"].includes(step.status) && detail.status !== "running" && <Button size="sm" variant="outline" disabled={busy} onClick={() => load(`/assistant/turns/${detail.turn_id}/steps/${encodeURIComponent(step.step_id)}/retry`, "POST")}>按当前资料重新查询</Button>}
       </article>)}

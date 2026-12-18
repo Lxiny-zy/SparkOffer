@@ -742,7 +742,7 @@ export default function DemoKnowledgeRoom() {
   }, [currentCard, gapNoteContent]);
 
   return (
-    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
+    <div className="w-full max-w-[1160px] mx-auto px-4 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
       {/* ── Top Editorial Header Strip ── */}
       <header className="sig-card p-6 md:p-8 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -801,7 +801,7 @@ export default function DemoKnowledgeRoom() {
           </div>
 
           <div
-            className="inline-flex rounded-[4px] border border-[color:var(--sig-line-2)] bg-[color:var(--sig-bg)] p-0.5 self-start sm:self-auto"
+            className="grid grid-cols-1 sm:inline-flex gap-1 sm:gap-0 w-full sm:w-auto rounded-[4px] border border-[color:var(--sig-line-2)] bg-[color:var(--sig-bg)] p-1 sm:p-0.5 self-start sm:self-auto"
             role="tablist"
             aria-label="知识卡片出卡模式"
             onKeyDown={handleModeTabKeyDown}
@@ -815,7 +815,7 @@ export default function DemoKnowledgeRoom() {
               tabIndex={mode === "resume" ? 0 : -1}
               onClick={() => switchMode("resume")}
               className={[
-                "sig-mono text-[12px] px-3.5 py-1.5 rounded-[3px] transition-colors cursor-pointer",
+                "sig-mono text-[12px] px-3 sm:px-3.5 py-2 sm:py-1.5 rounded-[3px] transition-colors cursor-pointer whitespace-normal text-left sm:text-center break-words",
                 mode === "resume"
                   ? "bg-[color:var(--sig-accent)] text-[color:var(--sig-accent-fg)] font-semibold"
                   : "text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)]",
@@ -832,7 +832,7 @@ export default function DemoKnowledgeRoom() {
               tabIndex={mode === "scatter" ? 0 : -1}
               onClick={() => switchMode("scatter")}
               className={[
-                "sig-mono text-[12px] px-3.5 py-1.5 rounded-[3px] transition-colors cursor-pointer",
+                "sig-mono text-[12px] px-3 sm:px-3.5 py-2 sm:py-1.5 rounded-[3px] transition-colors cursor-pointer whitespace-normal text-left sm:text-center break-words",
                 mode === "scatter"
                   ? "bg-[color:var(--sig-accent)] text-[color:var(--sig-accent-fg)] font-semibold"
                   : "text-[color:var(--sig-dim)] hover:text-[color:var(--sig-fg)]",
@@ -961,9 +961,9 @@ export default function DemoKnowledgeRoom() {
 
                           <div className="rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface)] p-2.5 space-y-1">
                             <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
-                              <span className="sig-mono text-[color:var(--sig-fg)] flex items-center gap-1.5">
-                                <FileCode2 size={13} className="text-[color:var(--sig-accent)]" aria-hidden="true" />
-                                {effectiveKind === "gap" ? "未命中任何本地知识章节" : anchor.boundPath}
+                              <span className="sig-mono text-[color:var(--sig-fg)] flex items-start sm:items-center gap-1.5 min-w-0 break-all">
+                                <FileCode2 size={13} className="text-[color:var(--sig-accent)] shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
+                                <span>{effectiveKind === "gap" ? "未命中任何本地知识章节" : anchor.boundPath}</span>
                               </span>
                               <span className="sig-mono text-[11px] text-[color:var(--sig-dim)]">
                                 lexical_score={anchor.lexicalScore}
@@ -994,7 +994,7 @@ export default function DemoKnowledgeRoom() {
                                 : "模拟「AI 补写」写入 resume_gaps"}
                             </button>
                           ) : (
-                            <span className="sig-mono text-[11px] text-[color:var(--sig-dim)]">
+                            <span className="sig-mono text-[11px] text-[color:var(--sig-dim)] break-all">
                               {anchor.boundSection}
                             </span>
                           )}
@@ -1029,7 +1029,7 @@ export default function DemoKnowledgeRoom() {
                           <span className="sig-badge sig-badge-accent sig-mono">
                             ai_supplement · 显式落盘可审阅源
                           </span>
-                          <code className="sig-mono text-[12px] font-semibold text-[color:var(--sig-fg)]">
+                          <code className="sig-mono text-[12px] font-semibold text-[color:var(--sig-fg)] break-all">
                             data/users/&#123;uid&#125;/knowledge_overlay/resume_gaps/kafka_rebalance.md
                           </code>
                         </div>
@@ -1221,9 +1221,9 @@ export default function DemoKnowledgeRoom() {
                 </span>
               </div>
 
-              <div className="sig-mono text-[11.5px] text-[color:var(--sig-dim)] flex items-center gap-1.5">
-                <FileText size={13} className="text-[color:var(--sig-accent)] shrink-0" aria-hidden="true" />
-                <span>
+              <div className="sig-mono text-[11.5px] text-[color:var(--sig-dim)] flex items-start sm:items-center gap-1.5 min-w-0">
+                <FileText size={13} className="text-[color:var(--sig-accent)] shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
+                <span className="break-all">
                   原文出处：{currentCard.sourceFile} · {currentCard.sourceHeading}
                 </span>
               </div>
@@ -1335,7 +1335,7 @@ export default function DemoKnowledgeRoom() {
                     background: "color-mix(in srgb, var(--sig-accent) 6%, var(--sig-surface))",
                   }}
                 >
-                  <div className="sig-mono text-[11px] text-[color:var(--sig-accent)]">
+                  <div className="sig-mono text-[11px] text-[color:var(--sig-accent)] break-all">
                     SOURCE GROUNDING // {currentCard.sourceFile} ({currentCard.sourceHeading})
                   </div>
                   <p className="sig-mono text-[12px] leading-relaxed text-[color:var(--sig-fg)]">
@@ -1500,31 +1500,31 @@ export default function DemoKnowledgeRoom() {
               {/* Layer 1 */}
               <div className="border border-[color:var(--sig-line)] rounded-[4px] bg-[color:var(--sig-bg)] p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="sig-mono text-[11.5px] font-semibold text-[color:var(--sig-fg)] flex items-center gap-1.5">
-                    <Database size={13} className="text-[color:var(--sig-info)]" aria-hidden="true" />
-                    LAYER 01 // 全局只读种子 data/knowledge/
+                  <span className="sig-mono text-[11.5px] font-semibold text-[color:var(--sig-fg)] flex items-start sm:items-center gap-1.5 min-w-0 break-all sm:break-normal">
+                    <Database size={13} className="text-[color:var(--sig-info)] shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
+                    <span>LAYER 01 // 全局只读种子 data/knowledge/</span>
                   </span>
                   <span className="sig-badge sig-badge-info sig-mono">
                     kb_seed_agent_9a3f... · 0 租户重复 Embedding
                   </span>
                 </div>
                 <div className="sig-mono text-[12px] space-y-1.5 pl-2 border-l border-[color:var(--sig-line-2)]">
-                  <div className="flex items-center justify-between gap-2 text-[color:var(--sig-fg)]">
-                    <span>├─ rag_vector/qdrant_tuning.md</span>
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[color:var(--sig-fg)]">
+                    <span className="break-all">├─ rag_vector/qdrant_tuning.md</span>
                     <span className="text-[11px] text-[color:var(--sig-success)]">READ-ONLY 直通</span>
                   </div>
-                  <div className="flex items-center justify-between gap-2 text-[color:var(--sig-dim)]">
-                    <span>├─ rag_vector/rag_tuning.md</span>
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[color:var(--sig-dim)]">
+                    <span className="break-all">├─ rag_vector/rag_tuning.md</span>
                     <span className="text-[11px] text-[color:var(--sig-warning)]">被 Layer 02 同路径遮蔽</span>
                   </div>
                   <div
-                    className={`flex items-center justify-between gap-2 ${
+                    className={`flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 ${
                       builtinHidden
                         ? "line-through text-[color:var(--sig-faint)]"
                         : "text-[color:var(--sig-fg)]"
                     }`}
                   >
-                    <span>└─ rag_vector/legacy_chunking_v1.md</span>
+                    <span className="break-all">└─ rag_vector/legacy_chunking_v1.md</span>
                     <span
                       className={`text-[11px] ${
                         builtinHidden
@@ -1541,23 +1541,23 @@ export default function DemoKnowledgeRoom() {
               {/* Layer 2 */}
               <div className="border border-[color:var(--sig-line)] rounded-[4px] bg-[color:var(--sig-bg)] p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="sig-mono text-[11.5px] font-semibold text-[color:var(--sig-fg)] flex items-center gap-1.5">
-                    <FileCode2 size={13} className="text-[color:var(--sig-accent)]" aria-hidden="true" />
-                    LAYER 02 // 租户写时复制层 data/users/&#123;uid&#125;/knowledge_overlay/
+                  <span className="sig-mono text-[11.5px] font-semibold text-[color:var(--sig-fg)] flex items-start sm:items-center gap-1.5 min-w-0 break-all sm:break-normal">
+                    <FileCode2 size={13} className="text-[color:var(--sig-accent)] shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
+                    <span>LAYER 02 // 租户写时复制层 data/users/&#123;uid&#125;/knowledge_overlay/</span>
                   </span>
                   <span className="sig-badge sig-badge-accent sig-mono">
                     kb_&#123;uid&#125;_rag_vector 增量索引
                   </span>
                 </div>
                 <div className="sig-mono text-[12px] space-y-1.5 pl-2 border-l border-[color:var(--sig-line-2)]">
-                  <div className="flex items-center justify-between gap-2 text-[color:var(--sig-fg)]">
-                    <span>├─ rag_vector/rag_tuning.md</span>
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[color:var(--sig-fg)]">
+                    <span className="break-all">├─ rag_vector/rag_tuning.md</span>
                     <span className="text-[11px] text-[color:var(--sig-accent)]">
                       用户修订版（结构化遮蔽内置同名文件）
                     </span>
                   </div>
-                  <div className="flex items-center justify-between gap-2 text-[color:var(--sig-dim)]">
-                    <span>
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[color:var(--sig-dim)]">
+                    <span className="break-all">
                       └─ resume_gaps/kafka_rebalance.md
                     </span>
                     <span className="text-[11px]">
@@ -1570,9 +1570,9 @@ export default function DemoKnowledgeRoom() {
               {/* Layer 3 */}
               <div className="border border-[color:var(--sig-line)] rounded-[4px] bg-[color:var(--sig-bg)] p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="sig-mono text-[11.5px] font-semibold text-[color:var(--sig-fg)] flex items-center gap-1.5">
-                    <Terminal size={13} className="text-[color:var(--sig-warning)]" aria-hidden="true" />
-                    LAYER 03 // POSIX 墓碑状态 data/users/&#123;uid&#125;/.seed_knowledge_state/
+                  <span className="sig-mono text-[11.5px] font-semibold text-[color:var(--sig-fg)] flex items-start sm:items-center gap-1.5 min-w-0 break-all sm:break-normal">
+                    <Terminal size={13} className="text-[color:var(--sig-warning)] shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
+                    <span>LAYER 03 // POSIX 墓碑状态 data/users/&#123;uid&#125;/.seed_knowledge_state/</span>
                   </span>
                   <span className="sig-mono text-[11px] text-[color:var(--sig-dim)]">
                     rag_vector.json
@@ -1603,66 +1603,66 @@ export default function DemoKnowledgeRoom() {
 
                 <div className="divide-y divide-[color:var(--sig-line)] border-y border-[color:var(--sig-line)]">
                   <div className="py-2.5 flex items-center justify-between gap-2">
-                    <div>
-                      <div className="sig-mono text-[12.5px] font-medium text-[color:var(--sig-fg)]">
+                    <div className="min-w-0">
+                      <div className="sig-mono text-[12.5px] font-medium text-[color:var(--sig-fg)] break-all">
                         rag_vector/qdrant_tuning.md
                       </div>
                       <div className="text-[11px] text-[color:var(--sig-dim)]">
                         来自全局只读种子 · 零拷贝共享
                       </div>
                     </div>
-                    <span className="sig-badge sig-badge-info sig-mono">SEED</span>
+                    <span className="sig-badge sig-badge-info sig-mono shrink-0">SEED</span>
                   </div>
 
                   <div className="py-2.5 flex items-center justify-between gap-2">
-                    <div>
-                      <div className="sig-mono text-[12.5px] font-medium text-[color:var(--sig-fg)]">
+                    <div className="min-w-0">
+                      <div className="sig-mono text-[12.5px] font-medium text-[color:var(--sig-fg)] break-all">
                         rag_vector/rag_tuning.md
                       </div>
                       <div className="text-[11px] text-[color:var(--sig-dim)]">
                         来自租户 knowledge_overlay · 覆盖同名种子
                       </div>
                     </div>
-                    <span className="sig-badge sig-badge-accent sig-mono">OVERLAY</span>
+                    <span className="sig-badge sig-badge-accent sig-mono shrink-0">OVERLAY</span>
                   </div>
 
                   {!builtinHidden ? (
                     <div className="py-2.5 flex items-center justify-between gap-2">
-                      <div>
-                        <div className="sig-mono text-[12.5px] font-medium text-[color:var(--sig-fg)]">
+                      <div className="min-w-0">
+                        <div className="sig-mono text-[12.5px] font-medium text-[color:var(--sig-fg)] break-all">
                           rag_vector/legacy_chunking_v1.md
                         </div>
                         <div className="text-[11px] text-[color:var(--sig-dim)]">
                           来自全局只读种子 · 当前可见
                         </div>
                       </div>
-                      <span className="sig-badge sig-badge-info sig-mono">SEED</span>
+                      <span className="sig-badge sig-badge-info sig-mono shrink-0">SEED</span>
                     </div>
                   ) : (
                     <div className="py-2.5 flex items-center justify-between gap-2 opacity-75">
-                      <div>
-                        <div className="sig-mono text-[12.5px] line-through text-[color:var(--sig-dim)]">
+                      <div className="min-w-0">
+                        <div className="sig-mono text-[12.5px] line-through text-[color:var(--sig-dim)] break-all">
                           rag_vector/legacy_chunking_v1.md
                         </div>
                         <div className="text-[11px] text-[color:var(--sig-danger)]">
                           已被 POSIX Tombstone 软隐藏 · 不参与当前租户检索与出卡
                         </div>
                       </div>
-                      <span className="sig-badge sig-badge-danger sig-mono">HIDDEN</span>
+                      <span className="sig-badge sig-badge-danger sig-mono shrink-0">HIDDEN</span>
                     </div>
                   )}
 
                   {gapSupplemented && (
                     <div className="py-2.5 flex items-center justify-between gap-2">
-                      <div>
-                        <div className="sig-mono text-[12.5px] font-medium text-[color:var(--sig-fg)]">
+                      <div className="min-w-0">
+                        <div className="sig-mono text-[12.5px] font-medium text-[color:var(--sig-fg)] break-all">
                           resume_gaps/kafka_rebalance.md
                         </div>
                         <div className="text-[11px] text-[color:var(--sig-dim)]">
                           AI 补写落盘笔记 · 仅当前租户可见可编辑
                         </div>
                       </div>
-                      <span className="sig-badge sig-badge-accent sig-mono">GAP_NOTE</span>
+                      <span className="sig-badge sig-badge-accent sig-mono shrink-0">GAP_NOTE</span>
                     </div>
                   )}
                 </div>

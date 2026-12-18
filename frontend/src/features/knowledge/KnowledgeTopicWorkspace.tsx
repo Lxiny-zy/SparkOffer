@@ -214,8 +214,10 @@ export function KnowledgeTopicWorkspace({
   const [hfMode, setHfMode] = useState<"edit" | "preview">("edit");
   const [fileQuery, setFileQuery] = useState("");
   const [hiddenOpen, setHiddenOpen] = useState(false);
+  const [mobileFilesCollapsed, setMobileFilesCollapsed] = useState(false);
   const [largePreviewMode, setLargePreviewMode] = useState<"raw" | "markdown">("markdown");
   const [downloadingRaw, setDownloadingRaw] = useState(false);
+  const editorSectionRef = useRef<HTMLDivElement | null>(null);
   const [windowPreview, setWindowPreview] = useState<{
     key: string;
     offset: number;
@@ -382,8 +384,21 @@ export function KnowledgeTopicWorkspace({
     setPrevSelected(selected);
     setFileQuery("");
     setHiddenOpen(false);
+    setMobileFilesCollapsed(false);
     setHfMode("edit");
   }
+
+  const handleSelectCoreFileRow = useCallback(
+    (file: CoreFile) => {
+      onSelectCoreFile(file);
+      if (typeof window !== "undefined" && window.innerWidth < 1024) {
+        window.requestAnimationFrame(() => {
+          editorSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
+      }
+    },
+    [onSelectCoreFile],
+  );
 
   useEffect(() => {
     if (
@@ -414,15 +429,15 @@ export function KnowledgeTopicWorkspace({
   };
 
   return (
-    <div className="sig-page flex flex-1 flex-col overflow-hidden h-full">
+    <div className="sig-page flex flex-1 min-h-0 flex-col overflow-y-auto md:overflow-hidden h-full">
       {/* Top Workspace Header */}
       <header className="border-b border-border bg-card shrink-0">
-        <div className="px-4 md:px-6 py-3 flex flex-wrap items-center justify-between gap-3 border-b border-border/60">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="px-3 md:px-6 py-2.5 md:py-3 flex flex-wrap items-center justify-between gap-2.5 md:gap-3 border-b border-border/60">
+          <div className="flex items-center gap-2 md:gap-2.5 min-w-0 flex-1 md:flex-initial">
             <Button
               variant="ghost"
               size="sm"
-              className="h-8 px-2.5 text-xs text-dim hover:text-text gap-1.5 shrink-0"
+              className="h-8 px-2 md:px-2.5 text-xs text-dim hover:text-text gap-1.5 shrink-0"
               onClick={onBackToOverview}
             >
               <ArrowLeft size={14} /> 全部知识库
@@ -438,7 +453,9 @@ export function KnowledgeTopicWorkspace({
             >
               {getTopicIcon(topicInfo?.icon, 15)}
             </div>
-            <h1 className="text-sm md:text-base font-semibold text-text truncate">{topicName}</h1>
+            <h1 className="text-sm md:text-base font-semibold text-text truncate min-w-[72px] flex-1 md:flex-initial">
+              {topicName}
+            </h1>
             {indexBadgeInfo && (
               <Badge
                 variant={indexBadgeInfo.variant}
@@ -460,7 +477,7 @@ export function KnowledgeTopicWorkspace({
               }
               title={`编辑「${topicName}」名称与图标`}
               aria-label={`编辑「${topicName}」`}
-              className="p-1 rounded text-dim hover:text-primary hover:bg-secondary/80 transition-colors cursor-pointer shrink-0"
+              className="p-1.5 min-w-8 min-h-8 md:p-1 md:min-w-0 md:min-h-0 inline-flex items-center justify-center rounded text-dim hover:text-primary hover:bg-secondary/80 transition-colors cursor-pointer shrink-0"
             >
               <Pencil size={13} />
             </button>
@@ -470,12 +487,15 @@ export function KnowledgeTopicWorkspace({
                 className="w-2 h-2 rounded-full bg-orange shrink-0 animate-pulse-dot"
               />
             )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between w-full md:w-auto gap-2 md:gap-3 shrink-0">
             {topicKeys.length > 1 && (
               <select
                 aria-label="切换知识领域"
                 value={selected}
                 onChange={(e) => onSelectTopic(e.target.value)}
-                className="inline-block h-7 max-w-[136px] sm:max-w-[160px] rounded-[4px] border border-border bg-bg px-2 text-xs text-dim focus:outline-none focus:border-primary"
+                className="inline-block h-8 md:h-7 max-w-[128px] sm:max-w-[160px] rounded-[4px] border border-border bg-bg px-2 text-xs text-dim focus:outline-none focus:border-primary"
               >
                 {topicKeys.map((k) => (
                   <option key={k} value={k}>
@@ -485,9 +505,7 @@ export function KnowledgeTopicWorkspace({
                 ))}
               </select>
             )}
-          </div>
 
-          <div className="flex items-center gap-3 shrink-0">
             <div className="flex items-center gap-2 rounded-[4px] border border-border bg-bg px-2.5 py-1">
               <span className={cn("text-xs font-medium", isEnabled ? "text-text" : "text-dim")}>
                 {isEnabled ? "参与训练" : "已停用训练"}
@@ -515,7 +533,7 @@ export function KnowledgeTopicWorkspace({
         </div>
 
         {/* Tabs & Compact Stats Strip */}
-        <div className="px-4 md:px-6 flex flex-wrap items-center justify-between gap-2 sm:gap-3">
+        <div className="px-3 md:px-6 flex flex-wrap items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center">
             {(["core", "high_freq"] as const).map((t) => (
               <button
@@ -536,7 +554,7 @@ export function KnowledgeTopicWorkspace({
           </div>
 
           {stats && (
-            <div className="flex sm:flex items-center gap-4 text-[11px] text-dim py-2 font-mono tabular-nums overflow-x-auto max-w-full">
+            <div className="flex items-center gap-3 sm:gap-4 text-[11px] text-dim py-1.5 sm:py-2 font-mono tabular-nums flex-nowrap overflow-x-auto w-full sm:w-auto max-w-full">
               <span className="flex items-center gap-1 whitespace-nowrap shrink-0" title="核心知识文件总数">
                 <FileText size={12} className="text-info/80" />
                 {stats.file_count} 文档 · {formatCharCount(stats.total_chars)}
@@ -578,7 +596,7 @@ export function KnowledgeTopicWorkspace({
       </header>
 
       {/* Scrollable Workspace Content */}
-      <div className="sig-workspace-scroll flex-1 overflow-y-auto p-4 md:p-6">
+      <div className="sig-workspace-scroll flex-none md:flex-1 md:min-h-0 md:overflow-y-auto p-3 pb-24 md:p-6">
         <div className="max-w-6xl mx-auto space-y-4">
           {!isEnabled && (
             <div
@@ -616,21 +634,41 @@ export function KnowledgeTopicWorkspace({
               {/* Left Column: File Directory + Upload Dropzone */}
               <Card interactive={false} className="w-full lg:w-[320px] shrink-0 overflow-hidden">
                 <CardContent className="p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <span className="text-xs font-semibold text-text whitespace-nowrap">知识文档</span>
                       {visibleCoreFiles.length > 0 && (
-                        <Badge variant="outline" className="sig-num text-[10px] px-1.5 py-0">
+                        <Badge variant="outline" className="sig-num text-[10px] px-1.5 py-0 shrink-0">
                           {visibleCoreFiles.length}
+                        </Badge>
+                      )}
+                      {mobileFilesCollapsed && activeFilename && (
+                        <Badge variant="secondary" className="lg:hidden text-[10px] px-1.5 py-0 max-w-[120px] truncate">
+                          {activeFilename}
                         </Badge>
                       )}
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
+                      {visibleCoreFiles.length > 0 && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          aria-expanded={!mobileFilesCollapsed}
+                          className="lg:hidden h-7 px-2 text-xs text-dim hover:text-text"
+                          onClick={() => setMobileFilesCollapsed((v) => !v)}
+                        >
+                          {mobileFilesCollapsed ? `展开目录 (${visibleCoreFiles.length})` : "收起目录"}
+                        </Button>
+                      )}
                       <Button
                         variant="outline"
                         size="sm"
                         className="h-7 px-2.5 text-xs"
-                        onClick={() => onToggleNewFile(!showNewFile)}
+                        onClick={() => {
+                          if (mobileFilesCollapsed) setMobileFilesCollapsed(false);
+                          onToggleNewFile(!showNewFile);
+                        }}
                       >
                         <Plus size={12} /> 新增
                       </Button>
@@ -654,10 +692,11 @@ export function KnowledgeTopicWorkspace({
                     </div>
                   </div>
 
+                  <div className={cn("space-y-3", mobileFilesCollapsed && "hidden lg:block")}>
                   {showNewFile && (
                     <div className="flex gap-1.5">
                       <Input
-                        className="h-8 text-xs flex-1"
+                        className="py-0 h-9 sm:h-7 text-base sm:text-xs flex-1"
                         placeholder="文件名 (例: 装饰器.md / demo.py)"
                         value={newFileName}
                         disabled={creatingFile}
@@ -670,7 +709,7 @@ export function KnowledgeTopicWorkspace({
                       <Button
                         variant="default"
                         size="sm"
-                        className="h-8 text-xs px-2.5"
+                        className="h-9 sm:h-7 text-xs px-2.5"
                         disabled={creatingFile || !newFileName.trim()}
                         onClick={onCreateFile}
                       >
@@ -679,7 +718,7 @@ export function KnowledgeTopicWorkspace({
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-8 text-xs px-2"
+                        className="h-9 sm:h-7 text-xs px-2"
                         disabled={creatingFile}
                         onClick={() => {
                           onToggleNewFile(false);
@@ -756,14 +795,14 @@ export function KnowledgeTopicWorkspace({
                         onChange={(e) => setFileQuery(e.target.value)}
                         placeholder="筛选文档..."
                         aria-label="筛选知识文档"
-                        className={cn("h-7 pl-7 text-xs", fileQuery && "pr-7")}
+                        className={cn("py-0 h-9 sm:h-7 pl-7 text-base sm:text-xs", fileQuery && "pr-8 sm:pr-7")}
                       />
                       {fileQuery && (
                         <button
                           type="button"
                           onClick={() => setFileQuery("")}
                           aria-label="清空文档筛选"
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-dim hover:text-text cursor-pointer"
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 sm:p-0.5 rounded text-dim hover:text-text cursor-pointer"
                         >
                           <X size={11} />
                         </button>
@@ -800,7 +839,13 @@ export function KnowledgeTopicWorkspace({
                       </Button>
                     </div>
                   ) : (
-                    <div className="flex flex-col gap-1.5">
+                    <div
+                      className={cn(
+                        "flex flex-col gap-1.5",
+                        filteredCoreFiles.length > 4 &&
+                          "max-h-[220px] overflow-y-auto overscroll-contain lg:max-h-none lg:overflow-visible",
+                      )}
+                    >
                       {filteredCoreFiles.map((f) => {
                         const draft = coreDrafts[f.filename];
                         const fileDirty = Boolean(draft && draft.content !== f.content);
@@ -814,7 +859,7 @@ export function KnowledgeTopicWorkspace({
                             key={f.filename}
                             onClick={(e) => {
                               if ((e.target as HTMLElement).closest("button")) return;
-                              onSelectCoreFile(f);
+                              handleSelectCoreFileRow(f);
                             }}
                             className={cn(
                               "group relative flex items-center justify-between gap-2 rounded-[4px] border px-3 py-2 text-left transition-colors cursor-pointer",
@@ -827,7 +872,7 @@ export function KnowledgeTopicWorkspace({
                             <button
                               type="button"
                               aria-current={isSelected ? "true" : undefined}
-                              onClick={() => onSelectCoreFile(f)}
+                              onClick={() => handleSelectCoreFileRow(f)}
                               className="min-w-0 flex-1 text-left rounded-[2px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 cursor-pointer"
                             >
                               <div className="flex items-center gap-1.5 min-w-0">
@@ -886,7 +931,7 @@ export function KnowledgeTopicWorkspace({
                               <button
                                 type="button"
                                 disabled={deletingFile === f.filename || coreSaving === f.filename}
-                                className="text-dim cursor-pointer p-1 rounded opacity-60 hover:text-red hover:opacity-100 transition-all disabled:opacity-30 disabled:pointer-events-none"
+                                className="text-dim cursor-pointer p-2 -mr-1 min-w-8 min-h-8 inline-flex items-center justify-center lg:p-1 lg:mr-0 lg:min-w-0 lg:min-h-0 rounded opacity-60 hover:text-red hover:opacity-100 transition-all disabled:opacity-30 disabled:pointer-events-none"
                                 title={f.origin === "builtin" ? "隐藏内置文档" : "删除文件"}
                                 aria-label={`删除 ${f.filename}`}
                                 onClick={(e: React.MouseEvent) => {
@@ -933,7 +978,7 @@ export function KnowledgeTopicWorkspace({
                                 type="button"
                                 variant="outline"
                                 size="sm"
-                                className="h-6 px-2 text-[11px] gap-1 shrink-0"
+                                className="h-8 px-2.5 lg:h-6 lg:px-2 text-[11px] gap-1 shrink-0"
                                 disabled={restoringFile === item.filename || !onRestoreHiddenBuiltin}
                                 onClick={() => onRestoreHiddenBuiltin?.(item.filename)}
                               >
@@ -950,14 +995,15 @@ export function KnowledgeTopicWorkspace({
                       )}
                     </div>
                   )}
+                  </div>
                 </CardContent>
               </Card>
 
               {/* Right Column: Wide File Editor */}
-              <div className="flex-1 min-w-0 w-full">
+              <div ref={editorSectionRef} className="flex-1 min-w-0 w-full">
                 {!activeFile ? (
                   <Card interactive={false} className="border-dashed">
-                    <CardContent className="min-h-[420px] flex flex-col items-center justify-center p-8 text-center gap-3">
+                    <CardContent className="min-h-[260px] sm:min-h-[360px] lg:min-h-[420px] flex flex-col items-center justify-center p-8 text-center gap-3">
                       <FileText size={28} className="text-dim/60" />
                       <div>
                         <div className="text-sm font-medium text-text">
@@ -1152,13 +1198,13 @@ export function KnowledgeTopicWorkspace({
                                   </div>
                                 </div>
                               ) : isMd && largePreviewMode === "markdown" ? (
-                                <div className="w-full min-h-[360px] p-4 rounded-md border border-border bg-bg text-text text-sm leading-relaxed md-content">
+                                <div className="w-full min-h-[260px] sm:min-h-[360px] lg:min-h-[420px] p-4 rounded-md border border-border bg-bg text-text text-sm leading-relaxed md-content">
                                   <Suspense fallback={<div className="text-xs text-dim">正在渲染预览…</div>}>
                                     <Markdown>{sliceText || "*（空白片段）*"}</Markdown>
                                   </Suspense>
                                 </div>
                               ) : (
-                                <pre className="w-full min-h-[360px] p-3.5 rounded-md border border-border bg-bg text-text text-[12px] font-mono leading-relaxed whitespace-pre-wrap break-words overflow-x-auto">
+                                <pre className="w-full min-h-[260px] sm:min-h-[360px] lg:min-h-[420px] p-3.5 rounded-md border border-border bg-bg text-text text-[12px] font-mono leading-relaxed whitespace-pre-wrap break-words overflow-x-auto">
                                   {sliceText}
                                 </pre>
                               )}
@@ -1292,7 +1338,7 @@ export function KnowledgeTopicWorkspace({
                     {hfMode === "preview" ? (
                       <div
                         key="hf-preview"
-                        className="animate-fade-in w-full min-h-[420px] p-4 rounded-md border border-border bg-bg text-text text-sm leading-relaxed md-content"
+                        className="animate-fade-in w-full min-h-[260px] sm:min-h-[360px] lg:min-h-[420px] p-4 rounded-md border border-border bg-bg text-text text-sm leading-relaxed md-content"
                       >
                         <Suspense fallback={<div className="text-xs text-dim">正在渲染预览…</div>}>
                           <Markdown>{highFreqDraft || "*（高频题库暂无内容）*"}</Markdown>
@@ -1301,7 +1347,7 @@ export function KnowledgeTopicWorkspace({
                     ) : (
                       <textarea
                         key="hf-edit"
-                        className="animate-fade-in w-full min-h-[420px] p-3.5 rounded-md border border-border bg-bg text-text text-[13px] font-mono leading-relaxed resize-y focus:outline-none focus:border-primary"
+                        className="animate-fade-in w-full min-h-[260px] sm:min-h-[360px] lg:min-h-[420px] p-3.5 rounded-md border border-border bg-bg text-text text-[13px] font-mono leading-relaxed resize-y focus:outline-none focus:border-primary"
                         value={highFreqDraft}
                         onChange={(e) => onHighFreqChange(e.target.value)}
                         placeholder={
@@ -1316,16 +1362,17 @@ export function KnowledgeTopicWorkspace({
                           <span className="hidden sm:inline text-dim/70">· Ctrl/Cmd+S 保存</span>
                         )}
                       </div>
-                      <div className="flex gap-2 items-center ml-auto">
+                      <div className="flex flex-wrap justify-end gap-2 items-center ml-auto">
                         {hfSaving && <span className="text-xs text-dim mr-2">保存中...</span>}
                         {hfDirty && (
-                          <Button variant="outline" size="sm" onClick={onResetHighFreq}>
+                          <Button variant="outline" size="sm" className="min-h-9 sm:min-h-8" onClick={onResetHighFreq}>
                             撤销修改
                           </Button>
                         )}
                         <Button
                           variant="default"
                           size="sm"
+                          className="min-h-9 sm:min-h-8"
                           onClick={onSaveHighFreq}
                           disabled={!hfDirty || hfSaving || hfConflict}
                         >

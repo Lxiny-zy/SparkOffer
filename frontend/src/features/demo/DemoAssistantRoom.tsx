@@ -1187,7 +1187,7 @@ export default function DemoAssistantRoom() {
   const activeRoundsCount = isPolicyScenario ? 2 : loadRound3Ref ? 3 : 2;
 
   return (
-    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
+    <div className="w-full max-w-[1160px] mx-auto px-4 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
       {/* Top Header Strip */}
       <header className="sig-card p-6 md:p-8 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1428,7 +1428,7 @@ export default function DemoAssistantRoom() {
                     <button
                       type="button"
                       onClick={() => setConflictPreset("nav_then_action")}
-                      className={`sig-btn sig-mono text-[11.5px] py-1.5 px-2.5 ${
+                      className={`sig-btn sig-mono text-[11.5px] py-1.5 px-2.5 w-full sm:w-auto justify-start whitespace-normal text-left h-auto leading-snug ${
                         conflictPreset === "nav_then_action" ? "sig-btn-accent" : ""
                       }`}
                     >
@@ -1437,7 +1437,7 @@ export default function DemoAssistantRoom() {
                     <button
                       type="button"
                       onClick={() => setConflictPreset("action_then_nav")}
-                      className={`sig-btn sig-mono text-[11.5px] py-1.5 px-2.5 ${
+                      className={`sig-btn sig-mono text-[11.5px] py-1.5 px-2.5 w-full sm:w-auto justify-start whitespace-normal text-left h-auto leading-snug ${
                         conflictPreset === "action_then_nav" ? "sig-btn-accent" : ""
                       }`}
                     >
@@ -1446,7 +1446,7 @@ export default function DemoAssistantRoom() {
                     <button
                       type="button"
                       onClick={() => setConflictPreset("double_nav")}
-                      className={`sig-btn sig-mono text-[11.5px] py-1.5 px-2.5 ${
+                      className={`sig-btn sig-mono text-[11.5px] py-1.5 px-2.5 w-full sm:w-auto justify-start whitespace-normal text-left h-auto leading-snug ${
                         conflictPreset === "double_nav" ? "sig-btn-accent" : ""
                       }`}
                     >
@@ -1486,8 +1486,8 @@ export default function DemoAssistantRoom() {
                   </div>
 
                   <div className="mt-2.5 rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] p-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <code className="sig-mono text-[12px] text-[color:var(--sig-accent)] font-semibold">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <code className="sig-mono text-[12px] text-[color:var(--sig-accent)] font-semibold break-all">
                         read_coach_guide(skill=&quot;{scenario.slug}&quot;)
                       </code>
                       <span className="sig-badge sig-badge-info sig-mono">read · SKILL.md</span>
@@ -1606,7 +1606,7 @@ export default function DemoAssistantRoom() {
                     {loadRound3Ref ? (
                       <div className="mt-2.5 rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] p-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <code className="sig-mono text-[11.5px] text-[color:var(--sig-accent)] font-semibold">
+                          <code className="sig-mono text-[11.5px] text-[color:var(--sig-accent)] font-semibold break-all">
                             read_coach_guide(skill=&quot;{scenario.slug}&quot;, resource=&quot;
                             {scenario.referenceFile}&quot;)
                           </code>
@@ -1688,9 +1688,9 @@ export default function DemoAssistantRoom() {
                     </div>
                     <span className="sig-badge sig-badge-success sig-mono">category: read</span>
                   </div>
-                  <div className="mt-2.5 rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] px-3 py-2 flex items-center justify-between">
+                  <div className="mt-2.5 rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] px-3 py-2 flex flex-wrap items-center justify-between gap-1.5">
                     <code className="sig-mono text-[12px] font-semibold">list_topics()</code>
-                    <span className="sig-mono text-[11px] text-[color:var(--sig-dim)]">
+                    <span className="sig-mono text-[11px] text-[color:var(--sig-dim)] break-words">
                       enabled: [&quot;agent&quot;, &quot;rag&quot;, &quot;python_async&quot;, &quot;redis&quot;]
                     </span>
                   </div>
@@ -1879,7 +1879,7 @@ export default function DemoAssistantRoom() {
                 <span className="sig-badge sig-mono">assistant_runtime.py</span>
               </div>
 
-              <div className="mt-3 grid grid-cols-2 gap-2">
+              <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <div className="rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] p-2.5">
                   <div className="sig-kicker text-[10px]">TOOL ROUNDS</div>
                   <div className="mt-1 sig-num text-sm font-bold">

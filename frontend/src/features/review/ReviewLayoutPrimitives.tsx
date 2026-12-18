@@ -49,7 +49,7 @@ export function HeroOverview({
   return (
     <Card className="mb-6 relative overflow-hidden animate-fade-in-up">
       <div className="h-[2px] w-full" style={{ background: numScore != null ? sc.color : accentVar }} />
-      <CardContent className="p-6 md:p-8 relative">
+      <CardContent className="p-4 sm:p-6 md:p-8 relative">
         <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-6 items-start">
           <div className="min-w-0">
             <div className="flex items-center gap-2 mb-2">
@@ -124,25 +124,27 @@ export interface TimelineNodeProps {
 export function TimelineNode({ index, score, isSkipped, isLast, children }: TimelineNodeProps) {
   const sc = score != null && !isSkipped ? getScoreBand(score) : getScoreBand(null);
   return (
-    <div className="relative pl-14 md:pl-16 pb-6 last:pb-0">
+    <div className="relative pb-5 last:pb-0 md:pl-16 md:pb-6">
       {!isLast && (
         <div
-          className="absolute left-5 md:left-6 top-12 bottom-0 w-px"
+          className="hidden md:block absolute md:left-6 top-12 bottom-0 w-px"
           style={{ background: "var(--sig-line)" }}
         />
       )}
-      <div
-        className={cn(
-          "sig-num absolute left-0 top-1 w-10 h-10 md:w-12 md:h-12 rounded-md border",
-          "flex items-center justify-center font-bold text-base md:text-lg shrink-0",
-          isSkipped && "opacity-50"
-        )}
-        style={{ background: sc.bg, color: sc.color, borderColor: "var(--sig-line)" }}
-      >
-        {isSkipped ? "—" : score ?? "—"}
-      </div>
-      <div className="absolute left-0 top-[52px] md:top-[58px] w-10 md:w-12 text-center bg-[var(--sig-bg)] py-0.5 z-[1]">
-        <span className="text-[9px] font-mono text-dim/70 tracking-wider">{formatQuestionLabel(index, 2)}</span>
+      <div className="flex items-center gap-2 mb-2 md:mb-0">
+        <div
+          className={cn(
+            "sig-num w-8 h-8 text-sm md:absolute md:left-0 md:top-1 md:w-12 md:h-12 rounded-md border",
+            "flex items-center justify-center font-bold md:text-lg shrink-0",
+            isSkipped && "opacity-50"
+          )}
+          style={{ background: sc.bg, color: sc.color, borderColor: "var(--sig-line)" }}
+        >
+          {isSkipped ? "—" : score ?? "—"}
+        </div>
+        <div className="md:absolute md:left-0 md:top-[58px] md:w-12 md:text-center bg-[var(--sig-bg)] py-0.5 z-[1]">
+          <span className="text-[9px] font-mono text-dim/70 tracking-wider">{formatQuestionLabel(index, 2)}</span>
+        </div>
       </div>
       <div className={cn("rounded-md transition-colors", isSkipped ? "opacity-60" : "")}>{children}</div>
     </div>
@@ -156,7 +158,7 @@ export function QMetaRow({ parts, trailing }: { parts: (string | undefined | nul
     <div className="flex items-center justify-between gap-2 mb-2 text-xs text-dim">
       <div className="flex items-center gap-1.5 flex-wrap min-w-0">
         {valid.map((p, i) => (
-          <span key={i} className="flex items-center gap-1.5">
+          <span key={i} className="flex items-center gap-1.5 min-w-0 max-w-full">
             {i > 0 && <span className="opacity-40">/</span>}
             <span className="truncate">{p}</span>
           </span>
@@ -180,7 +182,7 @@ export function DimensionScores({ dimensionScores, avgScore, labels }: Dimension
 
   return (
     <Card className="mb-6">
-      <CardContent className="p-5 md:p-7">
+      <CardContent className="p-4 sm:p-5 md:p-7">
         <div className="flex items-center justify-between gap-2 mb-4 pb-2.5 border-b" style={{ borderColor: "var(--sig-line)" }}>
           <span className="text-base font-semibold">维度评分</span>
           {avgScore != null && (

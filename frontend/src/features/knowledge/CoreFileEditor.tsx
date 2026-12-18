@@ -160,7 +160,7 @@ export const CoreFileEditor = memo(function CoreFileEditor({
       {mode === "preview" && isMarkdown ? (
         <div
           key="preview"
-          className="animate-fade-in w-full min-h-[420px] p-4 rounded-md border border-border bg-bg text-text text-sm leading-relaxed md-content"
+          className="animate-fade-in w-full min-h-[260px] sm:min-h-[360px] lg:min-h-[420px] p-4 rounded-md border border-border bg-bg text-text text-sm leading-relaxed md-content"
         >
           <Suspense fallback={<div className="text-xs text-dim">正在渲染预览…</div>}>
             <Markdown>{draft || "*（空白文档）*"}</Markdown>
@@ -169,7 +169,7 @@ export const CoreFileEditor = memo(function CoreFileEditor({
       ) : (
         <textarea
           key="edit"
-          className="animate-fade-in w-full min-h-[420px] p-3.5 rounded-md border border-border bg-bg text-text text-[13px] font-mono leading-relaxed resize-y focus:outline-none focus:border-primary transition-colors"
+          className="animate-fade-in w-full min-h-[260px] sm:min-h-[360px] lg:min-h-[420px] p-3.5 rounded-md border border-border bg-bg text-text text-[13px] font-mono leading-relaxed resize-y focus:outline-none focus:border-primary transition-colors"
           value={draft}
           onChange={handleChange}
         />
@@ -182,11 +182,12 @@ export const CoreFileEditor = memo(function CoreFileEditor({
             <span className="hidden sm:inline text-dim/70">· Ctrl/Cmd+S 保存</span>
           )}
         </div>
-        <div className="flex gap-2 items-center ml-auto">
+        <div className="flex flex-wrap justify-end gap-2 items-center ml-auto">
           {canRestore && onRestore && (
             <Button
               variant="outline"
               size="sm"
+              className="min-h-9 sm:min-h-8"
               onClick={() => onRestore(filename)}
               disabled={saving !== null || restoring}
             >
@@ -202,13 +203,14 @@ export const CoreFileEditor = memo(function CoreFileEditor({
             </Button>
           )}
           {dirty && saving !== filename && (
-            <Button variant="ghost" size="sm" onClick={handleReset} disabled={restoring}>
+            <Button variant="ghost" size="sm" className="min-h-9 sm:min-h-8" onClick={handleReset} disabled={restoring}>
               撤销修改
             </Button>
           )}
           <Button
             variant={dirty ? "default" : "outline"}
             size="sm"
+            className="min-h-9 sm:min-h-8"
             onClick={triggerSave}
             disabled={!dirty || saving !== null || conflict || restoring}
           >

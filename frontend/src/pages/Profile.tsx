@@ -104,7 +104,7 @@ export default function Profile() {
 
   if (loading) {
     return (
-      <div className="flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-5xl mx-auto w-full space-y-4">
+      <div className="flex-1 overflow-y-auto min-h-0 px-4 py-5 pb-24 md:px-6 md:py-10 max-w-5xl mx-auto w-full space-y-4">
         <Skeleton className="h-8 w-32" />
         <Skeleton className="h-4 w-64" />
         <div className="grid grid-cols-2 gap-3"><Skeleton className="h-24" /><Skeleton className="h-24" /></div>
@@ -115,7 +115,7 @@ export default function Profile() {
 
   if (!profile && loadError) {
     return (
-      <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-5xl mx-auto w-full">
+      <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-5 pb-24 md:px-6 md:py-10 max-w-5xl mx-auto w-full">
         <h1 className="sig-display text-2xl md:text-[28px] mb-4 animate-fade-in">成长报告<span className="sig-accent-c">.</span></h1>
         <Card interactive={false} className="max-w-lg mx-auto mt-8">
           <CardContent className="p-6 text-center space-y-3">
@@ -154,7 +154,7 @@ export default function Profile() {
 
   if (!hasData) {
     return (
-      <div className="flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-5xl mx-auto w-full">
+      <div className="flex-1 overflow-y-auto min-h-0 px-4 py-5 pb-24 md:px-6 md:py-10 max-w-5xl mx-auto w-full">
         <h1 className="sig-display text-2xl md:text-[28px] mb-2 animate-fade-in">成长报告<span className="sig-accent-c">.</span></h1>
         <div className="text-center py-15 text-dim animate-fade-in-up">
           <p>还没有面试数据</p>
@@ -178,7 +178,7 @@ export default function Profile() {
     profile!.topic_names?.[topic] || (topic === "resume_gaps" ? "简历补充知识" : topic);
 
   return (
-    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-5xl mx-auto w-full">
+    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-5 pb-24 md:px-6 md:py-10 max-w-5xl mx-auto w-full">
       <div className="flex items-center justify-between mb-2 animate-fade-in">
         <div>
           <div className="sig-kicker mb-2">// 成长报告 / PROFILE</div>
@@ -257,48 +257,48 @@ export default function Profile() {
             </CardContent>
           </Card>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="grid grid-cols-3 gap-2 md:gap-3">
           <Card interactive={false} className="border-l-[3px] border-l-primary">
-            <CardContent className="p-3.5">
-              <div className="text-[13px] font-semibold text-primary mb-2.5">简历面试</div>
-              <div className="flex gap-3">
-                <div className="flex-1 text-center">
-                  <div className="text-[22px] sig-stat tabular-nums text-primary"><CountUp value={stats.resume_sessions || 0} /></div>
-                  <div className="text-[11px] text-dim mt-0.5">次数</div>
+            <CardContent className="p-2.5 md:p-3.5">
+              <div className="text-xs md:text-[13px] font-semibold text-primary mb-2 md:mb-2.5 truncate">简历面试</div>
+              <div className="flex gap-1.5 md:gap-3">
+                <div className="flex-1 text-center min-w-0">
+                  <div className="text-lg md:text-[22px] sig-stat tabular-nums text-primary"><CountUp value={stats.resume_sessions || 0} /></div>
+                  <div className="text-[10px] md:text-[11px] text-dim mt-0.5 whitespace-nowrap">次数</div>
                 </div>
-                <div className="flex-1 text-center">
-                  <div className="text-[22px] sig-stat tabular-nums text-primary">{stats.resume_avg_score ?? "-"}</div>
-                  <div className="text-[11px] text-dim mt-0.5">平均分</div>
+                <div className="flex-1 text-center min-w-0">
+                  <div className="text-lg md:text-[22px] sig-stat tabular-nums text-primary">{stats.resume_avg_score ?? "-"}</div>
+                  <div className="text-[10px] md:text-[11px] text-dim mt-0.5 whitespace-nowrap">平均分</div>
                 </div>
               </div>
             </CardContent>
           </Card>
           <Card interactive={false} className="border-l-[3px] border-l-green">
-            <CardContent className="p-3.5">
-              <div className="text-[13px] font-semibold text-green mb-2.5">专项训练</div>
-              <div className="flex gap-3">
-                <div className="flex-1 text-center">
-                  <div className="text-[22px] sig-stat tabular-nums text-green"><CountUp value={stats.drill_sessions || 0} /></div>
-                  <div className="text-[11px] text-dim mt-0.5">次数</div>
+            <CardContent className="p-2.5 md:p-3.5">
+              <div className="text-xs md:text-[13px] font-semibold text-green mb-2 md:mb-2.5 truncate">专项训练</div>
+              <div className="flex gap-1.5 md:gap-3">
+                <div className="flex-1 text-center min-w-0">
+                  <div className="text-lg md:text-[22px] sig-stat tabular-nums text-green"><CountUp value={stats.drill_sessions || 0} /></div>
+                  <div className="text-[10px] md:text-[11px] text-dim mt-0.5 whitespace-nowrap">次数</div>
                 </div>
-                <div className="flex-1 text-center">
-                  <div className="text-[22px] sig-stat tabular-nums text-green">{stats.drill_avg_score ?? "-"}</div>
-                  <div className="text-[11px] text-dim mt-0.5">平均分</div>
+                <div className="flex-1 text-center min-w-0">
+                  <div className="text-lg md:text-[22px] sig-stat tabular-nums text-green">{stats.drill_avg_score ?? "-"}</div>
+                  <div className="text-[10px] md:text-[11px] text-dim mt-0.5 whitespace-nowrap">平均分</div>
                 </div>
               </div>
             </CardContent>
           </Card>
           <Card interactive={false} className="border-l-[3px] border-l-tertiary">
-            <CardContent className="p-3.5">
-              <div className="text-[13px] font-semibold text-tertiary mb-2.5">JD 备面</div>
-              <div className="flex gap-3">
-                <div className="flex-1 text-center">
-                  <div className="text-[22px] sig-stat tabular-nums text-tertiary"><CountUp value={stats.job_prep_sessions || 0} /></div>
-                  <div className="text-[11px] text-dim mt-0.5">次数</div>
+            <CardContent className="p-2.5 md:p-3.5">
+              <div className="text-xs md:text-[13px] font-semibold text-tertiary mb-2 md:mb-2.5 truncate">JD 备面</div>
+              <div className="flex gap-1.5 md:gap-3">
+                <div className="flex-1 text-center min-w-0">
+                  <div className="text-lg md:text-[22px] sig-stat tabular-nums text-tertiary"><CountUp value={stats.job_prep_sessions || 0} /></div>
+                  <div className="text-[10px] md:text-[11px] text-dim mt-0.5 whitespace-nowrap">次数</div>
                 </div>
-                <div className="flex-1 text-center">
-                  <div className="text-[22px] sig-stat tabular-nums text-tertiary">{stats.job_prep_avg_score ?? "-"}</div>
-                  <div className="text-[11px] text-dim mt-0.5">平均分</div>
+                <div className="flex-1 text-center min-w-0">
+                  <div className="text-lg md:text-[22px] sig-stat tabular-nums text-tertiary">{stats.job_prep_avg_score ?? "-"}</div>
+                  <div className="text-[10px] md:text-[11px] text-dim mt-0.5 whitespace-nowrap">平均分</div>
                 </div>
               </div>
             </CardContent>
@@ -315,7 +315,7 @@ export default function Profile() {
                 成长趋势
               </div>
               <Card interactive={false}>
-                <CardContent className="p-4 md:p-6">
+                <CardContent className="p-3 sm:p-4 md:p-6">
                   <ScoreTrendChart history={stats.score_history!} topicNames={profile!.topic_names} />
                 </CardContent>
               </Card>
@@ -328,7 +328,7 @@ export default function Profile() {
                 维度评分趋势
               </div>
               <Card interactive={false}>
-                <CardContent className="p-4 md:p-6">
+                <CardContent className="p-3 sm:p-4 md:p-6">
                   <DimensionTrendChart history={stats.score_history!} />
                 </CardContent>
               </Card>
@@ -344,7 +344,7 @@ export default function Profile() {
             学习热力图
           </div>
           <Card interactive={false}>
-            <CardContent className="p-4 md:p-6">
+            <CardContent className="p-3 sm:p-4 md:p-6">
               <LearningHeatmap history={stats.score_history} />
             </CardContent>
           </Card>
@@ -359,7 +359,7 @@ export default function Profile() {
           </div>
           <div className={cn("grid grid-cols-1 gap-4 mb-4", masteryEntries.length >= 2 && "lg:grid-cols-2")}>
             <Card interactive={false}>
-              <CardContent className="p-4 md:p-6">
+              <CardContent className="p-3 sm:p-4 md:p-6">
                 <TopicRadarChart
                   mastery={profile!.topic_mastery}
                   previousMastery={profile!.previous_topic_mastery}
@@ -369,7 +369,7 @@ export default function Profile() {
             </Card>
             {masteryEntries.length >= 2 && (
               <Card interactive={false}>
-                <CardContent className="p-4 md:p-6">
+                <CardContent className="p-3 sm:p-4 md:p-6">
                   <div className="text-sm font-medium text-dim mb-2">知识掌握全景</div>
                   <KnowledgeTreemap mastery={profile!.topic_mastery} topicNames={profile!.topic_names} />
                 </CardContent>
@@ -452,24 +452,26 @@ export default function Profile() {
               </div>
               <CollapsibleList items={weakActive} limit={3} renderItem={(w) => (
                 <Card key={w.id ?? `${w.topic ?? ""}:${w.point}`} interactive={false} className="border-l-[3px] border-l-red">
-                  <CardContent className="p-3.5 flex justify-between items-start gap-3">
-                    <div className="flex-1 min-w-0">
-                      <span className="text-sm block mb-1">{w.point}</span>
-                      <div className="flex items-center gap-2 text-xs text-dim">
-                        {w.topic && <Badge variant="default">{resolveTopicName(w.topic)}</Badge>}
-                        <span>出现 {w.times_seen} 次</span>
+                  <CardContent className="p-3.5">
+                    <div className="flex justify-between items-start gap-3">
+                      <div className="flex-1 min-w-0">
+                        <span className="text-sm block mb-1">{w.point}</span>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-dim">
+                          {w.topic && <Badge variant="default">{resolveTopicName(w.topic)}</Badge>}
+                          <span>出现 {w.times_seen} 次</span>
+                        </div>
                       </div>
-                      <WeakPointEvidence point={w} onChanged={loadProfile} />
+                      {w.topic && (
+                        <Button asChild variant="outline" size="sm" className="shrink-0 h-8 text-xs">
+                          <Link
+                            to={`/training?mode=topic_drill${w.topic ? `&topic=${encodeURIComponent(w.topic)}` : ""}${w.id ? `&weak_point_id=${encodeURIComponent(w.id)}` : ""}`}
+                          >
+                            <Brain size={12} /> 去训练
+                          </Link>
+                        </Button>
+                      )}
                     </div>
-                    {w.topic && (
-                      <Button asChild variant="outline" size="sm" className="shrink-0 h-8 text-xs">
-                        <Link
-                          to={`/training?mode=topic_drill${w.topic ? `&topic=${encodeURIComponent(w.topic)}` : ""}${w.id ? `&weak_point_id=${encodeURIComponent(w.id)}` : ""}`}
-                        >
-                          <Brain size={12} /> 去训练
-                        </Link>
-                      </Button>
-                    )}
+                    <WeakPointEvidence point={w} onChanged={loadProfile} />
                   </CardContent>
                 </Card>
               )} />

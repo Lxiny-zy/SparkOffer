@@ -280,19 +280,24 @@
     -webkit-tap-highlight-color: transparent;
   }
 
-  input, textarea {
+  input, textarea, select {
     font-family: inherit;
     font-size: max(16px, 1em);
   }
 
   @media (min-width: 768px) {
-    input, textarea { font-size: inherit; }
+    input, textarea, select { font-size: inherit; }
   }
 
   a {
     color: inherit;
     text-decoration: none;
   }
+}
+
+/* Safe-area bottom utility outside @layer base so it wins over pb-* / py-* utilities on notched phones */
+.safe-area-bottom {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
 }
 
 /* Native dark <select> popup contrast fix */

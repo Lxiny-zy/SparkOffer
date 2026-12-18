@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
-import { RefreshCw, ArrowRight, AlertTriangle } from "lucide-react";
+import { RefreshCw, ArrowRight, AlertTriangle, X } from "lucide-react";
 import ForceGraph2D from "react-force-graph-2d";
 import { getTopics, getGraphData } from "../api/interview";
 import { getTopicIcon } from "../utils/topicIcons";
@@ -139,7 +139,11 @@ export default function Graph() {
     if (!el) return;
     const ro = new ResizeObserver((entries: ResizeObserverEntry[]) => {
       const { width } = entries[0].contentRect;
-      setDimensions({ width, height: Math.max(280, Math.min(width * 0.65, 600)) });
+      const height =
+        width < 500
+          ? Math.max(300, Math.min(Math.round(width * 0.82), 360))
+          : Math.max(280, Math.min(width * 0.65, 600));
+      setDimensions({ width, height });
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -272,7 +276,7 @@ export default function Graph() {
   const topicEntries = Object.entries(topics);
 
   return (
-    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-4xl mx-auto w-full">
+    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-5 pb-24 md:px-6 md:py-10 max-w-4xl mx-auto w-full">
       <div className="mb-6 animate-fade-in">
         <div className="sig-kicker mb-2">// 能力星图 / KNOWLEDGE GRAPH</div>
         <h1 className="sig-display text-2xl md:text-[28px]">能力星图<span className="sig-accent-c">.</span></h1>
@@ -297,7 +301,7 @@ export default function Graph() {
         </div>
       )}
 
-      <div className="flex flex-wrap gap-2 mb-6 animate-fade-in-up items-center">
+      <div className="flex flex-nowrap md:flex-wrap overflow-x-auto md:overflow-visible gap-2 pb-1.5 mb-4 md:mb-6 -mx-4 px-4 md:mx-0 md:px-0 sig-workspace-scroll animate-fade-in-up items-center">
         {topicEntries.map(([key, info]) => {
           const isDisabled = info.enabled === false;
           const isResumeGap = key === "resume_gaps";
@@ -307,7 +311,7 @@ export default function Graph() {
               key={key}
               variant={selectedTopic === key ? "secondary" : "ghost"}
               size="sm"
-              className={cn(isDisabled && selectedTopic !== key && "opacity-70")}
+              className={cn("shrink-0", isDisabled && selectedTopic !== key && "opacity-70")}
               style={selectedTopic === key ? { borderColor: "var(--sig-accent)", borderWidth: 1, borderStyle: "solid" } : undefined}
               onClick={() => handleSelectTopic(key)}
             >
@@ -433,19 +437,39 @@ export default function Graph() {
                 role="region"
                 aria-live="polite"
                 aria-label="当前节点详情"
-                className="absolute top-3 right-3 bg-card border border-border rounded-[6px] px-4 py-3 max-w-[280px] text-sm pointer-events-none animate-fade-in z-10 shadow-lg"
+                className="static w-full border-t border-border px-3.5 py-3 bg-card pointer-events-auto md:absolute md:top-3 md:right-3 md:w-auto md:max-w-[280px] md:rounded-[6px] md:border md:px-4 md:shadow-lg md:pointer-events-none animate-fade-in z-10 text-sm"
               >
                 <h2 className="sr-only">当前节点详情</h2>
-                <div className="font-medium text-text leading-snug mb-2">{activeNode.question}</div>
-                <div className="flex items-center gap-3 text-[13px] text-dim">
+                <div className="flex items-start justify-between gap-2 mb-2">
+                  <div className="font-medium text-text leading-snug flex-1 min-w-0">{activeNode.question}</div>
+                  <button
+                    type="button"
+                    onClick={() => selectNode(null)}
+                    aria-label="关闭节点详情"
+                    className="md:hidden shrink-0 -mr-1 -mt-0.5 p-1 rounded text-dim hover:text-text hover:bg-secondary cursor-pointer"
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-dim">
                   <span style={{ color: scoreToColor(activeNode.score) }}>{activeNode.score}/10</span>
                   {activeNode.focus_area && <span>{activeNode.focus_area}</span>}
                   {activeNode.date && <span>{activeNode.date}</span>}
                 </div>
                 {activeNode.session_id && (
-                  <div className="mt-1.5 text-[11px] text-primary flex items-center gap-1">
-                    {tappedNode === activeNode ? "再次点击打开本题回顾" : "点击查看本题回顾"} <ArrowRight size={11} aria-hidden="true" />
-                  </div>
+                  <>
+                    <div className="hidden md:flex mt-1.5 text-[11px] text-primary items-center gap-1">
+                      {tappedNode === activeNode ? "再次点击打开本题回顾" : "点击查看本题回顾"} <ArrowRight size={11} aria-hidden="true" />
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="mt-2.5 w-full justify-between md:hidden"
+                      onClick={() => navigate(`/review/${activeNode.session_id}`)}
+                    >
+                      打开本题回顾 <ArrowRight size={13} />
+                    </Button>
+                  </>
                 )}
               </div>
             );
@@ -499,7 +523,7 @@ export default function Graph() {
       )}
 
       {selectedTopic && graphData && graphData.nodes.length > 0 && (
-        <div className="flex items-center gap-5 mt-4 text-[13px] text-dim animate-fade-in">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 md:gap-5 mt-4 text-[13px] text-dim animate-fade-in">
           {[
             { score: 9, label: "8+" },
             { score: 7, label: "6-8" },

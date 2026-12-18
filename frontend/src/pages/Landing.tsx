@@ -393,7 +393,7 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* Hero */}
-      <section className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 pt-16 md:pt-28 pb-16 md:pb-24">
+      <section className="relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 pt-12 sm:pt-16 md:pt-28 pb-14 sm:pb-16 md:pb-24">
         <div className="sig-landing-field hidden lg:block" aria-hidden="true">
           <GeometricNetwork />
           <span className="sig-mono">MEMORY FIELD / LIVE</span>
@@ -474,7 +474,7 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* The Loop */}
-      <section id="loop" className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+      <section id="loop" className="relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 py-14 sm:py-16 md:py-24">
         <div className="sig-reveal flex items-end justify-between mb-4">
           <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">每次训练都被记住<span className="sig-accent-c">.</span></h2>
           <span className="sig-kicker hidden md:block">闭环 / The Loop</span>
@@ -491,7 +491,7 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* Three-layer context */}
-      <section className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+      <section className="relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 py-14 sm:py-16 md:py-24">
         <div className="sig-reveal flex items-end justify-between mb-4">
           <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">出题前，先读懂你<span className="sig-accent-c">.</span></h2>
           <span className="sig-kicker hidden md:block">三层上下文 / Context</span>
@@ -507,7 +507,7 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* Interactive sandbox — zero-backend static snapshot */}
-      <section id="showcase" className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+      <section id="showcase" className="relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 py-14 sm:py-16 md:py-24">
         <div className="sig-reveal flex flex-wrap items-end justify-between gap-4 mb-4">
           <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">免登录，先看核心体验<span className="sig-accent-c">.</span></h2>
           <button
@@ -532,7 +532,7 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* 7 Built-in Coach Skills */}
-      <section id="skills" className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+      <section id="skills" className="relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 py-14 sm:py-16 md:py-24">
         <div className="sig-reveal flex items-end justify-between mb-4">
           <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">7 个内置教练技能<span className="sig-accent-c">.</span></h2>
           <span className="sig-kicker hidden md:block">渐进披露 / Coach Skills</span>
@@ -548,7 +548,7 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* Training scenes — interactive expandable blueprint index */}
-      <section className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+      <section className="relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 py-14 sm:py-16 md:py-24">
         <div className="sig-reveal flex items-end justify-between mb-4">
           <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">六种训练场景<span className="sig-accent-c">.</span></h2>
           <span className="sig-kicker hidden md:block">点击展开蓝图 / Arenas</span>
@@ -564,7 +564,7 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* Architecture blueprint */}
-      <section id="architecture" className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+      <section id="architecture" className="relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 py-14 sm:py-16 md:py-24">
         <div className="sig-reveal flex items-end justify-between mb-4">
           <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">五层全链路工程蓝图<span className="sig-accent-c">.</span></h2>
           <span className="sig-kicker hidden md:block">架构透明 / Architecture</span>
@@ -580,7 +580,7 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* Observability */}
-      <section className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+      <section className="relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 py-14 sm:py-16 md:py-24">
         <div className="sig-reveal flex items-end justify-between mb-10">
           <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">成长全程可观测<span className="sig-accent-c">.</span></h2>
           <span className="sig-kicker hidden md:block">数据 / Observability</span>
@@ -605,7 +605,7 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* Engineering comparison & verified metrics */}
-      <section id="engineering" className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+      <section id="engineering" className="relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 py-14 sm:py-16 md:py-24">
         <div className="sig-reveal flex items-end justify-between mb-4">
           <h2 className="sig-display text-[clamp(1.75rem,4vw,3rem)]">不止能对话，更经得起工程深挖<span className="sig-accent-c">.</span></h2>
           <span className="sig-kicker hidden md:block">工程底座 / Engineering</span>
@@ -621,7 +621,7 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* Knowledge & ownership */}
-      <section className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-16 md:py-24">
+      <section className="relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 py-14 sm:py-16 md:py-24">
         <div className="sig-reveal sig-kicker mb-10">知识与数据 / Ownership</div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-px bg-[color:var(--sig-line)] border border-[color:var(--sig-line)]">
           <div className="sig-reveal bg-[color:var(--sig-bg)] p-7 md:p-9">
@@ -654,19 +654,19 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* Final CTA */}
-      <section className="sig-final relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 py-24 md:py-32 text-center overflow-hidden">
+      <section className="sig-final relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 py-20 sm:py-24 md:py-32 text-center overflow-hidden">
         <div className="sig-reveal sig-kicker mb-6">// 免费 · 无广告 · 数据归你</div>
         <h2 className="sig-reveal sig-display text-[clamp(2.25rem,7vw,5.5rem)]" style={{ transitionDelay: "80ms" }}>
           成为下一个 <span className="sig-stroke">OFFER</span>
           <br />
           <span className="sig-accent-c">holder</span> 了吗？
         </h2>
-        <div className="sig-reveal mt-12 flex flex-wrap justify-center gap-3" style={{ transitionDelay: "160ms" }}>
-          <button type="button" data-magnetic onClick={() => navigate("/demo")} className="sig-cta btn-sheen magnetic cursor-pointer">
+        <div className="sig-reveal mt-12 flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center justify-center gap-3" style={{ transitionDelay: "160ms" }}>
+          <button type="button" data-magnetic onClick={() => navigate("/demo")} className="sig-cta btn-sheen magnetic justify-center cursor-pointer">
             <Compass size={15} aria-hidden="true" />
             免登录进入 Demo 展厅 <ArrowRight size={16} />
           </button>
-          <button type="button" onClick={() => navigate("/login")} className="sig-cta-ghost cursor-pointer">
+          <button type="button" onClick={() => navigate("/login")} className="sig-cta-ghost justify-center cursor-pointer">
             账号登录 <ArrowRight size={15} />
           </button>
         </div>
@@ -675,7 +675,7 @@ export default function Landing() {
       <div className="sig-hr" />
 
       {/* Footer */}
-      <footer className="relative z-10 mx-auto max-w-[1200px] px-6 md:px-8 h-16 flex items-center justify-between sig-kicker">
+      <footer className="relative z-10 mx-auto max-w-[1200px] px-4 sm:px-6 md:px-8 h-16 flex items-center justify-between sig-kicker">
         <span>© 2026 SparkOffer</span>
         <span className="flex items-center gap-1.5">Built with <Heart size={11} strokeWidth={1.8} aria-hidden="true" /> + Claude</span>
       </footer>

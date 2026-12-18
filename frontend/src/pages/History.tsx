@@ -121,7 +121,7 @@ export default function History() {
   };
 
   return (
-    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-3xl mx-auto w-full">
+    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-5 pb-24 md:px-6 md:py-10 max-w-3xl mx-auto w-full">
       <div className="mb-5 animate-fade-in">
         <div className="sig-kicker mb-2">// 历史记录 / HISTORY</div>
         <div className="flex items-baseline justify-between">
@@ -176,10 +176,10 @@ export default function History() {
 
         {modeFilter !== "resume" && modeFilter !== "jd_prep" && topics.length > 0 && (
           <>
-            <div className="w-px h-5 mx-1 bg-border" />
+            <div className="hidden sm:block w-px h-5 mx-1 bg-border" />
             <select
               aria-label="按知识领域筛选"
-              className="sig-field w-auto py-1.5 text-[12px] cursor-pointer"
+              className="sig-field py-1 px-2.5 h-9 sm:h-8 w-full sm:w-auto text-base sm:text-[12px] cursor-pointer"
               value={topicFilter}
               onChange={(e) => setTopicFilter(e.target.value)}
             >
@@ -290,15 +290,15 @@ export default function History() {
                   }}
                 >
                   <CardContent className="p-3.5 md:p-4">
-                    <div className="flex items-start justify-between gap-3">
+                    <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5 sm:gap-3">
                       <div className="min-w-0 flex-1">
                         {/* L1 — Mode + Title + Subtitle */}
-                        <div className="flex items-center gap-2 mb-1.5 flex-wrap">
-                          <Badge variant={badge.variant as any} className="shrink-0 text-[10px]">{badge.text}</Badge>
+                        <div className="flex items-start sm:items-center gap-2 mb-1.5 flex-wrap">
+                          <Badge variant={badge.variant as any} className="shrink-0 text-[10px] mt-0.5 sm:mt-0">{badge.text}</Badge>
                           {statusFilter === "in_progress" && s.awaiting_eval && (
                             <Badge
                               variant="outline"
-                              className="shrink-0 text-[10px] bg-orange/10 border-orange/40 text-orange"
+                              className="shrink-0 text-[10px] bg-orange/10 border-orange/40 text-orange mt-0.5 sm:mt-0"
                             >
                               评估未完成
                             </Badge>
@@ -307,14 +307,14 @@ export default function History() {
                             type="button"
                             aria-label={openLabel}
                             onClick={() => navigate(targetPath)}
-                            className="text-sm text-text font-medium truncate text-left hover:text-primary transition-colors cursor-pointer"
+                            className="text-sm text-text font-medium line-clamp-2 sm:truncate text-left hover:text-primary transition-colors cursor-pointer min-w-0 flex-1 sm:flex-initial"
                           >
                             <VectorEmojiText text={title} />
                           </button>
                           {subtitle && <span className="text-xs text-dim truncate">· {subtitle}</span>}
                         </div>
                         {/* L2 — Meta */}
-                        <div className="flex items-center gap-2 text-[11px] text-dim">
+                        <div className="flex items-center gap-2 text-[11px] text-dim flex-wrap">
                           {timeRaw && (
                             <span className="flex items-center gap-1 font-mono tabular-nums">
                               <Clock size={11} className="opacity-60" /> {timeRaw}
@@ -334,7 +334,7 @@ export default function History() {
                         </div>
                       </div>
                       {/* Right rail */}
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex items-center justify-end gap-2 shrink-0 pt-2 border-t border-border/60 sm:pt-0 sm:border-t-0">
                         <ScorePill score={s.avg_score} />
                         {(s.mode === "topic_drill" || s.mode === "jd_prep" || s.mode === "resume") && (
                           <Button
@@ -362,7 +362,7 @@ export default function History() {
                         <button
                           type="button"
                           disabled={deletingIds.has(s.session_id)}
-                          className="p-1.5 rounded-[4px] text-dim sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all cursor-pointer disabled:opacity-30 disabled:pointer-events-none"
+                          className="min-w-8 min-h-8 p-1.5 flex items-center justify-center rounded-[4px] text-dim md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all cursor-pointer disabled:opacity-30 disabled:pointer-events-none"
                           title="删除"
                           aria-label={`删除记录 ${title}`}
                           onClick={(e) => void handleDelete(e, s.session_id)}

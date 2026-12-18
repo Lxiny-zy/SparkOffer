@@ -287,10 +287,11 @@ export function OnlineRagMetricsSection({
                 <div className="text-xs font-medium text-muted-fg mb-3">在线检索健康趋势</div>
                 {retrievalTrend.length >= 2 ? (
                   <ResponsiveContainer width="100%" height={240}>
-                    <LineChart data={retrievalTrend} margin={{ top: 8, right: 16, bottom: 4, left: -8 }}>
+                    <LineChart data={retrievalTrend} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                      <XAxis dataKey="date" tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} />
+                      <XAxis dataKey="date" minTickGap={16} tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} />
                       <YAxis
+                        width={34}
                         domain={[0, 1]}
                         tickFormatter={(v: number) => `${Math.round(v * 100)}%`}
                         tick={{ fontSize: 10, fill: "var(--muted-foreground)" }}
@@ -349,10 +350,10 @@ export function OnlineRagMetricsSection({
                 <div className="text-xs font-medium text-muted-fg mb-3">在线检索健康分布</div>
                 {qualityDist.length > 0 ? (
                   <ResponsiveContainer width="100%" height={220}>
-                    <BarChart data={qualityDist} margin={{ top: 8, right: 16, bottom: 4, left: -8 }}>
+                    <BarChart data={qualityDist} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                      <XAxis dataKey="topic" tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} />
-                      <YAxis tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} />
+                      <XAxis dataKey="topic" minTickGap={16} tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} />
+                      <YAxis width={34} tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} />
                       <Tooltip content={<QualityDistTooltip />} cursor={{ fill: "var(--muted)" }} />
                       <Legend wrapperStyle={{ fontSize: 10 }} iconSize={8} />
                       <Bar dataKey="excellent" stackId="a" fill="var(--green)" name={`优秀 (≥${relExcPct}%)`} radius={[0, 0, 0, 0]} />
@@ -375,10 +376,11 @@ export function OnlineRagMetricsSection({
                 </div>
                 {genTrend.length >= 2 ? (
                   <ResponsiveContainer width="100%" height={220}>
-                    <LineChart data={genTrend} margin={{ top: 8, right: 16, bottom: 4, left: -8 }}>
+                    <LineChart data={genTrend} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                      <XAxis dataKey="date" tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} />
+                      <XAxis dataKey="date" minTickGap={16} tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} />
                       <YAxis
+                        width={34}
                         domain={[0, 1]}
                         tickFormatter={(v: number) => `${Math.round(v * 100)}%`}
                         tick={{ fontSize: 10, fill: "var(--muted-foreground)" }}
@@ -521,17 +523,17 @@ export function OnlineRagMetricsSection({
                           {isChunksOpen && chunkDetails.length > 0 && (
                             <tr className="bg-muted/20 border-b border-border/50">
                               <td colSpan={9} className="px-3 py-2">
-                                <div className="space-y-1">
+                                <div className="sticky left-0 max-w-[calc(100vw-4.5rem)] sm:static sm:max-w-none space-y-1">
                                   {chunkDetails.map((chunk, ci) => (
                                     <div
                                       key={ci}
-                                      className="flex items-center gap-2 text-[11px] px-2 py-1 rounded bg-card/50 border border-border/40"
+                                      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] px-2 py-1 rounded bg-card/50 border border-border/40"
                                     >
                                       <FileText size={11} className="text-muted-fg shrink-0" />
                                       <span className="truncate text-muted-fg flex-1 min-w-0" title={chunk.source}>
                                         {chunk.source || `片段 ${ci + 1}`}
                                       </span>
-                                      <span className="font-mono tabular-nums text-[10px] text-muted-fg shrink-0">
+                                      <span className="font-mono tabular-nums text-[10px] text-muted-fg">
                                         {typeof chunk.score === "number" ? `综合 ${(chunk.score * 100).toFixed(0)}% · ` : ""}
                                         向量 {typeof chunk.dense_score === "number" ? chunk.dense_score.toFixed(3) : "—"} · 关键词{" "}
                                         {typeof chunk.sparse_score === "number" ? chunk.sparse_score.toFixed(3) : "—"}

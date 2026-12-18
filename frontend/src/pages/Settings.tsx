@@ -202,7 +202,7 @@ function AccountSection() {
   return (
     <>
       <Card>
-        <CardHeader>
+        <CardHeader className="px-4 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-md bg-primary/10 flex items-center justify-center">
               <User className="w-5 h-5 text-primary" />
@@ -213,7 +213,7 @@ function AccountSection() {
             </div>
           </div>
         </CardHeader>
-        <CardContent className="space-y-4">
+        <CardContent className="px-4 sm:px-6 space-y-4">
           <div className="space-y-1.5">
             <Label htmlFor="account-name" className="text-sm font-medium">昵称</Label>
             <Input id="account-name" name="name" autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} placeholder="你的称呼" />
@@ -238,7 +238,7 @@ function AccountSection() {
       </Card>
 
       <Card>
-        <CardHeader>
+        <CardHeader className="px-4 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-[6px] bg-orange/10 flex items-center justify-center">
               <Lock className="w-5 h-5 text-orange" />
@@ -249,7 +249,7 @@ function AccountSection() {
             </div>
           </div>
         </CardHeader>
-        <CardContent className="space-y-4">
+        <CardContent className="px-4 sm:px-6 space-y-4">
           <div className="space-y-1.5">
             <Label htmlFor="account-current-password" className="text-sm font-medium">当前密码</Label>
             <SecretInput id="account-current-password" autoComplete="current-password" ariaLabel="current password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} placeholder="输入当前密码" />
@@ -313,7 +313,7 @@ export default function Settings() {
   }, [loadHealth, isOwner]);
 
   return (
-    <div className="sig-page flex-1 overflow-y-auto min-h-0 w-full"><div className="max-w-3xl mx-auto p-4 md:p-8 space-y-6">
+    <div className="sig-page flex-1 overflow-y-auto min-h-0 w-full"><div className="max-w-3xl mx-auto p-4 pb-24 md:p-8 space-y-6">
       <div className="space-y-1 animate-fade-in">
         <div className="sig-kicker mb-1">// 设置 / SETTINGS</div>
         <h1 className="sig-display text-2xl md:text-[28px]">设置<span className="sig-accent-c">.</span></h1>
@@ -329,7 +329,7 @@ export default function Settings() {
       {isOwner && (<>
       {/* LLM Channels */}
       <Card>
-        <CardHeader>
+        <CardHeader className="px-4 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-[6px] bg-primary/10 flex items-center justify-center">
               <Bot className="w-5 h-5 text-primary" />
@@ -340,14 +340,14 @@ export default function Settings() {
             </div>
           </div>
         </CardHeader>
-        <CardContent>
+        <CardContent className="px-4 sm:px-6">
           <ChannelManager section="llm" onSaved={loadHealth} />
         </CardContent>
       </Card>
 
       {/* Embedding Channels */}
       <Card>
-        <CardHeader>
+        <CardHeader className="px-4 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-[6px] bg-tertiary/10 flex items-center justify-center">
               <Database className="w-5 h-5 text-tertiary" />
@@ -358,14 +358,14 @@ export default function Settings() {
             </div>
           </div>
         </CardHeader>
-        <CardContent>
+        <CardContent className="px-4 sm:px-6">
           <ChannelManager section="embedding" onSaved={loadHealth} />
         </CardContent>
       </Card>
 
       {/* Reranker Channels */}
       <Card>
-        <CardHeader>
+        <CardHeader className="px-4 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-md bg-info/10 flex items-center justify-center">
               <ListOrdered className="w-5 h-5 text-info" />
@@ -376,14 +376,14 @@ export default function Settings() {
             </div>
           </div>
         </CardHeader>
-        <CardContent>
+        <CardContent className="px-4 sm:px-6">
           <ChannelManager section="reranker" onSaved={loadHealth} />
         </CardContent>
       </Card>
 
       {/* 检索设置 */}
       <Card>
-        <CardHeader>
+        <CardHeader className="px-4 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-[6px] bg-primary/10 flex items-center justify-center">
               <SlidersHorizontal className="w-5 h-5 text-primary" />
@@ -394,7 +394,7 @@ export default function Settings() {
             </div>
           </div>
         </CardHeader>
-        <CardContent>
+        <CardContent className="px-4 sm:px-6">
           <TuningSettings />
         </CardContent>
       </Card>

@@ -20,6 +20,20 @@ function useReducedMotion(): boolean {
   return reduced;
 }
 
+function useNarrowViewport(): boolean {
+  const [narrow, setNarrow] = useState(
+    () => typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 419px)").matches),
+  );
+  useEffect(() => {
+    const mq = window.matchMedia?.("(max-width: 419px)");
+    if (!mq) return;
+    const onChange = () => setNarrow(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return narrow;
+}
+
 const FALLBACK_TOPIC_NAMES: Record<string, string> = {
   resume_gaps: "简历补充知识",
 };
@@ -63,6 +77,7 @@ interface TopicRadarChartProps {
 
 export default function TopicRadarChart({ mastery, previousMastery, topicNames }: TopicRadarChartProps) {
   const reducedMotion = useReducedMotion();
+  const isNarrow = useNarrowViewport();
   if (!mastery || Object.keys(mastery).length === 0) return null;
 
   const data = Object.entries(mastery).map(([topicKey, info]) => ({
@@ -93,8 +108,8 @@ export default function TopicRadarChart({ mastery, previousMastery, topicNames }
   const hasPrev = previousMastery && data.some((d) => d.prev != null);
 
   return (
-    <ResponsiveContainer width="100%" height={280}>
-      <RadarChart data={data} cx="50%" cy="50%" outerRadius="72%">
+    <ResponsiveContainer width="100%" height={isNarrow ? 250 : 280}>
+      <RadarChart data={data} cx="50%" cy="50%" outerRadius={isNarrow ? "56%" : "72%"}>
         <defs>
           <linearGradient id="radarGradient" x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor="var(--primary)" stopOpacity={0.4} />
@@ -104,7 +119,8 @@ export default function TopicRadarChart({ mastery, previousMastery, topicNames }
         <PolarGrid stroke="var(--border)" />
         <PolarAngleAxis
           dataKey="topic"
-          tick={{ fill: "var(--muted-foreground)", fontSize: 12 }}
+          tick={{ fill: "var(--muted-foreground)", fontSize: isNarrow ? 11 : 12 }}
+          tickFormatter={(v: string) => (isNarrow && v.length > 5 ? `${v.slice(0, 5)}…` : v)}
         />
         <PolarRadiusAxis
           angle={90}

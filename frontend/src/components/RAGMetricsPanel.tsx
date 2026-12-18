@@ -97,10 +97,10 @@ export function RAGMetricsPanel({ metrics }: RAGMetricsPanelProps) {
           const val = metrics[key];
           return (
             <MetricInfoTooltip key={key} metricKey={key}>
-              <div className="rounded-lg bg-card/60 border border-border/40 px-3 py-2">
+              <div className="rounded-lg bg-card/60 border border-border/40 px-2 py-2 sm:px-3">
                 <div className="text-[11px] text-muted-fg mb-1">{METRIC_LABEL[key]}</div>
-                <div className="flex items-baseline gap-1.5">
-                  <span className={cn("text-lg font-semibold font-mono tabular-nums", val != null ? metricColorClass(val, key) : "text-muted-fg")}>
+                <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5 sm:gap-1.5">
+                  <span className={cn("text-base sm:text-lg font-semibold font-mono tabular-nums", val != null ? metricColorClass(val, key) : "text-muted-fg")}>
                     {fmtPct01(val)}
                   </span>
                   {val != null && (
@@ -130,7 +130,7 @@ export function RAGMetricsPanel({ metrics }: RAGMetricsPanelProps) {
             return (
               <div
                 key={i}
-                className="flex items-center gap-2 text-[11px] px-2 py-1 rounded bg-card/40 border border-border/30"
+                className="flex flex-wrap sm:flex-nowrap items-center gap-x-2 gap-y-1 sm:gap-2 text-[11px] px-2 py-1 rounded bg-card/40 border border-border/30"
               >
                 <span className={cn("font-mono tabular-nums shrink-0 w-12 text-right", metricColorClass(chunk.score, "relevance"))}>
                   {fmtPct01(chunk.score)}
@@ -140,7 +140,7 @@ export function RAGMetricsPanel({ metrics }: RAGMetricsPanelProps) {
                   {chunk.source || "unknown"}
                 </span>
                 {hasSplitScores && (
-                  <span className="font-mono tabular-nums text-[10px] text-muted-fg shrink-0">
+                  <span className="font-mono tabular-nums text-[10px] text-muted-fg shrink-0 basis-full pl-14 sm:basis-auto sm:pl-0">
                     向量 {formatScoreNum(chunk.dense_score)} · 关键词 {formatScoreNum(chunk.sparse_score)}
                   </span>
                 )}

@@ -81,6 +81,7 @@ export default function TrainingRunReplay({ run }: { run: TrainingRun }) {
       <Button
         variant="ghost"
         size="sm"
+        className="min-h-9 md:min-h-8"
         aria-expanded={open}
         aria-controls={`replay-${run.run_id}`}
         onClick={() => setOpen((value) => !value)}
@@ -96,7 +97,7 @@ export default function TrainingRunReplay({ run }: { run: TrainingRun }) {
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs text-dim">已保存的准备记录 · 查看不会重新出题</p>
-            <Button size="sm" variant="ghost" disabled={loading} onClick={() => setRefresh((value) => value + 1)}>
+            <Button size="sm" variant="ghost" className="min-h-9 md:min-h-8" disabled={loading} onClick={() => setRefresh((value) => value + 1)}>
               <RefreshCw size={13} />刷新记录
             </Button>
           </div>

@@ -128,8 +128,8 @@ export default function FloatingAssistantPanel({
   }, [isOpen]);
 
   useEffect(() => {
-    if (isOpen && inputRef.current) inputRef.current.focus();
-  }, [isOpen]);
+    if (isOpen && !isMobile && inputRef.current) inputRef.current.focus();
+  }, [isOpen, isMobile]);
 
   useEffect(() => {
     if (!pendingPrompt) return;
@@ -459,18 +459,32 @@ export default function FloatingAssistantPanel({
   if (!isOpen) return null;
 
   const chatPanelClass = isMobile
-    ? "bottom-0 right-0 left-0 sm:left-auto w-full sm:w-[400px] sm:max-w-[calc(100vw-2rem)] h-[100dvh] sm:h-[600px] sm:max-h-[calc(100vh-4rem)] sm:bottom-6 sm:right-6 rounded-t-lg sm:rounded-lg"
+    ? "inset-x-0 bottom-0 w-full h-[86dvh] max-h-[calc(100dvh-env(safe-area-inset-top,0px)-0.75rem)] rounded-t-xl border-x-0 border-b-0"
     : "bottom-6 right-6 w-[400px] max-w-[calc(100vw-2rem)] h-[600px] max-h-[calc(100vh-4rem)] rounded-lg";
 
   return (
-    <div
-      className={cn(
-        "sig-root sig-card fixed z-[55] flex flex-col overflow-hidden animate-fade-in shadow-[0_12px_48px_rgba(0,0,0,0.22)]",
-        chatPanelClass
+    <>
+      {isMobile && (
+        <div
+          className="fixed inset-0 z-[54] md:hidden animate-fade-in"
+          style={{ background: "var(--sig-overlay)" }}
+          onClick={onClose}
+          aria-hidden="true"
+        />
       )}
-    >
-      {/* Header */}
-      <div className="flex items-center justify-between px-4 py-3 border-b" style={{ borderColor: "var(--sig-line)" }}>
+      <div
+        className={cn(
+          "sig-root sig-card fixed z-[55] flex flex-col overflow-hidden animate-fade-in shadow-[0_12px_48px_rgba(0,0,0,0.22)]",
+          chatPanelClass
+        )}
+      >
+        {isMobile && (
+          <div className="pt-2 pb-0.5 flex justify-center shrink-0" aria-hidden="true">
+            <div className="w-9 h-1 rounded-full bg-border" />
+          </div>
+        )}
+        {/* Header */}
+        <div className="flex items-center justify-between px-4 py-2.5 sm:py-3 border-b shrink-0" style={{ borderColor: "var(--sig-line)" }}>
         <div className="flex items-center gap-2.5">
           <CatAvatar size={36} mood={isStreaming ? "thinking" : isIdle ? "sleepy" : "happy"} />
           <div>
@@ -484,17 +498,17 @@ export default function FloatingAssistantPanel({
               type="button"
               onClick={() => void handleClearHistory()}
               disabled={clearing || isStreaming || !!actionProgress}
-              className="w-8 h-8 rounded-md flex items-center justify-center text-muted-fg hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all active:scale-[0.93] disabled:opacity-50"
+              className="w-10 h-10 md:w-8 md:h-8 rounded-md flex items-center justify-center text-muted-fg hover:text-[color:var(--sig-danger)] hover:bg-secondary transition-all active:scale-[0.93] disabled:opacity-50"
               aria-label="Clear conversation"
               title="清空对话"
             >
-              <Trash2 size={14} />
+              <Trash2 size={15} />
             </button>
           )}
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-md flex items-center justify-center text-muted-fg hover:text-text hover:bg-secondary transition-all active:scale-[0.93]"
+            className="w-10 h-10 md:w-8 md:h-8 rounded-md flex items-center justify-center text-muted-fg hover:text-text hover:bg-secondary transition-all active:scale-[0.93]"
             aria-label="Close assistant"
           >
             <X size={16} />
@@ -549,14 +563,14 @@ export default function FloatingAssistantPanel({
               )}
               <div
                 className={cn(
-                  "max-w-[80%] px-4 py-2.5 text-sm leading-relaxed",
+                  "max-w-[88%] sm:max-w-[80%] min-w-0 px-3.5 sm:px-4 py-2.5 text-sm leading-relaxed break-words",
                   msg.role === "user"
                     ? "rounded-md bg-primary text-primary-foreground"
                     : "rounded-md bg-secondary text-secondary-foreground"
                 )}
               >
                 {msg.role === "assistant" ? (
-                  <div className="md-content">
+                  <div className="md-content overflow-x-auto">
                     <Suspense fallback={<span className="whitespace-pre-wrap"><VectorEmojiText text={msg.content || "..."} /></span>}>
                       <Markdown>{msg.content || "..."}</Markdown>
                     </Suspense>
@@ -600,7 +614,7 @@ export default function FloatingAssistantPanel({
       </div>
 
       {/* Input */}
-      <div className="px-4 py-3 border-t" style={{ borderColor: "var(--sig-line)" }}>
+      <div className="px-4 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] border-t shrink-0" style={{ borderColor: "var(--sig-line)" }}>
         <div className="flex items-end gap-2">
           <textarea
             ref={inputRef}
@@ -609,7 +623,7 @@ export default function FloatingAssistantPanel({
             onKeyDown={handleKeyDown}
             placeholder="和小鱼聊聊吧～"
             rows={input.includes("\n") ? Math.min(3, input.split("\n").length) : 1}
-            className="sig-textarea flex-1 max-h-[110px]"
+            className="sig-textarea flex-1 max-h-[110px] text-base md:text-sm"
             aria-label="Assistant message"
           />
           {isStreaming || actionState?.status === "running" ? (
@@ -635,6 +649,7 @@ export default function FloatingAssistantPanel({
           )}
         </div>
       </div>
-    </div>
+      </div>
+    </>
   );
 }

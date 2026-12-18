@@ -221,17 +221,17 @@ export default function AlgorithmCollection() {
   };
 
   return (
-    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-4xl mx-auto w-full">
+    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-3.5 py-4 pb-[max(2.5rem,calc(env(safe-area-inset-bottom,0px)+1.5rem))] md:px-6 md:py-10 max-w-4xl mx-auto w-full">
       {/* Header */}
-      <div className="mb-8 animate-fade-in">
+      <div className="mb-4 md:mb-8 animate-fade-in">
         <div className="sig-kicker mb-2">// 算法收藏 / ALGORITHMS</div>
-        <div className="flex items-center justify-between mb-1">
+        <div className="flex items-center justify-between gap-2 flex-wrap mb-1">
           <div className="flex items-center gap-2">
-            <Library size={20} className="text-[color:var(--sig-accent)]" />
+            <Library size={20} className="text-[color:var(--sig-accent)] shrink-0" />
             <h1 className="sig-display text-2xl md:text-[28px]">算法收藏<span className="sig-accent-c">.</span></h1>
-            <Badge variant="secondary" className="ml-2">{total} 题</Badge>
+            <Badge variant="secondary" className="ml-1 sm:ml-2">{total} 题</Badge>
           </div>
-          <Button variant="outline" size="sm" onClick={() => navigate("/algorithm")}>
+          <Button variant="outline" size="sm" className="shrink-0" onClick={() => navigate("/algorithm")}>
             <Code2 size={14} /> 去解题
           </Button>
         </div>
@@ -240,11 +240,12 @@ export default function AlgorithmCollection() {
 
       {/* Filters & Actions */}
       <div className="flex flex-wrap items-center gap-2 mb-6">
-        <div className="flex items-center gap-1.5 text-sm text-dim">
+        <div className="hidden sm:flex items-center gap-1.5 text-sm text-dim">
           <Filter size={14} />
         </div>
         <select
-          className="sig-field w-auto py-1.5 text-sm"
+          aria-label="按难度筛选"
+          className="sig-field h-9 px-2 py-1 text-base sm:text-sm flex-1 min-w-[calc(33.333%-0.35rem)] max-w-full truncate sm:flex-none sm:min-w-0 sm:w-auto"
           value={difficultyFilter}
           onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setDifficultyFilter(e.target.value)}
         >
@@ -254,7 +255,8 @@ export default function AlgorithmCollection() {
           <option value="hard">Hard</option>
         </select>
         <select
-          className="sig-field w-auto py-1.5 text-sm"
+          aria-label="按标签筛选"
+          className="sig-field h-9 px-2 py-1 text-base sm:text-sm flex-1 min-w-[calc(33.333%-0.35rem)] max-w-full truncate sm:flex-none sm:min-w-0 sm:w-auto"
           value={tagFilter}
           onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setTagFilter(e.target.value)}
         >
@@ -262,7 +264,8 @@ export default function AlgorithmCollection() {
           {allTags.map((t) => <option key={t} value={t}>{t}</option>)}
         </select>
         <select
-          className="sig-field w-auto py-1.5 text-sm"
+          aria-label="排序方式"
+          className="sig-field h-9 px-2 py-1 text-base sm:text-sm flex-1 min-w-[calc(33.333%-0.35rem)] max-w-full truncate sm:flex-none sm:min-w-0 sm:w-auto"
           value={sortBy}
           onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setSortBy(e.target.value)}
         >
@@ -270,11 +273,11 @@ export default function AlgorithmCollection() {
           <option value="difficulty">按难度</option>
           <option value="title">按标题</option>
         </select>
-        <div className="relative flex-1 min-w-[160px]">
+        <div className="relative basis-full sm:basis-auto sm:flex-1 sm:min-w-[160px]">
           <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-dim" />
           <Input
             placeholder="搜索题目..."
-            className="pl-8 h-8 text-sm"
+            className="pl-8 h-9 sm:h-8 text-base sm:text-sm"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -318,10 +321,11 @@ export default function AlgorithmCollection() {
             <Card key={item.id} className={`animate-fade-in transition-all ${selected.has(item.id) ? "ring-2 ring-primary" : ""}`}>
               <CardContent className="p-4 md:p-5">
                 {/* Header */}
-                <div className="flex items-start gap-3">
+                <div className="flex items-start gap-2.5 sm:gap-3">
                   <input
                     type="checkbox"
-                    className="mt-1.5 accent-primary"
+                    aria-label={`选择 ${item.title}`}
+                    className="mt-1.5 h-4 w-4 shrink-0 accent-primary"
                     checked={selected.has(item.id)}
                     onChange={() => toggleSelect(item.id)}
                   />
@@ -340,7 +344,7 @@ export default function AlgorithmCollection() {
                       })()}
                     </div>
                     <div
-                      className="text-[15px] font-medium leading-relaxed cursor-pointer hover:text-primary transition-colors"
+                      className="text-[15px] font-medium leading-relaxed break-words cursor-pointer hover:text-primary transition-colors"
                       onClick={() => toggleExpand(item.id)}
                     >
                       {item.title}
@@ -348,19 +352,20 @@ export default function AlgorithmCollection() {
                     {/* Tags */}
                     <div className="flex items-center gap-1.5 mt-2 flex-wrap">
                       {editingTags === item.id ? (
-                        <div className="flex items-center gap-2 w-full">
+                        <div className="flex items-center gap-1.5 sm:gap-2 w-full">
                           <Input
-                            className="h-7 text-xs flex-1"
+                            aria-label="编辑标签"
+                            className="h-8 sm:h-7 text-base sm:text-xs flex-1 min-w-0"
                             placeholder="输入标签，逗号分隔"
                             value={tagInput}
                             disabled={savingTagId === item.id}
                             onChange={(e) => setTagInput(e.target.value)}
                             onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && void handleSaveTags(item.id)}
                           />
-                          <Button variant="ghost" size="sm" className="h-7 px-2" disabled={savingTagId === item.id} onClick={() => void handleSaveTags(item.id)}>
+                          <Button variant="ghost" size="sm" className="h-8 w-8 p-0 sm:h-7 sm:w-auto sm:px-2 shrink-0" aria-label="保存标签" disabled={savingTagId === item.id} onClick={() => void handleSaveTags(item.id)}>
                             <Check size={12} />
                           </Button>
-                          <Button variant="ghost" size="sm" className="h-7 px-2" disabled={savingTagId === item.id} onClick={() => { setEditingTags(null); setTagInput(""); }}>
+                          <Button variant="ghost" size="sm" className="h-8 w-8 p-0 sm:h-7 sm:w-auto sm:px-2 shrink-0" aria-label="取消编辑标签" disabled={savingTagId === item.id} onClick={() => { setEditingTags(null); setTagInput(""); }}>
                             <X size={12} />
                           </Button>
                         </div>
@@ -372,7 +377,8 @@ export default function AlgorithmCollection() {
                           <Button
                             variant="ghost"
                             size="sm"
-                            className="h-6 px-1.5 text-dim"
+                            aria-label={`编辑 ${item.title} 的标签`}
+                            className="h-7 px-1.5 sm:h-6 text-dim"
                             onClick={() => { setEditingTags(item.id); setTagInput(item.tags.join(", ")); }}
                           >
                             <Tag size={11} />
@@ -381,14 +387,22 @@ export default function AlgorithmCollection() {
                       )}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <Button variant="ghost" size="sm" className="h-7 px-2 text-dim" onClick={() => toggleExpand(item.id)}>
+                  <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={expanded[item.id] ? "收起详情" : "展开详情"}
+                      aria-expanded={!!expanded[item.id]}
+                      className="h-8 w-8 p-0 sm:h-7 sm:w-auto sm:px-2 text-dim"
+                      onClick={() => toggleExpand(item.id)}
+                    >
                       {expanded[item.id] ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                     </Button>
                     <Button
                       variant="ghost"
                       size="sm"
-                      className="h-7 px-2 text-dim hover:text-[color:var(--sig-danger)]"
+                      aria-label={`删除 ${item.title}`}
+                      className="h-8 w-8 p-0 sm:h-7 sm:w-auto sm:px-2 text-dim hover:text-[color:var(--sig-danger)]"
                       disabled={deletingIds.has(item.id) || bulkDeleting}
                       onClick={() => void handleDelete(item.id)}
                     >
@@ -397,7 +411,8 @@ export default function AlgorithmCollection() {
                     <Button
                       variant="ghost"
                       size="sm"
-                      className="h-7 px-2 text-dim"
+                      aria-label={`导出 ${item.title}`}
+                      className="h-8 w-8 p-0 sm:h-7 sm:w-auto sm:px-2 text-dim"
                       disabled={exporting || deletingIds.has(item.id)}
                       onClick={() => void handleExport("markdown", [item.id])}
                     >
@@ -412,7 +427,7 @@ export default function AlgorithmCollection() {
                     {item.problem_text && (
                       <div>
                         <div className="text-xs font-semibold text-dim mb-1">题目描述</div>
-                        <div className="bg-secondary rounded-[6px] px-3 py-2.5 text-sm leading-relaxed whitespace-pre-wrap">
+                        <div className="bg-secondary rounded-[6px] px-3 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                           {item.problem_text}
                         </div>
                       </div>
@@ -432,7 +447,7 @@ export default function AlgorithmCollection() {
                         </div>
                         <div className="bg-secondary rounded-[6px] px-3 py-2.5 space-y-2 max-h-[300px] overflow-y-auto">
                           {item.conversation_history.map((msg, i) => (
-                            <div key={i} className="text-sm">
+                            <div key={i} className="text-sm break-words [overflow-wrap:anywhere]">
                               <span className={`font-medium ${msg.role === "user" ? "text-primary" : "text-text"}`}>
                                 {msg.role === "user" ? "你: " : "AI: "}
                               </span>
@@ -445,10 +460,10 @@ export default function AlgorithmCollection() {
                     {item.note && (
                       <div>
                         <div className="text-xs font-semibold text-dim mb-1">笔记</div>
-                        <div className="text-sm leading-relaxed text-text">{item.note}</div>
+                        <div className="text-sm leading-relaxed text-text whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{item.note}</div>
                       </div>
                     )}
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="text-xs text-dim">
                         保存于 {new Date(item.created_at).toLocaleString("zh-CN")}
                       </div>

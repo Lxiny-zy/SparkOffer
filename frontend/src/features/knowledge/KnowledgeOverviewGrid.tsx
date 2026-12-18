@@ -175,8 +175,8 @@ export function KnowledgeOverviewGrid({
   }, [rebuildTasks]);
 
   return (
-    <div className="sig-page flex-1 overflow-y-auto">
-      <div className="max-w-6xl mx-auto px-4 py-5 md:px-8 md:py-7 space-y-5">
+    <div className="sig-page flex-1 min-h-0 overflow-y-auto">
+      <div className="max-w-6xl mx-auto px-4 pt-5 pb-24 md:px-8 md:py-7 space-y-5">
         {/* Editorial Header */}
         <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between border-b border-border pb-5">
           <div className="min-w-0">
@@ -315,7 +315,7 @@ export function KnowledgeOverviewGrid({
             <div
               role="group"
               aria-label="筛选知识领域状态"
-              className="inline-flex rounded-[4px] border border-border bg-card p-0.5"
+              className="grid grid-cols-3 w-full sm:w-auto sm:inline-flex rounded-[4px] border border-border bg-card p-0.5"
             >
               {(
                 [
@@ -329,7 +329,7 @@ export function KnowledgeOverviewGrid({
                   type="button"
                   onClick={() => setFilter(item.id)}
                   className={cn(
-                    "px-2.5 py-1 text-xs rounded-[3px] transition-colors cursor-pointer",
+                    "min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs rounded-[3px] transition-colors cursor-pointer text-center",
                     filter === item.id
                       ? "bg-primary text-primary-foreground font-medium"
                       : "text-dim hover:text-text",
@@ -349,7 +349,7 @@ export function KnowledgeOverviewGrid({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="搜索领域名称..."
-                className={cn("h-8 pl-8 text-xs", query && "pr-7")}
+                className={cn("h-9 sm:h-8 py-0 pl-8 text-base sm:text-xs", query && "pr-8 sm:pr-7")}
                 aria-label="搜索知识领域"
               />
               {query && (
@@ -358,7 +358,7 @@ export function KnowledgeOverviewGrid({
                   onClick={() => setQuery("")}
                   aria-label="清空搜索"
                   title="清空搜索"
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded text-dim hover:text-text transition-colors cursor-pointer"
+                  className="absolute right-1 top-1/2 -translate-y-1/2 p-2 rounded text-dim hover:text-text transition-colors cursor-pointer"
                 >
                   <X size={12} />
                 </button>
@@ -369,7 +369,7 @@ export function KnowledgeOverviewGrid({
               aria-label="排序方式"
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as SortMode)}
-              className="h-8 rounded-[4px] border border-border bg-card px-2.5 text-xs text-dim focus:outline-none focus:border-primary cursor-pointer"
+              className="h-9 sm:h-8 rounded-[4px] border border-border bg-card px-2.5 text-xs text-dim focus:outline-none focus:border-primary cursor-pointer"
             >
               <option value="default">默认排序</option>
               <option value="updated">最近更新</option>
@@ -383,7 +383,7 @@ export function KnowledgeOverviewGrid({
               <Button
                 variant="outline"
                 size="sm"
-                className="h-8 text-xs"
+                className="h-9 sm:h-8 text-xs"
                 disabled={batchToggling || enabledCount === totalCount}
                 onClick={() => onBatchToggle(true)}
               >
@@ -392,7 +392,7 @@ export function KnowledgeOverviewGrid({
               <Button
                 variant="outline"
                 size="sm"
-                className="h-8 text-xs"
+                className="h-9 sm:h-8 text-xs"
                 disabled={batchToggling || enabledCount === 0}
                 onClick={() => onBatchToggle(false)}
               >
@@ -765,13 +765,13 @@ export function KnowledgeOverviewGrid({
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-0.5 shrink-0">
+                      <div className="flex items-center gap-1 md:gap-0.5 shrink-0">
                         <button
                           type="button"
                           disabled={isDeleting}
                           title={`编辑「${item.name}」名称与图标`}
                           aria-label={`编辑「${item.name}」`}
-                          className="p-1.5 rounded text-dim hover:text-primary hover:bg-secondary/80 transition-colors cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
+                          className="p-2 md:p-1.5 min-w-9 min-h-9 md:min-w-0 md:min-h-0 inline-flex items-center justify-center rounded text-dim hover:text-primary hover:bg-secondary/80 transition-colors cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
                           onClick={(e) => {
                             e.stopPropagation();
                             onEditTopic({
@@ -794,7 +794,7 @@ export function KnowledgeOverviewGrid({
                                 : `增量重建「${item.name}」索引`
                           }
                           aria-label={`重建「${item.name}」索引`}
-                          className="p-1.5 rounded text-dim hover:text-primary hover:bg-secondary/80 transition-colors cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
+                          className="p-2 md:p-1.5 min-w-9 min-h-9 md:min-w-0 md:min-h-0 inline-flex items-center justify-center rounded text-dim hover:text-primary hover:bg-secondary/80 transition-colors cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
                           onClick={(e) => {
                             e.stopPropagation();
                             onRebuildTopic(item.key, item.name);
@@ -807,7 +807,7 @@ export function KnowledgeOverviewGrid({
                           disabled={isDeleting}
                           title={`删除「${item.name}」`}
                           aria-label={`删除「${item.name}」`}
-                          className="p-1.5 rounded text-dim hover:text-red hover:bg-secondary/80 transition-colors cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
+                          className="p-2 md:p-1.5 min-w-9 min-h-9 md:min-w-0 md:min-h-0 inline-flex items-center justify-center rounded text-dim hover:text-red hover:bg-secondary/80 transition-colors cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
                           onClick={(e) => {
                             e.stopPropagation();
                             onDeleteTopic(item.key);

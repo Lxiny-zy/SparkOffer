@@ -179,7 +179,7 @@ export default function Welcome() {
               {firstFailedReqId && (
                 <Link
                   to={`/diagnostics?request_id=${encodeURIComponent(firstFailedReqId)}`}
-                  className="font-mono text-primary underline underline-offset-2 shrink-0"
+                  className="font-mono text-primary underline underline-offset-2 max-w-full break-all"
                 >
                   诊断号 {firstFailedReqId}
                 </Link>
@@ -193,7 +193,7 @@ export default function Welcome() {
                 type="button"
                 aria-label="关闭知识库状态提示"
                 onClick={() => setKbBannerDismissed(true)}
-                className="p-1 rounded text-dim hover:text-text cursor-pointer"
+                className="p-2 -mr-1.5 min-w-9 min-h-9 inline-flex items-center justify-center rounded text-dim hover:text-text cursor-pointer"
               >
                 <X size={13} />
               </button>

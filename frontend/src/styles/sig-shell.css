@@ -166,7 +166,8 @@
 }
 
 .sig-mobile-header {
-  min-height: 58px;
+  min-height: 50px;
+  padding-top: max(0.5rem, env(safe-area-inset-top, 0px));
 }
 
 /* ── Dense Workspace Kit (Knowledge / Q&A / Interview / Training) ── */
@@ -497,21 +498,21 @@
   .sig-page::before { display: none; }
   .sig-workspace {
     --sig-workspace-header: auto;
-    --sig-workspace-gutter: 1rem;
+    --sig-workspace-gutter: 0.875rem;
   }
-  .sig-workspace-header {
+  .sig-workspace-header:not(.flex-nowrap) {
     align-items: flex-start;
     flex-wrap: wrap;
-    padding-top: 0.75rem;
-    padding-bottom: 0.75rem;
+    padding-top: 0.65rem;
+    padding-bottom: 0.65rem;
   }
-  .sig-workspace-toolbar {
+  .sig-workspace-header:not(.flex-nowrap) .sig-workspace-toolbar {
     width: 100%;
     justify-content: flex-start;
     margin-left: 0;
   }
   .sig-workspace-context { overflow-x: auto; }
-  .sig-workspace-composer::before { left: 1rem; }
+  .sig-workspace-composer::before { left: 0.875rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {

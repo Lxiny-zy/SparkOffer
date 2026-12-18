@@ -182,7 +182,7 @@ export default function ChatBubble({ role, content }: ChatBubbleProps) {
   if (role === "user") {
     return (
       <div className="flex justify-end animate-fade-in">
-        <div className="max-w-[70%] px-4 py-2.5 rounded-md bg-primary text-primary-foreground text-[15px] leading-[1.7] whitespace-pre-wrap">
+        <div className="max-w-[85%] sm:max-w-[70%] px-3.5 sm:px-4 py-2.5 rounded-md bg-primary text-primary-foreground text-[15px] leading-[1.7] whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
           <VectorEmojiText text={content} />
         </div>
       </div>

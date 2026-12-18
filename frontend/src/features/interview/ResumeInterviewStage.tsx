@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { BookOpen, Loader2, RefreshCw, Send } from "lucide-react";
 import ChatBubble from "../../components/ChatBubble";
 import { scrollToElement } from "@/lib/utils";
@@ -64,6 +64,25 @@ export function ResumeInterviewStage({
     scrollToElement(chatEndRef.current);
   }, [messages, sending]);
 
+  const autoResizeComposer = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const maxH = window.innerWidth < 768 ? 140 : 240;
+    const nextH = Math.min(el.scrollHeight, maxH);
+    el.style.height = `${nextH}px`;
+    el.style.overflowY = el.scrollHeight > maxH ? "auto" : "hidden";
+  }, []);
+
+  useLayoutEffect(() => {
+    autoResizeComposer();
+  }, [input, autoResizeComposer]);
+
+  useEffect(() => {
+    window.addEventListener("resize", autoResizeComposer);
+    return () => window.removeEventListener("resize", autoResizeComposer);
+  }, [autoResizeComposer]);
+
   const composerDisabled =
     finished || sending || reviewing || withdrawing || !!resumeSendError || !!resumeRestoreWarning;
 
@@ -76,17 +95,17 @@ export function ResumeInterviewStage({
 
   return (
     <div className="sig-page sig-workspace flex-1 flex flex-col h-full">
-      <div className="sig-workspace-header flex items-center justify-between px-4 py-3 md:px-6 border-b border-border/50">
-        <div className="flex items-center gap-2 md:gap-3 flex-wrap">
-          <Badge variant={modeBadge.variant as any}>{modeBadge.text}</Badge>
-          {(topicName || topic) && <span className="text-sm text-dim">{topicName || topic}</span>}
+      <div className="sig-workspace-header flex flex-nowrap items-center justify-between gap-2 px-3 py-2 md:px-6 md:py-3 border-b border-border/50">
+        <div className="flex-1 min-w-0 flex items-center gap-1.5 md:gap-3 flex-nowrap overflow-x-auto">
+          <Badge variant={modeBadge.variant as any} className="shrink-0">{modeBadge.text}</Badge>
+          {(topicName || topic) && <span className="text-sm text-dim truncate">{topicName || topic}</span>}
           {progress && (
-            <Badge variant="outline" className="text-[11px] font-mono text-dim border-border/80">
-              进度 · {progress}
+            <Badge variant="outline" className="shrink-0 text-[11px] font-mono text-dim border-border/80">
+              <span className="hidden sm:inline">进度 · </span>{progress}
             </Badge>
           )}
           {backgroundSyncing && (
-            <span className="text-[11px] text-dim flex items-center gap-1 whitespace-nowrap">
+            <span className="shrink-0 text-[11px] text-dim flex items-center gap-1 whitespace-nowrap">
               <Loader2 size={11} className="animate-spin" />
               同步中
             </span>
@@ -95,6 +114,7 @@ export function ResumeInterviewStage({
         <Button
           variant="destructive"
           size="sm"
+          className="shrink-0 h-8 px-2.5 sm:px-4 text-xs"
           onClick={() => (finished ? onEndResume() : onRequestEndConfirm())}
           disabled={reviewing || sending || withdrawing || !!resumeSendError || !!resumeRestoreWarning}
           title={
@@ -113,7 +133,7 @@ export function ResumeInterviewStage({
         </Button>
       </div>
 
-      <div className="sig-workspace-scroll flex-1 overflow-y-auto px-4 py-6 md:px-6 md:py-8 flex flex-col gap-7 max-w-3xl w-full mx-auto">
+      <div className="sig-workspace-scroll flex-1 overflow-y-auto px-3.5 py-4 md:px-6 md:py-8 flex flex-col gap-5 md:gap-7 max-w-3xl w-full mx-auto">
         {messages.map((msg, i) => (
           <ChatBubble key={i} role={msg.role} content={msg.content} />
         ))}
@@ -233,7 +253,7 @@ export function ResumeInterviewStage({
         <div className="relative w-full max-w-3xl flex items-end gap-2">
           <textarea
             ref={textareaRef}
-            className="sig-textarea flex-1 min-w-0 min-h-[72px] md:min-h-[80px] max-h-[200px] md:max-h-[240px] text-[15px]"
+            className="sig-textarea flex-1 min-w-0 min-h-[44px] md:min-h-[80px] max-h-[140px] md:max-h-[240px] text-base md:text-[15px] py-2.5 md:py-3"
             value={input}
             onChange={(e) => onInputChange(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -251,13 +271,13 @@ export function ResumeInterviewStage({
                         : "输入你的回答... (Enter 发送)"
             }
             disabled={composerDisabled}
-            rows={3}
+            rows={1}
           />
           <Button
             type="button"
             variant="default"
             size="sm"
-            className="shrink-0 h-10 px-4"
+            className="shrink-0 h-11 md:h-10 px-3.5 md:px-4"
             disabled={composerDisabled || !input.trim()}
             onClick={onSend}
           >

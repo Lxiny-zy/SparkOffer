@@ -38,7 +38,7 @@ export default function LearningReflection({ sessionId }: { sessionId: string })
               onChange={(event) => { setValue({ ...value, note: event.target.value }); setSaved(false); }}
             />
           </label>
-          <label className="flex items-center gap-2 text-sm cursor-pointer">
+          <label className="flex min-h-9 py-1 items-center gap-2 text-sm cursor-pointer">
             <input
               type="checkbox"
               className="h-4 w-4 shrink-0 accent-[var(--sig-accent)] cursor-pointer"
@@ -50,6 +50,7 @@ export default function LearningReflection({ sessionId }: { sessionId: string })
           <Button
             size="sm"
             variant="outline"
+            className="min-h-9 md:min-h-8"
             disabled={busy}
             onClick={async () => {
               setBusy(true); setError(""); setSaved(false);

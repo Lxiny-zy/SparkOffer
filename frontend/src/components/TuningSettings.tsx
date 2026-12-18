@@ -88,7 +88,7 @@ export default function TuningSettings() {
         <select
           value={preset}
           onChange={(e) => applyPreset(e.target.value)}
-          className="flex h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring transition-colors hover:border-primary/40"
+          className="flex h-9 sm:h-8 w-full rounded-md border border-input bg-background px-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-ring transition-colors hover:border-primary/40"
         >
           {["fast", "balanced", "thorough", "custom"].map((p) => (
             <option key={p} value={p}>{PRESET_LABELS[p]}{p === "balanced" ? "（默认）" : ""}</option>
@@ -107,7 +107,7 @@ export default function TuningSettings() {
           {advancedOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />} 高级
         </button>
         {advancedOpen && (
-          <div className="grid grid-cols-2 gap-3 mt-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-2">
             {RETRIEVAL_FIELDS.map((f) => (
               <div key={f.key}>
                 <Label htmlFor={`tuning-${f.key}`} className="text-xs">{f.label}</Label>

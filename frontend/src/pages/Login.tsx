@@ -137,23 +137,23 @@ export default function Login() {
   }
 
   return (
-    <div className="sig-root min-h-screen relative overflow-hidden flex flex-col">
+    <div className="sig-root min-h-screen relative overflow-x-clip flex flex-col">
       <div className="sig-grid fixed inset-0 pointer-events-none" aria-hidden />
 
       <div className="sig-hr" />
 
       {/* Header */}
-      <header className="relative z-10 mx-auto w-full max-w-[1200px] px-6 md:px-8 h-16 flex items-center justify-between">
-        <div className="flex items-center gap-5">
-          <button type="button" onClick={() => navigate("/")} className="sig-navlink sig-mono text-[12.5px] uppercase tracking-[0.14em] flex items-center gap-2 group cursor-pointer">
+      <header className="relative z-10 mx-auto w-full max-w-[1200px] px-4 sm:px-6 md:px-8 h-16 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-3 sm:gap-5 min-w-0">
+          <button type="button" onClick={() => navigate("/")} className="sig-navlink sig-mono text-[12px] sm:text-[12.5px] uppercase tracking-[0.08em] sm:tracking-[0.14em] flex items-center gap-1.5 sm:gap-2 group cursor-pointer whitespace-nowrap">
             <ArrowLeft size={14} className="transition-transform duration-300 group-hover:-translate-x-1" />
             返回首页
           </button>
-          <button type="button" onClick={() => navigate("/demo")} className="sig-navlink sig-mono text-[12.5px] uppercase tracking-[0.14em] text-[color:var(--sig-accent)] cursor-pointer">
+          <button type="button" onClick={() => navigate("/demo")} className="sig-navlink sig-mono text-[12px] sm:text-[12.5px] uppercase tracking-[0.08em] sm:tracking-[0.14em] text-[color:var(--sig-accent)] cursor-pointer whitespace-nowrap">
             Demo 展厅
           </button>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           <button
             type="button"
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
@@ -164,7 +164,7 @@ export default function Login() {
             {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
           </button>
           <CatAvatar size={22} mood="static" />
-          <span className="sig-display text-[15px] tracking-[-0.03em]">SparkOffer</span>
+          <span className="hidden sm:inline sig-display text-[15px] tracking-[-0.03em]">SparkOffer</span>
         </div>
       </header>
 
@@ -204,7 +204,7 @@ export default function Login() {
           </div>
         </section>
 
-        <section className="flex items-center justify-center px-6 py-14 md:py-20 lg:px-10">
+        <section className="flex items-center justify-center px-4 py-8 sm:px-6 sm:py-14 md:py-20 lg:px-10">
           <div className="w-full max-w-[420px]">
             <div className="sig-kicker">// {isRegister ? "创建账号" : "登录"}</div>
             <h1 className="sig-display mt-4 text-[clamp(2rem,6vw,3.25rem)]">
@@ -214,7 +214,7 @@ export default function Login() {
               {isRegister ? "创建账号，开启你的自适应面试训练。" : "继续你的训练 — 进度与画像已为你保留。"}
             </p>
 
-            <div data-spotlight className="sig-card sig-auth-card spotlight mt-8 p-6 md:p-7">
+            <div data-spotlight className="sig-card sig-auth-card spotlight mt-6 sm:mt-8 p-5 sm:p-6 md:p-7">
               <form onSubmit={handleSubmit} className="space-y-5">
                 {isRegister && (
                   <div className="space-y-2">
@@ -314,12 +314,12 @@ export default function Login() {
                   </div>
                 </div>
               )}
-              <div className="mt-5 pt-4 border-t border-[color:var(--sig-line)] flex items-center justify-between gap-3">
+              <div className="mt-5 pt-4 border-t border-[color:var(--sig-line)] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 sm:gap-3">
                 <span className="text-[12px] text-[color:var(--sig-dim)]">没有账号？免登录体验全套界面</span>
                 <button
                   type="button"
                   onClick={() => navigate("/demo")}
-                  className="sig-btn sig-mono text-[11.5px] py-1.5 px-3 cursor-pointer"
+                  className="sig-btn sig-mono text-[11.5px] py-1.5 px-3 justify-center cursor-pointer"
                 >
                   进入 Demo 展厅 <ArrowRight size={13} aria-hidden="true" />
                 </button>

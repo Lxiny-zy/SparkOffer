@@ -139,7 +139,7 @@ function StageRow({ label, state, bottleneck, historical }: StageRowProps) {
         bottleneck && "border border-orange/40 bg-orange/5",
       )}
     >
-      <div className="flex items-center gap-2.5">
+      <div className="flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-0.5 sm:gap-2.5">
         <span className="shrink-0">
           {isPending && <Circle size={14} className="text-muted-fg/60" />}
           {isRunning && (historical ? <Circle size={14} className="text-muted-fg" /> : <Loader2 size={14} className="text-primary animate-spin" />)}
@@ -158,11 +158,11 @@ function StageRow({ label, state, bottleneck, historical }: StageRowProps) {
         </span>
 
         {state.detail && (
-          <span className="truncate text-[11px] text-muted-fg flex-1 min-w-0">
+          <span className="order-last basis-full pl-6 pt-0.5 whitespace-normal break-words text-[11px] text-muted-fg sm:order-none sm:basis-auto sm:pl-0 sm:pt-0 sm:truncate sm:flex-1 min-w-0">
             <VectorEmojiText text={state.detail} />
           </span>
         )}
-        {!state.detail && <span className="flex-1" />}
+        <span className={cn("flex-1", state.detail && "sm:hidden")} />
 
         {bottleneck && (
           <Badge variant="outline" className="border-orange/50 text-orange gap-1 text-[10px] font-mono">

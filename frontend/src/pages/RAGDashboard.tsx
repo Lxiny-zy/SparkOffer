@@ -538,7 +538,7 @@ export default function RAGDashboard() {
   }
 
   return (
-    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-5xl mx-auto w-full space-y-6">
+    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-5 pb-24 md:px-6 md:py-10 max-w-5xl mx-auto w-full space-y-6">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <BarChart3 size={22} className="text-primary" />
@@ -572,13 +572,13 @@ export default function RAGDashboard() {
         </div>
       )}
 
-      <div className="flex items-center gap-2 flex-wrap">
+      <div className="flex flex-nowrap md:flex-wrap overflow-x-auto md:overflow-visible items-center gap-2 pb-1.5 -mx-4 px-4 md:mx-0 md:px-0 sig-workspace-scroll">
         <button
           type="button"
           aria-pressed={selectedTopic === ""}
           className={cn(
             badgeVariants({ variant: selectedTopic === "" ? "default" : "outline" }),
-            "cursor-pointer transition-transform hover:-translate-y-px",
+            "shrink-0 cursor-pointer transition-transform hover:-translate-y-px",
           )}
           onClick={() => selectTopic("")}
         >
@@ -597,7 +597,7 @@ export default function RAGDashboard() {
               aria-pressed={selectedTopic === k}
               className={cn(
                 badgeVariants({ variant: selectedTopic === k ? "default" : "outline" }),
-                "cursor-pointer transition-transform hover:-translate-y-px inline-flex items-center gap-1",
+                "shrink-0 cursor-pointer transition-transform hover:-translate-y-px inline-flex items-center gap-1",
                 isDisabled && selectedTopic !== k && "opacity-70",
               )}
               onClick={() => selectTopic(k)}

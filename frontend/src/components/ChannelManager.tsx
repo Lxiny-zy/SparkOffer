@@ -505,7 +505,7 @@ export default function ChannelManager({ section, onDirty, onSaved }: ChannelMan
             )}
           >
             <div
-              className="flex items-center gap-3 px-4 py-3 cursor-pointer select-none hover:bg-muted/30"
+              className="flex flex-wrap sm:flex-nowrap items-center gap-2 sm:gap-3 px-4 py-3 cursor-pointer select-none hover:bg-muted/30"
               onClick={() => !saving && setExpanded((prev) => ({ ...prev, [chId]: !isOpen }))}
               role="button"
               tabIndex={0}
@@ -518,17 +518,17 @@ export default function ChannelManager({ section, onDirty, onSaved }: ChannelMan
                 }
               }}
             >
-              {isOpen ? <ChevronDown size={14} className="text-dim" /> : <ChevronRight size={14} className="text-dim" />}
+              {isOpen ? <ChevronDown size={14} className="text-dim shrink-0" /> : <ChevronRight size={14} className="text-dim shrink-0" />}
               <HealthDot health={health} />
-              <span className="font-medium text-sm flex-1">{ch.name || `Channel ${idx + 1}`}</span>
-              {(ch.model || ch.api_model) && <Badge variant="secondary" className="text-[10px]">{ch.model || ch.api_model}</Badge>}
-              <Badge variant="outline" className="text-[10px]">P{ch.priority}</Badge>
-              <span className="text-[10px] text-dim">{nonEmptyKeyCount} key{nonEmptyKeyCount !== 1 ? "s" : ""}</span>
+              <span className="font-medium text-sm flex-1 min-w-0 truncate">{ch.name || `Channel ${idx + 1}`}</span>
+              {(ch.model || ch.api_model) && <Badge variant="secondary" className="text-[10px] max-w-[150px] sm:max-w-[220px] truncate">{ch.model || ch.api_model}</Badge>}
+              <Badge variant="outline" className="text-[10px] shrink-0">P{ch.priority}</Badge>
+              <span className="text-[10px] text-dim shrink-0">{nonEmptyKeyCount} key{nonEmptyKeyCount !== 1 ? "s" : ""}</span>
             </div>
 
             {isOpen && (
-              <CardContent className="pt-0 pb-4 space-y-3">
-                <div className="grid grid-cols-2 gap-3">
+              <CardContent className="px-4 sm:px-6 pt-0 pb-4 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                       <Label htmlFor={fieldId("name")} className="text-xs">Name</Label>
                       <Input id={fieldId("name")} name={fieldId("name")} autoComplete="off" value={ch.name} onChange={(e) => updateChannel(idx, { name: e.target.value })} placeholder="My Channel" className="h-8 text-sm" />
@@ -599,7 +599,7 @@ export default function ChannelManager({ section, onDirty, onSaved }: ChannelMan
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {section === "embedding" ? (
                     <div>
                       <Label htmlFor={fieldId("model")} className="text-xs flex items-center gap-1">
@@ -653,7 +653,7 @@ export default function ChannelManager({ section, onDirty, onSaved }: ChannelMan
                 </div>
 
                 {section === "llm" && <>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <Label htmlFor={fieldId("context-window")} className="text-xs">上下文容量（tokens）</Label>
                       <Input
@@ -695,7 +695,7 @@ export default function ChannelManager({ section, onDirty, onSaved }: ChannelMan
                       <Label htmlFor={fieldId("provider-max-tokens")} className="text-xs">发送给供应商的输出上限（tokens，可留空）</Label>
                       <Input id={fieldId("provider-max-tokens")} type="number" min={1} max={typeof ch.max_output_tokens === "number" ? ch.max_output_tokens : undefined} value={ch.provider_max_tokens ?? ""} placeholder="留空使用供应商默认值" onChange={event => updateChannel(idx, { provider_max_tokens: event.target.value === "" ? null : Number(event.target.value) })} className="h-8 text-sm" />
                     </div>
-                    <div className="grid grid-cols-2 gap-3 mt-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
                       <div>
                         <Label htmlFor={fieldId("temperature")} className="text-xs">Temperature（可留空）</Label>
                         <Input id={fieldId("temperature")} type="number" min={0} max={2} step={0.1} value={ch.temperature ?? ""} placeholder="供应商默认" onChange={event => updateChannel(idx, { temperature: event.target.value === "" ? null : Number(event.target.value) })} className="h-8 text-sm" />
@@ -714,7 +714,7 @@ export default function ChannelManager({ section, onDirty, onSaved }: ChannelMan
                   </details>
                 </>}
 
-                <div className="flex items-center justify-between pt-2 border-t border-border/50">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/50">
                   <Button
                     type="button"
                     variant="ghost"
@@ -777,7 +777,7 @@ export default function ChannelManager({ section, onDirty, onSaved }: ChannelMan
         );
       })}
 
-      <div className="flex items-center justify-between pt-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
         <Button variant="outline" size="sm" className="text-xs" onClick={addChannel}>
           <Plus size={14} className="mr-1" /> Add Channel
         </Button>

@@ -85,14 +85,14 @@ function GapRow({ point, busy, onSupplement }: { point: ResumeIndexPoint; busy: 
       className="w-full rounded-md border border-dashed border-orange/40 bg-orange/5 px-3 py-2 text-sm"
       title="知识库中没有对应内容，可让 AI 补写一份知识笔记后出卡"
     >
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap sm:gap-2">
         <PriorityBadge priority={point.priority} />
-        <span className="min-w-0 flex-1 truncate">{point.name}</span>
+        <span className="min-w-0 flex-1 basis-[calc(100%-3.5rem)] sm:basis-auto break-words sm:truncate">{point.name}</span>
         <Badge variant="outline" className="shrink-0 border-orange/40 text-[10px] text-orange">知识库缺口</Badge>
         <Button
           size="sm"
           variant="outline"
-          className="h-7 shrink-0 px-2 text-xs"
+          className="ml-auto sm:ml-0 h-8 sm:h-7 shrink-0 px-2.5 sm:px-2 text-xs"
           disabled={busy}
           onClick={onSupplement}
           aria-label={`AI 补写：${point.name}`}
@@ -265,7 +265,7 @@ export default function ResumeCardIndexPanel({
                 ["知识库缺口", index.stats.gap_points],
                 ["已生成卡片", index.card_totals.cards],
               ].map(([label, value]) => (
-                <div key={label} className="rounded-md border border-border/70 bg-secondary/20 px-2 py-2">
+                <div key={label} className="rounded-md border border-border/70 bg-secondary/20 px-2 py-2 last:col-span-2 sm:last:col-span-1">
                   <div className="font-mono text-base text-text">{value}</div>
                   <div className="text-dim">{label}</div>
                 </div>
@@ -355,7 +355,7 @@ export default function ResumeCardIndexPanel({
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <Badge variant="outline" className="text-[10px]">{KIND_LABEL[anchor.kind]}</Badge>
-                          <span className="font-semibold">{anchor.title}</span>
+                          <span className="font-semibold break-words">{anchor.title}</span>
                           <span className="text-xs text-dim">{bound}/{anchor.points.length} 已绑定</span>
                         </div>
                         {anchor.evidence && (
@@ -367,6 +367,7 @@ export default function ResumeCardIndexPanel({
                         variant="outline"
                         aria-pressed={anchorSelected}
                         className={cn(
+                          "shrink-0 h-8 px-2.5 text-xs",
                           anchorSelected &&
                             "bg-surface text-primary border-primary/50 shadow-xs font-medium",
                         )}

@@ -104,10 +104,10 @@ export function CreateTopicModal({
         role="dialog"
         aria-modal="true"
         aria-label={isEditing ? "编辑知识领域" : "新增知识领域"}
-        className="w-[420px] max-w-[92vw] animate-bounce-in"
+        className="w-[420px] max-w-[calc(100vw-2rem)] max-h-[90dvh] overflow-y-auto animate-bounce-in"
         onClick={(e: React.MouseEvent) => e.stopPropagation()}
       >
-        <CardContent className="p-6 md:p-7">
+        <CardContent className="p-4 sm:p-6 md:p-7">
           <div className="sig-kicker mb-1">
             {isEditing ? "EDIT KNOWLEDGE DOMAIN" : "NEW KNOWLEDGE DOMAIN"}
           </div>
@@ -132,14 +132,14 @@ export function CreateTopicModal({
 
           <div className="mb-4 space-y-1.5">
             <Label>领域图标</Label>
-            <div className="grid grid-cols-8 gap-1.5">
+            <div className="grid grid-cols-6 sm:grid-cols-8 gap-1.5">
               {ICON_OPTIONS.map(({ name: optName, Icon }: { name: string; Icon: any }) => (
                 <button
                   key={optName}
                   type="button"
                   disabled={submitting}
                   className={cn(
-                    "w-9 h-9 rounded-md flex items-center justify-center transition-all cursor-pointer border disabled:opacity-50",
+                    "w-10 h-10 sm:w-9 sm:h-9 rounded-md flex items-center justify-center transition-all cursor-pointer border disabled:opacity-50",
                     icon === optName
                       ? "bg-primary/20 text-primary border-primary"
                       : "bg-secondary text-dim border-transparent hover:text-text"

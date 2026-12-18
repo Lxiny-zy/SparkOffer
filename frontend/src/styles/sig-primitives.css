@@ -574,8 +574,22 @@ body ::selection,
   min-height: 0;
 }
 
-/* Mobile touch ergonomics */
+/* Mobile touch ergonomics & iOS Safari 16px auto-zoom prevention */
+@media (max-width: 639px) {
+  .sig-badge {
+    max-width: 100%;
+    white-space: normal;
+    line-height: 1.35;
+    text-align: left;
+  }
+}
+
 @media (max-width: 767px) {
+  .sig-field,
+  .sig-input,
+  .sig-textarea {
+    font-size: 16px;
+  }
   .overflow-y-auto,
   .overflow-x-auto {
     -webkit-overflow-scrolling: touch;

@@ -102,10 +102,10 @@ export default function JobTargets() {
             </>
           );
         })()}
-        <label className="flex items-center gap-2 mt-4 text-xs text-dim"><input type="checkbox" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)} />显示已归档</label>
+        <label className="inline-flex items-center gap-2 mt-4 min-h-9 py-1.5 cursor-pointer text-xs text-dim"><input type="checkbox" className="w-4 h-4 accent-[var(--sig-accent)]" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)} />显示已归档</label>
       </aside>
       <div className="min-w-0">
-        {target && <div className="job-target-toolbar"><Button variant="outline" size="sm" disabled={busy || target.status === "archived" || !!target.is_current} onClick={() => void makeCurrent()}><Check size={14} />{target.is_current ? "当前目标" : "设为当前目标"}</Button><Button size="icon" variant="ghost" disabled={busy} aria-label={target.status === "archived" ? "恢复岗位" : "归档岗位"} title={target.status === "archived" ? "恢复岗位" : "归档岗位"} onClick={() => void changeArchive()}>{target.status === "archived" ? <RotateCcw size={16} /> : <Archive size={16} />}</Button><Link to="/workspace" className="workspace-inline-link ml-auto">今日任务<ArrowRight size={14} /></Link></div>}
+        {target && <div className="job-target-toolbar"><Button variant="outline" size="sm" className="min-h-9 md:min-h-8" disabled={busy || target.status === "archived" || !!target.is_current} onClick={() => void makeCurrent()}><Check size={14} />{target.is_current ? "当前目标" : "设为当前目标"}</Button><Button size="icon" variant="ghost" className="min-h-9 min-w-9 md:min-h-8 md:min-w-8" disabled={busy} aria-label={target.status === "archived" ? "恢复岗位" : "归档岗位"} title={target.status === "archived" ? "恢复岗位" : "归档岗位"} onClick={() => void changeArchive()}>{target.status === "archived" ? <RotateCcw size={16} /> : <Archive size={16} />}</Button><Link to="/workspace" className="workspace-inline-link ml-auto">今日任务<ArrowRight size={14} /></Link></div>}
         {target || isNew || items.length === 0 ? <JobPrep key={`${target?.id ?? "new"}:${target?.version ?? 0}:${target?.status ?? "active"}`} initialTarget={target} onSaved={(saved) => { navigate(`/job-prep?target=${saved.id}`, { replace: true }); setRetry((value) => value + 1); }} /> : <div className="job-target-welcome"><BriefcaseBusiness size={32} strokeWidth={1.5} /><h2>选择目标岗位</h2><Button variant="outline" asChild><Link to="/job-prep?new=1"><Plus size={15} />新建岗位</Link></Button></div>}
       </div>
     </div>}

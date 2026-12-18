@@ -302,7 +302,11 @@ export default function Sidebar() {
 
           {/* Bottom section */}
           <div
-            className={cn("border-t relative z-10 shrink-0", isCollapsed ? "px-2 py-2.5 space-y-1" : "px-3 py-2.5 space-y-2")}
+            className={cn(
+              "border-t relative z-10 shrink-0",
+              isCollapsed ? "px-2 py-2.5 space-y-1" : "px-3 py-2.5 space-y-2",
+              isMobileDrawer && "pb-[max(0.625rem,env(safe-area-inset-bottom,0px))]",
+            )}
             style={{ borderColor: "var(--sig-line)" }}
           >
             {/* User card */}
@@ -407,31 +411,57 @@ export default function Sidebar() {
     );
   };
 
+  const activeMobileLabel = (() => {
+    const p = location.pathname;
+    if (p.startsWith("/interview/")) return "面试进行中";
+    if (p.startsWith("/review/")) return "面试复盘";
+    if (p.startsWith("/profile/topic/")) return "领域详情";
+    if (p.startsWith("/algorithm/collection")) return "算法收藏";
+    for (const group of NAV_GROUPS) {
+      for (const item of group.items) {
+        if (isActive(item.path)) return item.label;
+      }
+    }
+    return "";
+  })();
+
   return (
     <>
       <div
-        className="sig-mobile-header md:hidden flex items-center justify-between px-4 py-3 shrink-0 border-b"
+        className="sig-mobile-header md:hidden flex items-center justify-between gap-2 px-3.5 py-2 shrink-0 border-b"
         style={{ background: "var(--sig-bg)", borderColor: "var(--sig-line)" }}
       >
         <button
           type="button"
-          className="flex items-center gap-2.5 cursor-pointer text-left"
+          className="flex items-center gap-2 min-w-0 cursor-pointer text-left"
           onClick={() => {
             closeDrawer();
             navigate("/");
           }}
         >
-          <CatAvatar size={28} mood="static" />
-          <span className="sig-display text-base tracking-[-0.02em]">SparkOffer</span>
+          <CatAvatar size={24} mood="static" className="shrink-0" />
+          <span className="sig-display text-[15px] tracking-[-0.02em] shrink-0">SparkOffer</span>
+          {activeMobileLabel && location.pathname !== "/" && (
+            <span
+              className="text-xs text-[color:var(--sig-dim)] truncate border-l pl-2 font-medium"
+              style={{ borderColor: "var(--sig-line)" }}
+            >
+              {activeMobileLabel}
+            </span>
+          )}
         </button>
-        <Button
-          variant="ghost"
-          size="icon"
-          onClick={toggleDrawer}
-          aria-label={open ? "关闭导航" : "打开导航"}
-        >
-          {open ? <X size={18} /> : <Menu size={18} />}
-        </Button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <div id="sig-mobile-assistant-slot" className="flex items-center" />
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-9 w-9"
+            onClick={toggleDrawer}
+            aria-label={open ? "关闭导航" : "打开导航"}
+          >
+            {open ? <X size={18} /> : <Menu size={18} />}
+          </Button>
+        </div>
       </div>
 
       <div className="hidden md:flex shrink-0">{renderSidebar(false)}</div>

@@ -227,14 +227,14 @@ export function InteractiveScenesExplorer({
               aria-expanded={isOpen}
               aria-controls={`${scene.id}-drawer`}
               onClick={() => toggleScene(scene.id)}
-              className={`sig-row group w-full text-left flex items-center gap-5 md:gap-10 py-7 md:py-8 ${
+              className={`sig-row group w-full text-left flex items-start sm:items-center gap-3 sm:gap-5 md:gap-10 py-5 sm:py-7 md:py-8 ${
                 isOpen
-                  ? "bg-[color:color-mix(in_srgb,var(--sig-accent)_5%,transparent)] pl-5"
+                  ? "bg-[color:color-mix(in_srgb,var(--sig-accent)_5%,transparent)] pl-3 sm:pl-5"
                   : ""
               }`}
             >
               <span
-                className={`sig-row-num sig-num text-sm md:text-base w-10 shrink-0 ${
+                className={`sig-row-num sig-num text-sm md:text-base w-7 sm:w-10 pt-1 sm:pt-0 shrink-0 ${
                   isOpen
                     ? "text-[color:var(--sig-accent)] font-bold"
                     : "text-[color:var(--sig-faint)]"
@@ -244,23 +244,23 @@ export function InteractiveScenesExplorer({
               </span>
 
               <div className="flex-1 min-w-0">
-                <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
                   <h3 className="text-lg md:text-2xl font-semibold tracking-[-0.01em]">
                     {scene.title}
                   </h3>
                   <span className="sig-badge sig-mono lg:hidden">{scene.tag}</span>
                 </div>
-                <p className="mt-1.5 text-[13.5px] md:text-sm text-[color:var(--sig-dim)] max-w-2xl leading-relaxed">
+                <p className="mt-1.5 text-[13px] sm:text-[13.5px] md:text-sm text-[color:var(--sig-dim)] max-w-2xl leading-relaxed">
                   {scene.desc}
                 </p>
               </div>
 
               <span className="sig-kicker hidden lg:block shrink-0">{scene.tag}</span>
 
-              <div className="flex items-center gap-3 shrink-0 pr-1">
+              <div className="flex items-center gap-2 sm:gap-3 shrink-0 pr-1 pt-1 sm:pt-0">
                 <Icon
                   size={21}
-                  className={`transition-colors ${
+                  className={`hidden sm:block transition-colors ${
                     isOpen
                       ? "text-[color:var(--sig-accent)]"
                       : "text-[color:var(--sig-faint)] group-hover:text-[color:var(--sig-accent)]"
@@ -577,7 +577,7 @@ export function ArchitectureBlueprint({
 
             <div className="mt-4 pt-3.5 border-t border-[color:var(--sig-line)]">
               <div className="sig-kicker text-[10.5px] mb-1.5">CODEBASE EVIDENCE / 对应实现模块</div>
-              <div className="rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] px-3 py-2 sig-mono text-[11.5px] text-[color:var(--sig-fg)]">
+              <div className="rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] px-3 py-2 sig-mono text-[11.5px] text-[color:var(--sig-fg)] break-words">
                 {activeLayer.verifiedEvidence}
               </div>
             </div>
@@ -595,14 +595,14 @@ export function ArchitectureBlueprint({
               <button
                 type="button"
                 onClick={() => onOpenDemo("/demo")}
-                className="sig-btn sig-btn-accent sig-mono text-[12px] py-2.5 px-3.5"
+                className="sig-btn sig-btn-accent sig-mono text-[12px] py-2.5 px-3.5 w-full sm:w-auto justify-center"
               >
                 浏览完整交互展厅 (/demo) <ArrowRight size={14} />
               </button>
               <button
                 type="button"
                 onClick={() => onOpenDemo("/demo/diagnostics")}
-                className="sig-btn sig-mono text-[12px] py-2.5 px-3.5"
+                className="sig-btn sig-mono text-[12px] py-2.5 px-3.5 w-full sm:w-auto justify-center"
               >
                 查看 2C2G 运维与 RAG 看板 →
               </button>

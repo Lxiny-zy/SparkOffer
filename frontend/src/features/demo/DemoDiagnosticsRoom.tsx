@@ -454,7 +454,7 @@ export default function DemoDiagnosticsRoom() {
   const totalLimitMiB = CONTAINER_BUDGETS.reduce((acc, c) => acc + c.limitMiB, 0);
 
   return (
-    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
+    <div className="w-full max-w-[1160px] mx-auto px-4 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
       {/* Top Header Strip */}
       <header className="sig-card p-6 md:p-8 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -637,12 +637,12 @@ export default function DemoDiagnosticsRoom() {
                       className="rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] p-3.5"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <code className="sig-mono text-[12px] font-bold text-[color:var(--sig-accent)]">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <code className="sig-mono text-[12px] font-bold text-[color:var(--sig-accent)] break-words">
                             {m.key}: {m.value}
                           </code>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className="sig-badge sig-mono">{m.module}</span>
                           <span className="sig-badge sig-badge-success sig-mono">{m.status}</span>
                         </div>
@@ -676,7 +676,7 @@ export default function DemoDiagnosticsRoom() {
                       <button
                         type="button"
                         onClick={() => setSimulateWrongNullDenominator((v) => !v)}
-                        className="sig-btn sig-mono text-[11px] py-1 px-2.5"
+                        className="sig-btn sig-mono text-[11px] whitespace-normal text-left h-auto py-1.5 px-2.5"
                       >
                         {simulateWrongNullDenominator
                           ? "切回正确口径（仅 reported 作分母）"
@@ -803,7 +803,7 @@ export default function DemoDiagnosticsRoom() {
 
               {/* Active Probe Two-Step Trace */}
               <div className="mt-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
-                <div className="lg:col-span-7 rounded-[5px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] p-4 space-y-3">
+                <div className="lg:col-span-7 min-w-0 rounded-[5px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="sig-badge sig-badge-accent sig-mono">
                       STEP 1 · 阴性对照请求（Negative Control）
@@ -814,19 +814,19 @@ export default function DemoDiagnosticsRoom() {
                   </div>
                   <div>
                     <div className="sig-kicker text-[10.5px]">OUTBOUND PROBE PAYLOAD</div>
-                    <pre className="mt-1 sig-mono text-[11px] whitespace-pre-wrap rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] p-2.5">
+                    <pre className="mt-1 sig-mono text-[11px] whitespace-pre-wrap overflow-x-auto break-words rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] p-2.5">
                       {probe.step1Payload}
                     </pre>
                   </div>
                   <div>
                     <div className="sig-kicker text-[10.5px]">GATEWAY RESPONSE</div>
-                    <pre className="mt-1 sig-mono text-[11px] whitespace-pre-wrap rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] p-2.5 text-[color:var(--sig-dim)]">
+                    <pre className="mt-1 sig-mono text-[11px] whitespace-pre-wrap overflow-x-auto break-words rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] p-2.5 text-[color:var(--sig-dim)]">
                       {JSON.stringify(probe.step1Response, null, 2)}
                     </pre>
                   </div>
                 </div>
 
-                <div className="lg:col-span-5 rounded-[5px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] p-4 flex flex-col justify-between space-y-3">
+                <div className="lg:col-span-5 min-w-0 rounded-[5px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] p-4 flex flex-col justify-between space-y-3">
                   <div className="space-y-3">
                     <div>
                       <span className="sig-kicker text-[10.5px]">STEP 1 判定解析</span>
@@ -889,7 +889,7 @@ export default function DemoDiagnosticsRoom() {
 
               <div className="mt-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
                 {/* Left: Ring Buffer Entries */}
-                <div className="lg:col-span-5 space-y-2.5">
+                <div className="lg:col-span-5 min-w-0 space-y-2.5">
                   {ERROR_RING_SAMPLES.map((err) => {
                     const selected = err.reqId === activeError.reqId;
                     return (
@@ -928,11 +928,11 @@ export default function DemoDiagnosticsRoom() {
                 </div>
 
                 {/* Right: Inspected Redacted Log Entry */}
-                <div className="lg:col-span-7 rounded-[5px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] p-4 space-y-3">
+                <div className="lg:col-span-7 min-w-0 rounded-[5px] border border-[color:var(--sig-line)] bg-[color:var(--sig-surface-2)] p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Terminal size={14} className="text-[color:var(--sig-accent)]" />
-                      <span className="sig-mono text-xs font-bold">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Terminal size={14} className="text-[color:var(--sig-accent)] shrink-0" />
+                      <span className="sig-mono text-xs font-bold break-all">
                         /diagnostics/errors?request_id={activeError.reqId}
                       </span>
                     </div>
@@ -941,12 +941,12 @@ export default function DemoDiagnosticsRoom() {
                     </span>
                   </div>
 
-                  <div className="rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] p-2.5 text-[11.5px] text-[color:var(--sig-dim)] leading-relaxed">
+                  <div className="rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] p-2.5 text-[11.5px] text-[color:var(--sig-dim)] leading-relaxed break-words">
                     <strong className="text-[color:var(--sig-fg)]">跨边界传播链：</strong>{" "}
                     {activeError.propagationPath}
                   </div>
 
-                  <pre className="sig-mono text-[11px] leading-relaxed whitespace-pre-wrap rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] p-3 overflow-x-auto">
+                  <pre className="sig-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words rounded-[4px] border border-[color:var(--sig-line)] bg-[color:var(--sig-bg)] p-3 overflow-x-auto">
                     {JSON.stringify(activeError.redactedPayload, null, 2)}
                   </pre>
                 </div>

@@ -1,4 +1,5 @@
 import { lazy, Suspense, useState, useRef, useEffect, useCallback } from "react";
+import { createPortal } from "react-dom";
 import { useLocation } from "react-router-dom";
 import { Loader2, X } from "lucide-react";
 import { cn, safeStorageGet, safeStorageSet } from "@/lib/utils";
@@ -43,7 +44,12 @@ export default function FloatingAssistant() {
   const [isOpen, setIsOpen] = useState(false);
   const [hasActivated, setHasActivated] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
-  const [isMobile, setIsMobile] = useState(false);
+  const [isMobile, setIsMobile] = useState(
+    () => typeof window !== "undefined" && (window.matchMedia?.("(max-width: 767px)").matches ?? window.innerWidth < 768),
+  );
+  const [mobileSlot, setMobileSlot] = useState<HTMLElement | null>(() =>
+    typeof document !== "undefined" ? document.getElementById("sig-mobile-assistant-slot") : null,
+  );
   const [isDragging, setIsDragging] = useState(false);
   const [isPeekHovered, setIsPeekHovered] = useState(false);
   const [isPeeking, setIsPeeking] = useState(() => loadSavedPosition().peeking);
@@ -59,17 +65,34 @@ export default function FloatingAssistant() {
   const [userMoved, setUserMoved] = useState(false);
   const location = useLocation();
 
-  const isAnswerRoute = /^\/(interview|review|qa-arena|knowledge-training|knowledge)(?:\/|$)/.test(location.pathname);
+  const isAnswerRoute = /^\/(interview|review|qa-arena|knowledge-training|knowledge|algorithm)(?:\/|$)/.test(location.pathname);
   const hasBottomBarRoute = /^\/(interview|qa-arena|knowledge|algorithm)(?:\/|$)/.test(location.pathname);
   const minBottomClearance = hasBottomBarRoute && !userMoved ? 92 : 16;
   const effectivePeeking = isPeeking || (isMobile && isAnswerRoute && !userMoved);
 
   useEffect(() => {
-    const check = () => setIsMobile(window.innerWidth < 640);
-    check();
+    const check = () => setIsMobile(window.innerWidth < 768);
+    const mq = window.matchMedia?.("(max-width: 767px)");
+    const onMq = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    mq?.addEventListener?.("change", onMq);
     window.addEventListener("resize", check);
-    return () => window.removeEventListener("resize", check);
+    return () => {
+      mq?.removeEventListener?.("change", onMq);
+      window.removeEventListener("resize", check);
+    };
   }, []);
+
+  useEffect(() => {
+    if (!isMobile || typeof document === "undefined") return;
+    const syncSlot = () => {
+      const el = document.getElementById("sig-mobile-assistant-slot");
+      setMobileSlot((prev) => (prev === el ? prev : el));
+    };
+    queueMicrotask(syncSlot);
+    const observer = new MutationObserver(syncSlot);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [isMobile, location.pathname]);
 
   useEffect(() => {
     if (isDragging) return;
@@ -188,7 +211,7 @@ export default function FloatingAssistant() {
         <Suspense
           fallback={
             isOpen ? (
-              <div className="sig-root sig-card fixed bottom-6 right-6 z-[55] w-[360px] max-w-[calc(100vw-2rem)] p-4 flex items-center justify-between">
+              <div className="sig-root sig-card fixed inset-x-3 bottom-3 sm:left-auto sm:bottom-6 sm:right-6 z-[55] sm:w-[360px] p-4 flex items-center justify-between">
                 <div className="flex items-center gap-2 text-xs text-dim">
                   <Loader2 size={14} className="animate-spin text-primary" />
                   <span>正在唤醒小鱼学姐…</span>
@@ -210,7 +233,42 @@ export default function FloatingAssistant() {
         </Suspense>
       )}
 
-      {effectivePeeking && !isOpen && (() => {
+      {!isOpen && isMobile && mobileSlot &&
+        createPortal(
+          <button
+            type="button"
+            onClick={handleButtonClick}
+            aria-label="Open assistant"
+            title="拖动我或点我聊聊～（小鱼学姐）"
+            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full border border-[color:var(--sig-line-2)] bg-card text-xs font-medium text-text active:scale-[0.95] transition-colors hover:border-[color:var(--sig-accent)] cursor-pointer"
+          >
+            <CatAvatar size={20} mood="idle" className="shrink-0" />
+            <span>小鱼</span>
+            <span className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot" />
+          </button>,
+          mobileSlot,
+        )}
+
+      {!isOpen && isMobile && !mobileSlot && (
+        <button
+          type="button"
+          onClick={handlePeekClick}
+          className="fixed right-0 z-40 flex items-center justify-center w-[34px] h-[48px] bg-card rounded-l-md border cursor-pointer active:scale-[0.95]"
+          aria-label="Open assistant"
+          title="拖动我或点我聊聊～（小鱼学姐）"
+          style={{
+            bottom: hasBottomBarRoute
+              ? "calc(env(safe-area-inset-bottom, 0px) + 84px)"
+              : "calc(env(safe-area-inset-bottom, 0px) + 20px)",
+            borderColor: "var(--sig-line-2)",
+            boxShadow: "0 4px 16px rgba(0,0,0,0.16)",
+          }}
+        >
+          <CatAvatar size={26} mood="static" />
+        </button>
+      )}
+
+      {!isMobile && effectivePeeking && !isOpen && (() => {
         const vh = typeof window !== "undefined" ? window.innerHeight : 800;
         const peekBottom = Math.max(0, Math.min(vh - 80, Math.max(minBottomClearance, btnPos.y + 16)));
         return (
@@ -254,7 +312,7 @@ export default function FloatingAssistant() {
         );
       })()}
 
-      {!isOpen && !effectivePeeking && (() => {
+      {!isMobile && !isOpen && !effectivePeeking && (() => {
         const vh = typeof window !== "undefined" ? window.innerHeight : 800;
         const triggerBottom = Math.max(16, Math.min(vh - BTN_SIZE - 16, Math.max(minBottomClearance, btnPos.y + 16)));
         return (

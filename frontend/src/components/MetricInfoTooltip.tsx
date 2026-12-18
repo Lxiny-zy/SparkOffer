@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Tooltip, TooltipTrigger, TooltipContent, TooltipProvider } from "@/components/ui/tooltip";
 import { METRIC_SPEC, fmtPct01 } from "@/lib/metrics";
 
@@ -14,14 +14,21 @@ interface MetricInfoTooltipProps {
  *  copy stays in one place. Falls back to rendering children plainly when the
  *  key is unknown. */
 export function MetricInfoTooltip({ metricKey, children, label }: MetricInfoTooltipProps) {
+  const [open, setOpen] = useState(false);
   const spec = METRIC_SPEC[metricKey];
   if (!spec) return <>{children}</>;
 
   return (
     <TooltipProvider delayDuration={150}>
-      <Tooltip>
+      <Tooltip open={open} onOpenChange={setOpen}>
         <TooltipTrigger asChild>
-          <span className="cursor-help">{children}</span>
+          <span
+            tabIndex={0}
+            className="cursor-help"
+            onClick={() => setOpen((v) => !v)}
+          >
+            {children}
+          </span>
         </TooltipTrigger>
         <TooltipContent variant="card" className="max-w-[260px] p-3 space-y-1.5 text-left">
           <div className="text-xs font-semibold text-foreground">{label || spec.label}</div>

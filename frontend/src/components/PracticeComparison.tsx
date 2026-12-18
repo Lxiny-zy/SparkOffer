@@ -21,7 +21,7 @@ export default function PracticeComparison({ sessionId }: { sessionId: string })
     })();
     return () => controller.abort();
   }, [sessionId, attempt]);
-  if (error) return <div role="alert" className="sig-card p-4">{error}<Button variant="ghost" onClick={() => setAttempt(n => n + 1)}>重新读取对照</Button></div>;
+  if (error) return <div role="alert" className="sig-card p-4 flex flex-wrap items-center justify-between gap-2 mb-4"><span>{error}</span><Button variant="ghost" size="sm" className="min-h-9 md:min-h-8" onClick={() => setAttempt(n => n + 1)}>重新读取对照</Button></div>;
   if (!data?.target) return null;
   return (
     <section aria-label="定向复练对照" className="sig-card p-4 mb-4 space-y-3 min-w-0">
@@ -44,11 +44,11 @@ export default function PracticeComparison({ sessionId }: { sessionId: string })
               <div className="border-t border-b border-[color:var(--sig-line)] divide-y divide-[color:var(--sig-line)]">
                 {rows.map((row: any) => (
                   <details key={row.question.id} className="group py-2.5 text-sm min-w-0">
-                    <summary className="flex items-start justify-between gap-2 cursor-pointer list-none [&::-webkit-details-marker]:hidden select-none">
+                    <summary className="flex min-h-9 items-center justify-between gap-2 cursor-pointer list-none [&::-webkit-details-marker]:hidden select-none">
                       <span className="min-w-0 flex-1 break-words font-medium leading-relaxed">
                         {row.question.question} · <span className="sig-num text-xs text-dim">{row.score?.score == null ? "未评分" : `${row.score.score}/10`}</span>
                       </span>
-                      <ChevronDown size={15} className="shrink-0 mt-1 text-dim transition-transform duration-200 group-open:rotate-180" aria-hidden="true" />
+                      <ChevronDown size={15} className="shrink-0 text-dim transition-transform duration-200 group-open:rotate-180" aria-hidden="true" />
                     </summary>
                     <div className="pt-2 space-y-1.5 min-w-0">
                       {row.question.difficulty != null && <p className="text-xs text-dim">难度 {row.question.difficulty}/5</p>}

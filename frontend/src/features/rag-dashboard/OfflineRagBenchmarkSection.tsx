@@ -117,11 +117,11 @@ export function OfflineRagBenchmarkSection({
             </div>
           </div>
 
-          <div className="flex items-end gap-3 flex-wrap">
-            <div className="space-y-1">
+          <div className="grid grid-cols-2 gap-2.5 sm:flex sm:items-end sm:gap-3 sm:flex-wrap">
+            <div className="space-y-1 min-w-0">
               <div className="text-[10px] text-muted-fg">评测集</div>
               <div
-                className="inline-flex h-8 rounded-md border border-border bg-muted/40 p-0.5"
+                className="inline-flex w-full sm:w-auto h-8 rounded-md border border-border bg-muted/40 p-0.5"
                 role="tablist"
                 aria-label="评测集类型"
               >
@@ -134,7 +134,7 @@ export function OfflineRagBenchmarkSection({
                     disabled={evalRunning}
                     onClick={() => onEvalKindChange(kind)}
                     className={cn(
-                      "h-7 px-2.5 text-xs rounded-sm transition-colors disabled:opacity-50",
+                      "flex-1 sm:flex-initial h-7 px-1.5 sm:px-2.5 text-[11px] sm:text-xs rounded-sm transition-colors whitespace-nowrap disabled:opacity-50",
                       evalKind === kind
                         ? "bg-card text-foreground font-medium"
                         : "text-muted-fg hover:text-foreground",
@@ -146,10 +146,10 @@ export function OfflineRagBenchmarkSection({
               </div>
             </div>
 
-            <div className="space-y-1">
+            <div className="space-y-1 min-w-0">
               <div className="text-[10px] text-muted-fg">检索链路</div>
               <div
-                className="inline-flex h-8 rounded-md border border-border bg-muted/40 p-0.5"
+                className="inline-flex w-full sm:w-auto h-8 rounded-md border border-border bg-muted/40 p-0.5"
                 role="tablist"
                 aria-label="检索链路"
               >
@@ -163,7 +163,7 @@ export function OfflineRagBenchmarkSection({
                     onClick={() => onRetrievalModeChange(mode)}
                     title={mode === "atomic_dense" ? "只评测基础向量召回" : "复放多查询、向量+关键词(BM25) 混合召回、RRF、语义去重与重排链路"}
                     className={cn(
-                      "h-7 px-2.5 text-xs rounded-sm transition-colors disabled:opacity-50",
+                      "flex-1 sm:flex-initial h-7 px-1.5 sm:px-2.5 text-[11px] sm:text-xs rounded-sm transition-colors whitespace-nowrap disabled:opacity-50",
                       retrievalMode === mode
                         ? "bg-card text-foreground font-medium"
                         : "text-muted-fg hover:text-foreground",
@@ -176,10 +176,10 @@ export function OfflineRagBenchmarkSection({
             </div>
 
             {evalKind === "synthetic_e2e" && (
-              <div className="space-y-1">
+              <div className="space-y-1 min-w-0">
                 <div className="text-[10px] text-muted-fg">LLM 评判</div>
                 <div
-                  className="inline-flex h-8 rounded-md border border-border bg-muted/40 p-0.5"
+                  className="inline-flex w-full sm:w-auto h-8 rounded-md border border-border bg-muted/40 p-0.5"
                   role="tablist"
                   aria-label="LLM 评判强度"
                 >
@@ -197,7 +197,7 @@ export function OfflineRagBenchmarkSection({
                           : "完整：Precision 也逐 chunk 由 LLM 判定，耗时与成本更高"
                       }
                       className={cn(
-                        "h-7 px-2.5 text-xs rounded-sm transition-colors disabled:opacity-50",
+                        "flex-1 sm:flex-initial h-7 px-1.5 sm:px-2.5 text-[11px] sm:text-xs rounded-sm transition-colors whitespace-nowrap disabled:opacity-50",
                         judgeMode === mode
                           ? "bg-card text-foreground font-medium"
                           : "text-muted-fg hover:text-foreground",
@@ -210,13 +210,13 @@ export function OfflineRagBenchmarkSection({
               </div>
             )}
 
-            <div className="space-y-1">
+            <div className="space-y-1 min-w-0">
               <div className="text-[10px] text-muted-fg">样本数</div>
               <select
                 value={nQuestions}
                 disabled={evalRunning}
                 onChange={(e) => onNQuestionsChange(Number(e.target.value))}
-                className="h-8 rounded-md border border-border bg-card px-2 text-xs text-foreground sig-num disabled:opacity-50"
+                className="w-full sm:w-auto h-8 rounded-md border border-border bg-card px-2 text-base sm:text-xs text-foreground sig-num disabled:opacity-50"
                 title="评测题量"
               >
                 {[5, 10, 20, 30].map((n) => (
@@ -229,7 +229,7 @@ export function OfflineRagBenchmarkSection({
               size="sm"
               onClick={onRunEval}
               disabled={!evalStorageScope || evalRunning || !!evalRecoveryJobId || !selectedTopic}
-              className="gap-1.5"
+              className="col-span-2 sm:col-span-1 w-full sm:w-auto justify-center h-9 sm:h-8 gap-1.5"
               title={
                 !evalStorageScope
                   ? "当前认证用户尚未就绪"
@@ -523,68 +523,70 @@ function RagEvalHistory({
                       {isExpanded && (
                         <tr className="border-b border-border bg-muted/20">
                           <td colSpan={8} className="px-3 py-3">
-                            {detailLoading ? (
-                              <div className="flex items-center gap-2 text-muted-fg">
-                                <Loader2 size={13} className="animate-spin" />加载评测详情…
-                              </div>
-                            ) : detailError ? (
-                              <div style={{ color: "var(--sig-danger)" }}>{detailError}</div>
-                            ) : expandedRun ? (
-                              <div className="space-y-2">
-                                <div className="flex items-center gap-3 flex-wrap text-muted-fg sig-num">
-                                  <span>execution: {runExecutionProfile(expandedRun) || "legacy"}</span>
-                                  <span>signature: {shortHash(runComparisonSignature(expandedRun))}</span>
-                                  <span>逐题: {detailQuestions.length}</span>
+                            <div className="sticky left-0 max-w-[calc(100vw-4.5rem)] sm:static sm:max-w-none">
+                              {detailLoading ? (
+                                <div className="flex items-center gap-2 text-muted-fg">
+                                  <Loader2 size={13} className="animate-spin" />加载评测详情…
                                 </div>
-                                {expandedRun.error && (
-                                  <div
-                                    className="rounded-sm border px-2 py-1.5"
-                                    style={{
-                                      color: "var(--sig-danger)",
-                                      borderColor: "color-mix(in srgb, var(--sig-danger) 30%, transparent)",
-                                    }}
-                                  >
-                                    {expandedRun.error}
+                              ) : detailError ? (
+                                <div style={{ color: "var(--sig-danger)" }}>{detailError}</div>
+                              ) : expandedRun ? (
+                                <div className="space-y-2">
+                                  <div className="flex items-center gap-3 flex-wrap text-muted-fg sig-num">
+                                    <span>execution: {runExecutionProfile(expandedRun) || "legacy"}</span>
+                                    <span>signature: {shortHash(runComparisonSignature(expandedRun))}</span>
+                                    <span>逐题: {detailQuestions.length}</span>
                                   </div>
-                                )}
-                                {detailQuestions.length > 0 && (
-                                  <div className="max-h-64 overflow-auto border-t border-border">
-                                    {detailQuestions.map((question, index) => {
-                                      const outcome = question.outcome || question.retrieval_status || "unknown";
-                                      const latency = question.latency_ms ?? question.retrieval_latency_ms;
-                                      return (
-                                        <div
-                                          key={question.id || `${run.id}-${index}`}
-                                          className="border-b border-border/50 py-1.5 space-y-1"
-                                        >
-                                          <div className="grid grid-cols-[minmax(0,1fr)_90px_70px] gap-2">
-                                            <span className="truncate" title={question.question}>
-                                              {question.question}
-                                            </span>
-                                            <span className="text-muted-fg">{outcome}</span>
-                                            <span className="text-right sig-num">
-                                              {latency == null ? "--" : `${Math.round(latency)} ms`}
-                                            </span>
-                                          </div>
-                                          {Array.isArray(question.chunk_details) && question.chunk_details.length > 0 && (
-                                            <div className="pl-2 space-y-0.5 text-[10px] text-muted-fg">
-                                              {question.chunk_details.map((c, ci) => (
-                                                <div key={ci} className="flex items-center justify-between gap-2 font-mono">
-                                                  <span className="truncate">{c.source || `chunk-${ci + 1}`}</span>
-                                                  <span className="shrink-0 tabular-nums">
-                                                    向量 {c.dense_score != null ? c.dense_score.toFixed(3) : "—"} · 关键词 {c.sparse_score != null ? c.sparse_score.toFixed(3) : "—"}
-                                                  </span>
-                                                </div>
-                                              ))}
+                                  {expandedRun.error && (
+                                    <div
+                                      className="rounded-sm border px-2 py-1.5 break-words"
+                                      style={{
+                                        color: "var(--sig-danger)",
+                                        borderColor: "color-mix(in srgb, var(--sig-danger) 30%, transparent)",
+                                      }}
+                                    >
+                                      {expandedRun.error}
+                                    </div>
+                                  )}
+                                  {detailQuestions.length > 0 && (
+                                    <div className="max-h-64 overflow-auto border-t border-border">
+                                      {detailQuestions.map((question, index) => {
+                                        const outcome = question.outcome || question.retrieval_status || "unknown";
+                                        const latency = question.latency_ms ?? question.retrieval_latency_ms;
+                                        return (
+                                          <div
+                                            key={question.id || `${run.id}-${index}`}
+                                            className="border-b border-border/50 py-1.5 space-y-1"
+                                          >
+                                            <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] sm:grid-cols-[minmax(0,1fr)_90px_70px] gap-2">
+                                              <span className="truncate" title={question.question}>
+                                                {question.question}
+                                              </span>
+                                              <span className="text-muted-fg">{outcome}</span>
+                                              <span className="text-right sig-num">
+                                                {latency == null ? "--" : `${Math.round(latency)} ms`}
+                                              </span>
                                             </div>
-                                          )}
-                                        </div>
-                                      );
-                                    })}
-                                  </div>
-                                )}
-                              </div>
-                            ) : null}
+                                            {Array.isArray(question.chunk_details) && question.chunk_details.length > 0 && (
+                                              <div className="pl-2 space-y-0.5 text-[10px] text-muted-fg">
+                                                {question.chunk_details.map((c, ci) => (
+                                                  <div key={ci} className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono">
+                                                    <span className="truncate min-w-0">{c.source || `chunk-${ci + 1}`}</span>
+                                                    <span className="tabular-nums">
+                                                      向量 {c.dense_score != null ? c.dense_score.toFixed(3) : "—"} · 关键词 {c.sparse_score != null ? c.sparse_score.toFixed(3) : "—"}
+                                                    </span>
+                                                  </div>
+                                                ))}
+                                              </div>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : null}
+                            </div>
                           </td>
                         </tr>
                       )}

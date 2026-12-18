@@ -170,7 +170,7 @@ export default function CardFollowUpPanel({ card, onCardUpdated }: CardFollowUpP
                       title="删除这条追问笔记"
                       disabled={deletingId === item.id || streaming}
                       onClick={() => void handleDelete(item.id)}
-                      className="shrink-0 rounded p-1 text-dim transition-colors hover:bg-red/10 hover:text-red disabled:opacity-40 cursor-pointer"
+                      className="shrink-0 rounded p-2 sm:p-1 text-dim transition-colors hover:bg-red/10 hover:text-red disabled:opacity-40 cursor-pointer"
                     >
                       {deletingId === item.id ? (
                         <Loader2 size={12} className="animate-spin" />
@@ -220,7 +220,7 @@ export default function CardFollowUpPanel({ card, onCardUpdated }: CardFollowUpP
                 type="button"
                 disabled={streaming}
                 onClick={() => void submitQuestion(prompt)}
-                className="rounded-full border border-border/80 bg-card px-2.5 py-1 text-[11px] text-dim transition-colors hover:border-primary/50 hover:text-text disabled:opacity-40 cursor-pointer"
+                className="rounded-full border border-border/80 bg-card px-2.5 py-1.5 sm:py-1 text-[11px] text-dim transition-colors hover:border-primary/50 hover:text-text disabled:opacity-40 cursor-pointer"
               >
                 {prompt}
               </button>
@@ -242,10 +242,10 @@ export default function CardFollowUpPanel({ card, onCardUpdated }: CardFollowUpP
               }}
               placeholder="输入你想追问的术语、疑惑或场景（Enter 发送，Shift+Enter 换行）..."
               aria-label="卡片追问输入框"
-              className="min-h-[52px] flex-1 resize-y rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 py-2 text-xs leading-5 text-text placeholder:text-dim/70 focus:border-[color:var(--sig-accent)] focus:outline-none disabled:opacity-60"
+              className="min-h-[52px] flex-1 resize-y rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 py-2 text-base sm:text-xs leading-5 text-text placeholder:text-dim/70 focus:border-[color:var(--sig-accent)] focus:outline-none disabled:opacity-60"
             />
             {streaming ? (
-              <Button type="button" size="sm" variant="outline" onClick={handleStop} className="shrink-0">
+              <Button type="button" size="sm" variant="outline" onClick={handleStop} className="shrink-0 h-9 sm:h-8">
                 <Square size={12} />
                 停止
               </Button>
@@ -255,7 +255,7 @@ export default function CardFollowUpPanel({ card, onCardUpdated }: CardFollowUpP
                 size="sm"
                 disabled={!draft.trim()}
                 onClick={() => void submitQuestion(draft)}
-                className="shrink-0"
+                className="shrink-0 h-9 sm:h-8"
               >
                 <Send size={13} />
                 追问

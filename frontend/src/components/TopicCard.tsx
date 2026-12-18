@@ -24,14 +24,14 @@ export default function TopicCard({ topicKey, name, icon, onClick, selected, mas
       aria-label={`${selected ? "已选择" : "选择"}领域 ${name}`}
       style={selected ? { borderColor: "var(--sig-accent)", background: "color-mix(in srgb, var(--sig-accent) 8%, transparent)" } : undefined}
       className={cn(
-        "sig-card w-full flex flex-col gap-3 px-4 py-4 cursor-pointer text-left relative overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+        "sig-card w-full flex flex-col gap-2.5 px-3 py-3 md:gap-3 md:px-4 md:py-4 cursor-pointer text-left relative overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
         selected ? "border-l-2 border-l-primary" : "sig-hover-lift spotlight"
       )}
       onClick={onClick}
     >
       <div className="flex items-start justify-between gap-2 w-full">
         <div
-          className={cn("w-9 h-9 flex items-center justify-center rounded-md shrink-0 transition-transform duration-200", selected && "scale-105")}
+          className={cn("w-8 h-8 md:w-9 md:h-9 flex items-center justify-center rounded-md shrink-0 transition-transform duration-200", selected && "scale-105")}
           style={{ background: "color-mix(in srgb, var(--sig-accent) 12%, transparent)", color: "var(--sig-accent)" }}
         >
           {getTopicIcon(icon, 20)}
@@ -51,7 +51,7 @@ export default function TopicCard({ topicKey, name, icon, onClick, selected, mas
       </div>
 
       <div className="min-w-0 w-full space-y-2">
-        <div className="text-[15px] font-medium text-text truncate">{name}</div>
+        <div className="text-[14px] md:text-[15px] font-medium text-text truncate">{name}</div>
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2 text-xs">
             <span className="text-dim">{mastery != null ? "掌握度" : "尚无评分"}</span>

@@ -93,32 +93,33 @@ export function RebuildToolbarMenu({
           </span>
         </div>
       )}
-      <Button
-        variant="outline"
-        size="sm"
-        className="gap-1.5"
-        aria-expanded={open}
-        aria-haspopup="menu"
-        onClick={() => setOpen((v) => !v)}
-        disabled={topicKeys.length === 0 || submitting || (selected === null && hasActiveTask)}
-        title={
-          selected !== null && selectedIsRebuilding
-            ? `「${selectedName}」正在构建，完成后可再次提交`
-            : selected === null && hasActiveTask
-              ? "已有全量构建任务在跑"
-              : "管理向量索引"
-        }
-      >
-        {submitting ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
-        <span className="hidden sm:inline">
-          {selectedIsRebuilding || (selected === null && hasActiveTask) ? "构建中..." : "向量索引"}
-        </span>
-        <ChevronDown size={12} />
-      </Button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-30" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-full mt-1 z-40 w-72 bg-card border border-border rounded-md shadow-lg overflow-hidden animate-fade-in">
+      <div className="relative">
+        <Button
+          variant="outline"
+          size="sm"
+          className="gap-1.5"
+          aria-expanded={open}
+          aria-haspopup="menu"
+          onClick={() => setOpen((v) => !v)}
+          disabled={topicKeys.length === 0 || submitting || (selected === null && hasActiveTask)}
+          title={
+            selected !== null && selectedIsRebuilding
+              ? `「${selectedName}」正在构建，完成后可再次提交`
+              : selected === null && hasActiveTask
+                ? "已有全量构建任务在跑"
+                : "管理向量索引"
+          }
+        >
+          {submitting ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+          <span className="text-xs">
+            {selectedIsRebuilding || (selected === null && hasActiveTask) ? "构建中..." : "向量索引"}
+          </span>
+          <ChevronDown size={12} />
+        </Button>
+        {open && (
+          <>
+            <div className="fixed inset-0 z-30" onClick={() => setOpen(false)} />
+            <div className="fixed inset-x-3 top-auto mt-1 z-40 sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:w-72 bg-card border border-border rounded-md shadow-lg overflow-hidden animate-fade-in">
             {selected && onRebuildCurrent && (
               <>
                 <button
@@ -205,6 +206,7 @@ export function RebuildToolbarMenu({
           </div>
         </>
       )}
+      </div>
     </div>
   );
 }

@@ -467,7 +467,7 @@ export default function DemoInterviewRoom() {
     phaseFilter === "all" ? null : PHASE_NODES.find((node) => node.id === phaseFilter) ?? null;
 
   return (
-    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
+    <div className="w-full max-w-[1160px] mx-auto px-4 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
       {/* ── 1. Top Header Strip ── */}
       <header className="sig-card p-5 sm:p-6 md:p-7 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -646,7 +646,7 @@ export default function DemoInterviewRoom() {
                 type="button"
                 aria-pressed={showEval}
                 onClick={() => setShowEval((v) => !v)}
-                className={`sig-btn sig-mono text-[12px] self-start sm:self-auto ${
+                className={`sig-btn sig-mono text-[12px] w-full sm:w-auto justify-center whitespace-normal h-auto py-2 ${
                   showEval ? "sig-btn-accent" : ""
                 }`}
               >

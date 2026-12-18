@@ -388,7 +388,7 @@ export default function Review() {
   };
 
   return (
-    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-3xl mx-auto w-full">
+    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 pt-5 pb-24 md:px-6 md:py-10 max-w-3xl mx-auto w-full">
       {meta.practice_target && sessionId && <PracticeComparison sessionId={sessionId} />}
       {meta.question_quality && (
         <div className="mb-4">
@@ -411,12 +411,12 @@ export default function Review() {
               </p>
             </div>
           </div>
-          <Button variant="default" size="sm" className="gap-1.5 shrink-0" onClick={handleReevaluate}>
+          <Button variant="default" size="sm" className="min-h-9 md:min-h-8 gap-1.5 shrink-0" onClick={handleReevaluate}>
             <RotateCcw size={14} /> 重新评估
           </Button>
         </div>
       )}
-      <div className="mb-8 animate-fade-in flex items-start justify-between gap-3">
+      <div className="mb-5 md:mb-8 animate-fade-in flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2 mb-2">
             {isJobPrep && <BriefcaseBusiness size={18} className="text-tertiary" />}
@@ -435,7 +435,7 @@ export default function Review() {
               variant="outline"
               size="sm"
               disabled
-              className="gap-1 shrink-0"
+              className="min-h-9 md:min-h-8 gap-1 shrink-0"
               style={{ borderColor: "color-mix(in srgb, var(--green) 42%, transparent)", color: "var(--green)" }}
               title="已同步到用户画像与知识库"
             >
@@ -447,7 +447,7 @@ export default function Review() {
               size="sm"
               onClick={() => setShowSyncConfirm(true)}
               disabled={syncing}
-              className="gap-1 shrink-0"
+              className="min-h-9 md:min-h-8 gap-1 shrink-0"
               title="将本次评估结果同步到用户画像与知识库（用于此前未计入的会话）"
             >
               <RefreshCw size={14} className={syncing ? "animate-spin" : ""} /> {syncing ? "同步中…" : "同步到画像"}
@@ -502,9 +502,9 @@ export default function Review() {
                 </Button>
                 {showTranscript && (
                   <Card className="mt-4">
-                    <CardContent className="p-4 md:p-6 max-h-[500px] overflow-y-auto">
+                    <CardContent className="p-4 md:p-6 md:max-h-[500px] md:overflow-y-auto">
                       {messages.map((msg, i) => (
-                        <div key={i} className="py-2 border-b border-border text-sm leading-relaxed last:border-0">
+                        <div key={i} className="py-2 border-b border-border text-sm leading-relaxed whitespace-pre-wrap break-words last:border-0">
                           <strong style={{ color: msg.role === "user" ? "var(--ai-glow)" : "var(--green)" }}>
                             {msg.role === "user" ? "你" : "面试官"}:
                           </strong>{" "}
@@ -529,17 +529,17 @@ export default function Review() {
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-[100]" style={{ background: "var(--sig-overlay)" }} />
           <Dialog.Content asChild>
-            <Card interactive={false} className="sig-root fixed left-1/2 top-1/2 z-[101] w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 p-6 animate-fade-in focus:outline-none">
+            <Card interactive={false} className="sig-root fixed left-1/2 top-1/2 z-[101] w-[calc(100%-2rem)] max-w-sm max-h-[85dvh] overflow-y-auto -translate-x-1/2 -translate-y-1/2 p-5 sm:p-6 animate-fade-in focus:outline-none">
               <div className="space-y-4">
                 <Dialog.Title className="text-base font-semibold">同步评估结果到画像</Dialog.Title>
                 <Dialog.Description className="text-sm text-[color:var(--sig-dim)] leading-relaxed">
                   将本次评估结果同步到用户画像与知识库沉淀。仅在该会话的画像/知识库此前未更新时使用；已正常计入的会话请勿重复同步，以免重复计数。
                 </Dialog.Description>
                 <div className="flex justify-end gap-2 pt-2">
-                  <Button variant="outline" size="sm" onClick={() => setShowSyncConfirm(false)} disabled={syncing}>
+                  <Button variant="outline" size="sm" className="min-h-9 sm:min-h-8" onClick={() => setShowSyncConfirm(false)} disabled={syncing}>
                     取消
                   </Button>
-                  <Button variant="default" size="sm" onClick={() => void handleSync()} disabled={syncing}>
+                  <Button variant="default" size="sm" className="min-h-9 sm:min-h-8" onClick={() => void handleSync()} disabled={syncing}>
                     确认同步
                   </Button>
                 </div>

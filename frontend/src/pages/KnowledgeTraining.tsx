@@ -4,6 +4,8 @@ import { Link, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
   Brain,
+  ChevronDown,
+  ChevronUp,
   Download,
   FileText,
   Layers,
@@ -12,6 +14,7 @@ import {
   RotateCcw,
   Target,
   Trash2,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -150,6 +153,8 @@ export default function KnowledgeTraining() {
   const [deletingCardId, setDeletingCardId] = useState<string | null>(null);
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const [clearingCards, setClearingCards] = useState(false);
+  const [mobileConfigExpanded, setMobileConfigExpanded] = useState(false);
+  const [mobileDeckOpen, setMobileDeckOpen] = useState(false);
 
   useEffect(() => {
     if (!clearDialogOpen) return;
@@ -161,6 +166,17 @@ export default function KnowledgeTraining() {
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
   }, [clearDialogOpen, clearingCards]);
+
+  useEffect(() => {
+    if (!mobileDeckOpen || clearDialogOpen) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMobileDeckOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [mobileDeckOpen, clearDialogOpen]);
   // Aggregated (resume) mode state.
   const [source, setSource] = useState<CardSource>(() => resolveInitialSource(searchParams));
   const [resumeState, setResumeState] = useState<ResumeIndexState | null>(null);
@@ -175,6 +191,7 @@ export default function KnowledgeTraining() {
   const cardGenRef = useRef(0);
   const deckGenRef = useRef(0);
   const generatingRef = useRef(false);
+  const workspaceRootRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLElement | null>(null);
 
   const cancelCardStream = useCallback(() => {
@@ -498,6 +515,7 @@ export default function KnowledgeTraining() {
       }
       currentIndexRef.current = clamped;
       setCurrentIndex(clamped);
+      setMobileDeckOpen(false);
       if (
         studyMode === "new" &&
         retryWeakIds === null &&
@@ -512,7 +530,12 @@ export default function KnowledgeTraining() {
   );
 
   useEffect(() => {
-    scrollContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    const mainEl = scrollContainerRef.current;
+    const target =
+      mainEl && window.getComputedStyle(mainEl).overflowY === "auto"
+        ? mainEl
+        : workspaceRootRef.current;
+    target?.scrollTo({ top: 0, behavior: "smooth" });
   }, [effectiveIndex, currentCard?.id]);
 
   useEffect(() => {
@@ -534,6 +557,7 @@ export default function KnowledgeTraining() {
     if (targetSessionKey) safeStorageRemove(targetSessionKey);
     generatingRef.current = true;
     setGenerating(true);
+    setMobileConfigExpanded(false);
     setShowResumeIndex(false);
     setProgress("正在准备训练卡片...");
     setError("");
@@ -599,6 +623,7 @@ export default function KnowledgeTraining() {
     if ((!isResume && !selected) || generating || generatingRef.current || uploading) return;
     generatingRef.current = true;
     setGenerating(true);
+    setMobileConfigExpanded(false);
     setProgress("正在加载到期卡片...");
     setError("");
     setCards([]);
@@ -647,6 +672,7 @@ export default function KnowledgeTraining() {
     if ((!isResume && !selected) || generating || generatingRef.current || uploading) return;
     generatingRef.current = true;
     setGenerating(true);
+    setMobileConfigExpanded(false);
     setProgress("正在加载已保存卡片...");
     setError("");
     setCards([]);
@@ -1148,20 +1174,78 @@ export default function KnowledgeTraining() {
     />
   );
 
+  const isCompactMobileSession =
+    (!!currentCard || generating) && !(isResume && studyMode === "new" && showResumeIndex);
+
   return (
-    <div className="sig-page sig-workspace flex flex-1 min-h-0 flex-col overflow-hidden">
-      <header className="sig-workspace-header border-b border-border px-4 py-3 md:px-6" style={{ background: "var(--sig-bg)" }}>
+    <div
+      ref={workspaceRootRef}
+      className="sig-page sig-workspace flex flex-1 min-h-0 flex-col overflow-y-auto md:overflow-hidden"
+    >
+      {isCompactMobileSession && (
+        <div className="flex items-center justify-between gap-2 border-b border-border bg-card/80 px-3.5 py-2 text-xs md:hidden">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            {generating && <Loader2 size={13} className="shrink-0 animate-spin text-primary" />}
+            <span className="truncate font-medium text-text">
+              {isResume
+                ? "按简历"
+                : resolveTopicDisplayName(selected, selectedInfo?.name) || "按领域"}{" "}
+              ·{" "}
+              {studyMode === "review"
+                ? "到期复习"
+                : studyMode === "saved"
+                  ? "已保存"
+                  : DEPTH_META[depth].label}
+            </span>
+            {generating && progress && (
+              <span className="truncate text-primary">· {progress}</span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setMobileConfigExpanded((v) => !v)}
+              aria-expanded={mobileConfigExpanded}
+              className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 text-xs text-text transition-colors hover:bg-secondary/50 cursor-pointer"
+            >
+              <span>配置</span>
+              {mobileConfigExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            </button>
+            {(cards.length > 0 || studyMode === "saved") && (
+              <button
+                type="button"
+                onClick={() => setMobileDeckOpen(true)}
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 text-xs text-text transition-colors hover:bg-secondary/50 cursor-pointer"
+              >
+                <span>
+                  目录{" "}
+                  {stageCards.length > 0
+                    ? `${effectiveIndex + 1}/${stageCards.length}`
+                    : cards.length}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      <header
+        className={cn(
+          "sig-workspace-header border-b border-border px-3.5 py-3 md:px-6",
+          isCompactMobileSession && !mobileConfigExpanded && "hidden md:flex",
+        )}
+        style={{ background: "var(--sig-bg)" }}
+      >
         <div className="flex w-full flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="sig-workspace-heading min-w-0">
-            <div className="sig-kicker mb-1">// KNOWLEDGE TRAINING</div>
+            <div className="sig-kicker mb-1 hidden sm:block">// KNOWLEDGE TRAINING</div>
             <h1 className="sig-workspace-title sig-display">知识训练场</h1>
           </div>
           <div className="sig-workspace-toolbar flex flex-wrap items-center gap-2">
-            <div role="group" aria-label="卡片来源" className="flex rounded-md border border-[color:var(--sig-line-2)] p-0.5 text-sm">
+            <div role="group" aria-label="卡片来源" className="flex max-w-full rounded-md border border-[color:var(--sig-line-2)] p-0.5 text-xs sm:text-sm">
               <button
                 type="button"
                 className={cn(
-                  "flex items-center gap-1 rounded px-3 py-1 border transition-colors cursor-pointer",
+                  "flex items-center gap-1 rounded px-2.5 sm:px-3 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 border transition-colors cursor-pointer",
                   !isResume
                     ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
                     : "border-transparent text-dim hover:text-text",
@@ -1177,7 +1261,7 @@ export default function KnowledgeTraining() {
                 type="button"
                 aria-label="按简历出卡（简历聚合）"
                 className={cn(
-                  "flex items-center gap-1 rounded px-3 py-1 border transition-colors cursor-pointer",
+                  "flex items-center gap-1 rounded px-2.5 sm:px-3 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 border transition-colors cursor-pointer",
                   isResume
                     ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
                     : "border-transparent text-dim hover:text-text",
@@ -1190,11 +1274,11 @@ export default function KnowledgeTraining() {
                 <Target size={13} /> 按简历出卡
               </button>
             </div>
-            <div className="flex rounded-md border border-[color:var(--sig-line-2)] p-0.5 text-sm">
+            <div className="flex max-w-full rounded-md border border-[color:var(--sig-line-2)] p-0.5 text-xs sm:text-sm">
               <button
                 type="button"
                 className={cn(
-                  "rounded px-3 py-1 border transition-colors cursor-pointer",
+                  "rounded px-2.5 sm:px-3 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 border transition-colors cursor-pointer",
                   studyMode === "new"
                     ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
                     : "border-transparent text-dim hover:text-text",
@@ -1208,7 +1292,7 @@ export default function KnowledgeTraining() {
               <button
                 type="button"
                 className={cn(
-                  "flex items-center gap-1 rounded px-3 py-1 border transition-colors cursor-pointer",
+                  "flex items-center gap-1 rounded px-2.5 sm:px-3 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 border transition-colors cursor-pointer",
                   studyMode === "review"
                     ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
                     : "border-transparent text-dim hover:text-text",
@@ -1227,7 +1311,7 @@ export default function KnowledgeTraining() {
               <button
                 type="button"
                 className={cn(
-                  "flex items-center gap-1 rounded px-3 py-1 border transition-colors cursor-pointer",
+                  "flex items-center gap-1 rounded px-2.5 sm:px-3 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 border transition-colors cursor-pointer",
                   studyMode === "saved"
                     ? "bg-surface text-primary border-primary/50 shadow-xs font-medium"
                     : "border-transparent text-dim hover:text-text",
@@ -1248,7 +1332,7 @@ export default function KnowledgeTraining() {
             {!isResume && (
               <select
                 aria-label="Knowledge topic"
-                className="h-9 min-w-[150px] max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
+                className="h-10 md:h-9 flex-1 min-w-[calc(50%-0.25rem)] sm:flex-none sm:min-w-[150px] max-w-full truncate rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-base md:text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
                 value={selected}
                 onChange={(e) => {
                   const nextTopic = e.target.value;
@@ -1275,7 +1359,7 @@ export default function KnowledgeTraining() {
               <>
                 <select
                   aria-label="Number of training cards"
-                  className="h-9 max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
+                  className="h-10 md:h-9 flex-1 min-w-[calc(50%-0.25rem)] sm:flex-none sm:min-w-0 max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-base md:text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
                   value={count}
                   onChange={(e) => setCount(Number(e.target.value))}
                   disabled={generating}
@@ -1285,7 +1369,7 @@ export default function KnowledgeTraining() {
                 {!isResume && (
                   <select
                     aria-label="Training mode"
-                    className="h-9 max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
+                    className="h-10 md:h-9 flex-1 min-w-[calc(50%-0.25rem)] sm:flex-none sm:min-w-0 max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-base md:text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
                     value={mode}
                     onChange={(e) => setMode(e.target.value as KnowledgeTrainingMode)}
                     disabled={generating}
@@ -1296,7 +1380,7 @@ export default function KnowledgeTraining() {
                 <select
                   aria-label="Training depth"
                   title={DEPTH_META[depth].summary}
-                  className="h-9 max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
+                  className="h-10 md:h-9 flex-1 min-w-[calc(50%-0.25rem)] sm:flex-none sm:min-w-0 max-w-full rounded-md border border-[color:var(--sig-line-2)] bg-card px-3 text-base md:text-sm text-text transition-colors hover:border-[color:var(--sig-fg)]/40 focus:outline-none focus:border-[color:var(--sig-accent)]"
                   value={depth}
                   onChange={(e) => setDepth(e.target.value as KnowledgeTrainingDepth)}
                   disabled={generating}
@@ -1305,7 +1389,7 @@ export default function KnowledgeTraining() {
                 </select>
               </>
             )}
-            <Button onClick={startSession} disabled={!canStart} size="sm" className="shrink-0">
+            <Button onClick={startSession} disabled={!canStart} size="sm" className="w-full sm:w-auto h-10 md:h-8 shrink-0">
               {generating ? (
                 <Loader2 className="animate-spin" />
               ) : studyMode === "review" ? (
@@ -1327,7 +1411,13 @@ export default function KnowledgeTraining() {
         </div>
       </header>
 
-      <div className="sig-workspace-context border-b border-border/60 px-4 py-2 md:px-6" style={{ background: "color-mix(in srgb, var(--sig-fg) 3%, transparent)" }}>
+      <div
+        className={cn(
+          "sig-workspace-context border-b border-border/60 px-3.5 py-2 md:px-6",
+          isCompactMobileSession && !mobileConfigExpanded && "hidden md:flex",
+        )}
+        style={{ background: "color-mix(in srgb, var(--sig-fg) 3%, transparent)" }}
+      >
         <div className="flex flex-wrap items-center gap-3 text-xs text-dim">
           {isResume ? (
             <>
@@ -1378,7 +1468,7 @@ export default function KnowledgeTraining() {
               <Badge variant="outline" className={cn("text-[10px] font-medium", DEPTH_META[depth].badgeClass)}>
                 {DEPTH_META[depth].label} · {DEPTH_META[depth].shortTag}
               </Badge>
-              <span>{DEPTH_META[depth].summary}</span>
+              <span className="hidden sm:inline">{DEPTH_META[depth].summary}</span>
               {currentCard && currentCard.depth && currentCard.depth !== depth && (
                 <span className="text-primary">（切换后点击生成生效）</span>
               )}
@@ -1390,7 +1480,7 @@ export default function KnowledgeTraining() {
 
       <main
         ref={scrollContainerRef}
-        className="sig-workspace-scroll flex-1 min-h-0 overflow-y-auto px-4 py-5 md:px-6 md:py-7"
+        className="sig-workspace-scroll flex-none md:flex-1 md:min-h-0 md:overflow-y-auto px-3.5 py-4 pb-[max(1.5rem,env(safe-area-inset-bottom,0px))] md:px-6 md:py-7"
       >
         <div className="mx-auto grid w-full max-w-[1128px] items-start gap-6 xl:grid-cols-[minmax(0,780px)_320px] xl:justify-center">
         <section className="min-w-0 w-full">
@@ -1469,13 +1559,21 @@ export default function KnowledgeTraining() {
                 <p className="max-w-md text-sm leading-6 text-dim">
                   当前共有 {cards.length} 张卡片，但没有匹配当前筛选条件的卡片。
                 </p>
-                <Button
-                  variant="outline"
-                  className="mt-5"
-                  onClick={handleResetSavedFilters}
-                >
-                  显示全部卡片
-                </Button>
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    variant="outline"
+                    className="xl:hidden"
+                    onClick={() => setMobileDeckOpen(true)}
+                  >
+                    筛选 / 目录
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onClick={handleResetSavedFilters}
+                  >
+                    显示全部卡片
+                  </Button>
+                </div>
               </CardContent>
             </Card>
           ) : !currentCard ? (
@@ -1628,12 +1726,39 @@ export default function KnowledgeTraining() {
                   ? `按「${DEPTH_META[depth].label}」生成`
                   : undefined
               }
+              onOpenDeck={() => setMobileDeckOpen(true)}
+              hasActiveFilter={studyMode === "saved" && hasActiveSavedFilter}
             />
           )}
         </section>
 
-        <aside className="sig-workspace-rail min-w-0 w-full xl:sticky xl:top-0">
-          <Card interactive={false}>
+        {mobileDeckOpen && (
+          <div
+            className="fixed inset-0 z-40 bg-black/45 xl:hidden"
+            onClick={() => setMobileDeckOpen(false)}
+            aria-hidden="true"
+          />
+        )}
+        <aside
+          className={cn(
+            "sig-workspace-rail min-w-0 w-full xl:sticky xl:top-0 xl:bottom-auto xl:inset-x-auto xl:z-auto xl:block xl:max-h-none xl:overflow-visible xl:rounded-none xl:border-0 xl:bg-transparent xl:pb-0 xl:shadow-none",
+            mobileDeckOpen
+              ? "fixed inset-x-0 bottom-0 z-50 max-h-[82dvh] overflow-y-auto rounded-t-xl border-t border-border bg-card shadow-2xl pb-[max(1rem,env(safe-area-inset-bottom,0px))]"
+              : "hidden xl:block",
+          )}
+        >
+          <div className="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-card px-4 py-3 xl:hidden">
+            <span className="text-sm font-semibold text-text">卡片目录与筛选</span>
+            <button
+              type="button"
+              onClick={() => setMobileDeckOpen(false)}
+              className="inline-flex min-h-[32px] items-center gap-1 rounded-md px-2 py-1 text-xs text-dim transition-colors hover:bg-secondary hover:text-text cursor-pointer"
+            >
+              <X size={15} />
+              关闭
+            </button>
+          </div>
+          <Card interactive={false} className={cn(mobileDeckOpen && "max-xl:rounded-none max-xl:border-0 max-xl:shadow-none")}>
             <CardContent className="p-4">
               <div className="mb-2 flex items-center justify-between gap-2">
                 <div className="text-sm font-semibold">
@@ -1854,7 +1979,7 @@ export default function KnowledgeTraining() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="clear-cards-dialog-title"
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
+            className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
             onClick={() => {
               if (!clearingCards) setClearDialogOpen(false);
             }}

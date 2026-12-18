@@ -64,7 +64,7 @@ export default function DimensionTrendChart({ history }: DimensionTrendChartProp
 
   return (
     <div>
-      <div className="flex flex-wrap gap-2 mb-3">
+      <div className="flex flex-wrap gap-1.5 sm:gap-2 mb-3">
         {dims.map((dim) => {
           const info = DIMENSIONS[dim];
           const active = !hidden.has(dim);
@@ -74,7 +74,7 @@ export default function DimensionTrendChart({ history }: DimensionTrendChartProp
               type="button"
               aria-pressed={active}
               onClick={() => toggle(dim)}
-              className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded border transition-all cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-2 py-1 text-[11px] sm:text-xs sm:px-2.5 rounded border transition-all cursor-pointer ${
                 active
                   ? "text-foreground font-medium"
                   : "border-border text-dim bg-transparent opacity-55 hover:opacity-80"
@@ -99,15 +99,17 @@ export default function DimensionTrendChart({ history }: DimensionTrendChartProp
         })}
       </div>
       <ResponsiveContainer width="100%" height={220}>
-        <LineChart data={data} margin={{ top: 8, right: 16, bottom: 4, left: -8 }}>
+        <LineChart data={data} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
           <XAxis
             dataKey="label"
             tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
             tickLine={false}
             axisLine={{ stroke: "var(--border)" }}
+            minTickGap={16}
           />
           <YAxis
+            width={26}
             domain={[0, 10]}
             tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
             tickLine={false}

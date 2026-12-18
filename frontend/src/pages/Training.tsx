@@ -484,9 +484,9 @@ export default function Training() {
   const activeModeCard = MODE_CARDS.find((card) => card.mode === mode);
 
   return (
-    <div className="sig-page training-page flex-1 overflow-y-auto min-h-0 px-4 py-6 md:px-8">
+    <div className="sig-page training-page flex-1 overflow-y-auto min-h-0 px-4 pt-4 pb-24 md:px-8 md:py-6">
       <div className="mx-auto w-full max-w-[820px] flex flex-col items-center">
-        <header className="w-full mb-6 flex items-center justify-between gap-4">
+        <header className="w-full mb-4 md:mb-6 flex items-center justify-between gap-4">
           <h1 className="text-2xl font-semibold">训练</h1>
           <Button variant="ghost" onClick={() => navigate("/workspace")}>返回今日任务</Button>
         </header>
@@ -517,7 +517,7 @@ export default function Training() {
           })}
         </div>
         {activeModeCard && (
-          <div className="w-full mb-6 px-3.5 py-2.5 border-b border-[color:var(--sig-line)] bg-[color:var(--sig-surface)]/60 flex items-baseline gap-3">
+          <div className="w-full mb-4 md:mb-6 px-3.5 py-2.5 border-b border-[color:var(--sig-line)] bg-[color:var(--sig-surface)]/60 flex items-baseline gap-3">
             <span className="sig-badge sig-badge-accent shrink-0">{activeModeCard.tag}</span>
             <p className="text-xs md:text-[13px] text-dim leading-relaxed">{activeModeCard.desc}</p>
           </div>
@@ -526,7 +526,7 @@ export default function Training() {
         {pageLoading && (
           <div role="status" className="w-full mb-6">
             <span className="sr-only">正在加载训练资料...</span>
-            <div className="grid grid-cols-1 md:grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3">
+            <div className="grid grid-cols-2 md:grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-2.5 md:gap-3">
               {Array.from({ length: 6 }).map((_, idx) => (
                 <div key={idx} className="sig-card p-4 space-y-3">
                   <div className="flex items-start justify-between">
@@ -544,7 +544,7 @@ export default function Training() {
           </div>
         )}
         {loadError && <div role="alert" className="workspace-error w-full mb-4"><AlertCircle size={16} />{loadError}</div>}
-        {runId && !readyToStart && <div className="w-full mb-4 text-xs text-dim flex items-center justify-between gap-3"><span>训练已登记，离开页面后仍会继续准备。</span><Button size="sm" variant="outline" onClick={() => navigate("/workspace")}>去工作台查看结果</Button></div>}
+        {runId && !readyToStart && <div className="w-full mb-4 text-xs text-dim flex flex-wrap items-center justify-between gap-3"><span>训练已登记，离开页面后仍会继续准备。</span><Button size="sm" variant="outline" className="min-h-9 md:min-h-8" onClick={() => navigate("/workspace")}>去工作台查看结果</Button></div>}
       {/* Resume upload */}
       {!pageLoading && mode === "resume" && (
         <div className="w-full mb-8 animate-fade-in">
@@ -619,9 +619,28 @@ export default function Training() {
                 </div>
               )}
             </div>
-            <div className="flex flex-wrap gap-2 mb-4" role="group" aria-label="训练时长">
-              {[5, 10, 15].map(count => <Button key={count} size="sm" variant={questionCount === count ? "default" : "outline"} aria-pressed={questionCount === count} disabled={isStreaming}
-                onClick={() => { resetStreaming(); setQuestionCount(count); }}>{count === 5 ? "短自测" : count === 10 ? "标准训练" : "深入练习"} · {count} 题 / 约 {count * 3} 分钟</Button>)}
+            <div className="grid grid-cols-3 gap-2 mb-4 md:flex md:flex-wrap" role="group" aria-label="训练时长">
+              {[5, 10, 15].map((count) => {
+                const tierLabel = count === 5 ? "短自测" : count === 10 ? "标准训练" : "深入练习";
+                return (
+                  <Button
+                    key={count}
+                    size="sm"
+                    variant={questionCount === count ? "default" : "outline"}
+                    aria-pressed={questionCount === count}
+                    disabled={isStreaming}
+                    className="h-auto min-h-[52px] py-2 px-1.5 flex-col gap-0.5 whitespace-normal text-center md:h-8 md:min-h-0 md:py-0 md:px-4 md:flex-row md:gap-1.5 md:whitespace-nowrap"
+                    onClick={() => {
+                      resetStreaming();
+                      setQuestionCount(count);
+                    }}
+                  >
+                    <span className="text-xs font-medium">{tierLabel}</span>
+                    <span className="hidden md:inline">·</span>
+                    <span className="text-[11px] md:text-xs opacity-85 md:opacity-100">{count} 题 / 约 {count * 3} 分钟</span>
+                  </Button>
+                );
+              })}
             </div>
             {enabledEntries.length === 0 ? (
               <Card interactive={false} className="mb-8 border-dashed">
@@ -638,7 +657,7 @@ export default function Training() {
                 </CardContent>
               </Card>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3 mb-8 stagger-children">
+              <div className="grid grid-cols-2 md:grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-2.5 md:gap-3 mb-6 md:mb-8 stagger-children">
                 {enabledEntries.map(([key, info]) => {
                   const readiness = topicReadiness[key];
                   const stateMeta = readiness?.index_state ? INDEX_STATE_META[readiness.index_state] : null;
@@ -657,24 +676,28 @@ export default function Training() {
                         setSelectedTopic(key);
                       }}
                     />
-                    {stateMeta && (
-                      <div className="flex items-center justify-between px-1 text-[10px]">
-                        <span className="text-dim">索引状态</span>
-                        <span className={cn("sig-badge border text-[10px] py-0 px-1.5", stateMeta.className)}>
-                          {stateMeta.label}
-                          {readiness.index_state === "queued" && readiness.queue_position != null && readiness.queue_position > 1
-                            ? ` · 前面 ${readiness.queue_position - 1} 个`
-                            : ""}
-                        </span>
+                    {(stateMeta || key === "resume_gaps") && (
+                      <div className="flex flex-wrap items-center justify-between gap-1 px-1 text-[10px]">
+                        {stateMeta && <span className="text-dim">索引状态</span>}
+                        <div className="flex items-center gap-1 flex-wrap ml-auto justify-end">
+                          {key === "resume_gaps" && (
+                            <span
+                              title="由简历缺口 AI 补写的知识模块"
+                              className="sig-badge border border-orange/35 bg-orange/10 text-orange text-[10px] py-0 px-1.5"
+                            >
+                              AI 补全
+                            </span>
+                          )}
+                          {stateMeta && (
+                            <span className={cn("sig-badge border text-[10px] py-0 px-1.5", stateMeta.className)}>
+                              {stateMeta.label}
+                              {readiness.index_state === "queued" && readiness.queue_position != null && readiness.queue_position > 1
+                                ? ` · 前面 ${readiness.queue_position - 1} 个`
+                                : ""}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                    )}
-                    {key === "resume_gaps" && (
-                      <span
-                        title="由简历缺口 AI 补写的知识模块"
-                        className="pointer-events-none absolute right-3 bottom-3 z-10 sig-badge border border-orange/35 bg-orange/10 text-orange text-[10px]"
-                      >
-                        AI 补全
-                      </span>
                     )}
                   </div>
                   );
@@ -798,7 +821,7 @@ export default function Training() {
 
       {/* Start button */}
       {mode && !readyToStart && (
-        <div className="w-full animate-fade-in-up">
+        <div className="w-[calc(100%+2rem)] sticky bottom-0 z-10 -mx-4 px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] bg-[color:color-mix(in_srgb,var(--sig-bg)_94%,transparent)] backdrop-blur-md border-t border-[color:var(--sig-line)] md:w-full md:static md:mx-0 md:p-0 md:bg-transparent md:backdrop-blur-none md:border-0 animate-fade-in-up">
           <Button
             variant="cta"
             size="xl"

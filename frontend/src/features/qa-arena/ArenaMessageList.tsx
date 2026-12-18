@@ -94,7 +94,7 @@ export const ChatMessage = memo(function ChatMessage({
     return (
       <div className="flex flex-col items-end gap-1.5 animate-fade-in">
         {images && images.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 justify-end max-w-[75%]">
+          <div className="flex flex-wrap gap-1.5 justify-end max-w-[85%] sm:max-w-[75%]">
             {images.map((src, i) => (
               <ChatImage key={i} src={src} />
             ))}
@@ -102,7 +102,7 @@ export const ChatMessage = memo(function ChatMessage({
         )}
         {content && (
           <div
-            className="max-w-[75%] px-4 py-2.5 rounded-md text-[15px] leading-[1.7] whitespace-pre-wrap"
+            className="max-w-[85%] sm:max-w-[75%] px-4 py-2.5 rounded-md text-[15px] leading-[1.7] whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
             style={{ background: "var(--sig-accent)", color: "var(--sig-accent-fg)" }}
           >
             {content}
@@ -154,7 +154,7 @@ export function LoadFailure({ message, onRetry }: { message: string; onRetry: ()
 
 export function EmptyWelcome({ onNewSession }: { onNewSession: () => void }) {
   return (
-    <div className="flex-1 flex flex-col items-center justify-center text-center py-20">
+    <div className="flex-1 flex flex-col items-center justify-center text-center py-10 sm:py-20">
       <div
         className="w-16 h-16 rounded-md flex items-center justify-center mb-4 mx-auto"
         style={{ background: "color-mix(in srgb, var(--sig-accent) 10%, transparent)" }}
@@ -178,7 +178,7 @@ export function EmptyWelcome({ onNewSession }: { onNewSession: () => void }) {
 export function EmptyChat({ onSend }: { onSend: (q: string) => void }) {
   const [questions] = useState(() => pickRandomQuestions(ALL_SUGGESTED_QUESTIONS, SUGGESTED_COUNT));
   return (
-    <div className="max-w-3xl mx-auto flex flex-col items-center justify-center py-16">
+    <div className="max-w-3xl mx-auto flex flex-col items-center justify-center py-8 sm:py-16">
       <div
         className="w-14 h-14 rounded-md flex items-center justify-center mb-4 mx-auto"
         style={{ background: "color-mix(in srgb, var(--sig-accent) 10%, transparent)" }}

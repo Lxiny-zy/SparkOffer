@@ -147,6 +147,8 @@ export interface KnowledgeCardStageProps {
   deletingCard?: boolean;
   onExportCard?: (card: KnowledgeTrainingCard) => void;
   refreshLabel?: string;
+  onOpenDeck?: () => void;
+  hasActiveFilter?: boolean;
 }
 
 export default function KnowledgeCardStage({
@@ -187,6 +189,8 @@ export default function KnowledgeCardStage({
   deletingCard,
   onExportCard,
   refreshLabel,
+  onOpenDeck,
+  hasActiveFilter,
 }: KnowledgeCardStageProps) {
   const [followupLayerOpenForId, setFollowupLayerOpenForId] = useState<string | null>(null);
   const [confirmDeleteForId, setConfirmDeleteForId] = useState<string | null>(null);
@@ -394,7 +398,7 @@ export default function KnowledgeCardStage({
       <div className="sig-progress" aria-hidden="true">
         <div className="sig-progress-fill" style={{ width: `${progressPct}%` }} />
       </div>
-      <CardContent className="px-5 py-5 sm:px-8 sm:py-7">
+      <CardContent className="px-4 py-4 sm:px-8 sm:py-7">
         {/* Quiet top utility bar */}
         <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
           <div role="group" aria-label="卡片学习方式" className="inline-flex rounded-md border border-border/70 p-0.5">
@@ -435,6 +439,11 @@ export default function KnowledgeCardStage({
               <Button variant="ghost" size="sm" onClick={onShowResumeIndex} disabled={generating} className="h-8 text-xs">
                 <Target size={13} />
                 简历索引
+              </Button>
+            )}
+            {onOpenDeck && (
+              <Button variant="outline" size="sm" onClick={onOpenDeck} className="xl:hidden h-8 text-xs gap-1">
+                目录 {currentIndex + 1}/{cardsCount}{hasActiveFilter ? " · 已筛选" : ""}
               </Button>
             )}
             <Button variant="outline" size="sm" onClick={onRefreshSession} disabled={generating || !canStart} className="h-8 text-xs">
@@ -794,7 +803,7 @@ export default function KnowledgeCardStage({
                     aria-label="导出此卡 Markdown"
                     title="导出此卡为 Markdown"
                     onClick={() => onExportCard(card)}
-                    className="inline-flex items-center gap-1 text-[11px] text-dim transition-colors hover:text-text cursor-pointer"
+                    className="inline-flex min-h-[32px] items-center gap-1 px-1.5 -my-1 text-[11px] text-dim transition-colors hover:text-text cursor-pointer"
                   >
                     <Download size={11} />
                     导出此卡
@@ -810,7 +819,7 @@ export default function KnowledgeCardStage({
                           setConfirmDeleteForId(null);
                           onDeleteCard(card);
                         }}
-                        className="rounded border border-red/50 bg-red/10 px-2 py-0.5 text-[11px] text-red hover:bg-red/20 disabled:opacity-50 cursor-pointer"
+                        className="inline-flex min-h-[32px] items-center rounded border border-red/50 bg-red/10 px-1.5 py-0.5 -my-1 text-[11px] text-red hover:bg-red/20 disabled:opacity-50 cursor-pointer"
                       >
                         确认删除
                       </button>
@@ -818,7 +827,7 @@ export default function KnowledgeCardStage({
                         type="button"
                         disabled={deletingCard}
                         onClick={() => setConfirmDeleteForId(null)}
-                        className="text-[11px] text-dim hover:text-text cursor-pointer"
+                        className="inline-flex min-h-[32px] items-center px-1.5 -my-1 text-[11px] text-dim hover:text-text cursor-pointer"
                       >
                         取消
                       </button>
@@ -830,7 +839,7 @@ export default function KnowledgeCardStage({
                       title="删除这张卡片"
                       disabled={deletingCard}
                       onClick={() => setConfirmDeleteForId(card.id)}
-                      className="inline-flex items-center gap-1 text-[11px] text-dim transition-colors hover:text-red disabled:opacity-50 cursor-pointer"
+                      className="inline-flex min-h-[32px] items-center gap-1 px-1.5 -my-1 text-[11px] text-dim transition-colors hover:text-red disabled:opacity-50 cursor-pointer"
                     >
                       <Trash2 size={11} />
                       删除
@@ -871,13 +880,13 @@ export default function KnowledgeCardStage({
           className="mt-6 flex flex-col gap-4 border-t border-border/70 pt-4 sm:flex-row sm:items-end sm:justify-between"
         >
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" onClick={onPrev} disabled={!canPrev}>
+            <Button variant="outline" size="sm" onClick={onPrev} disabled={!canPrev} className="flex-1 sm:flex-none min-h-[38px]">
               <ChevronLeft /> 上一张
             </Button>
-            <Button variant="outline" size="sm" onClick={onNext} disabled={!canNext}>
+            <Button variant="outline" size="sm" onClick={onNext} disabled={!canNext} className="flex-1 sm:flex-none min-h-[38px]">
               下一张 <ChevronRight />
             </Button>
-            <label className="ml-1 inline-flex cursor-pointer items-center gap-1.5 text-xs text-dim select-none hover:text-text">
+            <label className="basis-full sm:basis-auto ml-0 sm:ml-1 min-h-[32px] inline-flex cursor-pointer items-center gap-1.5 text-xs text-dim select-none hover:text-text">
               <input
                 type="checkbox"
                 checked={autoAdvance}
@@ -890,18 +899,18 @@ export default function KnowledgeCardStage({
 
           <div className="flex flex-col gap-1.5 sm:items-end">
             <span className="text-[11px] text-dim">按你的掌握程度标记，系统自动排下次复习</span>
-            <div className="flex flex-wrap gap-2">
+            <div className="grid grid-cols-3 gap-1.5 sm:flex sm:flex-wrap sm:gap-2">
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => onRate("known")}
                 disabled={reviewing}
                 className={cn(
-                  "h-auto py-1.5 border-green/40 text-green hover:border-green hover:bg-green/10",
+                  "h-auto min-h-[42px] sm:min-h-0 px-2 sm:px-3 py-1.5 gap-1 sm:gap-1.5 text-xs border-green/40 text-green hover:border-green hover:bg-green/10",
                   currentFamiliarity === "known" && "bg-green/15 border-green ring-1 ring-green/40",
                 )}
               >
-                <CheckCircle2 size={14} />
+                <CheckCircle2 size={14} className="shrink-0" />
                 <span>已掌握</span>
                 <span className="sig-mono text-[10px] opacity-80">+{knownPreview.interval_days}天</span>
               </Button>
@@ -911,11 +920,11 @@ export default function KnowledgeCardStage({
                 onClick={() => onRate("uncertain")}
                 disabled={reviewing}
                 className={cn(
-                  "h-auto py-1.5 border-orange/40 text-orange hover:border-orange hover:bg-orange/10",
+                  "h-auto min-h-[42px] sm:min-h-0 px-2 sm:px-3 py-1.5 gap-1 sm:gap-1.5 text-xs border-orange/40 text-orange hover:border-orange hover:bg-orange/10",
                   currentFamiliarity === "uncertain" && "bg-orange/15 border-orange ring-1 ring-orange/40",
                 )}
               >
-                <AlertTriangle size={14} />
+                <AlertTriangle size={14} className="shrink-0" />
                 <span>模糊</span>
                 <span className="sig-mono text-[10px] opacity-80">+{uncertainPreview.interval_days}天</span>
               </Button>
@@ -925,11 +934,11 @@ export default function KnowledgeCardStage({
                 onClick={() => onRate("unknown")}
                 disabled={reviewing}
                 className={cn(
-                  "h-auto py-1.5 border-red/40 text-red hover:border-red hover:bg-red/10",
+                  "h-auto min-h-[42px] sm:min-h-0 px-2 sm:px-3 py-1.5 gap-1 sm:gap-1.5 text-xs border-red/40 text-red hover:border-red hover:bg-red/10",
                   currentFamiliarity === "unknown" && "bg-red/15 border-red ring-1 ring-red/40",
                 )}
               >
-                <XCircle size={14} />
+                <XCircle size={14} className="shrink-0" />
                 <span>不会</span>
                 <span className="sig-mono text-[10px] opacity-80">+{unknownPreview.interval_days}天</span>
               </Button>

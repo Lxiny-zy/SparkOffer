@@ -876,7 +876,7 @@ export default function DemoJobPrepRoom() {
   const activeReplayStep = preset.replaySteps[selectedReplayIdx] ?? preset.replaySteps[0];
 
   return (
-    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
+    <div className="w-full max-w-[1160px] mx-auto px-4 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
       {/* ── 1. Top Header Strip & Target Role Preset Switcher ── */}
       <header className="sig-card p-5 sm:p-6 md:p-7 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1583,7 +1583,7 @@ export default function DemoJobPrepRoom() {
                           <div className="flex-1 min-w-0 space-y-1">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <div className="flex flex-wrap items-center gap-2">
-                                <code className="sig-mono text-[11.5px] font-semibold text-[color:var(--sig-fg)]">
+                                <code className="sig-mono text-[11.5px] font-semibold text-[color:var(--sig-fg)] break-all">
                                   {step.stageCall}
                                 </code>
                                 {step.highlightTag && (

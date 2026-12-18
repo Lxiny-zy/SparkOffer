@@ -184,7 +184,7 @@
   .workspace-action-status { width: 100%; margin-top: 0; text-align: right; }
   .workspace-home .workspace-layout { grid-template-columns: minmax(0, 1fr); }
 }
-@media (max-width: 600px) {
+@media (max-width: 767px) {
   .workspace-home .workspace-heading { padding-bottom: 16px; gap: 8px; }
   .workspace-home .workspace-heading .workspace-date { font-size: 11px; gap: 5px; }
   .workspace-home .workspace-heading > div:last-child { gap: 2px; }
@@ -202,11 +202,14 @@
   .workspace-home .workspace-budget select { flex: 1; }
   .workspace-action-status { margin-top: 8px; text-align: left; }
   .workspace-home .workspace-target-bar { padding: 10px 12px; }
+  .workspace-inline-link { min-height: 36px; }
   .workspace-metric-strip { padding: 20px 0; margin-bottom: 24px; }
-  .workspace-metric-strip > div { padding: 0 12px; }
-  .workspace-metric-strip dt { font-size: 11px; padding-right: 0; min-height: 16px; }
-  .workspace-metric-strip dt svg, .workspace-metric-strip a { display: none; }
-  .workspace-metric-strip dd { font-size: 24px; }
+  .workspace-metric-strip > div { padding: 0 8px; }
+  .workspace-metric-strip > div:first-child { padding-left: 0; }
+  .workspace-metric-strip dt { font-size: 11px; padding-right: 20px; min-height: 16px; }
+  .workspace-metric-strip dt svg { display: none; }
+  .workspace-metric-strip a { right: 4px; top: -4px; width: 24px; height: 24px; display: grid; }
+  .workspace-metric-strip dd { font-size: 20px; margin-top: 8px; }
   .workspace-metric-strip small { margin-left: 4px; font-size: 10px; }
   .workspace-home .workspace-plan-empty { gap: 13px; }
   .workspace-home .workspace-plan-empty h3 { font-size: 15px; }
@@ -254,16 +257,20 @@
   .job-target-index { border-right: 0; padding-right: 0; border-bottom: 1px solid var(--sig-line); padding-bottom: 20px; }
   .job-target-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: 260px; overflow-y: auto; }
 }
-@media (max-width: 600px) {
-  .workspace-inner { padding: 22px 16px 44px; }
-  .workspace-home .workspace-inner { display: flex; flex-direction: column; }
+@media (max-width: 767px) {
+  .workspace-inner { padding: 20px 16px calc(72px + env(safe-area-inset-bottom, 0px)); }
+  .workspace-home .workspace-inner { display: flex; flex-direction: column; padding-top: 20px; }
   .workspace-home .workspace-heading { order: 0; }
   .workspace-home .workspace-error { order: 1; }
   .workspace-home .workspace-command { order: 2; padding: 12px 0 18px; gap: 14px; }
   .workspace-home .workspace-identity { gap: 10px; }
   .workspace-home .workspace-mascot { width: 44px; height: 44px; }
   .workspace-home .workspace-brand-copy h1 { display: none; }
-  .workspace-home .workspace-progress-ring { width: 64px; height: 64px; padding: 4px; }
+  .workspace-home .workspace-progress-ring { width: 74px; height: 74px; padding: 4px; }
+  .workspace-home .workspace-progress-ring > div { gap: 2px; }
+  .workspace-home .workspace-progress-ring strong { font-size: 18px; }
+  .workspace-home .workspace-progress-ring small { font-size: 11px; }
+  .workspace-home .workspace-progress-ring span { font-size: 10px; }
   .workspace-home .workspace-target-bar { order: 3; margin-bottom: 20px; }
   .workspace-home .workspace-layout { order: 4; }
   .workspace-home .workspace-metric-strip { order: 5; margin-top: 24px; }
@@ -277,9 +284,15 @@
   .workspace-task-index { width: 18px; }
   .workspace-task h3 { font-size: 15px; }
   .workspace-shortcuts { gap: 0 14px; }
-  .training-modes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .job-editor-actions { gap: 8px; }
-  .job-editor-actions button { flex: 1 1 auto; font-size: 12px; padding-left: 9px; padding-right: 9px; }
+  .training-modes { grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--sig-line); border-radius: 6px; overflow: hidden; }
+  .training-modes button { padding: 11px 8px; min-height: 44px; font-size: 13px; }
+  .training-modes button:nth-child(-n+2) { border-bottom-color: var(--sig-line); }
+  .training-modes button[aria-pressed="true"] { border-bottom-color: var(--sig-accent); }
+  .job-target-list { display: flex; flex-wrap: nowrap; overflow-x: auto; overflow-y: visible; max-height: none; gap: 10px; padding-bottom: 6px; scroll-snap-type: x mandatory; }
+  .job-target-item { flex: 0 0 220px; scroll-snap-align: start; border: 1px solid var(--sig-line); border-top: 2px solid transparent; border-radius: 6px; background: var(--sig-surface); }
+  .job-target-item.is-selected { border-left-color: var(--sig-line); border-top-color: var(--sig-accent); }
+  .job-editor-actions { gap: 6px; padding: 10px 0 calc(10px + env(safe-area-inset-bottom, 0px)); }
+  .job-editor-actions button { flex: 1 1 0; min-width: 0; min-height: 42px; font-size: 12px; padding-inline: 8px; gap: 5px; }
   .job-target-toolbar { flex-wrap: wrap; }
 }
 @media (prefers-reduced-motion: reduce) {

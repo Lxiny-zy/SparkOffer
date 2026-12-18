@@ -62,7 +62,7 @@ function Stat({
       <div className="text-lg font-bold tabular-nums" style={color ? { color } : undefined}>
         {value}
       </div>
-      {hint && <div className="text-[11px] text-dim mt-0.5 truncate">{hint}</div>}
+      {hint && <div className="text-[11px] text-dim mt-0.5 leading-snug break-words line-clamp-2">{hint}</div>}
     </div>
   );
 }
@@ -313,7 +313,7 @@ export default function Diagnostics() {
   // here whenever it has a request id), so say so instead of firing the requests.
   if (!isOwner) {
     return (
-      <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 pb-28 md:px-6 md:py-10 md:pb-10 max-w-5xl mx-auto w-full">
+      <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-5 pb-28 md:px-6 md:py-10 md:pb-10 max-w-5xl mx-auto w-full">
         <div className="sig-kicker mb-2">// 运维诊断 / DIAGNOSTICS</div>
         <h1 className="sig-display text-2xl md:text-[28px] mb-5">
           运维诊断<span className="sig-accent-c">.</span>
@@ -334,7 +334,7 @@ export default function Diagnostics() {
   }
 
   return (
-    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 pb-28 md:px-6 md:py-10 md:pb-10 max-w-5xl mx-auto w-full">
+    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-5 pb-28 md:px-6 md:py-10 md:pb-10 max-w-5xl mx-auto w-full">
       <div className="sig-kicker mb-2">// 运维诊断 / DIAGNOSTICS</div>
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <h1 className="sig-display text-2xl md:text-[28px]">
@@ -369,9 +369,9 @@ export default function Diagnostics() {
             </div>
           )}
           {needsOptimization.length > 0 && (
-            <div className="sig-card p-3 flex items-start gap-2 text-xs">
+            <div className="sig-card p-3 flex flex-wrap sm:flex-nowrap items-start gap-2 text-xs">
               <Layers size={14} className="mt-0.5 shrink-0" style={{ color: "var(--sig-accent)" }} />
-              <div className="flex-1">
+              <div className="flex-1 min-w-0 basis-[calc(100%-24px)] sm:basis-auto">
                 <b>{needsOptimization.length} 个 Qdrant collection 仍是 RAM 常驻</b>
                 <div className="text-dim mt-1">
                   这些 collection 建于低内存画像启用之前，向量与 HNSW 图仍占内存。
@@ -380,6 +380,7 @@ export default function Diagnostics() {
               </div>
               <Button
                 variant="outline" size="sm" disabled={busy !== ""}
+                className="ml-auto sm:ml-0"
                 onClick={() => act("optimize", optimizeVectorStore,
                   (r) => `已优化 ${r.changed} 个 collection`)}
               >
@@ -455,11 +456,11 @@ export default function Diagnostics() {
               <h2 className="font-bold text-sm">检索与共享种子健康</h2>
             </div>
             {sharedSeed && !sharedSeed.error && (
-              <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
                 {(sharedSeed.collections ?? []).length > 0 && (
                   <select
                     aria-label="选择要重建的内置领域"
-                    className="sig-input text-xs h-8 px-2"
+                    className="sig-input py-0 w-full sm:w-auto text-base sm:text-xs h-9 sm:h-8 px-2.5"
                     value={selectedSeedTopic}
                     onChange={(e) => setSelectedSeedTopic(e.target.value)}
                     disabled={busy !== ""}
@@ -518,7 +519,7 @@ export default function Diagnostics() {
                     <div className="sig-kicker text-[10px] mb-2">共享种子集合明细</div>
                     <div className="space-y-1.5">
                       {(sharedSeed.collections ?? []).map((col) => (
-                        <div key={col.name} className="flex items-center justify-between gap-3 text-xs">
+                        <div key={col.name} className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-3 gap-y-1 text-xs">
                           <div className="flex items-center gap-2 min-w-0">
                             <Badge variant="outline" className="text-[10px] py-0 shrink-0">共享内置</Badge>
                             <span className="font-medium shrink-0">{col.topic_dir}</span>
@@ -662,11 +663,11 @@ export default function Diagnostics() {
           value={requestIdQuery}
           onChange={(e) => setRequestIdQuery(e.target.value.trim())}
           placeholder="诊断号，例如 649c1b2812bc4510"
-          className="max-w-[280px] font-mono text-xs"
+          className="w-full sm:max-w-[280px] font-mono text-xs"
           onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && !searching) void searchErrors(); }}
         />
         <select
-          className="sig-input text-xs h-9 px-2"
+          className="sig-input py-0 w-full sm:w-auto text-base sm:text-xs h-9 sm:h-8 px-2.5"
           value={levelFilter}
           onChange={(e) => setLevelFilter(e.target.value)}
         >
@@ -809,9 +810,9 @@ export default function Diagnostics() {
               <div className="sig-kicker text-[10px] mb-2">按阶段（token 消耗降序）</div>
               <div className="space-y-1">
                 {(usage.by_stage ?? []).map((row: any) => (
-                  <div key={row.stage} className="flex items-center justify-between gap-3 text-[11px]">
+                  <div key={row.stage} className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-0.5 sm:gap-3 py-1 sm:py-0 border-b border-border/30 last:border-0 sm:border-0 text-[11px]">
                     <span className="font-mono truncate">{row.stage}</span>
-                    <span className="text-dim tabular-nums shrink-0">
+                    <span className="text-dim tabular-nums sm:shrink-0">
                       {row.calls} 次 · 入 {row.input_tokens.toLocaleString()} · 出 {row.output_tokens.toLocaleString()}
                       {row.cache_read_tokens > 0 && ` · 缓存 ${row.cache_read_tokens.toLocaleString()}`}
                       {row.avg_latency_ms != null && ` · 平均 ${row.avg_latency_ms}ms`}

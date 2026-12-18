@@ -429,7 +429,7 @@ export default function DemoProfileRoom() {
   };
 
   return (
-    <div className="w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
+    <div className="w-full max-w-[1160px] mx-auto px-4 sm:px-8 pt-6 md:pt-8 pb-4 space-y-8 text-[color:var(--sig-fg)]">
       {/* ── Top Editorial Header Strip ── */}
       <header className="sig-card p-6 md:p-8 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -990,7 +990,7 @@ export default function DemoProfileRoom() {
                     <span className={`sig-badge sig-mono ${mergeOpBadgeClass(entry.op)}`}>
                       OP :: {entry.op}
                     </span>
-                    <code className="sig-mono text-[11.5px] text-[color:var(--sig-dim)]">
+                    <code className="sig-mono text-[11.5px] text-[color:var(--sig-dim)] break-all sm:break-normal">
                       {entry.targetField}
                     </code>
                   </div>
@@ -1215,8 +1215,8 @@ export default function DemoProfileRoom() {
                       onClick={() => toggleDispute(wp.id)}
                       className={
                         isDisputed
-                          ? "sig-btn sig-btn-accent sig-mono text-[12px]"
-                          : "sig-btn sig-mono text-[12px]"
+                          ? "sig-btn sig-btn-accent sig-mono text-[12px] w-full sm:w-auto justify-center"
+                          : "sig-btn sig-mono text-[12px] w-full sm:w-auto justify-center"
                       }
                     >
                       {isDisputed ? (

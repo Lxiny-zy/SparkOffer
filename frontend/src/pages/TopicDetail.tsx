@@ -121,7 +121,7 @@ export default function TopicDetail() {
 
   if (loading) {
     return (
-      <div className="flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-3xl mx-auto w-full space-y-4">
+      <div className="flex-1 overflow-y-auto min-h-0 px-4 py-5 pb-24 md:px-6 md:py-10 max-w-3xl mx-auto w-full space-y-4">
         <Skeleton className="h-4 w-20" />
         <Skeleton className="h-10 w-64" />
         <Skeleton className="h-20" />
@@ -132,9 +132,9 @@ export default function TopicDetail() {
 
   if (loadError) {
     return (
-      <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-3xl mx-auto w-full">
+      <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-5 pb-24 md:px-6 md:py-10 max-w-3xl mx-auto w-full">
         <button
-          className="text-sm text-dim hover:text-text cursor-pointer mb-4 inline-flex items-center gap-1 transition-colors"
+          className="text-sm text-dim hover:text-text cursor-pointer mb-4 min-h-9 py-1.5 inline-flex items-center gap-1 transition-colors"
           onClick={() => navigate("/profile")}
         >
           <ArrowLeft size={16} /> 返回画像
@@ -159,18 +159,18 @@ export default function TopicDetail() {
   const masteryScore = mastery.score ?? (mastery.level ? mastery.level * 20 : 0);
 
   return (
-    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-8 md:px-6 md:py-10 max-w-3xl mx-auto w-full">
+    <div className="sig-page flex-1 overflow-y-auto min-h-0 px-4 py-5 pb-24 md:px-6 md:py-10 max-w-3xl mx-auto w-full">
       <button
-        className="text-sm text-dim hover:text-text cursor-pointer mb-4 inline-flex items-center gap-1 transition-colors"
+        className="text-sm text-dim hover:text-text cursor-pointer mb-4 min-h-9 py-1.5 inline-flex items-center gap-1 transition-colors"
         onClick={() => navigate("/profile")}
       >
         <ArrowLeft size={16} /> 返回画像
       </button>
 
       <div className="flex items-center gap-3 md:gap-4 mb-8 animate-fade-in">
-        <div className="text-[color:var(--sig-accent)]">{getTopicIcon(topicInfo?.icon, 36)}</div>
-        <div className="flex-1">
-          <h1 className="sig-display text-2xl md:text-[28px]">
+        <div className="text-[color:var(--sig-accent)] shrink-0">{getTopicIcon(topicInfo?.icon, 36)}</div>
+        <div className="flex-1 min-w-0">
+          <h1 className="sig-display text-2xl md:text-[28px] break-words">
             {resolveTopicDisplayName(topic, topicInfo?.name, profile?.topic_names)}
           </h1>
           <div className="sig-num text-sm text-dim mt-1.5">
@@ -182,15 +182,18 @@ export default function TopicDetail() {
 
       {(masteryScore > 0) && (
         <Card className="mb-6 animate-fade-in-up">
-          <CardContent className="p-4 md:p-5 flex items-center gap-3 md:gap-4">
-            <div>
-              <span className="sig-stat text-[32px] text-[color:var(--sig-accent)]">{masteryScore}</span>
-              <span className="text-base text-dim">/100</span>
+          <CardContent className="p-4 md:p-5">
+            <div className="flex items-center gap-3 md:gap-4">
+              <div>
+                <span className="sig-stat text-[32px] text-[color:var(--sig-accent)]">{masteryScore}</span>
+                <span className="text-base text-dim">/100</span>
+              </div>
+              <div className="sig-progress flex-1">
+                <div className="sig-progress-fill" style={{ width: `${masteryScore}%` }} />
+              </div>
+              {mastery.notes && <div className="text-[13px] text-dim ml-2 md:ml-4 max-w-[200px] hidden md:block">{mastery.notes}</div>}
             </div>
-            <div className="sig-progress flex-1">
-              <div className="sig-progress-fill" style={{ width: `${masteryScore}%` }} />
-            </div>
-            {mastery.notes && <div className="text-[13px] text-dim ml-2 md:ml-4 max-w-[200px] hidden md:block">{mastery.notes}</div>}
+            {mastery.notes && <div className="text-xs text-dim mt-2.5 pt-2.5 border-t border-border md:hidden">{mastery.notes}</div>}
           </CardContent>
         </Card>
       )}
@@ -251,12 +254,12 @@ export default function TopicDetail() {
                   className="cursor-pointer"
                   onClick={() => navigate(`/review/${s.session_id}`)}
                 >
-                  <CardContent className="p-3.5 md:p-4 flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                      <span className="text-sm font-medium">{s.created_at?.slice(0, 10)}</span>
+                  <CardContent className="p-3.5 md:p-4 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+                      <span className="text-sm font-medium shrink-0">{s.created_at?.slice(0, 10)}</span>
                       {band && <Badge variant="outline" style={{ color: band.color, borderColor: "transparent", background: band.bg }}>{avg}/10</Badge>}
                     </div>
-                    <span className="text-xs text-dim">#{s.session_id}</span>
+                    <span className="text-xs text-dim font-mono truncate max-w-[120px] sm:max-w-none">#{s.session_id}</span>
                   </CardContent>
                 </Card>
               );
