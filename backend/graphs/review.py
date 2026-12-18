@@ -7,7 +7,7 @@ from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
 from backend.llm_provider import get_langchain_llm
 from backend.prompts._common import escape_xml_tags
-from backend.prompts.reviewer import REVIEW_SYSTEM
+from backend.prompts.reviewer import REVIEW_SYSTEM, REVIEW_USER_TEMPLATE
 from backend.models import InterviewMode
 from backend.utils.request_context import set_stage
 from backend.utils.sse_helpers import chunk_text, iter_llm_stream
@@ -68,15 +68,15 @@ def _build_review_messages(
         if avg is not None:
             extra += f"\n平均分: {avg}/10\n"
 
-    prompt = REVIEW_SYSTEM.format(
+    user_prompt = REVIEW_USER_TEMPLATE.format(
         mode=mode.value,
         transcript=escape_xml_tags(transcript, ("transcript",)),
-        extra_context=extra,
+        extra_context=escape_xml_tags(extra, ("transcript",)),
     )
 
     return [
-        SystemMessage(content=prompt),
-        HumanMessage(content="请生成复盘报告。"),
+        SystemMessage(content=REVIEW_SYSTEM),
+        HumanMessage(content=user_prompt),
     ]
 
 
@@ -89,12 +89,16 @@ def generate_review(
     eval_history: list[dict] | None = None,
 ) -> str:
     """Generate a structured review report from interview transcript."""
-    lc_messages = _build_review_messages(
-        mode, messages, scores, weak_points, topic, eval_history,
-    )
-    llm = get_langchain_llm()
-    response = llm.invoke(lc_messages)
-    return chunk_text(response)
+    set_stage("review:generate")
+    try:
+        lc_messages = _build_review_messages(
+            mode, messages, scores, weak_points, topic, eval_history,
+        )
+        llm = get_langchain_llm()
+        response = llm.invoke(lc_messages)
+        return chunk_text(response)
+    finally:
+        set_stage("")
 
 
 async def stream_generate_review(

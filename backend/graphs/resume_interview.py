@@ -483,16 +483,21 @@ def _make_init_interview(user_id: str):
         # phase + asked-questions ride in RESUME_TURN_CONTEXT instead, so this
         # prefix stays byte-identical across turns → prompt-prefix cache hits.
         system_prompt = RESUME_INTERVIEWER_SYSTEM.format(
-            resume_context=escape_xml_tags(resume_ctx, ("resume", "knowledge")),
-            knowledge_context=escape_xml_tags(knowledge_ctx or "（暂无知识库数据）", ("resume", "knowledge")),
-            user_profile=profile,
+            resume_context=escape_xml_tags(resume_ctx, ("resume", "knowledge", "user_profile")),
+            knowledge_context=escape_xml_tags(knowledge_ctx or "（暂无知识库数据）", ("resume", "knowledge", "user_profile")),
+            user_profile=escape_xml_tags(profile, ("resume", "knowledge", "user_profile")),
         )
 
         llm = get_langchain_llm()
-        response = llm.invoke([
-            SystemMessage(content=system_prompt),
-            HumanMessage(content="面试开始，请开场并让候选人做自我介绍。"),
-        ])
+        prev_stage = get_stage()
+        set_stage("resume:init")
+        try:
+            response = llm.invoke([
+                SystemMessage(content=system_prompt),
+                HumanMessage(content="面试开始，请开场并让候选人做自我介绍。"),
+            ])
+        finally:
+            set_stage(prev_stage)
         opening = chunk_text(response).strip()
         if not opening:
             raise RuntimeError("Resume interviewer returned an empty opening message")
@@ -586,9 +591,9 @@ def _make_interviewer_ask(user_id: str, *, checkpointer=None):
         stable = state.get("system_prompt")
         if not stable:
             stable = RESUME_INTERVIEWER_SYSTEM.format(
-                resume_context=escape_xml_tags(state.get("resume_context", ""), ("resume", "knowledge")),
-                knowledge_context=escape_xml_tags(state.get("knowledge_context", "") or "（暂无知识库数据）", ("resume", "knowledge")),
-                user_profile=get_profile_summary(user_id),
+                resume_context=escape_xml_tags(state.get("resume_context", ""), ("resume", "knowledge", "user_profile")),
+                knowledge_context=escape_xml_tags(state.get("knowledge_context", "") or "（暂无知识库数据）", ("resume", "knowledge", "user_profile")),
+                user_profile=escape_xml_tags(get_profile_summary(user_id), ("resume", "knowledge", "user_profile")),
             )
 
         history = list(state.get("messages", []))
@@ -651,7 +656,12 @@ def _make_interviewer_ask(user_id: str, *, checkpointer=None):
 
         llm = get_langchain_llm()
         messages = [SystemMessage(content=stable)] + history + [SystemMessage(content=turn_ctx)]
-        response = llm.invoke(messages)
+        prev_stage = get_stage()
+        set_stage("resume:ask")
+        try:
+            response = llm.invoke(messages)
+        finally:
+            set_stage(prev_stage)
         response_content = chunk_text(response).strip()
         if not response_content:
             raise RuntimeError("Resume interviewer returned an empty reply")

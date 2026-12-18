@@ -165,32 +165,51 @@ def summary(window_hours: int = 24) -> dict:
     cache_read = int(overall["cache_read_tokens"] or 0)
 
     try:
-        by_stage = [
-            {
-                "stage": str(row["stage"] or "(unset)"),
-                "calls": int(row["calls"] or 0),
-                "input_tokens": int(row["input_tokens"] or 0),
-                "output_tokens": int(row["output_tokens"] or 0),
-                "cache_read_tokens": int(row["cache_read_tokens"] or 0),
-                "avg_latency_ms": row["avg_latency_ms"],
-            }
-            for row in conn.execute(
-                """
-                SELECT stage,
-                       COUNT(*)                            AS calls,
-                       COALESCE(SUM(input_tokens), 0)      AS input_tokens,
-                       COALESCE(SUM(output_tokens), 0)     AS output_tokens,
-                       COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-                       ROUND(AVG(latency_ms), 1)           AS avg_latency_ms
-                FROM llm_usage
-                WHERE created_at >= datetime('now', ?)
-                GROUP BY stage
-                ORDER BY input_tokens DESC
-                LIMIT 20
-                """,
-                (cutoff,),
-            ).fetchall()
-        ]
+        stage_rows = conn.execute(
+            f"""
+            SELECT stage,
+                   COUNT(*)                                          AS calls,
+                   COALESCE(SUM(CASE WHEN {valid_cache}
+                            THEN 1 ELSE 0 END), 0)                   AS calls_reported,
+                   COALESCE(SUM(input_tokens), 0)                    AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0)                   AS output_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0)               AS cache_read_tokens,
+                   COALESCE(SUM(CASE WHEN {valid_cache}
+                            THEN input_tokens ELSE 0 END), 0)        AS reported_input_tokens,
+                   COALESCE(SUM(CASE WHEN {valid_cache}
+                            THEN cache_read_tokens ELSE 0 END), 0)   AS reported_cache_read_tokens,
+                   ROUND(AVG(latency_ms), 1)                         AS avg_latency_ms
+            FROM llm_usage
+            WHERE created_at >= datetime('now', ?)
+            GROUP BY stage
+            ORDER BY input_tokens DESC
+            LIMIT 20
+            """,
+            (cutoff,),
+        ).fetchall()
+        by_stage = []
+        for row in stage_rows:
+            stage_calls_reported = int(row["calls_reported"] or 0)
+            stage_reported_input = int(row["reported_input_tokens"] or 0)
+            stage_reported_cache_read = int(row["reported_cache_read_tokens"] or 0)
+            by_stage.append(
+                {
+                    "stage": str(row["stage"] or "(unset)"),
+                    "calls": int(row["calls"] or 0),
+                    "calls_reported": stage_calls_reported,
+                    "input_tokens": int(row["input_tokens"] or 0),
+                    "output_tokens": int(row["output_tokens"] or 0),
+                    "cache_read_tokens": int(row["cache_read_tokens"] or 0),
+                    "reported_input_tokens": stage_reported_input,
+                    "reported_cache_read_tokens": stage_reported_cache_read,
+                    "token_hit_rate": (
+                        _hit_rate(stage_reported_cache_read, stage_reported_input)
+                        if stage_calls_reported > 0
+                        else None
+                    ),
+                    "avg_latency_ms": row["avg_latency_ms"],
+                }
+            )
     except sqlite3.Error:
         by_stage = []
 

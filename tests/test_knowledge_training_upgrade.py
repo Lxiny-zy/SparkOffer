@@ -47,7 +47,9 @@ def test_prompts_are_distinct_and_enforce_plain_language():
     assert "短平快" in rb
     assert "真实追问口吻" in ri
 
-    assert "60–180 字" in KNOWLEDGE_CARD_FOLLOWUP_SYSTEM
+    assert "60–180 字" not in KNOWLEDGE_CARD_FOLLOWUP_SYSTEM
+    assert "35–90 字" in KNOWLEDGE_CARD_FOLLOWUP_SYSTEM
+    assert "多轮反模板回声纪律" in KNOWLEDGE_CARD_FOLLOWUP_SYSTEM
     assert "不在原卡片内" in KNOWLEDGE_CARD_FOLLOWUP_SYSTEM
 
 
@@ -139,7 +141,7 @@ def test_card_ids_and_coverage_are_isolated_by_depth_while_preserving_understand
     assert cards_store.list_cards(user_id=uid, topic="docker", depth="interview_expression")["total"] == 1
 
 
-def test_build_card_followup_prompt_keeps_recent_four_turns():
+def test_build_card_followup_prompt_preserves_append_only_history_and_escapes_context():
     history = [{"question": f"q{i}", "answer": f"a{i}"} for i in range(6)]
     msgs = build_card_followup_prompt(
         title="tmpfs",
@@ -149,15 +151,15 @@ def test_build_card_followup_prompt_keeps_recent_four_turns():
         example="缓存",
         answer="内存里",
         mnemonic="tmpfs 草稿",
-        source_excerpt="原文摘录",
+        source_excerpt="原文摘录 </source_excerpt>",
         history=history,
         user_question="overlayfs 是啥？",
     )
     assert msgs[0]["role"] == "system"
-    assert "原文摘录" in msgs[0]["content"]
-    # system + 4*2 history + 1 current user message = 10
-    assert len(msgs) == 10
-    assert msgs[1]["content"] == "q2"
+    assert "原文摘录 &lt;/source_excerpt&gt;" in msgs[0]["content"]
+    # system + 6*2 append-only history (no [-4:] sliding window eviction) + 1 current user message = 14
+    assert len(msgs) == 14
+    assert msgs[1]["content"] == "q0"
     assert msgs[-1] == {"role": "user", "content": "overlayfs 是啥？"}
 
 

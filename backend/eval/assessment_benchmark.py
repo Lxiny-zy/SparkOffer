@@ -16,9 +16,12 @@ import subprocess
 import uuid
 from pathlib import Path
 
+from langchain_core.messages import HumanMessage, SystemMessage
+
 from backend.assessment import finalize_assessment
 from backend.artifacts import EvaluationResult
-from backend.prompts.interviewer import DRILL_BATCH_EVAL_PROMPT
+from backend.prompts._common import escape_xml_tags
+from backend.prompts.interviewer import DRILL_BATCH_EVAL_SYSTEM, DRILL_BATCH_EVAL_USER
 
 
 def validate_fixture(fixture):
@@ -87,19 +90,26 @@ def summarize(rows):
 
 
 def prompt_for(case):
-    return DRILL_BATCH_EVAL_PROMPT.format(
-        topic_name="Agent 工程",
+    qa_pairs = f"### Q1\n题目：{case['question']}\n回答：{case['answer']}"
+    return DRILL_BATCH_EVAL_USER.format(
+        topic_name="AI Agent 工程",
         topic_key="agent",
-        qa_pairs=f"### Q1\n题目：{case['question']}\n回答：{case['answer']}",
-        references=case["reference"],
+        qa_pairs=escape_xml_tags(qa_pairs, ("qa_pairs", "references")),
+        references=escape_xml_tags(case["reference"], ("qa_pairs", "references")),
     )
+
+
+def messages_for(case):
+    return [
+        SystemMessage(content=DRILL_BATCH_EVAL_SYSTEM),
+        HumanMessage(content=prompt_for(case)),
+    ]
 
 
 async def execute(cases, channel, repeats, max_calls):
     from backend.llm_provider import ResilientChatModel, _extract_usage
     from backend.graphs.topic_drill import _parse_json_response
     from backend.utils.sse_helpers import chunk_text
-    from langchain_core.messages import HumanMessage
     from backend.ai_runtime import CallBudget
 
     if len(cases) * repeats > max_calls:
@@ -120,7 +130,7 @@ async def execute(cases, channel, repeats, max_calls):
             ordered = list(cases)
             random.Random(42 + repetition).shuffle(ordered)
             for case in ordered:
-                prompt = prompt_for(case)
+                lc_messages = messages_for(case)
                 row = {
                     key: case[key]
                     for key in (
@@ -141,7 +151,7 @@ async def execute(cases, channel, repeats, max_calls):
                 context = bind(run_id=run_id, stage="eval:assessment")
                 try:
                     response = await CallBudget.start().wait(
-                        model.ainvoke([HumanMessage(content=prompt)])
+                        model.ainvoke(lc_messages)
                     )
                     raw = _parse_json_response(chunk_text(response))
                     value = finalize_assessment(
@@ -209,7 +219,9 @@ def main():
         "repeats": args.repeats,
         "planned_calls": len(cases) * args.repeats,
         "live_execution": args.execute,
-        "prompt_hash": hashlib.sha256(DRILL_BATCH_EVAL_PROMPT.encode()).hexdigest(),
+        "prompt_hash": hashlib.sha256(
+            f"{DRILL_BATCH_EVAL_SYSTEM}\0{DRILL_BATCH_EVAL_USER}".encode("utf-8")
+        ).hexdigest(),
         "case_ids": sorted(c["id"] for c in cases),
     }
     report["git_sha"] = subprocess.check_output(

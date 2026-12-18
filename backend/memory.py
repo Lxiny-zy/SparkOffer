@@ -194,6 +194,7 @@ _NON_TOPIC_PLACEHOLDERS = frozenset({
     "综合", "通用", "无", "未知", "其他领域",
     "general", "none", "null", "unknown", "n/a",
     "jd_prep", "jd 备面", "岗位定向", "简历面试", "resume",
+    "当前训练领域 key", "当前训练领域", "当前领域", "相关领域", "所属领域",
 })
 
 
@@ -1316,7 +1317,7 @@ def _apply_memory_ops(profile: dict, ops: dict, topic: str | None, now: str,
                 if (topics_map is not None or catalog_configured is not None)
                 else raw_scope
             )
-            if not op.get("topic") and (scope, _weak_key(point)) not in allowed_adds:
+            if not scope and (scope, _weak_key(point)) not in allowed_adds:
                 scoped = [t for t, key in allowed_adds if key == _weak_key(point)]
                 if len(scoped) == 1:
                     scope = scoped[0]

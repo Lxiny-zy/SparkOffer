@@ -289,83 +289,86 @@ async def generate_cards(
     user_id: str = Depends(get_current_user),
 ):
     async def _gen():
-        if body.mode not in SUPPORTED_MODES:
-            yield sse_event({"type": "error", "message": "当前版本仅支持随机知识点和高频考点模式"})
-            return
-        if body.depth not in SUPPORTED_DEPTHS:
-            yield sse_event({"type": "error", "message": "未知训练深度"})
-            return
-
-        topics = load_topics(user_id)
-        if body.topic not in topics:
-            yield sse_event({"type": "error", "message": "模块不存在"})
-            return
-        if not is_topic_enabled(topics[body.topic]):
-            yield sse_event({"type": "error", "message": "该知识领域当前未启用训练，请先在知识库中开启"})
-            return
-
-        yield sse_event({"type": "progress", "message": "正在抽取知识片段..."})
+        set_stage("knowledge:cards")
         try:
-            # Steer sampling away from sections already turned into cards, so a new
-            # round covers fresh knowledge rather than re-carding the same areas.
-            covered = await asyncio.to_thread(
-                covered_section_keys, user_id, body.topic, depth=body.depth,
-            )
-            candidate_count = min(20, int(body.count * 1.5) + 3)
-            sections, effective_seed = await asyncio.to_thread(
-                sample_topic_sections,
-                user_id,
-                body.topic,
-                candidate_count,
-                body.mode,
-                body.seed,
-                covered,
-            )
-        except Exception as exc:
-            import logging
-            logging.getLogger("uvicorn").error(
-                "Knowledge training section sampling failed (%s)", type(exc).__name__,
-            )
-            yield sse_event({"type": "error", "message": "知识片段暂时不可用，请稍后重试"})
-            return
-
-        if not sections:
-            yield sse_event({
-                "type": "error",
-                "message": "该模块还没有可训练的知识片段，请先在知识库上传文件或生成基础知识。",
-            })
-            return
-
-        topic_name = topics[body.topic].get("name", body.topic)
-        messages = build_llm_messages(topic_name, body.depth, sections, body.count)
-        raw = ""
-        async for kind, value in stream_llm_sse(messages, progress_prefix="正在生成训练卡片"):
-            if kind == "sse":
-                yield value
-            elif kind == "error":
+            if body.mode not in SUPPORTED_MODES:
+                yield sse_event({"type": "error", "message": "当前版本仅支持随机知识点和高频考点模式"})
                 return
-            else:
-                raw = value
+            if body.depth not in SUPPORTED_DEPTHS:
+                yield sse_event({"type": "error", "message": "未知训练深度"})
+                return
 
-        cards = normalize_training_cards(
-            raw, topic=body.topic, sections=sections, depth=body.depth,
-        )[:body.count]
-        if not cards:
-            yield sse_event({"type": "error", "message": "训练卡片解析失败，请稍后重试。"})
-            return
+            topics = load_topics(user_id)
+            if body.topic not in topics:
+                yield sse_event({"type": "error", "message": "模块不存在"})
+                return
+            if not is_topic_enabled(topics[body.topic]):
+                yield sse_event({"type": "error", "message": "该知识领域当前未启用训练，请先在知识库中开启"})
+                return
 
-        # Persist (exact dedup via PK) and return the stored rows so the client gets
-        # each card's current familiarity / spaced-repetition state.
-        stored = await asyncio.to_thread(upsert_cards, user_id, body.topic, body.depth, cards)
-        if not stored:
-            stored = cards
+            yield sse_event({"type": "progress", "message": "正在抽取知识片段..."})
+            try:
+                # Steer sampling away from sections already turned into cards, so a new
+                # round covers fresh knowledge rather than re-carding the same areas.
+                covered = await asyncio.to_thread(
+                    covered_section_keys, user_id, body.topic, depth=body.depth,
+                )
+                candidate_count = min(20, int(body.count * 1.5) + 3)
+                sections, effective_seed = await asyncio.to_thread(
+                    sample_topic_sections,
+                    user_id,
+                    body.topic,
+                    candidate_count,
+                    body.mode,
+                    body.seed,
+                    covered,
+                )
+            except Exception as exc:
+                logger.error(
+                    "Knowledge training section sampling failed (%s)", type(exc).__name__,
+                )
+                yield sse_event({"type": "error", "message": "知识片段暂时不可用，请稍后重试"})
+                return
 
-        for card in stored:
-            yield sse_event({"type": "card", "data": card})
+            if not sections:
+                yield sse_event({
+                    "type": "error",
+                    "message": "该模块还没有可训练的知识片段，请先在知识库上传文件或生成基础知识。",
+                })
+                return
 
-        result = {"cards": stored, "total": len(stored), "seed": effective_seed}
-        yield sse_event({"type": "complete", "data": result})
-        yield sse_event({"type": "done", "total": len(stored)})
+            topic_name = topics[body.topic].get("name", body.topic)
+            messages = build_llm_messages(topic_name, body.depth, sections, body.count)
+            raw = ""
+            async for kind, value in stream_llm_sse(messages, progress_prefix="正在生成训练卡片"):
+                if kind == "sse":
+                    yield value
+                elif kind == "error":
+                    return
+                else:
+                    raw = value
+
+            cards = normalize_training_cards(
+                raw, topic=body.topic, sections=sections, depth=body.depth,
+            )[:body.count]
+            if not cards:
+                yield sse_event({"type": "error", "message": "训练卡片解析失败，请稍后重试。"})
+                return
+
+            # Persist (exact dedup via PK) and return the stored rows so the client gets
+            # each card's current familiarity / spaced-repetition state.
+            stored = await asyncio.to_thread(upsert_cards, user_id, body.topic, body.depth, cards)
+            if not stored:
+                stored = cards
+
+            for card in stored:
+                yield sse_event({"type": "card", "data": card})
+
+            result = {"cards": stored, "total": len(stored), "seed": effective_seed}
+            yield sse_event({"type": "complete", "data": result})
+            yield sse_event({"type": "done", "total": len(stored)})
+        finally:
+            set_stage("")
 
     return streaming_response(_gen())
 
@@ -479,96 +482,100 @@ async def generate_resume_cards(
     user_id: str = Depends(get_current_user),
 ):
     async def _gen():
-        if body.depth not in SUPPORTED_DEPTHS:
-            yield sse_event({"type": "error", "message": "未知训练深度"})
-            return
-        row = await asyncio.to_thread(index_store.get_index_row, user_id)
-        row = await asyncio.to_thread(resume_index_jobs.reconcile_status, user_id, row)
-        index = row["index"] if row else None
-        if not index:
-            yield sse_event({"type": "error", "message": "还没有简历知识索引，请先上传简历并构建索引"})
-            return
-
-        yield sse_event({"type": "progress", "message": "正在按简历索引挑选知识点..."})
-        stats = await asyncio.to_thread(resume_point_stats, user_id)
-        covered = await asyncio.to_thread(covered_section_keys_all, user_id, depth=body.depth)
-        names = await asyncio.to_thread(rci.topic_names, user_id)
+        set_stage("knowledge:resume_cards")
         try:
-            # Use one live source snapshot for legacy-key disambiguation,
-            # planning and final section resolution. A second disk read here
-            # could observe a different set of chunks and invalidate that proof.
-            live_sections = await asyncio.to_thread(rci.collect_all_sections, user_id)
-        except Exception as exc:
-            logger.error("Resume card section loading failed (%s)", type(exc).__name__)
-            yield sse_event({"type": "error", "message": "知识片段暂时不可用，请稍后重试"})
-            return
-        index, _ambiguous_bindings = rci.prepare_index_for_live_sections(index, live_sections)
-        covered = rci.normalize_coverage_keys(covered, live_sections)
-        live_keys = {rci.section_key(section) for section in live_sections}
-        scoped_bindings = any(
-            point.get("bindings")
-            for anchor, point in rci.iter_points(index)
-            if (body.anchor_id is None or anchor.get("id") == body.anchor_id)
-            and (body.point_id is None or point.get("id") == body.point_id)
-        )
-        picks, effective_seed = rci.plan_batch(
-            index, count=body.count, point_stats=stats, covered=covered,
-            anchor_id=body.anchor_id, point_id=body.point_id, seed=body.seed,
-            live_section_keys=live_keys,
-        )
-        if not picks:
-            scope = "所选范围内" if body.anchor_id or body.point_id else "简历"
-            if scoped_bindings:
+            if body.depth not in SUPPORTED_DEPTHS:
+                yield sse_event({"type": "error", "message": "未知训练深度"})
+                return
+            row = await asyncio.to_thread(index_store.get_index_row, user_id)
+            row = await asyncio.to_thread(resume_index_jobs.reconcile_status, user_id, row)
+            index = row["index"] if row else None
+            if not index:
+                yield sse_event({"type": "error", "message": "还没有简历知识索引，请先上传简历并构建索引"})
+                return
+
+            yield sse_event({"type": "progress", "message": "正在按简历索引挑选知识点..."})
+            stats = await asyncio.to_thread(resume_point_stats, user_id)
+            covered = await asyncio.to_thread(covered_section_keys_all, user_id, depth=body.depth)
+            names = await asyncio.to_thread(rci.topic_names, user_id)
+            try:
+                # Use one live source snapshot for legacy-key disambiguation,
+                # planning and final section resolution. A second disk read here
+                # could observe a different set of chunks and invalidate that proof.
+                live_sections = await asyncio.to_thread(rci.collect_all_sections, user_id)
+            except Exception as exc:
+                logger.error("Resume card section loading failed (%s)", type(exc).__name__)
+                yield sse_event({"type": "error", "message": "知识片段暂时不可用，请稍后重试"})
+                return
+            index, _ambiguous_bindings = rci.prepare_index_for_live_sections(index, live_sections)
+            covered = rci.normalize_coverage_keys(covered, live_sections)
+            live_keys = {rci.section_key(section) for section in live_sections}
+            scoped_bindings = any(
+                point.get("bindings")
+                for anchor, point in rci.iter_points(index)
+                if (body.anchor_id is None or anchor.get("id") == body.anchor_id)
+                and (body.point_id is None or point.get("id") == body.point_id)
+            )
+            picks, effective_seed = rci.plan_batch(
+                index, count=body.count, point_stats=stats, covered=covered,
+                anchor_id=body.anchor_id, point_id=body.point_id, seed=body.seed,
+                live_section_keys=live_keys,
+            )
+            if not picks:
+                scope = "所选范围内" if body.anchor_id or body.point_id else "简历"
+                if scoped_bindings:
+                    yield sse_event({
+                        "type": "error",
+                        "message": f"{scope}索引绑定的知识库章节已变化或无法唯一识别，请重建简历索引",
+                    })
+                    return
                 yield sse_event({
                     "type": "error",
-                    "message": f"{scope}索引绑定的知识库章节已变化或无法唯一识别，请重建简历索引",
+                    "message": f"{scope}知识点还没有对应的知识库内容，请先补充知识库后重建索引",
                 })
                 return
-            yield sse_event({
-                "type": "error",
-                "message": f"{scope}知识点还没有对应的知识库内容，请先补充知识库后重建索引",
-            })
-            return
-        try:
-            sections, owner = await asyncio.to_thread(
-                rci.resolve_batch_sections, user_id, picks, live_sections=live_sections,
-            )
-        except Exception as exc:
-            logger.error("Resume card section loading failed (%s)", type(exc).__name__)
-            yield sse_event({"type": "error", "message": "知识片段暂时不可用，请稍后重试"})
-            return
-        if not sections:
-            yield sse_event({"type": "error", "message": "索引绑定的知识库章节已变化，请重建简历索引"})
-            return
-
-        messages = rci.build_card_messages(index, body.depth, sections, owner, body.count, names)
-        raw = ""
-        async for kind, value in stream_llm_sse(messages, progress_prefix="正在生成简历关联卡片"):
-            if kind == "sse":
-                yield value
-            elif kind == "error":
+            try:
+                sections, owner = await asyncio.to_thread(
+                    rci.resolve_batch_sections, user_id, picks, live_sections=live_sections,
+                )
+            except Exception as exc:
+                logger.error("Resume card section loading failed (%s)", type(exc).__name__)
+                yield sse_event({"type": "error", "message": "知识片段暂时不可用，请稍后重试"})
                 return
-            else:
-                raw = value
+            if not sections:
+                yield sse_event({"type": "error", "message": "索引绑定的知识库章节已变化，请重建简历索引"})
+                return
 
-        cards = normalize_training_cards(raw, topic="", sections=sections, depth=body.depth)
-        cards = rci.attach_resume_links(cards, owner)[:body.count]
-        if not cards:
-            yield sse_event({"type": "error", "message": "训练卡片解析失败，请稍后重试。"})
-            return
+            messages = rci.build_card_messages(index, body.depth, sections, owner, body.count, names)
+            raw = ""
+            async for kind, value in stream_llm_sse(messages, progress_prefix="正在生成简历关联卡片"):
+                if kind == "sse":
+                    yield value
+                elif kind == "error":
+                    return
+                else:
+                    raw = value
 
-        stored = await asyncio.to_thread(upsert_cards, user_id, "", body.depth, cards)
-        if not stored:
-            stored = cards
-        for card in stored:
-            yield sse_event({"type": "card", "data": card})
-        result = {
-            "cards": stored,
-            "total": len(stored),
-            "seed": effective_seed,
-            "points": [rci.resume_link_for(pick) for pick in picks],
-        }
-        yield sse_event({"type": "complete", "data": result})
-        yield sse_event({"type": "done", "total": len(stored)})
+            cards = normalize_training_cards(raw, topic="", sections=sections, depth=body.depth)
+            cards = rci.attach_resume_links(cards, owner)[:body.count]
+            if not cards:
+                yield sse_event({"type": "error", "message": "训练卡片解析失败，请稍后重试。"})
+                return
+
+            stored = await asyncio.to_thread(upsert_cards, user_id, "", body.depth, cards)
+            if not stored:
+                stored = cards
+            for card in stored:
+                yield sse_event({"type": "card", "data": card})
+            result = {
+                "cards": stored,
+                "total": len(stored),
+                "seed": effective_seed,
+                "points": [rci.resume_link_for(pick) for pick in picks],
+            }
+            yield sse_event({"type": "complete", "data": result})
+            yield sse_event({"type": "done", "total": len(stored)})
+        finally:
+            set_stage("")
 
     return streaming_response(_gen())

@@ -640,7 +640,13 @@ def get_topic_history(topic: str, user_id: str = Depends(get_current_user)):
 
 @router.post("/profile/topic/{topic}/retrospective")
 def generate_retrospective(topic: str, user_id: str = Depends(get_current_user)):
-    from backend.prompts.interviewer import TOPIC_RETROSPECTIVE_PROMPT
+    import re
+    from backend.prompts._common import escape_xml_tags
+    from backend.prompts.interviewer import (
+        TOPIC_RETROSPECTIVE_SYSTEM,
+        TOPIC_RETROSPECTIVE_USER,
+    )
+    from backend.utils.request_context import set_stage
     from langchain_core.messages import SystemMessage, HumanMessage
 
     sessions = list_sessions_by_topic(topic, user_id=user_id)
@@ -649,7 +655,8 @@ def generate_retrospective(topic: str, user_id: str = Depends(get_current_user))
 
     profile = _load_profile(user_id)
     topic_display = _resolve_topic_names(user_id, profile)
-    topic_name = topic_display.get(topic, topic)
+    raw_topic_name = topic_display.get(topic, topic)
+    topic_name = re.sub(r"[\r\n]+", " ", str(raw_topic_name or topic)).strip()[:120] or "未知领域"
     mastery = profile.get("topic_mastery", {}).get(topic, {})
 
     # Short-circuit if the cached retrospective is already up-to-date (no newer sessions).
@@ -712,49 +719,53 @@ def generate_retrospective(topic: str, user_id: str = Depends(get_current_user))
     mastery_score = mastery.get("score", mastery.get("level", 0) * 20)
     mastery_text = f"{mastery_score}/100 — {mastery.get('notes', '')}" if mastery_score > 0 else "暂无评估"
 
-    prompt = TOPIC_RETROSPECTIVE_PROMPT.format(
+    user_prompt = TOPIC_RETROSPECTIVE_USER.format(
         topic_name=topic_name,
-        session_history="\n".join(history_lines),
-        mastery_info=mastery_text,
+        mastery_info=escape_xml_tags(mastery_text, ("mastery", "history")),
+        session_history=escape_xml_tags("\n".join(history_lines), ("mastery", "history")),
     )
 
     from backend.utils.sse_helpers import stream_llm_sse, streaming_response, sse_event
 
     lc_messages = [
-        SystemMessage(content="你是面试教练。用 markdown 生成回顾报告。"),
-        HumanMessage(content=prompt),
+        SystemMessage(content=TOPIC_RETROSPECTIVE_SYSTEM),
+        HumanMessage(content=user_prompt),
     ]
     session_count = len(sessions)
 
     async def _gen():
-        retrospective = ""
-        async for kind, value in stream_llm_sse(lc_messages, progress_prefix="正在生成回顾报告"):
-            if kind == "sse":
-                yield value
-            elif kind == "error":
-                return  # LLM failed — keep the previously cached retrospective
-            else:
-                retrospective = value.strip()
+        set_stage("profile:retrospective")
+        try:
+            retrospective = ""
+            async for kind, value in stream_llm_sse(lc_messages, progress_prefix="正在生成回顾报告"):
+                if kind == "sse":
+                    yield value
+                elif kind == "error":
+                    return  # LLM failed — keep the previously cached retrospective
+                else:
+                    retrospective = value.strip()
 
-        if not retrospective:
-            yield sse_event({"type": "error", "message": "生成内容为空，请稍后重试。"})
-            return
+            if not retrospective:
+                yield sse_event({"type": "error", "message": "生成内容为空，请稍后重试。"})
+                return
 
-        # Re-read under the lock off the event loop: the pre-stream `profile`
-        # snapshot is minutes old by now and saving it would clobber concurrent
-        # updates; retrospective_at uses UTC to match SQLite session timestamps.
-        def _save_retrospective() -> None:
-            with profile_transaction(user_id, include_history=False) as fresh:
-                fresh.setdefault("topic_mastery", {}).setdefault(topic, {})["retrospective"] = retrospective
-                fresh["topic_mastery"][topic]["retrospective_at"] = datetime.now(timezone.utc).isoformat()
+            # Re-read under the lock off the event loop: the pre-stream `profile`
+            # snapshot is minutes old by now and saving it would clobber concurrent
+            # updates; retrospective_at uses UTC to match SQLite session timestamps.
+            def _save_retrospective() -> None:
+                with profile_transaction(user_id, include_history=False) as fresh:
+                    fresh.setdefault("topic_mastery", {}).setdefault(topic, {})["retrospective"] = retrospective
+                    fresh["topic_mastery"][topic]["retrospective_at"] = datetime.now(timezone.utc).isoformat()
 
-        await asyncio.to_thread(_save_retrospective)
+            await asyncio.to_thread(_save_retrospective)
 
-        yield sse_event({"type": "complete", "data": {
-            "topic": topic, "topic_name": topic_name,
-            "retrospective": retrospective, "session_count": session_count,
-        }})
-        yield sse_event({"type": "done"})
+            yield sse_event({"type": "complete", "data": {
+                "topic": topic, "topic_name": topic_name,
+                "retrospective": retrospective, "session_count": session_count,
+            }})
+            yield sse_event({"type": "done"})
+        finally:
+            set_stage("")
 
     return streaming_response(_gen())
 

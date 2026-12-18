@@ -315,7 +315,7 @@ export default function KnowledgeCardStage({
                 <div className={cn("mb-1 sig-mono text-[11px] font-semibold", depthMeta.accentTextClass)}>
                   {String(idx + 1).padStart(2, "0")} · {step.label}
                 </div>
-                <div className="text-[13.5px] leading-6 text-text/95">{step.text}</div>
+                <CardMarkdown className="text-[13.5px] leading-6">{step.text}</CardMarkdown>
               </div>
             ))}
           </div>
@@ -363,7 +363,10 @@ export default function KnowledgeCardStage({
     }
 
     if (!isLegacy && card.depth === "interview_expression") {
-      const cleanedExample = card.example.replace(/^\s*(?:加分细节|加分衔接句|工程取舍句)\s*[：:]\s*/, "");
+      const cleanedExample = card.example.replace(
+        /^\s*(?:\*\*(?:加分细节|加分补充|加分衔接句|工程取舍句)\s*[：:]?\*\*\s*[：:]?|(?:加分细节|加分补充|加分衔接句|工程取舍句)\s*[：:])\s*/,
+        "",
+      );
       return (
         <div className="flex items-start gap-2.5 text-[14px] leading-7 text-text/90">
           <Quote size={14} className="mt-1.5 shrink-0 text-violet-500/80" />

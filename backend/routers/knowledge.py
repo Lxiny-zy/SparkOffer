@@ -36,6 +36,7 @@ from backend.indexer import (
     topic_chunk_count,
     topic_index_exists,
 )
+from backend.knowledge_training import strip_leading_think
 from backend.seed_knowledge import (
     SeedVersionConflict,
     _tombstone_path,
@@ -62,6 +63,7 @@ from backend.utils.files import (
     exclusive_file_lock,
     file_mutation_lock_path,
 )
+from backend.utils.request_context import set_stage
 
 router = APIRouter(prefix="/api")
 _user_quota_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
@@ -1476,6 +1478,25 @@ def _write_generated_readme(
         raise
 
 
+_OUTER_MD_FENCE_RE = re.compile(
+    r"\A(`{3,})(?:markdown|md)?[ \t]*\r?\n([\s\S]*?)\r?\n\1\s*\Z",
+    re.IGNORECASE,
+)
+
+
+def _strip_generated_core_markdown(raw: str) -> str:
+    """Strip leading ``<think>...</think>`` reasoning and any outer Markdown fence wrapper."""
+    text = strip_leading_think(raw)
+    if text.lower().startswith("<think>"):
+        return ""
+    fence_match = _OUTER_MD_FENCE_RE.match(text)
+    if fence_match:
+        text = strip_leading_think(fence_match.group(2))
+        if text.lower().startswith("<think>"):
+            return ""
+    return text.strip()
+
+
 @router.post("/knowledge/{topic}/generate")
 async def generate_core_knowledge(topic: str, user_id: str = Depends(get_current_user)):
     topics = await asyncio.to_thread(load_topics, user_id)
@@ -1509,38 +1530,42 @@ async def generate_core_knowledge(topic: str, user_id: str = Depends(get_current
     ]
 
     async def _gen():
-        content = ""
-        async for kind, value in stream_llm_sse(lc_messages, progress_prefix="正在生成知识库"):
-            if kind == "sse":
-                yield value
-            elif kind == "error":
-                return  # LLM failed — keep the existing README.md untouched
-            else:
-                content = value.strip()
-
-        if not content:
-            yield sse_event({"type": "error", "message": "生成内容为空，已保留原有知识库。"})
-            return
-
-        user_lock = _get_user_knowledge_lock(user_id)
+        set_stage("knowledge:generate_core")
         try:
-            async with user_lock:
-                _check_doc_size(content)
-                await asyncio.to_thread(
-                    _write_generated_readme,
-                    user_id,
-                    topic_dir_name,
-                    readme_path,
-                    content,
-                )
-        except HTTPException as exc:
-            yield sse_event({"type": "error", "message": str(exc.detail)})
-            return
-        evict_topic_cache(topic, user_id)
-        schedule_index_rebuild(topic, user_id)
+            content = ""
+            async for kind, value in stream_llm_sse(lc_messages, progress_prefix="正在生成知识库"):
+                if kind == "sse":
+                    yield value
+                elif kind == "error":
+                    return  # LLM failed — keep the existing README.md untouched
+                else:
+                    content = _strip_generated_core_markdown(value)
 
-        yield sse_event({"type": "complete", "data": {"ok": True, "content": content}})
-        yield sse_event({"type": "done"})
+            if not content:
+                yield sse_event({"type": "error", "message": "生成内容为空，已保留原有知识库。"})
+                return
+
+            user_lock = _get_user_knowledge_lock(user_id)
+            try:
+                async with user_lock:
+                    _check_doc_size(content)
+                    await asyncio.to_thread(
+                        _write_generated_readme,
+                        user_id,
+                        topic_dir_name,
+                        readme_path,
+                        content,
+                    )
+            except HTTPException as exc:
+                yield sse_event({"type": "error", "message": str(exc.detail)})
+                return
+            evict_topic_cache(topic, user_id)
+            schedule_index_rebuild(topic, user_id)
+
+            yield sse_event({"type": "complete", "data": {"ok": True, "content": content}})
+            yield sse_event({"type": "done"})
+        finally:
+            set_stage("")
 
     return streaming_response(_gen())
 

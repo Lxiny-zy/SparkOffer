@@ -56,19 +56,19 @@ _CARDS: tuple[RoleCard, ...] = (
             "专项训练批量评分 (graphs/topic_drill.py)",
             "离线评分基准 (eval/assessment_benchmark.py)",
         ),
-        identity="你是「{topic_name}」领域的资深工程师，正在批量评估候选人的训练答卷。",
+        identity="你是一位资深工程师，正在批量评估候选人在目标技术领域的训练答卷。",
     ),
     RoleCard(
         id="reference_answer_writer",
         name="参考答案撰写官",
         features=("题目参考答案生成 (routers/interview.py mode!=hint)",),
-        identity="你是「{topic_name}」领域的资深技术面试官，为以下面试题撰写一份高质量参考答案。",
+        identity="你是一位资深技术面试官，为目标技术领域的面试题撰写高质量参考答案。",
     ),
     RoleCard(
         id="hint_coach",
         name="答题提示教练",
         features=("卡题提示 (routers/interview.py mode=hint)",),
-        identity="你是「{topic_name}」领域的技术面试教练，候选人在以下面试题上卡住了，给出一个简短提示帮助他打开思路——**不要直接给答案**。",
+        identity="你是一位技术面试教练，候选人在当前面试题上卡住了，给出一个简短提示帮助他打开思路——**不要直接给答案**。",
     ),
     RoleCard(
         id="profile_update_engine",
@@ -92,7 +92,7 @@ _CARDS: tuple[RoleCard, ...] = (
         id="topic_retrospective_coach",
         name="训练回顾教练",
         features=("领域训练回顾报告 (routers/profile.py /profile/topic/{topic}/retrospective)",),
-        identity="你是面试教练，为候选人生成「{topic_name}」领域的训练回顾报告。",
+        identity="你是面试教练，为候选人生成指定技术领域的训练回顾报告。",
     ),
     RoleCard(
         id="review_mentor",

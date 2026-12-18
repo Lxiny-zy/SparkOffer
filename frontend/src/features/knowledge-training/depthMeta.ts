@@ -112,7 +112,7 @@ export function resolveDepthMeta(depth?: KnowledgeTrainingDepth): DepthPresentat
   return LEGACY_CARD_META;
 }
 
-const HAS_NEW_INTERVIEW_MARKER = /\*\*(?:开场定调|展开阐述|取舍与踩坑|追问预判)\s*[:：]?\*\*/;
+const HAS_NEW_INTERVIEW_MARKER = /\*\*(?:开场定调|展开阐述|取舍与踩坑|工程取舍|常见踩坑|追问预判)\s*[:：]?\*\*/;
 const HAS_NEW_BASIC_MARKER = /\*\*(?:一句话定义|关键区分|易混点|记忆要点)\s*[:：]?\*\*/;
 const HAS_LEGACY_TRIPLE_MARKER = /\*\*(?:结论)\s*[:：]?\*\*[\s\S]*\*\*(?:机制|推导|易错点|边界)\s*[:：]?\*\*/;
 
@@ -191,6 +191,11 @@ export interface DoDontPair {
   bad: string;
 }
 
+const DO_GOOD_PREFIX_RE =
+  /^(?:\*\*\s*✅\s*适合(?:使用)?\s*[：:]?\s*\*\*\s*[：:]?|\*\*\s*✅\s*\*\*\s*(?:\*\*\s*适合(?:使用)?\s*[：:]?\s*\*\*\s*[：:]?|适合(?:使用)?\s*[：:]|[：:])?|✅\s*(?:\*\*\s*适合(?:使用)?\s*[：:]?\s*\*\*\s*[：:]?|适合(?:使用)?\s*[：:])?)\s*/;
+const DO_BAD_PREFIX_RE =
+  /^(?:\*\*\s*❌\s*(?:常见)?误用\s*[：:]?\s*\*\*\s*[：:]?|\*\*\s*❌\s*\*\*\s*(?:\*\*\s*(?:常见)?误用\s*[：:]?\s*\*\*\s*[：:]?|(?:常见)?误用\s*[：:]|[：:])?|❌\s*(?:\*\*\s*(?:常见)?误用\s*[：:]?\s*\*\*\s*[：:]?|(?:常见)?误用\s*[：:])?)\s*/;
+
 /**
  * Extracts side-by-side ``✅`` / ``❌`` quick contrast items from a ``basic`` card's ``example``.
  */
@@ -201,12 +206,12 @@ export function parseDoDontPair(example: string): DoDontPair | null {
     .map((l) => l.replace(/^\s*[-*+]\s+/, "").trim())
     .filter(Boolean);
   const goodLines = lines
-    .filter((l) => l.startsWith("✅"))
-    .map((l) => l.replace(/^✅\s*(?:适合\s*[：:]\s*)?/, "").trim())
+    .filter((l) => DO_GOOD_PREFIX_RE.test(l))
+    .map((l) => l.replace(DO_GOOD_PREFIX_RE, "").trim())
     .filter(Boolean);
   const badLines = lines
-    .filter((l) => l.startsWith("❌"))
-    .map((l) => l.replace(/^❌\s*(?:误用\s*[：:]\s*)?/, "").trim())
+    .filter((l) => DO_BAD_PREFIX_RE.test(l))
+    .map((l) => l.replace(DO_BAD_PREFIX_RE, "").trim())
     .filter(Boolean);
   if (goodLines.length === 0 || badLines.length === 0) return null;
   if (goodLines.length + badLines.length !== lines.length) return null;

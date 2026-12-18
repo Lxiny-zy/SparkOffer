@@ -240,7 +240,7 @@ export interface AnswerLayer {
 }
 
 const LAYER_MARKER_RE =
-  /(^|[\s。！？；.!?;）)`])\s*(?:(?:[-*+]\s+|#{1,6}\s+)?\d+(?:[.)]\s+|、\s*)|[-*+]\s+|#{1,6}\s+)?\*\*(一句话定义|开场定调|推演过程|反例与边界|关键区分|记忆要点|展开阐述|取舍与踩坑|追问预判|易混点|易错点|定义|结论|机制|推导|边界)\s*[:：]?\*\*\s*[:：]?/g;
+  /(^|[\s。！？；.!?;）)`])\s*(?:(?:[-*+]\s+|#{1,6}\s+)?\d+(?:[.)]\s+|、\s*)|[-*+]\s+|#{1,6}\s+)?\*\*(一句话定义|开场定调|推演过程|反例与边界|关键区分|记忆要点|展开阐述|取舍与踩坑|工程取舍|常见踩坑|追问预判|易混点|易错点|定义|结论|机制|原理|推导|推演|反例|边界)\s*[:：]?\*\*\s*[:：]?/g;
 
 function findFencedRanges(text: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
@@ -263,7 +263,9 @@ function classifyLayerKind(label: string): AnswerLayer["kind"] {
   }
   if (
     label === "机制" ||
+    label === "原理" ||
     label === "推导" ||
+    label === "推演" ||
     label === "推演过程" ||
     label === "关键区分" ||
     label === "记忆要点" ||
@@ -283,7 +285,7 @@ export function estimateSpeakSeconds(answer: string): number {
   const withoutFollowup = answer.split(/\*\*追问预判\s*[:：]?\*\*/)[0] || answer;
   const plain = withoutFollowup
     .replace(/```[\s\S]*?```/g, " ")
-    .replace(/\*\*(?:开场定调|展开阐述|取舍与踩坑|结论|机制|推导|边界|易错点)\s*[:：]?\*\*\s*[:：]?/g, " ")
+    .replace(/\*\*(?:开场定调|展开阐述|取舍与踩坑|工程取舍|常见踩坑|结论|机制|原理|推导|推演|反例与边界|反例|边界|易错点)\s*[:：]?\*\*\s*[:：]?/g, " ")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/[#>*_|~[\]()]/g, " ");
@@ -306,7 +308,7 @@ export function countClozeTargets(answer: string): number {
   const cleaned = withoutFollowup
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/~~~[\s\S]*?~~~/g, " ")
-    .replace(LAYER_MARKER_RE, " ");
+    .replace(LAYER_MARKER_RE, "$1 ");
   let count = 0;
   const tokenRe = /\*\*(?:`[^`\n]+`|[^*\n])+\*\*|`[^`\n]+`/g;
   while (tokenRe.exec(cleaned) !== null) {

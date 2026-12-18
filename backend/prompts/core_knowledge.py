@@ -2,10 +2,15 @@
 
 产出的 Markdown 会写成该 topic 的 README.md，作为面试出题和评分的 RAG 参考依据。
 """
+from backend.prompts._blocks import VOICE_EDITORIAL_NOTE, compose_static_system
 from backend.prompts.roles import get_role
 
 
-CORE_KNOWLEDGE_SYSTEM = get_role("core_knowledge_generator").identity
+CORE_KNOWLEDGE_SYSTEM = compose_static_system(
+    get_role("core_knowledge_generator").identity,
+    VOICE_EDITORIAL_NOTE,
+    label="CORE_KNOWLEDGE_SYSTEM",
+)
 
 
 def build_core_knowledge_prompt(topic_name: str) -> str:

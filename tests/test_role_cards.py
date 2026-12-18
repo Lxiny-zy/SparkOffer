@@ -82,6 +82,44 @@ def _resume_card_prompt(depth: str):
     return produce
 
 
+def _kt_system_by_depth(depth: str):
+    def produce() -> str:
+        from backend.prompts.knowledge_training import KNOWLEDGE_TRAINING_SYSTEM_BY_DEPTH
+        return KNOWLEDGE_TRAINING_SYSTEM_BY_DEPTH[depth]
+    return produce
+
+
+def _resume_card_system_by_depth(depth: str):
+    def produce() -> str:
+        from backend.prompts.resume_card_index import RESUME_CARD_SYSTEM_BY_DEPTH
+        return RESUME_CARD_SYSTEM_BY_DEPTH[depth]
+    return produce
+
+
+def _kt_llm_messages(depth: str):
+    def produce() -> str:
+        from backend import knowledge_training as kt
+        sec = kt.KnowledgeSection(filename="jvm.md", header_path="JVM > GC", content="G1 回收器")
+        return _join(kt.build_llm_messages("Java 后端", depth, [sec], 6))
+    return produce
+
+
+def _resume_card_messages(depth: str):
+    def produce() -> str:
+        from backend import knowledge_training as kt
+        from backend import resume_card_index as rci
+        sec = kt.KnowledgeSection(filename="jvm.md", header_path="JVM > GC", content="G1 回收器", topic="java")
+        pick = rci.PointPick(
+            anchor={"id": "a1", "title": "订单服务", "kind": "project", "evidence": "GC 调优"},
+            point={"id": "p1", "name": "G1 回收", "priority": "high", "why": "核心考点"},
+            bindings=[],
+        )
+        return _join(rci.build_card_messages(
+            {"candidate_summary": "后端工程师"}, depth, [sec], {rci.section_key(sec): pick}, 4, {"java": "Java 后端"},
+        ))
+    return produce
+
+
 # ── Inline call sites: run the real code with fakes, capture outgoing messages ──
 
 def _review_messages() -> str:
@@ -266,14 +304,31 @@ def _assistant_dynamic_system() -> str:
 PRODUCERS = {
     # review_mentor
     "reviewer.REVIEW_SYSTEM": _const("backend.prompts.reviewer", "REVIEW_SYSTEM"),
+    "reviewer.REVIEW_USER_TEMPLATE": _const("backend.prompts.reviewer", "REVIEW_USER_TEMPLATE"),
     "graphs.review.messages": _review_messages,
     # jd_prep_analyst / jd_question_generator / jd_evaluator
+    "job_prep.JOB_PREP_PREVIEW_SYSTEM": _const("backend.prompts.job_prep", "JOB_PREP_PREVIEW_SYSTEM"),
+    "job_prep.JOB_PREP_PREVIEW_USER": _const("backend.prompts.job_prep", "JOB_PREP_PREVIEW_USER"),
     "job_prep.JOB_PREP_PREVIEW_PROMPT": _const("backend.prompts.job_prep", "JOB_PREP_PREVIEW_PROMPT"),
+    "job_prep.JOB_PREP_QUESTION_GEN_SYSTEM": _const("backend.prompts.job_prep", "JOB_PREP_QUESTION_GEN_SYSTEM"),
+    "job_prep.JOB_PREP_QUESTION_GEN_USER": _const("backend.prompts.job_prep", "JOB_PREP_QUESTION_GEN_USER"),
     "job_prep.JOB_PREP_QUESTION_GEN_PROMPT": _const("backend.prompts.job_prep", "JOB_PREP_QUESTION_GEN_PROMPT"),
+    "job_prep.JOB_PREP_EVAL_SYSTEM": _const("backend.prompts.job_prep", "JOB_PREP_EVAL_SYSTEM"),
+    "job_prep.JOB_PREP_EVAL_USER": _const("backend.prompts.job_prep", "JOB_PREP_EVAL_USER"),
     "job_prep.JOB_PREP_EVAL_PROMPT": _const("backend.prompts.job_prep", "JOB_PREP_EVAL_PROMPT"),
     "graphs.job_prep.preview.messages": lambda: _job_prep_stream("preview"),
     "graphs.job_prep.questions.messages": lambda: _job_prep_stream("questions"),
     "graphs.job_prep.eval.messages": _job_prep_eval,
+    # drill_evaluator / reference_answer_writer / hint_coach / topic_retrospective_coach
+    "interviewer.RESUME_INTERVIEWER_STATIC_PREFIX": _const("backend.prompts.interviewer", "RESUME_INTERVIEWER_STATIC_PREFIX"),
+    "interviewer.DRILL_BATCH_EVAL_SYSTEM": _const("backend.prompts.interviewer", "DRILL_BATCH_EVAL_SYSTEM"),
+    "interviewer.DRILL_BATCH_EVAL_USER": _const("backend.prompts.interviewer", "DRILL_BATCH_EVAL_USER"),
+    "interviewer.REFERENCE_ANSWER_SYSTEM": _const("backend.prompts.interviewer", "REFERENCE_ANSWER_SYSTEM"),
+    "interviewer.REFERENCE_ANSWER_USER": _const("backend.prompts.interviewer", "REFERENCE_ANSWER_USER"),
+    "interviewer.HINT_SYSTEM": _const("backend.prompts.interviewer", "HINT_SYSTEM"),
+    "interviewer.HINT_USER": _const("backend.prompts.interviewer", "HINT_USER"),
+    "interviewer.TOPIC_RETROSPECTIVE_SYSTEM": _const("backend.prompts.interviewer", "TOPIC_RETROSPECTIVE_SYSTEM"),
+    "interviewer.TOPIC_RETROSPECTIVE_USER": _const("backend.prompts.interviewer", "TOPIC_RETROSPECTIVE_USER"),
     # assistant_xiaoyu
     "assistant.ASSISTANT_SYSTEM_PROMPT": _const("backend.prompts.assistant", "ASSISTANT_SYSTEM_PROMPT"),
     "assistant.ASSISTANT_SUMMARY_PROMPT": _const("backend.prompts.assistant", "ASSISTANT_SUMMARY_PROMPT"),
@@ -288,6 +343,9 @@ PRODUCERS = {
     "algorithm.ALGORITHM_CHAT_SYSTEM": _const("backend.prompts.algorithm", "ALGORITHM_CHAT_SYSTEM"),
     # knowledge_card_generator
     "knowledge_training.KNOWLEDGE_TRAINING_SYSTEM": _const("backend.prompts.knowledge_training", "KNOWLEDGE_TRAINING_SYSTEM"),
+    "knowledge_training.KNOWLEDGE_TRAINING_SYSTEM_BY_DEPTH[basic]": _kt_system_by_depth("basic"),
+    "knowledge_training.KNOWLEDGE_TRAINING_SYSTEM_BY_DEPTH[understand]": _kt_system_by_depth("understand"),
+    "knowledge_training.KNOWLEDGE_TRAINING_SYSTEM_BY_DEPTH[interview_expression]": _kt_system_by_depth("interview_expression"),
     "knowledge_training.DEPTH_HINTS[basic]": _depth_hint("basic"),
     "knowledge_training.DEPTH_HINTS[understand]": _depth_hint("understand"),
     "knowledge_training.DEPTH_HINTS[interview_expression]": _depth_hint("interview_expression"),
@@ -295,6 +353,9 @@ PRODUCERS = {
     "knowledge_training.build_knowledge_training_prompt(understand)": _knowledge_training("understand"),
     "knowledge_training.build_knowledge_training_prompt(interview_expression)": _knowledge_training("interview_expression"),
     "knowledge_training.build_knowledge_training_prompt(unknown)": _knowledge_training("no-such-depth"),
+    "knowledge_training.build_llm_messages(basic)": _kt_llm_messages("basic"),
+    "knowledge_training.build_llm_messages(understand)": _kt_llm_messages("understand"),
+    "knowledge_training.build_llm_messages(interview_expression)": _kt_llm_messages("interview_expression"),
     # knowledge_card_tutor
     "knowledge_training.KNOWLEDGE_CARD_FOLLOWUP_SYSTEM": _const("backend.prompts.knowledge_training", "KNOWLEDGE_CARD_FOLLOWUP_SYSTEM"),
     # resume_prep_analyst / binding_verifier / gap_knowledge_writer
@@ -302,14 +363,21 @@ PRODUCERS = {
     "resume_card_index.BINDING_VERIFY_SYSTEM": _const("backend.prompts.resume_card_index", "BINDING_VERIFY_SYSTEM"),
     "resume_card_index.GAP_KNOWLEDGE_SYSTEM": _const("backend.prompts.resume_card_index", "GAP_KNOWLEDGE_SYSTEM"),
     "resume_card_index.RESUME_CARD_GUIDANCE": _const("backend.prompts.resume_card_index", "RESUME_CARD_GUIDANCE"),
+    "resume_card_index.RESUME_CARD_SYSTEM_BY_DEPTH[basic]": _resume_card_system_by_depth("basic"),
+    "resume_card_index.RESUME_CARD_SYSTEM_BY_DEPTH[understand]": _resume_card_system_by_depth("understand"),
+    "resume_card_index.RESUME_CARD_SYSTEM_BY_DEPTH[interview_expression]": _resume_card_system_by_depth("interview_expression"),
     "resume_card_index.build_resume_card_prompt(basic)": _resume_card_prompt("basic"),
     "resume_card_index.build_resume_card_prompt(understand)": _resume_card_prompt("understand"),
     "resume_card_index.build_resume_card_prompt(interview_expression)": _resume_card_prompt("interview_expression"),
+    "resume_card_index.build_card_messages(basic)": _resume_card_messages("basic"),
+    "resume_card_index.build_card_messages(understand)": _resume_card_messages("understand"),
+    "resume_card_index.build_card_messages(interview_expression)": _resume_card_messages("interview_expression"),
     # knowledge_extractor / qa_topic_classifier / qa_knowledge_cleaner
     "knowledge_evolution.KNOWLEDGE_EXTRACT_PROMPT": _const("backend.prompts.knowledge_evolution", "KNOWLEDGE_EXTRACT_PROMPT"),
     "knowledge.QA_TOPIC_CLASSIFY_PROMPT": _const("backend.prompts.knowledge", "QA_TOPIC_CLASSIFY_PROMPT"),
     "knowledge.QA_KNOWLEDGE_CLEAN_PROMPT": _const("backend.prompts.knowledge", "QA_KNOWLEDGE_CLEAN_PROMPT"),
     # core_knowledge_generator
+    "core_knowledge.CORE_KNOWLEDGE_SYSTEM": _const("backend.prompts.core_knowledge", "CORE_KNOWLEDGE_SYSTEM"),
     "routers.knowledge.generate_core_knowledge.messages": _core_knowledge,
     # artifact_format_repairer
     "artifacts.ARTIFACT_REPAIR_PROMPT": _const("backend.prompts.artifacts", "ARTIFACT_REPAIR_PROMPT"),
@@ -340,43 +408,72 @@ PRODUCERS = {
 
 
 EXPECTED_SHA256 = {
-    "reviewer.REVIEW_SYSTEM": "ee14b217c786314602574040de4849c242cb754276fa1e97bcade40c2ed29d35",
-    "graphs.review.messages": "91f26a3282720f446e779c706649729123ba3f46f8dc3d0887f8c09e1b2fa3ba",
-    "job_prep.JOB_PREP_PREVIEW_PROMPT": "965e5553eca826e8184511557015f32ad82c267d8809fadf2237c88858da084c",
-    "job_prep.JOB_PREP_QUESTION_GEN_PROMPT": "d1becf13f337321057a6c67c6af9bb11c20caeab11b38ba0e4b5fddaaac5b119",
-    "job_prep.JOB_PREP_EVAL_PROMPT": "f5d04e6d270da837adcb797247841cf1c229e42d29db993d4226d7597976e66b",
-    "graphs.job_prep.preview.messages": "9046ca719eb06e64ac6d1cc04355326ea3eaad5aebf02bed747370947ba98592",
-    "graphs.job_prep.questions.messages": "c3f82864c8f6c23f13d6e06962452c406a490d169fe2a20ca44132aab320b291",
-    "graphs.job_prep.eval.messages": "6b8e72471a9b50f4da66dd31ed0ed093ad19817b4d62f21963642b015f86df1b",
-    "assistant.ASSISTANT_SYSTEM_PROMPT": "071f884776ee995d738891b35bdf2a904e539508d4ce3b696ca3137d4a0925f1",
+    "reviewer.REVIEW_SYSTEM": "b51ff8c13dcb50e99f07ede7d6d14113c2284c7f2b349352be1fd4fd4f7d8f34",
+    "reviewer.REVIEW_USER_TEMPLATE": "7a2f2604d4710309288ca1f277e7bd28cc62c55597cbdefa9f68bfe98cad09be",
+    "graphs.review.messages": "aa7060aadd4f34c8cec96eb2dd56eba9a0020a92e1326bf5c81dcb28bb6284a8",
+    "job_prep.JOB_PREP_PREVIEW_SYSTEM": "99ca08130a2bccb19222f54287ae843f32ea54ec56a21bd0259e0407e84345ab",
+    "job_prep.JOB_PREP_PREVIEW_USER": "c0422c3bee96a789f363a50622b8b1e0809f6dba80cc63c89c72fdd0a5b8de6c",
+    "job_prep.JOB_PREP_PREVIEW_PROMPT": "856667bd4bb3f7afa15c75e0f14b91f12ec6c90006813fae794906ca61a08a85",
+    "job_prep.JOB_PREP_QUESTION_GEN_SYSTEM": "7ba05cf9e7281d851f3ac2619c0d5c9f97b8114883769fb0884798ef9fd6fd84",
+    "job_prep.JOB_PREP_QUESTION_GEN_USER": "293a82591ac505b1a06a311ea86aa0e6c116102602421a89691c9b01e5dee4c6",
+    "job_prep.JOB_PREP_QUESTION_GEN_PROMPT": "88b0059167d23938ccc34d09b09b080beee9dd754c5359f2a269735c9236656a",
+    "job_prep.JOB_PREP_EVAL_SYSTEM": "29e2034f6a5bfa9dcc067669e26c16bc8cbe769beb67be9383e30654a2441e6a",
+    "job_prep.JOB_PREP_EVAL_USER": "b8f717ae9fe8a60d855b2843cf2e77b085a6e0610b27982467295c20476e1dbe",
+    "job_prep.JOB_PREP_EVAL_PROMPT": "9a11e5752fbd08bc67ad2ed5d84a875392749badef7e0c6dc4c4516cbc1a1934",
+    "graphs.job_prep.preview.messages": "4dbb044254c18f236724375108379aefad52b1a6f7a487a573b98bdfbd5adb15",
+    "graphs.job_prep.questions.messages": "36025b6d6dde074b13a21a6e8a1ca84fd302609954335fb5e73b5bca2310f7d5",
+    "graphs.job_prep.eval.messages": "8400324214eee91b96111977cdec3213ea85979561fa045f8bb2e7272f3f5425",
+    "interviewer.RESUME_INTERVIEWER_STATIC_PREFIX": "f30a4a8893f3d46eeb766f7e2783acbb966576f34677792d852cc93f0b34607d",
+    "interviewer.DRILL_BATCH_EVAL_SYSTEM": "2b8212e4ff2a8785745c71977ba017d5656ec2521b21a669d48b5b5caf36483a",
+    "interviewer.DRILL_BATCH_EVAL_USER": "ee21ffe4ba78b8b05350cb4ef5b927fb546905cb766b2664ff5dded51f05c0eb",
+    "interviewer.REFERENCE_ANSWER_SYSTEM": "9761e8e744c72822f1ceef91de9e8d0be76ed646a38b6c6ded5343b87ebd69a9",
+    "interviewer.REFERENCE_ANSWER_USER": "a02a6d7a44ab529c0b56601f30d02cb72eb0b558979f887fd9e6fe2252a17231",
+    "interviewer.HINT_SYSTEM": "d5cc25429fde6b48fb44d0496789cd08e795b32ea639253c868e1cbf312300b8",
+    "interviewer.HINT_USER": "a02a6d7a44ab529c0b56601f30d02cb72eb0b558979f887fd9e6fe2252a17231",
+    "interviewer.TOPIC_RETROSPECTIVE_SYSTEM": "88013a467f8d4ed33c9d8a3414775fd1eefbc898aa758f7f1c9323f54e424436",
+    "interviewer.TOPIC_RETROSPECTIVE_USER": "fe3b52692d8e772dfb450e961923666b41562d3670ac142be78abb1800867658",
+    "assistant.ASSISTANT_SYSTEM_PROMPT": "45391baa7e6a59b80a6cb768d96a038ece2290f262493f2a2526ba9ea35949ca",
     "assistant.ASSISTANT_SUMMARY_PROMPT": "d16b535b2be6e2cb92935c061b045e2b66174036b23a9ff1442465bd01ac3bf7",
-    "assistant.dynamic_system.messages": "f85e0ae60edaa68a971958d538cde03bb47cba9b4350a95acdcb198829eebb85",
-    "qa_arena.QA_ARENA_SYSTEM": "0beb68d9a9c328f8c6ff237d5f6155bb151281656b5a96701af98c0e16ed6bbe",
-    "qa_arena.SUMMARY_SYSTEM": "cfde7f8e5075298d0fb7fed45080dd5b2eb7d310e0d47abc92a538755179a066",
-    "qa_arena.SUMMARY_USER_TEMPLATE": "29c62d3e15f71664003438ccdc8fa233e9b5ddab7527c90aab724763859234a4",
-    "algorithm.ALGORITHM_SOLVE_SYSTEM": "abf30fa3f5edaa714bad8da13e913e6b5c4e5405381d2a757fe40bdb688295e9",
-    "algorithm.ALGORITHM_SOLVE_PROMPT": "69d9f51d464db84ff6efd064446b681360be020bf1b8362fe4f60b5e773b6d2a",
-    "algorithm.ALGORITHM_CHAT_SYSTEM": "c26c12fb7c427a60cefab7ba5f127ee070277d98b6541e57653053dcf55c2bc3",
-    "knowledge_training.KNOWLEDGE_TRAINING_SYSTEM": "b16d29af84b47b8e7c57dc2c7c1147069ac06fc0374ae251fc3280c07639a1e8",
-    "knowledge_training.DEPTH_HINTS[basic]": "9e73c17c1b067acf971153aa298fefd9f4db53f5849f881896c8483a4b52c752",
-    "knowledge_training.DEPTH_HINTS[understand]": "c77394e2d385f077534bd009dc3f18411faabcaa7514e7b85522a24846a2c405",
+    "assistant.dynamic_system.messages": "b820da2ca884371d94e4ce1f3be38acf8334aef9b9821931ce7d3d37db21e335",
+    "qa_arena.QA_ARENA_SYSTEM": "5f80aa1d229192b7c0ac299b49fdb8e284b2381b200037b06f64a5f317c7375f",
+    "qa_arena.SUMMARY_SYSTEM": "6acb1e7b8b683deae844eef8c96e608e5aa67acc633b00eb94501af195dda4e4",
+    "qa_arena.SUMMARY_USER_TEMPLATE": "52dfa18c33939dd53614aaed0684d5831f5a6dcf49fae51cefe9fbc38d5c42f1",
+    "algorithm.ALGORITHM_SOLVE_SYSTEM": "db6d881372dffee11da61603737370db88699973f4a4ebd6b9699c5f86117d42",
+    "algorithm.ALGORITHM_SOLVE_PROMPT": "3f46ccbd8d7205b014f5fd7743418432169932391c44499cf923732227b1216d",
+    "algorithm.ALGORITHM_CHAT_SYSTEM": "a9918c6a964de8b881a61e1a94ba3a9afdb3e501f7f38a0670aeedeae19fe8ab",
+    "knowledge_training.KNOWLEDGE_TRAINING_SYSTEM": "4cb71dc3ef0529d4a0ebbc89ddef21f08463cd18b4459b7b6673c19b5e8ff63e",
+    "knowledge_training.KNOWLEDGE_TRAINING_SYSTEM_BY_DEPTH[basic]": "c2fdbc2020bbedaf57c2c25de689be0ea38c1213a4a40d1f7106a1dc3cb743c8",
+    "knowledge_training.KNOWLEDGE_TRAINING_SYSTEM_BY_DEPTH[understand]": "a44c5919e532b75e75294bed804e5f76327285ac39a2f4adc8d4f43f44cfc58a",
+    "knowledge_training.KNOWLEDGE_TRAINING_SYSTEM_BY_DEPTH[interview_expression]": "12890747c7afed5079fdb24efac4a38d9d0cc217022ff64545153f6ca8f6a5d0",
+    "knowledge_training.DEPTH_HINTS[basic]": "bd186d92919891cfaee5879fcf9dbc919858a6cae947b5d9b7ea8962327ae304",
+    "knowledge_training.DEPTH_HINTS[understand]": "733162607d07dc1eeaea90ee3f6018c9269c213300a0502d03da8584ce34d7a1",
     "knowledge_training.DEPTH_HINTS[interview_expression]": "d7f87b07c66417db11c92a0a55e62b9b847b1a61e2e4a2cbba8a6d2a68a708ab",
-    "knowledge_training.build_knowledge_training_prompt(basic)": "781d63a6d48efa6f00883f071ee9ba569c2fc3522483ef5951275deee8fdba1c",
-    "knowledge_training.build_knowledge_training_prompt(understand)": "786d6a936f7825cc8311472c9935ce7a7d36fda00f89a94cb7e9b174da7fc671",
-    "knowledge_training.build_knowledge_training_prompt(interview_expression)": "ec3751db806f5db1897cf722fe1cda37b4515af99fadde4873f649a9cdb54081",
-    "knowledge_training.build_knowledge_training_prompt(unknown)": "786d6a936f7825cc8311472c9935ce7a7d36fda00f89a94cb7e9b174da7fc671",
-    "knowledge_training.KNOWLEDGE_CARD_FOLLOWUP_SYSTEM": "494ad35c5e9f1e43634d550493136a448fb382fd084b2b0ba1a80a421d7e1f32",
-    "resume_card_index.RESUME_ANALYSIS_SYSTEM": "6fc23d159d8350236c7128aecda790ac7fc8d11ed4e41958f21490fda9103a5d",
-    "resume_card_index.BINDING_VERIFY_SYSTEM": "8ffe8c8def3485a59d6d91783d0e21208c56b1c707a3c4c75aecc1576e36104f",
-    "resume_card_index.GAP_KNOWLEDGE_SYSTEM": "e9916f4dd049ebffdf8c07718b42e0c0dbdeb81e3f71c4b8de6719369497d4e3",
-    "resume_card_index.RESUME_CARD_GUIDANCE": "c4c4646c2c2b6a78c3a8ba3b77be09721386698611d9a24e6a6d3e2ea144204d",
-    "resume_card_index.build_resume_card_prompt(basic)": "2a5c297ec54581a4811a5741365b9b897733639c8be4470b1c0a3fef135588be",
-    "resume_card_index.build_resume_card_prompt(understand)": "cff8e5b20fbdeb814c300aa2a3856c89aff49eb1577c48fccb74f3fdcc3f4d16",
-    "resume_card_index.build_resume_card_prompt(interview_expression)": "9f014354e81e1fe8964c2e858da9c4509ae212887451e40bc41c2fef7833a5ab",
+    "knowledge_training.build_knowledge_training_prompt(basic)": "69c6a7b57404fbe9084a3b730f621a5e05caaaba8a0b088cc454bec2b0f4dad7",
+    "knowledge_training.build_knowledge_training_prompt(understand)": "d20d3e889cc026b83257bcad27bde51e8f9fe907d3e3fa6307d9c895ec9b643c",
+    "knowledge_training.build_knowledge_training_prompt(interview_expression)": "cca829a01c4dfd6175056c602a75b928b3a1258dd4f32e21fa987de378d1b3e0",
+    "knowledge_training.build_knowledge_training_prompt(unknown)": "d20d3e889cc026b83257bcad27bde51e8f9fe907d3e3fa6307d9c895ec9b643c",
+    "knowledge_training.build_llm_messages(basic)": "098c00389e505803925de3daddb4ad513b08a7531c966a4df23e12ff39e6923e",
+    "knowledge_training.build_llm_messages(understand)": "77e649380e55f6e99995cbd31c097c3c0eec2dad06b59dab60c8205466f39c0e",
+    "knowledge_training.build_llm_messages(interview_expression)": "43684f7c7598e91706b6aa17c715ddc157630bb84f6fac8d920dc8d7f8047cc4",
+    "knowledge_training.KNOWLEDGE_CARD_FOLLOWUP_SYSTEM": "c1a64ea731a9ae76845b0a46a2e94936be775252c18ccbd8147e1974e433fcb5",
+    "resume_card_index.RESUME_ANALYSIS_SYSTEM": "0e02c1d1f23d7b1f7c6961e1c78ae48dfe8905733c01f808e32344f9697440a5",
+    "resume_card_index.BINDING_VERIFY_SYSTEM": "8b7cb9a88730a54e983e8149a6db84744fa03e4bbaef24ca50ee9a3b33ece303",
+    "resume_card_index.GAP_KNOWLEDGE_SYSTEM": "aded57effe273198c11600cd566842e6f18877847e2c8e8cdf2bc3d00e01c6a2",
+    "resume_card_index.RESUME_CARD_GUIDANCE": "fb13eee04a8b31b937d3de3231d99e2929d5ad4bb0f6c070de170c16dc1205b6",
+    "resume_card_index.RESUME_CARD_SYSTEM_BY_DEPTH[basic]": "2483a9a17a9f460f4821dd0a6f3271f99405adfdece80677aa209a13796b332c",
+    "resume_card_index.RESUME_CARD_SYSTEM_BY_DEPTH[understand]": "55d7b712b963c871497e89f6c6d73956551c377124911ecbd7c7c880dc73a00d",
+    "resume_card_index.RESUME_CARD_SYSTEM_BY_DEPTH[interview_expression]": "f3dc38f40729f80a216f2971312a20a4539d89b0156dcbb85b507e8c7548b36f",
+    "resume_card_index.build_resume_card_prompt(basic)": "5797dd9b559643d223262a6627e7e0ebe9d7b45c309e66500573a954f8a1763e",
+    "resume_card_index.build_resume_card_prompt(understand)": "3f8467001b7729d45a1c4fa32cbb15941dffb4ae58075b02b5508ad38683803c",
+    "resume_card_index.build_resume_card_prompt(interview_expression)": "9ad2d31aea74931fed5e140799e1410a6ec6e59b3fd3cdc1e686d7bac140e40a",
+    "resume_card_index.build_card_messages(basic)": "9aa90c73e3f026b119ef35cb8cdffa0eeea2e86294e2ae23ff6062a6282fbe45",
+    "resume_card_index.build_card_messages(understand)": "f9fd82b329f3960e02b90bac6a8ee451b177c267ea53de05f76b769372240c3e",
+    "resume_card_index.build_card_messages(interview_expression)": "ad89314668aaf79ac2092c59eafe54faf5713fdf41661be0cb1c270e795c4ed3",
     "knowledge_evolution.KNOWLEDGE_EXTRACT_PROMPT": "312a5fe7ad0363c9ad1c07289d9a3847c1c78eb9a156bb516c16c8535b130ff8",
     "knowledge.QA_TOPIC_CLASSIFY_PROMPT": "2ab4f5c0fe154f70f666ee337f1dea020bd47e1d3c7bfaf16d15b3168e75bc48",
     "knowledge.QA_KNOWLEDGE_CLEAN_PROMPT": "d4064f3523f67fb2ab86ce85ea7714a945ed03d846eaf952b6a5adc671dba918",
-    "routers.knowledge.generate_core_knowledge.messages": "8d7f9cab78c453067b263e502e5fc980df8fe04fc2d7d8b5160508ecb87468ef",
+    "core_knowledge.CORE_KNOWLEDGE_SYSTEM": "07bb19b6a66ea253c072b2f323e7a3e161bea3f9ce5ba1bcf92fc1183ba33b20",
+    "routers.knowledge.generate_core_knowledge.messages": "0b6b8167bb5bb9c7030e7c9fd759906286d5097151d40cae26849ea2f0ea1ef6",
     "artifacts.ARTIFACT_REPAIR_PROMPT": "dc4106bbf63a4ba323160ebc136d7d380eeb3bbbeb61d6a2228699c871562f01",
     "artifact_validation.repair.messages": "d47d0106c19840da5470a329e81f02ff927e49adcc94c37a9d7778665d49d45f",
     "rag_eval.GOLDEN_SYNTH_PROMPT": "01f24852054f9e796c54ffd0ebd01492b4b536b5f6e035a67ac40c09d9792395",
@@ -444,6 +541,7 @@ def test_prompt_bytes_unchanged(name):
 
 _EDITABLE_ROLE_IDS = (
     "review_mentor", "jd_prep_analyst", "jd_question_generator", "jd_evaluator",
+    "drill_evaluator", "reference_answer_writer", "hint_coach", "topic_retrospective_coach",
     "assistant_xiaoyu", "qa_arena_expert", "qa_note_summarizer", "algorithm_solver",
     "algorithm_tutor", "knowledge_card_generator", "knowledge_card_tutor", "resume_prep_analyst",
     "binding_verifier", "gap_knowledge_writer", "knowledge_extractor",
@@ -457,13 +555,9 @@ _LOCKED_ROLE_MIRRORS: dict[str, tuple[str, str]] = {
     "drill_question_generator": ("backend.prompts.interviewer", "DRILL_QUESTION_GEN_PROMPT"),
     "drill_cold_start_interviewer": ("backend.prompts.interviewer", "COLD_START_DRILL_PROMPT"),
     "drill_question_repairer": ("backend.prompts.interviewer", "DRILL_REPAIR_PROMPT"),
-    "drill_evaluator": ("backend.prompts.interviewer", "DRILL_BATCH_EVAL_PROMPT"),
-    "reference_answer_writer": ("backend.prompts.interviewer", "REFERENCE_ANSWER_PROMPT"),
-    "hint_coach": ("backend.prompts.interviewer", "HINT_PROMPT"),
     "profile_update_engine": ("backend.prompts.interviewer", "PROFILE_UPDATE_PROMPT"),
     "interview_insight_extractor": ("backend.prompts.memory", "EXTRACT_PROMPT"),
     "memory_dreamer": ("backend.prompts.memory", "DREAM_MEMORY_PROMPT"),
-    "topic_retrospective_coach": ("backend.prompts.interviewer", "TOPIC_RETROSPECTIVE_PROMPT"),
     "rag_context_precision_judge": ("backend.prompts.rag_eval", "CONTEXT_PRECISION_PROMPT"),
     "rag_faithfulness_judge": ("backend.prompts.rag_eval", "FAITHFULNESS_PROMPT"),
     "rag_answer_relevancy_judge": ("backend.prompts.rag_eval", "ANSWER_RELEVANCY_PROMPT"),
@@ -515,13 +609,15 @@ def test_artifact_repair_system_matches_call_site():
 
 
 def test_core_knowledge_builder_matches_original_inline_text():
+    from backend.prompts._blocks import VOICE_EDITORIAL_NOTE
     from backend.prompts.core_knowledge import (
         CORE_KNOWLEDGE_SYSTEM,
         build_core_knowledge_prompt,
     )
 
     topic_name = "AI Agent 工程"
-    assert CORE_KNOWLEDGE_SYSTEM == "你是一位资深技术面试官，擅长梳理技术领域的核心知识体系。"
+    assert CORE_KNOWLEDGE_SYSTEM.startswith("你是一位资深技术面试官，擅长梳理技术领域的核心知识体系。")
+    assert VOICE_EDITORIAL_NOTE in CORE_KNOWLEDGE_SYSTEM
     assert build_core_knowledge_prompt(topic_name) == (
         f"请为「{topic_name}」这个技术领域生成一份核心知识梳理，作为面试出题和评分的参考依据。\n\n"
         "要求：\n"
@@ -690,3 +786,5 @@ def test_null_scores_never_render_as_none_slash_10():
         scores=[{"question": "Q1", "score": None, "assessment": "评估失败"}],
     )
     assert "None/10" not in msgs[0].content
+    assert "None/10" not in msgs[-1].content
+    assert "-/10" in msgs[-1].content

@@ -22,9 +22,12 @@ from backend.utils.safe_logging import log_content_failure
 from backend.redis_cache import get_cache
 from backend.prompts._common import escape_xml_tags
 from backend.prompts.job_prep import (
-    JOB_PREP_EVAL_PROMPT,
-    JOB_PREP_PREVIEW_PROMPT,
-    JOB_PREP_QUESTION_GEN_PROMPT,
+    JOB_PREP_EVAL_SYSTEM,
+    JOB_PREP_EVAL_USER,
+    JOB_PREP_PREVIEW_SYSTEM,
+    JOB_PREP_PREVIEW_USER,
+    JOB_PREP_QUESTION_GEN_SYSTEM,
+    JOB_PREP_QUESTION_GEN_USER,
 )
 
 logger = logging.getLogger("uvicorn")
@@ -380,6 +383,15 @@ def _get_resume_context(user_id: str, use_resume: bool) -> tuple[str, bool]:
 _ALLOWED_HARD_REQUIREMENT_STATUSES = frozenset({"met", "unmet", "unconfirmed"})
 
 
+def _sanitize_job_label(val: object, *, default: str = "") -> str:
+    """Collapse CR/LF and bound untrusted company/position labels to a single line."""
+    if val is None or isinstance(val, bool):
+        cleaned = ""
+    else:
+        cleaned = re.sub(r"[\r\n]+", " ", str(val)).strip()[:120]
+    return cleaned or default
+
+
 def _clean_str_list(items: object) -> list[str]:
     if not items:
         return []
@@ -465,8 +477,8 @@ def _normalize_preview(
         risk_gaps = list(dict.fromkeys(expression_gaps + evidence_gaps + capability_gaps))
 
     preview = {
-        "company": (company or data.get("company") or "").strip(),
-        "position": (position or data.get("position") or "").strip(),
+        "company": _sanitize_job_label(company) or _sanitize_job_label(data.get("company")),
+        "position": _sanitize_job_label(position) or _sanitize_job_label(data.get("position")),
         "role_summary": (data.get("role_summary") or "").strip(),
         "focus_areas": data.get("focus_areas") or [],
         "likely_question_groups": data.get("likely_question_groups") or [],
@@ -530,18 +542,18 @@ async def stream_generate_job_prep_preview(
                 "message": _format_jd_retrieval_progress(info),
                 **info,
             }))
-        prompt = JOB_PREP_PREVIEW_PROMPT.format(
-            company=(company or "未提供").strip(),
-            position=(position or "未提供").strip(),
-            jd_text=escape_xml_tags(jd_text.strip(), ("jd", "resume", "knowledge")),
-            user_profile=get_profile_summary(user_id),
-            resume_context=escape_xml_tags(resume_context, ("jd", "resume", "knowledge")),
-            knowledge_context=escape_xml_tags(knowledge_ctx or "（暂无知识库数据）", ("jd", "resume", "knowledge")),
+        user_prompt = JOB_PREP_PREVIEW_USER.format(
+            company=_sanitize_job_label(company, default="未提供"),
+            position=_sanitize_job_label(position, default="未提供"),
+            jd_text=escape_xml_tags(jd_text.strip(), ("jd", "resume", "knowledge", "user_profile")),
+            user_profile=escape_xml_tags(get_profile_summary(user_id), ("jd", "resume", "knowledge", "user_profile")),
+            resume_context=escape_xml_tags(resume_context, ("jd", "resume", "knowledge", "user_profile")),
+            knowledge_context=escape_xml_tags(knowledge_ctx or "（暂无知识库数据）", ("jd", "resume", "knowledge", "user_profile")),
         )
 
         lc_messages = [
-            SystemMessage(content="你是 JD 备面分析引擎。只返回 JSON。"),
-            HumanMessage(content=prompt),
+            SystemMessage(content=JOB_PREP_PREVIEW_SYSTEM),
+            HumanMessage(content=user_prompt),
         ]
 
         set_stage("jd_prep:preview")
@@ -614,22 +626,22 @@ async def stream_generate_job_prep_questions(
         preview["jd_text"] = jd_text.strip()
         preview["_knowledge_snapshot"] = {"version": 1, "jd_identity": jd_identity(jd_text), "context": knowledge_ctx}
 
-        prompt = JOB_PREP_QUESTION_GEN_PROMPT.format(
+        user_prompt = JOB_PREP_QUESTION_GEN_USER.format(
             preview_json=escape_xml_tags(
                 json.dumps({key: value for key, value in preview.items() if not key.startswith("_")}, ensure_ascii=False, indent=2),
-                ("preview", "jd", "resume", "knowledge"),
+                ("preview", "jd", "resume", "knowledge", "user_profile"),
             ),
-            company=preview.get("company") or "未提供",
-            position=preview.get("position") or "未提供",
-            jd_text=escape_xml_tags(jd_text.strip(), ("preview", "jd", "resume", "knowledge")),
-            user_profile=get_profile_summary(user_id),
-            resume_context=escape_xml_tags(resume_context, ("preview", "jd", "resume", "knowledge")),
-            knowledge_context=escape_xml_tags(knowledge_ctx or "（暂无知识库数据）", ("preview", "jd", "resume", "knowledge")),
+            company=_sanitize_job_label(preview.get("company"), default="未提供"),
+            position=_sanitize_job_label(preview.get("position"), default="未提供"),
+            jd_text=escape_xml_tags(jd_text.strip(), ("preview", "jd", "resume", "knowledge", "user_profile")),
+            user_profile=escape_xml_tags(get_profile_summary(user_id), ("preview", "jd", "resume", "knowledge", "user_profile")),
+            resume_context=escape_xml_tags(resume_context, ("preview", "jd", "resume", "knowledge", "user_profile")),
+            knowledge_context=escape_xml_tags(knowledge_ctx or "（暂无知识库数据）", ("preview", "jd", "resume", "knowledge", "user_profile")),
         )
 
         lc_messages = [
-            SystemMessage(content="你是 JD 备面出题引擎。只返回 JSON 数组。"),
-            HumanMessage(content=prompt),
+            SystemMessage(content=JOB_PREP_QUESTION_GEN_SYSTEM),
+            HumanMessage(content=user_prompt),
         ]
 
         set_stage("jd_prep:generate")
@@ -706,9 +718,9 @@ async def stream_evaluate_job_prep_answers(
             knowledge_ctx = await _get_knowledge_for_jd(jd_text, user_id) if jd_text else ""
         from backend.assessment import finalize_assessment
         references = {str(q["id"]): knowledge_ctx for q in questions}
-        prompt = JOB_PREP_EVAL_PROMPT.format(
-            company=preview.get("company") or "未提供",
-            position=preview.get("position") or "未提供",
+        user_prompt = JOB_PREP_EVAL_USER.format(
+            company=_sanitize_job_label(preview.get("company"), default="未提供"),
+            position=_sanitize_job_label(preview.get("position"), default="未提供"),
             preview_json=escape_xml_tags(
                 json.dumps({key: value for key, value in preview.items() if not key.startswith("_")}, ensure_ascii=False, indent=2),
                 ("preview", "qa_pairs", "knowledge"),
@@ -719,8 +731,8 @@ async def stream_evaluate_job_prep_answers(
 
         llm = get_langchain_llm()
         lc_messages = [
-            SystemMessage(content="你是 JD 备面评估引擎。只返回 JSON。"),
-            HumanMessage(content=prompt),
+            SystemMessage(content=JOB_PREP_EVAL_SYSTEM),
+            HumanMessage(content=user_prompt),
         ]
 
         accumulated = ""

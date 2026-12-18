@@ -11,7 +11,8 @@ from backend.config import settings
 from backend.llm_provider import get_langchain_llm
 from backend.indexer import safe_retrieve_topic_context, load_topics
 from backend.prompts._common import escape_xml_tags
-from backend.prompts.interviewer import DRILL_BATCH_EVAL_PROMPT
+from backend.prompts.interviewer import DRILL_BATCH_EVAL_SYSTEM, DRILL_BATCH_EVAL_USER
+from backend.utils.request_context import set_stage
 from backend.utils.sse_helpers import iter_llm_stream
 from backend.utils.safe_logging import log_content_failure
 from backend.artifacts import EvaluationResult
@@ -83,96 +84,123 @@ def _load_high_freq(topic: str, user_id: str) -> str:
     return ""
 
 
+def _stamp_drill_point_topics(items: object, topic: str) -> list[dict]:
+    """Deterministically bind every drill weak/strong point entry to the active drill topic."""
+    if not isinstance(items, list):
+        return []
+    stamped: list[dict] = []
+    for item in items:
+        if isinstance(item, dict):
+            raw_point = item.get("point")
+            if isinstance(raw_point, str) and raw_point.strip():
+                stamped.append({**item, "point": raw_point.strip(), "topic": topic})
+        elif isinstance(item, str) and item.strip():
+            stamped.append({"point": item.strip(), "topic": topic})
+    return stamped
+
+
 async def stream_evaluate_drill_answers(
     topic: str, questions: list[dict], answers: list[dict], user_id: str,
 ) -> AsyncGenerator[str, None]:
     """Stream SSE events while evaluating drill answers. Yields SSE lines."""
-    topic_display = _get_topic_display(user_id)
-    topic_name = topic_display.get(topic, topic)
-    answer_map = {str(a["question_id"]): a.get("answer", "") for a in answers if a.get("question_id") is not None}
-    answered_questions = [q for q in questions if answer_map.get(str(q["id"]), "").strip()]
-
-    yield f"data: {json.dumps({'type': 'eval_start', 'total': len(answered_questions)}, ensure_ascii=False)}\n\n"
-
-    # Retrieve references for all answered questions concurrently on the loop
-    # Bounded at 2 like rag_retrieval._EMBED_CONCURRENCY: an unbounded gather
-    # of up to 10 retrievals trips the embedding API's per-key concurrency
-    # throttle, stalling every request to its full timeout and degrading ALL
-    # references to [] — the evaluation then silently runs without any.
-    if answered_questions:
-        _eval_retrieval_sem = asyncio.Semaphore(2)
-
-        async def _bounded_retrieve(q: dict) -> list[str]:
-            async with _eval_retrieval_sem:
-                return await safe_retrieve_topic_context(
-                    topic, q["question"], user_id, top_k=2, build_if_missing=False,
-                )
-
-        per_q_refs = await asyncio.gather(*[_bounded_retrieve(q) for q in answered_questions])
-    else:
-        per_q_refs = []
-
-    qa_lines = []
-    ref_lines = []
-    references = {}
-    for q, refs in zip(answered_questions, per_q_refs):
-        qid = q["id"]
-        answer = answer_map[str(qid)]
-        references[str(qid)] = refs
-        qa_lines.append(f"### Q{qid} (难度 {q.get('difficulty', '?')}/5)\n**题目**: {q['question']}\n**回答**: {answer}")
-        if refs:
-            ref_lines.append(f"### Q{qid} 参考\n" + "\n".join(refs))
-
-    prompt = DRILL_BATCH_EVAL_PROMPT.format(
-        topic_name=topic_name,
-        topic_key=topic,
-        qa_pairs=escape_xml_tags("\n\n".join(qa_lines), ("qa_pairs", "references")),
-        references=escape_xml_tags("\n\n".join(ref_lines), ("qa_pairs", "references")),
-    )
-
-    llm = get_langchain_llm()
-    lc_messages = [
-        SystemMessage(content="你是训练评估引擎。只返回 JSON，不要其他内容。"),
-        HumanMessage(content=prompt),
-    ]
-
-    accumulated = ""
-    chars_since_heartbeat = 0
+    set_stage("drill:evaluate")
     try:
-        async for kind, delta in iter_llm_stream(llm, lc_messages):
-            if kind == "idle":
-                yield f"data: {json.dumps({'type': 'ping'})}\n\n"
-            elif kind == "reasoning":
-                # Keep the stream alive during the model's thinking phase.
-                yield f"data: {json.dumps({'type': 'eval_progress', 'message': '正在分析评估中...（思考中）'}, ensure_ascii=False)}\n\n"
-            elif kind == "token":
-                accumulated += delta
-                chars_since_heartbeat += len(delta)
-                if chars_since_heartbeat >= 200:
-                    chars_since_heartbeat = 0
-                    yield f"data: {json.dumps({'type': 'eval_progress', 'message': f'正在分析评估中... ({len(accumulated)} 字)'}, ensure_ascii=False)}\n\n"
-    except Exception as e:
-        log_content_failure(_logger, "Drill streaming evaluation failed", exc=e)
-        yield f"data: {json.dumps({'type': 'eval_result', 'data': {'scores': [{'question_id': q['id'], 'score': None, 'assessment': '评估失败'} for q in questions], 'overall': {'avg_score': None, 'summary': '评估过程出错，请重试。', 'new_weak_points': [], 'new_strong_points': []}}}, ensure_ascii=False)}\n\n"
-        return
+        topic_display = _get_topic_display(user_id)
+        topic_name = topic_display.get(topic, topic)
+        answer_map = {str(a["question_id"]): a.get("answer", "") for a in answers if a.get("question_id") is not None}
+        answered_questions = [q for q in questions if answer_map.get(str(q["id"]), "").strip()]
 
-    try:
-        artifact = await validate_or_repair(accumulated, lambda value: EvaluationResult.model_validate(value).model_dump(),
-                                            EvaluationResult.model_json_schema(), llm=llm, context=lc_messages)
-        result = {**finalize_assessment(artifact.value, questions, answers, references), "artifact_validation": {"repaired": artifact.repaired, "schema": "artifacts-v1"}}
-    except Exception as e:
-        log_content_failure(_logger, "Drill evaluation parse failed", exc=e, content=accumulated)
-        # Empty visible content == the model spent its whole budget on reasoning
-        # and emitted no answer. Surface the actionable cause instead of a generic
-        # parse error (the channel's reasoning_effort is too high / max_tokens too low).
-        summary = (
-            "评估失败：模型未返回评估正文（可能思考预算耗尽）。请重试，或降低该评估渠道的 reasoning_effort / 提高 max_tokens。"
-            if not accumulated.strip()
-            else "评估结果解析失败，请重试。"
+        yield f"data: {json.dumps({'type': 'eval_start', 'total': len(answered_questions)}, ensure_ascii=False)}\n\n"
+
+        # Retrieve references for all answered questions concurrently on the loop
+        # Bounded at 2 like rag_retrieval._EMBED_CONCURRENCY: an unbounded gather
+        # of up to 10 retrievals trips the embedding API's per-key concurrency
+        # throttle, stalling every request to its full timeout and degrading ALL
+        # references to [] — the evaluation then silently runs without any.
+        if answered_questions:
+            _eval_retrieval_sem = asyncio.Semaphore(2)
+
+            async def _bounded_retrieve(q: dict) -> list[str]:
+                async with _eval_retrieval_sem:
+                    return await safe_retrieve_topic_context(
+                        topic, q["question"], user_id, top_k=2, build_if_missing=False,
+                    )
+
+            per_q_refs = await asyncio.gather(*[_bounded_retrieve(q) for q in answered_questions])
+        else:
+            per_q_refs = []
+
+        qa_lines = []
+        ref_lines = []
+        references = {}
+        for q, refs in zip(answered_questions, per_q_refs):
+            qid = q["id"]
+            answer = answer_map[str(qid)]
+            references[str(qid)] = refs
+            qa_lines.append(f"### Q{qid} (难度 {q.get('difficulty', '?')}/5)\n**题目**: {q['question']}\n**回答**: {answer}")
+            if refs:
+                ref_lines.append(f"### Q{qid} 参考\n" + "\n".join(refs))
+
+        user_prompt = DRILL_BATCH_EVAL_USER.format(
+            topic_name=topic_name,
+            topic_key=topic,
+            qa_pairs=escape_xml_tags("\n\n".join(qa_lines), ("qa_pairs", "references")),
+            references=escape_xml_tags("\n\n".join(ref_lines), ("qa_pairs", "references")),
         )
-        result = {
-            "scores": [{"question_id": q["id"], "score": None, "assessment": "评估解析失败，请重试"} for q in questions],
-            "overall": {"avg_score": None, "summary": summary, "new_weak_points": [], "new_strong_points": []},
-        }
 
-    yield f"data: {json.dumps({'type': 'eval_result', 'data': result}, ensure_ascii=False)}\n\n"
+        llm = get_langchain_llm()
+        lc_messages = [
+            SystemMessage(content=DRILL_BATCH_EVAL_SYSTEM),
+            HumanMessage(content=user_prompt),
+        ]
+
+        accumulated = ""
+        chars_since_heartbeat = 0
+        try:
+            async for kind, delta in iter_llm_stream(llm, lc_messages):
+                if kind == "idle":
+                    yield f"data: {json.dumps({'type': 'ping'})}\n\n"
+                elif kind == "reasoning":
+                    # Keep the stream alive during the model's thinking phase.
+                    yield f"data: {json.dumps({'type': 'eval_progress', 'message': '正在分析评估中...（思考中）'}, ensure_ascii=False)}\n\n"
+                elif kind == "token":
+                    accumulated += delta
+                    chars_since_heartbeat += len(delta)
+                    if chars_since_heartbeat >= 200:
+                        chars_since_heartbeat = 0
+                        yield f"data: {json.dumps({'type': 'eval_progress', 'message': f'正在分析评估中... ({len(accumulated)} 字)'}, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            log_content_failure(_logger, "Drill streaming evaluation failed", exc=e)
+            yield f"data: {json.dumps({'type': 'eval_result', 'data': {'scores': [{'question_id': q['id'], 'score': None, 'assessment': '评估失败'} for q in questions], 'overall': {'avg_score': None, 'summary': '评估过程出错，请重试。', 'new_weak_points': [], 'new_strong_points': []}}}, ensure_ascii=False)}\n\n"
+            return
+
+        try:
+            artifact = await validate_or_repair(accumulated, lambda value: EvaluationResult.model_validate(value).model_dump(),
+                                                EvaluationResult.model_json_schema(), llm=llm, context=lc_messages)
+            finalized = finalize_assessment(artifact.value, questions, answers, references)
+            overall = dict(finalized.get("overall") or {})
+            overall["new_weak_points"] = _stamp_drill_point_topics(overall.get("new_weak_points"), topic)
+            overall["new_strong_points"] = _stamp_drill_point_topics(overall.get("new_strong_points"), topic)
+            result = {
+                **finalized,
+                "overall": overall,
+                "artifact_validation": {"repaired": artifact.repaired, "schema": "artifacts-v1"},
+            }
+        except Exception as e:
+            log_content_failure(_logger, "Drill evaluation parse failed", exc=e, content=accumulated)
+            # Empty visible content == the model spent its whole budget on reasoning
+            # and emitted no answer. Surface the actionable cause instead of a generic
+            # parse error (the channel's reasoning_effort is too high / max_tokens too low).
+            summary = (
+                "评估失败：模型未返回评估正文（可能思考预算耗尽）。请重试，或降低该评估渠道的 reasoning_effort / 提高 max_tokens。"
+                if not accumulated.strip()
+                else "评估结果解析失败，请重试。"
+            )
+            result = {
+                "scores": [{"question_id": q["id"], "score": None, "assessment": "评估解析失败，请重试"} for q in questions],
+                "overall": {"avg_score": None, "summary": summary, "new_weak_points": [], "new_strong_points": []},
+            }
+
+        yield f"data: {json.dumps({'type': 'eval_result', 'data': result}, ensure_ascii=False)}\n\n"
+    finally:
+        set_stage("")

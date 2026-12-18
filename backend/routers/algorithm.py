@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from pydantic import BaseModel, Field, model_validator
 
 from backend.models import AlgorithmSolveRequest, AlgorithmChatRequest, AlgorithmSaveRequest
+from backend.prompts._common import escape_xml_tags
 from backend.prompts.algorithm import ALGORITHM_SOLVE_SYSTEM, ALGORITHM_SOLVE_PROMPT, ALGORITHM_CHAT_SYSTEM
 from backend.live_store import algorithm_sessions, save_live, get_live, del_live
 from backend.storage.algorithm import (
@@ -72,7 +73,8 @@ def algorithm_solve(req: AlgorithmSolveRequest, user_id: str = Depends(get_curre
     session_id = new_session_id()
     set_session_id(session_id)
     prompt = ALGORITHM_SOLVE_PROMPT.format(
-        problem_text=req.problem_text, language=req.language,
+        problem_text=escape_xml_tags(req.problem_text, ("problem",)),
+        language=req.language,
     )
     messages = [
         SystemMessage(content=ALGORITHM_SOLVE_SYSTEM),
@@ -132,8 +134,15 @@ def algorithm_chat(req: AlgorithmChatRequest, user_id: str = Depends(get_current
                     yield sse_event({"type": "done"})
                     return
                 user_msg = HumanMessage(content=req.message)
-                chat_system = ALGORITHM_CHAT_SYSTEM.format(language=current["language"])
-                call_messages = [SystemMessage(content=chat_system), *current["messages"][1:], user_msg]
+                tutor_anchor = SystemMessage(
+                    content=f"{ALGORITHM_CHAT_SYSTEM}\n\n---\n当前题解指定语言：{current['language']}"
+                )
+                call_messages = [
+                    *current["messages"][:3],
+                    tutor_anchor,
+                    *current["messages"][3:],
+                    user_msg,
+                ]
 
                 ai_reply = ""
                 async for kind, value in stream_llm_sse(

@@ -65,7 +65,11 @@ async def build_job_prep_response(req: JobPrepStartRequest, user_id: str, *,
         raise HTTPException(400, "JD 内容太短，无法生成训练。")
 
     async def _gen():
-        preview = req.preview_data if isinstance(req.preview_data, dict) else None
+        from backend.graphs.job_prep import _sanitize_job_label
+        preview = dict(req.preview_data) if isinstance(req.preview_data, dict) else None
+        if preview is not None:
+            preview["company"] = _sanitize_job_label(preview.get("company")) or _sanitize_job_label(req.company)
+            preview["position"] = _sanitize_job_label(preview.get("position")) or _sanitize_job_label(req.position)
         # Allocate the id up front so retrieval metrics can be attributed to this
         # session. The row itself is still only created once questions succeed,
         # so an aborted generation leaves no session behind — which is why the
@@ -125,8 +129,8 @@ async def build_job_prep_response(req: JobPrepStartRequest, user_id: str, *,
         jd_topics = await asyncio.to_thread(_match_jd_topics, jd_text, user_id)
         meta = {
             **(session_meta or {}),
-            "company": preview.get("company") or (req.company or "").strip(),
-            "position": preview.get("position") or (req.position or "").strip() or "JD 备面",
+            "company": _sanitize_job_label(preview.get("company")) or _sanitize_job_label(req.company),
+            "position": _sanitize_job_label(preview.get("position")) or _sanitize_job_label(req.position) or "JD 备面",
             "jd_excerpt": jd_text[:1500],
             "jd_text": jd_text,
             "use_resume": req.use_resume,

@@ -44,7 +44,6 @@ from backend.knowledge_training import (
     strip_reasoning_and_fences,
 )
 from backend.prompts._common import escape_xml_tags
-from backend.prompts.knowledge_training import KNOWLEDGE_TRAINING_SYSTEM
 from backend.seed_knowledge import is_shared_seed_user, topic_read_files, topic_write_dir
 from backend.prompts.resume_card_index import (
     BINDING_VERIFY_SYSTEM,
@@ -55,7 +54,8 @@ from backend.prompts.resume_card_index import (
     build_binding_verify_prompt,
     build_gap_knowledge_prompt,
     build_resume_analysis_prompt,
-    build_resume_card_prompt,
+    build_resume_card_system,
+    build_resume_card_user_payload,
 )
 from backend.utils.stream_parser import extract_complete_objects
 
@@ -68,7 +68,7 @@ SUPPLEMENT_TOPIC_KEY = "resume_gaps"
 SUPPLEMENT_TOPIC_NAME = "简历补充知识"
 SUPPLEMENT_TOPIC_ICON = "Zap"
 MAX_SUPPLEMENT_POINTS = 12
-MIN_NOTE_CHARS = 300
+MIN_NOTE_CHARS = 220
 _NOTE_RE = re.compile(r'<note\s+id="(p-[0-9a-f]{10})"\s*>(.*?)</note>', re.DOTALL)
 
 INDEX_VERSION = 1
@@ -1139,8 +1139,8 @@ def build_card_messages(
             },
         })
     return [
-        {"role": "system", "content": KNOWLEDGE_TRAINING_SYSTEM},
-        {"role": "user", "content": build_resume_card_prompt(
+        {"role": "system", "content": build_resume_card_system(depth)},
+        {"role": "user", "content": build_resume_card_user_payload(
             depth,
             json.dumps(payload, ensure_ascii=False, indent=2),
             target_count,

@@ -2881,17 +2881,28 @@ async def generate_reference_answer(
         if cached:
             return {"reference_answer": cached, "cached": True, "mode": mode}
 
+    import re
+    from langchain_core.messages import SystemMessage
     from backend.indexer import safe_retrieve_topic_context
-    from backend.prompts.interviewer import REFERENCE_ANSWER_PROMPT, HINT_PROMPT
+    from backend.prompts.interviewer import (
+        HINT_SYSTEM,
+        HINT_USER,
+        REFERENCE_ANSWER_SYSTEM,
+        REFERENCE_ANSWER_USER,
+    )
 
     topics = load_topics(user_id)
     # JD-prep sessions have no single topic (they span the whole JD), so the
     # client sends an empty one. Resolve the knowledge scope from the session's
     # own JD metadata and retrieve across every matched topic.
     scope_topics = [topic] if topic else []
-    if not scope_topics and session_id:
-        session = await asyncio.to_thread(get_session, session_id, user_id=user_id)
-        if session and session.get("mode") == "jd_prep":
+    session = (
+        await asyncio.to_thread(get_session, session_id, user_id=user_id)
+        if session_id and (not scope_topics or cache_qid)
+        else None
+    )
+    if not scope_topics and session:
+        if session.get("mode") == "jd_prep":
             session_meta = session.get("meta") or {}
             # Prefer the topic set frozen when the session was created; fall back
             # to re-matching for sessions created before it was persisted.
@@ -2900,8 +2911,20 @@ async def generate_reference_answer(
                 [t for t in frozen if isinstance(t, str) and t.strip()]
                 if isinstance(frozen, list) else []
             ) or await asyncio.to_thread(_match_jd_to_topics, session_meta, user_id)
-        elif session and session.get("topic"):
+        elif session.get("topic"):
             scope_topics = [session["topic"]]
+
+    persisted_stem = ""
+    if isinstance(session, dict) and question_id is not None:
+        target_qid = str(question_id)
+        for q_item in session.get("questions") or []:
+            if isinstance(q_item, dict) and str(q_item.get("id")) == target_qid:
+                raw_stem = q_item.get("question")
+                if isinstance(raw_stem, str) and raw_stem.strip():
+                    persisted_stem = raw_stem.strip()
+                break
+    effective_question = persisted_stem or question
+    can_cache = bool(session_id and cache_qid and persisted_stem)
 
     if topic:
         topic_name = topics.get(topic, {}).get("name", topic)
@@ -2911,29 +2934,35 @@ async def generate_reference_answer(
         )
     else:
         topic_name = "综合面试"
+    topic_name = re.sub(r"[\r\n]+", " ", str(topic_name or "")).strip()[:120] or "综合面试"
 
     refs: list[str] = []
     for scope_topic in scope_topics[:3]:
         refs.extend(await safe_retrieve_topic_context(
-            scope_topic, question, user_id, top_k=3, timeout=60.0,
+            scope_topic, effective_question, user_id, top_k=3, timeout=60.0,
             build_if_missing=False,
         ))
     knowledge_context = "\n\n".join(refs) if refs else "（暂无参考材料）"
-    safe_knowledge_context = escape_xml_tags(knowledge_context, ("knowledge",))
+    safe_question = escape_xml_tags(effective_question, ("question", "knowledge"))
+    safe_knowledge_context = escape_xml_tags(knowledge_context, ("question", "knowledge"))
 
     if mode == "hint":
-        prompt = HINT_PROMPT.format(
-            topic_name=topic_name, question=question, knowledge_context=safe_knowledge_context,
-        )
+        lc_messages = [
+            SystemMessage(content=HINT_SYSTEM),
+            HumanMessage(content=HINT_USER.format(
+                topic_name=topic_name, question=safe_question, knowledge_context=safe_knowledge_context,
+            )),
+        ]
     else:
-        prompt = REFERENCE_ANSWER_PROMPT.format(
-            topic_name=topic_name, question=question, knowledge_context=safe_knowledge_context,
-        )
+        lc_messages = [
+            SystemMessage(content=REFERENCE_ANSWER_SYSTEM),
+            HumanMessage(content=REFERENCE_ANSWER_USER.format(
+                topic_name=topic_name, question=safe_question, knowledge_context=safe_knowledge_context,
+            )),
+        ]
 
     from backend.utils.request_context import set_stage
     from backend.utils.sse_helpers import stream_llm_sse, streaming_response, sse_event
-
-    lc_messages = [HumanMessage(content=prompt)]
     progress_prefix = "正在生成解题提示" if mode == "hint" else "正在生成参考答案"
     stage_name = "interview:hint" if mode == "hint" else "interview:reference_answer"
 
@@ -2953,7 +2982,7 @@ async def generate_reference_answer(
                 yield sse_event({"type": "error", "message": "生成内容为空，请稍后重试。"})
                 return
 
-            if session_id and cache_qid:
+            if can_cache:
                 save_reference_answer(session_id, cache_qid, answer, user_id=user_id)
 
             yield sse_event({"type": "complete", "data": {"reference_answer": answer, "cached": False, "mode": mode}})

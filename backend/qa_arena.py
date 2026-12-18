@@ -17,6 +17,7 @@ from backend.config import settings
 from backend.llm_provider import get_langchain_llm
 from backend.storage import qa_sessions as store
 from backend.context_assembler import ContextBudgetExceeded
+from backend.prompts._common import escape_xml_tags
 from backend.prompts.qa_arena import (
     QA_ARENA_SYSTEM,
     SUMMARY_SYSTEM,
@@ -877,7 +878,10 @@ async def stream_generate_summary(
 
         conversation = _format_conversation(messages)
 
-        prompt_text = SUMMARY_USER_TEMPLATE.format(conversation=conversation, date=today)
+        prompt_text = SUMMARY_USER_TEMPLATE.format(
+            conversation=escape_xml_tags(conversation, ("conversation",)),
+            date=today,
+        )
 
         request_context.set_stage("summary_generate")
         content = ""

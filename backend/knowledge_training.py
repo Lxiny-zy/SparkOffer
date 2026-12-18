@@ -15,8 +15,8 @@ from backend.config import settings
 from backend.indexer import load_topics, topic_chunk_count, is_topic_enabled
 from backend.seed_knowledge import list_user_topic_files
 from backend.prompts.knowledge_training import (
-    KNOWLEDGE_TRAINING_SYSTEM,
-    build_knowledge_training_prompt,
+    build_knowledge_training_system,
+    build_knowledge_training_user_payload,
 )
 from backend.utils.stream_parser import extract_complete_objects
 
@@ -41,6 +41,7 @@ SCHEDULE_CONTENT_RE = re.compile(
 KNOWLEDGE_SIGNAL_RE = re.compile(
     r"("
     r"定义|原理|机制|区别|适用|边界|优缺点|场景|流程|步骤|模式|策略|注意|陷阱|复杂度|"
+    r"结论|推演|反例|关键区分|易混|易错|开场定调|展开阐述|取舍|踩坑|避坑|追问预判|"
     r"命令|参数|示例|代码|实现|源码|协议|事务|索引|缓存|锁|并发|线程|进程|内存|网络|"
     r"公式|推导|矩阵|证明|收敛|雅可比|奇异值|变换|滤波|标定|算子|量化|对齐|缓存行|寄存器|内存模型|"
     r"Docker|Linux|Python|Java|Redis|SQL|Kubernetes|Service|Ingress|Volume|tmpfs|grep|sed|awk|"
@@ -504,8 +505,8 @@ def build_llm_messages(
     ]
     sections_json = json.dumps(payload, ensure_ascii=False, indent=2)
     return [
-        {"role": "system", "content": KNOWLEDGE_TRAINING_SYSTEM},
-        {"role": "user", "content": build_knowledge_training_prompt(topic_name, depth, sections_json, target_count)},
+        {"role": "system", "content": build_knowledge_training_system(depth)},
+        {"role": "user", "content": build_knowledge_training_user_payload(topic_name, depth, sections_json, target_count)},
     ]
 
 
