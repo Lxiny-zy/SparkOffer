@@ -127,23 +127,23 @@ export default function CardFollowUpPanel({ card, onCardUpdated }: CardFollowUpP
   };
 
   return (
-    <section className="rounded-md border border-border/80 bg-secondary/15">
+    <section className="border-t border-border/60 pt-4">
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
-        className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-secondary/35 cursor-pointer"
+        className="flex w-full items-center justify-between gap-2 rounded-md px-1.5 py-1.5 text-left transition-colors hover:bg-secondary/40 cursor-pointer"
       >
         <span className="flex min-w-0 items-center gap-2">
           <MessageCircle size={14} className="shrink-0 text-primary" />
-          <span className="text-xs font-semibold tracking-wider text-text">追问记忆助教</span>
+          <span className="text-xs font-semibold text-text">追问记忆助教</span>
           {followUps.length > 0 && (
             <Badge variant="outline" className="sig-num text-[10px]">
               {followUps.length} 条笔记
             </Badge>
           )}
-          <span className="hidden truncate text-[11px] text-dim sm:inline">
-            没看懂术语或想换个比方？简要解答并随卡保存，导出时一并带上
+          <span className="hidden truncate text-xs text-dim sm:inline">
+            还有没看懂的词？点这里问一句，答得简短并随卡保存
           </span>
         </span>
         {expanded ? (
@@ -154,15 +154,12 @@ export default function CardFollowUpPanel({ card, onCardUpdated }: CardFollowUpP
       </button>
 
       {expanded && (
-        <div className="space-y-3 border-t border-border/60 px-3.5 py-3 animate-fade-in">
+        <div className="mt-3 space-y-3 pl-1 animate-fade-in">
           {followUps.length > 0 && (
-            <div className="space-y-2.5">
+            <div className="divide-y divide-border/50 rounded-md bg-secondary/25 px-3.5 py-1">
               {followUps.map((item, idx) => (
-                <div
-                  key={item.id}
-                  className="rounded-md border border-border/70 bg-card px-3 py-2.5 text-sm"
-                >
-                  <div className="mb-1.5 flex items-start justify-between gap-2">
+                <div key={item.id} className="py-2.5 text-sm">
+                  <div className="mb-1 flex items-start justify-between gap-2">
                     <div className="min-w-0 font-medium leading-6 text-text break-words">
                       <span className="mr-1.5 sig-mono text-[11px] text-primary">Q{idx + 1}</span>
                       {item.question}
@@ -182,7 +179,7 @@ export default function CardFollowUpPanel({ card, onCardUpdated }: CardFollowUpP
                       )}
                     </button>
                   </div>
-                  <div className="md-content min-w-0 text-[13px] leading-6 text-text/90">
+                  <div className="md-content kt-prose min-w-0 pl-5 text-[13.5px] text-text/90">
                     <Markdown>{item.answer}</Markdown>
                   </div>
                 </div>
@@ -191,17 +188,17 @@ export default function CardFollowUpPanel({ card, onCardUpdated }: CardFollowUpP
           )}
 
           {streaming && (
-            <div className="rounded-md border border-primary/35 bg-primary/[0.04] px-3 py-2.5 text-sm">
-              <div className="mb-1.5 font-medium leading-6 text-text break-words">
+            <div className="rounded-md bg-primary/[0.04] px-3.5 py-2.5 text-sm">
+              <div className="mb-1 font-medium leading-6 text-text break-words">
                 <span className="mr-1.5 sig-mono text-[11px] text-primary">Q{followUps.length + 1}</span>
                 {pendingQuestion}
               </div>
               {streamingAnswer ? (
-                <div className="md-content min-w-0 text-[13px] leading-6 text-text/90">
+                <div className="md-content kt-prose min-w-0 pl-5 text-[13.5px] text-text/90">
                   <Markdown>{streamingAnswer}</Markdown>
                 </div>
               ) : (
-                <div className="flex items-center gap-1.5 text-xs text-primary">
+                <div className="flex items-center gap-1.5 pl-5 text-xs text-primary">
                   <Loader2 size={12} className="animate-spin" />
                   <span>{progressText || "助教思考中..."}</span>
                 </div>

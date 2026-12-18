@@ -27,7 +27,7 @@ import ResumeCardIndexPanel, { type ResumeScope } from "../components/ResumeCard
 import { hasMemoryAuthToken } from "../api/client";
 import { resolveTopicDisplayName, uploadResume } from "../api/interview";
 import KnowledgeCardStage from "../features/knowledge-training/KnowledgeCardStage";
-import { DEPTH_META, resolveDepthMeta } from "../features/knowledge-training/depthMeta";
+import { DEPTH_META, isLegacyCardSchema, resolveDepthMeta } from "../features/knowledge-training/depthMeta";
 import {
   buildExportFilename,
   exportCardsToAnkiTsv,
@@ -814,8 +814,15 @@ export default function KnowledgeTraining() {
 
   const revealCurrent = useCallback(() => {
     if (!currentCard) return;
-    setRevealedAnswers((prev) => ({ ...prev, [currentCard.id]: !prev[currentCard.id] }));
-  }, [currentCard]);
+    const cardId = currentCard.id;
+    setRevealedAnswers((prev) => {
+      const nextOpen = !prev[cardId];
+      if (nextOpen && presentation === "test") {
+        setRevealedHints((h) => (h[cardId] ? { ...h, [cardId]: false } : h));
+      }
+      return { ...prev, [cardId]: nextOpen };
+    });
+  }, [currentCard, presentation]);
 
   const toggleHintCurrent = useCallback(() => {
     if (!currentCard) return;
@@ -1383,9 +1390,10 @@ export default function KnowledgeTraining() {
 
       <main
         ref={scrollContainerRef}
-        className="sig-workspace-scroll grid flex-1 min-h-0 gap-4 overflow-y-auto p-4 md:p-6 xl:grid-cols-[minmax(0,1fr)_320px]"
+        className="sig-workspace-scroll flex-1 min-h-0 overflow-y-auto px-4 py-5 md:px-6 md:py-7"
       >
-        <section className="min-w-0">
+        <div className="mx-auto grid w-full max-w-[1116px] items-start gap-6 xl:grid-cols-[minmax(0,780px)_308px] xl:justify-center">
+        <section className="min-w-0 w-full">
           {error && (
             <div className="mb-4 flex items-start gap-2 rounded-md border border-red/30 bg-red/10 px-3 py-2 text-sm text-red">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -1624,7 +1632,7 @@ export default function KnowledgeTraining() {
           )}
         </section>
 
-        <aside className="sig-workspace-rail min-w-0 xl:self-start">
+        <aside className="sig-workspace-rail min-w-0 w-full xl:sticky xl:top-0">
           <Card interactive={false}>
             <CardContent className="p-4">
               <div className="mb-2 flex items-center justify-between gap-2">
@@ -1683,7 +1691,7 @@ export default function KnowledgeTraining() {
                         type="button"
                         variant="outline"
                         size="sm"
-                        className="h-7 px-2 text-[11px]"
+                        className="h-7 shrink-0 px-2 text-[11px]"
                         onClick={() => handleExportMarkdown(stageCards)}
                       >
                         <Download size={12} />
@@ -1693,7 +1701,7 @@ export default function KnowledgeTraining() {
                         type="button"
                         variant="outline"
                         size="sm"
-                        className="h-7 px-2 text-[11px]"
+                        className="h-7 shrink-0 px-2 text-[11px]"
                         onClick={() => handleExportAnki(stageCards)}
                       >
                         <Download size={12} />
@@ -1706,7 +1714,7 @@ export default function KnowledgeTraining() {
                       type="button"
                       variant="outline"
                       size="sm"
-                      className="ml-auto h-7 border-red/35 px-2 text-[11px] text-red hover:border-red hover:bg-red/10"
+                      className="ml-auto h-7 shrink-0 border-red/35 px-2 text-[11px] text-red hover:border-red hover:bg-red/10"
                       onClick={() => setClearDialogOpen(true)}
                       disabled={generating || clearingCards}
                     >
@@ -1818,6 +1826,11 @@ export default function KnowledgeTraining() {
                               {resolveDepthMeta(card.depth).shortTag}
                             </span>
                           )}
+                          {isLegacyCardSchema(card) && (
+                            <span className="rounded border border-border/60 px-1 py-0 text-[10px] text-dim/80">
+                              旧版
+                            </span>
+                          )}
                           {(card.follow_ups?.length ?? 0) > 0 && (
                             <span className="text-[10px] text-primary">
                               · {card.follow_ups?.length} 条追问
@@ -1832,6 +1845,7 @@ export default function KnowledgeTraining() {
             </CardContent>
           </Card>
         </aside>
+        </div>
       </main>
       {clearDialogOpen &&
         typeof document !== "undefined" &&

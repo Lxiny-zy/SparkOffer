@@ -101,12 +101,54 @@
   padding-top: 32px !important;
 }
 
-/* Lists */
+/* Lists (explicitly restore markers reset by Tailwind v4 Preflight) */
 .md-content ul,
 .md-content ol { margin: 8px 0; padding-left: 22px; }
-.md-content li { margin: 3px 0; line-height: 1.7; }
+.md-content ul { list-style-type: disc; }
+.md-content ul ul { list-style-type: circle; }
+.md-content ol { list-style-type: decimal; }
+.md-content li { margin: 4px 0; line-height: 1.75; }
 .md-content ul > li::marker { color: var(--md-bullet-color); }
 .md-content ol > li::marker { color: var(--md-bullet-color); font-weight: 600; }
+
+/* Editorial prose inside KnowledgeCardStage: calmer inline code & comfortable CJK measure */
+.kt-prose {
+  line-height: 1.82;
+}
+.kt-prose p {
+  margin: 0 0 10px;
+}
+.kt-prose p:last-child {
+  margin-bottom: 0;
+}
+.kt-prose ul,
+.kt-prose ol {
+  margin: 6px 0;
+  padding-left: 20px;
+}
+.kt-prose li {
+  margin: 5px 0;
+  line-height: 1.78;
+}
+.kt-prose code {
+  background: color-mix(in srgb, var(--sig-fg) 6.5%, transparent);
+  color: var(--sig-fg);
+  border: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.88em;
+  font-weight: 500;
+}
+.kt-prose pre {
+  margin: 10px 0;
+  border-radius: 6px;
+}
+.kt-prose pre code {
+  background: none;
+  color: var(--md-pre-code-color);
+  padding: 0;
+  font-size: 13px;
+}
 
 /* Headings */
 .md-content h1,

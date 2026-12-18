@@ -153,7 +153,7 @@ test("Knowledge card session state, ordered-list & display KaTeX, stage filter, 
   await expect(page.getByRole("heading", { name: "透视投影与齐次除法" })).toBeVisible();
   await expect(page.getByText("01 / 02")).toBeVisible();
 
-  await expect(page.getByText("// CONCEPT CHECK")).toBeVisible();
+  await expect(page.getByText("试着推一遍", { exact: true })).toBeVisible();
   await expect(page.getByText("原理链条", { exact: true })).toHaveCount(0);
 
   // Ordered-list 3-layer answer parses cleanly without dangling "2." / "3." markers
@@ -171,7 +171,7 @@ test("Knowledge card session state, ordered-list & display KaTeX, stage filter, 
   await page.getByRole("button", { name: "展开场景推演与原理链条" }).click();
   await expect(page.getByText("场景与推演", { exact: true })).toBeVisible();
   await expect(page.getByText("原理链条", { exact: true })).toBeVisible();
-  await expect(page.getByText("// 记忆口诀")).toBeVisible();
+  await expect(page.getByText("记忆口诀", { exact: true })).toBeVisible();
   await expect(page.locator(".katex-display")).toBeVisible();
 
   // Multi-source refs footer
@@ -200,7 +200,7 @@ test("Knowledge card session state, ordered-list & display KaTeX, stage filter, 
   await page.getByRole("button", { name: "重练未掌握" }).click();
   await expect(page.getByRole("heading", { name: "透视投影与齐次除法" })).toBeVisible();
   await expect(page.getByText("01 / 01")).toBeVisible();
-  await expect(page.getByText("// CONCEPT CHECK")).toBeVisible();
+  await expect(page.getByText("试着推一遍", { exact: true })).toBeVisible();
   await expect(page.getByText("本轮卡片已全部标记")).toHaveCount(0);
   await expect(page.locator("aside.sig-workspace-rail")).toContainText("0/1");
   await page.getByRole("button", { name: "返回本轮全部卡片" }).click();
@@ -243,6 +243,21 @@ test("Knowledge training depth modes, follow-up tutor, export, and clear dialog"
       familiarity: "",
       follow_ups: [],
       source_refs: [{ filename: "docker.md", header_path: "Docker > tmpfs" }],
+    },
+    {
+      id: "kt-iv-legacy",
+      topic: "docker",
+      title: "RRF 倒数排名融合",
+      question: "RRF 是如何融合两路检索结果的？",
+      answer: "**结论**：按排名倒数求和。\n**机制**：`score = 1/(60+rank)`。\n**易错点**：丢弃原始分数幅度。",
+      knowledge: "RRF 只看名次，不直接比较原始分数。",
+      example: "```python\ndef rrf(x): return x\n```",
+      mnemonic: "",
+      tags: ["RAG"],
+      depth: "interview_expression",
+      familiarity: "",
+      follow_ups: [],
+      source_refs: [{ filename: "rag.md", header_path: "RRF" }],
     },
   ];
   let clearedQuery = "";
@@ -298,9 +313,12 @@ test("Knowledge training depth modes, follow-up tutor, export, and clear dialog"
   await expect(page.getByRole("button", { name: "按「面试表达」开始训练" })).toBeVisible();
 
   await page.getByRole("button", { name: /已保存/ }).click();
-  // Basic card renders quick-recall headings
+  // Basic card renders quick-recall headings and side-by-side do/don't pair
   await expect(page.getByText("速记提问", { exact: true })).toBeVisible();
-  await expect(page.getByText("// QUICK RECALL")).toBeVisible();
+  await expect(page.getByText("先想一想", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "展开记忆提示" }).click();
+  await expect(page.getByText("适合使用", { exact: true })).toBeVisible();
+  await expect(page.getByText("常见误用", { exact: true })).toBeVisible();
 
   // Filter by depth -> 面试表达
   await page.getByRole("group", { name: "深度筛选" }).getByRole("button", { name: "面试表达" }).click();
@@ -308,14 +326,29 @@ test("Knowledge training depth modes, follow-up tutor, export, and clear dialog"
   await expect(page.getByText(/建议口述 ~\d+s/)).toBeVisible();
   await page.getByRole("button", { name: "查看 3 步提词卡" }).click();
   await expect(page.getByText("3 步提词骨架", { exact: true })).toBeVisible();
-  await expect(page.getByText("工程取舍句", { exact: true })).toBeVisible();
+  await expect(page.getByText("01 · 先定调", { exact: true })).toBeVisible();
+  await expect(page.getByText("加分衔接句", { exact: true })).toBeVisible();
 
-  // Answer reveals spoken layers and keeps 追问预判 collapsed until clicked
+  // Answer auto-collapses hints in test mode, reveals spoken layers, supports continuous spoken toggle, and keeps 追问预判 collapsed
   await page.getByRole("button", { name: "查看答案" }).click();
+  await expect(page.getByText("3 步提词骨架", { exact: true })).toHaveCount(0);
   await expect(page.getByText("01 开场定调")).toBeVisible();
   await expect(page.getByText("--tmpfs 和 --mount 区别")).toHaveCount(0);
+  await page.getByRole("button", { name: "连贯口述" }).click();
+  await expect(page.getByText("01 开场定调")).toHaveCount(0);
+  await expect(page.getByText(/我会选 tmpfs，直接存内存且停即清空/)).toBeVisible();
+  await page.getByRole("button", { name: "分段记忆" }).click();
+  await expect(page.getByText("01 开场定调")).toBeVisible();
   await page.getByRole("button", { name: /二阶自测：面试官可能这样追问/ }).click();
   await expect(page.getByText(/--tmpfs 和 --mount 区别/)).toBeVisible();
+
+  // Legacy interview_expression card keeps neutral headings instead of mislabeling code block as 加分衔接句
+  await page.getByRole("button", { name: /RRF 倒数排名融合/ }).click();
+  await expect(page.getByText("旧版", { exact: true }).first()).toBeVisible();
+  await page.getByRole("button", { name: "展开知识提示" }).click();
+  await expect(page.getByText("例子", { exact: true })).toBeVisible();
+  await expect(page.getByText("加分衔接句", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: /面试如何答 tmpfs 选型/ }).click();
 
   // Follow-up streaming tutor + quick chip + delete
   await page.getByRole("button", { name: /追问记忆助教/ }).click();

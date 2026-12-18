@@ -1,5 +1,5 @@
 import type { KnowledgeTrainingCard } from "@/api/knowledgeTraining";
-import { resolveDepthMeta } from "./depthMeta";
+import { resolveCardMeta } from "./depthMeta";
 import { familiarityLabel } from "./sm2Preview";
 
 export interface MarkdownExportOptions {
@@ -30,7 +30,7 @@ export function exportCardsToMarkdown(
   ];
 
   cards.forEach((card, idx) => {
-    const meta = resolveDepthMeta(card.depth);
+    const { meta } = resolveCardMeta(card);
     const topicName = options.resolveTopicName ? options.resolveTopicName(card.topic) : card.topic;
     const depthTag = meta.label || "通用";
     const fam = familiarityLabel(card.familiarity);
@@ -133,7 +133,7 @@ export function exportCardsToAnkiTsv(cards: KnowledgeTrainingCard[]): string {
   ];
 
   for (const card of cards) {
-    const meta = resolveDepthMeta(card.depth);
+    const { meta } = resolveCardMeta(card);
     const frontParts = [
       meta.label ? `[${meta.label}] ${card.title}` : card.title,
       "",

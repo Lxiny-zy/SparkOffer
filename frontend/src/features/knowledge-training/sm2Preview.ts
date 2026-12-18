@@ -276,18 +276,22 @@ function classifyLayerKind(label: string): AnswerLayer["kind"] {
 
 /**
  * Rough spoken duration estimate (seconds) for interview-expression cards.
- * Uses ~210 Chinese chars/min after stripping Markdown formatting and inline code ticks.
+ * Excludes the optional ``追问预判`` block, counts CJK chars at ~220/min and
+ * each English identifier/word as ~1.5 CJK chars (instead of per-letter).
  */
 export function estimateSpeakSeconds(answer: string): number {
-  const plain = answer
+  const withoutFollowup = answer.split(/\*\*追问预判\s*[:：]?\*\*/)[0] || answer;
+  const plain = withoutFollowup
     .replace(/```[\s\S]*?```/g, " ")
+    .replace(/\*\*(?:开场定调|展开阐述|取舍与踩坑|结论|机制|推导|边界|易错点)\s*[:：]?\*\*\s*[:：]?/g, " ")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/[#>*_|~[\]()]/g, " ")
-    .replace(/\s+/g, "");
-  const count = plain.length;
-  if (count === 0) return 30;
-  const raw = Math.round((count / 210) * 60);
+    .replace(/[#>*_|~[\]()]/g, " ");
+  const cjkCount = (plain.match(/[\u4e00-\u9fff\u3400-\u4dbf]/g) || []).length;
+  const asciiWords = (plain.match(/[A-Za-z0-9]+/g) || []).length;
+  const units = cjkCount + asciiWords * 1.5;
+  if (units === 0) return 30;
+  const raw = Math.round((units / 220) * 60);
   const rounded = Math.round(raw / 5) * 5;
   return Math.max(15, Math.min(180, rounded));
 }
