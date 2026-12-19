@@ -7,7 +7,7 @@
 
 使用方式（在项目根目录或后端容器内执行）：
     python -m scripts.warmup_index
-    docker exec -it tech-backend-1 python -m scripts.warmup_index --shared-seed
+    docker compose exec backend python -m scripts.warmup_index --shared-seed
 
 可选参数：
     --shared-seed  直接预构建/修复全局共享种子索引（无需指定用户）

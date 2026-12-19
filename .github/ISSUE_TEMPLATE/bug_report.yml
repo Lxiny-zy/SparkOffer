@@ -1,0 +1,52 @@
+name: Bug 报告 / Bug report
+description: 报告一个可以复现的问题 / Report a reproducible problem
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        安全漏洞请不要在这里提交，请按 SECURITY.md 私下报告。
+        Please report security vulnerabilities privately as described in SECURITY.md, not here.
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Description
+      description: 发生了什么？你期望发生什么？ / What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 看到 ...
+    validations:
+      required: true
+  - type: input
+    id: request_id
+    attributes:
+      label: request_id（可选 / optional）
+      description: 界面报错卡片上的诊断号 / The diagnostic id shown on the error card
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: 部署方式 / Deployment
+      options:
+        - Docker Compose
+        - 本地开发 / Local development (uvicorn + vite)
+        - 其他 / Other
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境信息 / Environment
+      description: 提交 SHA、操作系统、浏览器、模型供应商、向量后端（Qdrant / numpy）等 / Commit SHA, OS, browser, model provider, vector backend, etc.
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / Logs
+      description: 相关的后端日志或浏览器控制台输出，请先删除密钥和个人信息 / Relevant backend logs or browser console output, with secrets and personal data removed
+      render: text

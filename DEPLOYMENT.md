@@ -1,13 +1,13 @@
-# TechSpar 服务器 Docker 部署指南
+# SparkOffer 服务器 Docker 部署指南
 
-本文档描述如何使用 Docker Compose 在服务器上部署 TechSpar（SparkOffer）项目。
+本文档描述如何使用 Docker Compose 在服务器上部署 SparkOffer。架构与设计说明见 [docs/README.md](docs/README.md)。
 
 ---
 
 ## 目录结构说明
 
 ```
-TechSpar-main/
+SparkOffer/
 ├── docker-compose.yml        # 主编排文件
 ├── .env                      # 环境变量（不提交 Git）
 ├── .env.example              # 环境变量模板
@@ -64,7 +64,7 @@ vim .env
 | `EMBEDDING_API_MODEL` | 嵌入模型名称                              |
 | `EMBEDDING_CONCURRENCY` / `CHANNEL` / `USER` / `BACKGROUND` | 嵌入准入配额，默认 `3/3/3/2`（旧 `.env` 若钉为 `2/2/2/1` 会导致索引构建串行） |
 | `EMBED_NUM_WORKERS`   | 索引批并发 worker 数，compose/代码默认 `2`；实际生效数取 `min(EMBED_NUM_WORKERS, EMBEDDING_BACKGROUND_CONCURRENCY, EMBEDDING_CHANNEL_CONCURRENCY, EMBEDDING_USER_CONCURRENCY, EMBEDDING_CONCURRENCY - 1)` |
-| `EMBED_BATCH_SIZE`    | 单批 embedding 条数，代码与 compose 兜底 `10`；已实测阿里云生产（`api.moark.com`）`.env` 设 `32`（未验证新 provider 上限前保留 `10`） |
+| `EMBED_BATCH_SIZE`    | 单批 embedding 条数，代码与 compose 兜底 `10`（常见 DashScope 兼容上限）；只有实测确认所用 provider 接受更大的单批上限后再调高 |
 | `JWT_SECRET`          | JWT 签名密钥，必须使用随机强密钥             |
 | `DEFAULT_EMAIL`       | 初始管理员账号                             |
 | `DEFAULT_PASSWORD`    | 仅用于新建初始管理员，生产至少 12 字符；不会覆盖存量账号密码 |
@@ -134,7 +134,7 @@ server {
 ### 3. 确认防火墙已放行 HTTPS
 
 ```bash
-# CentOS / 阿里云安全组（80 仅用于跳转/ACME）
+# CentOS firewalld（80 仅用于跳转/ACME；云主机还需同步配置安全组）
 firewall-cmd --add-service=http --permanent
 firewall-cmd --add-service=https --permanent
 firewall-cmd --reload
@@ -170,7 +170,7 @@ ufw allow 443/tcp
 
 前、后端镜像应分别以 `sparkoffer-frontend:<本次完整 SHA>`、`sparkoffer-backend:<本次完整 SHA>` 出现。实际构建和启动时须在同一发布检出中重新导出同一 SHA、使用同一组 `-f`；不要把 `SPARKOFFER_RELEASE_SHA` 写进 `.env`。上线后经实际入口读取 `/version` 核对 `git_sha`。仅看到容器健康或本地配置解析成功，不能证明运行的就是新版本。
 
-> **阿里云 2C2G 生产发布约束：** 仅推送私有 `origin`；**阿里云 2C2G 主机不保留服务器备份快照、不保留回滚 Docker 镜像**（切换并验收通过后清理旧版 SparkOffer 镜像）。切换前额外核对：① `git diff --stat <prod_sha>..<release_sha> -- data/knowledge`（若非空，表示共享种子语料变更，影响所有 shared-seed 账号，需用 `python -m scripts.warmup_index --shared-seed` 预构建/刷新）；② 核对线上 `.env` 的 `EMBEDDING_*` 与 `EMBED_*` 钉住值（阿里云 `.env` 为 `EMBED_BATCH_SIZE=32`、`EMBED_NUM_WORKERS=2`、`EMBEDDING_CONCURRENCY=3/3/3/2`）。存量 legacy 账号在登录与启动时**不会**自动转换为 shared-seed（显式迁移/回滚/实体化使用 `python -m scripts.migrate_shared_seed`）。
+> **发布前额外检查：**① `git diff --stat <当前线上SHA>..<发布SHA> -- data/knowledge`：若非空，表示共享种子语料有变更，会影响所有 shared-seed 账号，切换前后需用 `python -m scripts.warmup_index --shared-seed` 预构建/刷新共享索引；② 核对 `.env` 中 `EMBEDDING_*` 与 `EMBED_*` 的钉住值（旧 `.env` 若钉为 `2/2/2/1` 会让索引构建串行）。存量 legacy 账号在登录与启动时**不会**自动转换为 shared-seed（显式迁移/回滚/实体化使用 `python -m scripts.migrate_shared_seed`，见下文）。
 
 ### 嵌入渠道升级：何时可以复用索引
 
@@ -253,12 +253,11 @@ volumes:
 | `data/users/<user_id>/knowledge_overlay/` | shared-seed 账号的自建/改写文件叠加层（按相对路径覆盖同路径内置文件） |
 | `data/users/<user_id>/.seed_knowledge_state/` | shared-seed 账号的内置文件 POSIX 相对路径 tombstone（删除即隐藏，支持 `/hidden-builtins` 查看与 `/restore` 恢复） |
 | `data/.index_cache/`  | 向量索引缓存（含 `_shared_seed/` 全局共享种子索引元数据、`_embed_stage/` 分段 JSONL 断点恢复文件，均不含用户数据、可重建，及 legacy 根级缓存） |
-| `data/resume/`        | 上传的简历文件（legacy 根级路径，兼容保留） |
-| `data/user_profile/`  | 用户画像数据（legacy 根级路径，兼容保留） |
-| `data/qa_notes/<user_id>/` | Q&A 总结文件                  |
+| `data/resume/`        | 上传的简历文件（legacy 根级路径，兼容保留；当前路径为 `data/users/<user_id>/resume/`） |
+| `data/qa_notes/<user_id>/` | Q&A 总结文件（legacy 路径，兼容保留；当前路径为 `data/users/<user_id>/qa_notes/`） |
 | `data/qdrant/`        | Qdrant 向量数据（含全局 `kb_seed_<ns>_<hash32>` 与租户 `kb_<uid>_<topic>`，仅启用 qdrant 时） |
 
-> ⚠️ **数据一致性与迁移说明：** shared-seed 账号的有效知识库 = `data/knowledge/` + `knowledge_overlay/` − `.seed_knowledge_state/` tombstones，因此任何跨机迁移或异地备份流程都必须将 `data/knowledge/` 与 `data/users/`、SQLite、Qdrant 及 `.env` 一并纳入。注：阿里云 2C2G 生产主机不保留服务器本地备份快照或回滚 Docker 镜像，下方离线/异地备份步骤适用于独立容灾节点或迁移演练。
+> ⚠️ **数据一致性与迁移说明：** shared-seed 账号的有效知识库 = `data/knowledge/` + `knowledge_overlay/` − `.seed_knowledge_state/` tombstones，因此任何跨机迁移或异地备份流程都必须将 `data/knowledge/` 与 `data/users/`、SQLite、Qdrant 及 `.env` 一并纳入。
 
 薄弱点的作答证据、用户审核、生命周期和争议观测在下次保存画像时会归档到
 `interviews.db`。`profile.json` 保留每类最近 20 条，不再单独包含完整历史。备份或恢复画像时，
@@ -332,6 +331,7 @@ python scripts/check_sqlite_integrity.py --db data/interviews.db
 | 表 | 默认留存 | 环境变量 |
 |---|---|---|
 | `rag_metrics` | 90 天 | `RETENTION_DAYS_RAG_METRICS` |
+| `llm_usage` / `llm_attempts` | 30 天 | `RETENTION_DAYS_LLM_USAGE` |
 | `audit_logs` | 180 天 | `RETENTION_DAYS_AUDIT_LOGS` |
 | `qa_ingest_requests` / `rag_eval_start_requests` | 7 天 | `RETENTION_DAYS_IDEMPOTENCY` |
 
@@ -391,21 +391,12 @@ docker compose logs backend
 
 ### 内存不足导致容器重启
 
-`docker-compose.yml` 中 backend 容器限制最大内存 2GB：
+compose 为**四个服务全部**设了 CPU + 内存上限。不要把 backend 的内存上限设成与整机内存相等：
+那样的限制永远不会先于内核 OOM killer 触发，而 OOM killer 按 `oom_score` 自己挑受害者，
+很可能杀掉 qdrant 或 redis 而不是 backend —— Qdrant 在写入中被 SIGKILL，最坏情况 collection 损坏。
+设一个真实的上限，让失败落在 backend 上，重启无害。
 
-```yaml
-deploy:
-  resources:
-    limits:
-      memory: 2G
-```
-
-**⚠️ 旧的 2G 默认值在 2C2G 主机上等于没设限。** 限制值等于整机内存,永远不会先于内核
-OOM killer 触发;而 OOM killer 按 `oom_score` 自己挑受害者,很可能杀掉 qdrant 或
-redis 而不是 backend —— Qdrant 在写入中被 SIGKILL,最坏情况 collection 损坏。
-
-现在 compose 为**四个服务全部**设了 CPU + 内存上限,总量按「本项目最多占用共享主机一半」
-配平:
+默认值按「本项目最多占用一台小型共享主机（约 2 核 2 GB）的一半」配平：
 
 | 服务 | CPU 配额 | 内存上限 | 覆盖环境变量 |
 |---|---|---|---|
@@ -426,7 +417,7 @@ redis 而不是 backend —— Qdrant 在写入中被 SIGKILL,最坏情况 colle
 | `INDEX_CACHE_MAX_SIZE` | 8 | 50 | 每个常驻索引把 docstore 放在 backend 堆里,50 个会吃光上面的内存上限 |
 | `EMBEDDING_QUEUE_WORKERS` | 1 | 2 | 亚 1.0 核配额下,第二个 worker 只是和事件循环抢 CPU |
 | `EMBED_NUM_WORKERS` | 2 | 2 | 索引批并发 worker 数，受 `min(EMBED_NUM_WORKERS, EMBEDDING_BACKGROUND_CONCURRENCY, ...)` 约束 |
-| `EMBED_BATCH_SIZE` | 10（阿里云 `.env` 为 `32`） | 10 | 阿里云 `api.moark.com` 实测 `batch=32` 单批 3852ms、`agent` 种子构建 44.78s（28 批 0 重试），峰值 RSS 395.9-438.8 MiB < 576M |
+| `EMBED_BATCH_SIZE` | 10 | 10 | 常见 DashScope 兼容上限；确认 provider 接受更大单批后再调高，并在 `/diagnostics` 观察重建期间的 RSS 峰值 |
 | `REDIS_MAXMEMORY` | 48mb | 256mb | ≤10 用户的缓存工作集只有几十 MB;`allkeys-lru` 保证溢出是淘汰而非报错 |
 
 **这些数字是起点,不是结论。** 部署后用 owner 账号打开 `/diagnostics`,「进程内存」卡片
@@ -453,11 +444,10 @@ REDIS_URL=          # 留空 → 自动退回进程内 LRU(容量 5000 条)
 
 代价是真实的,不是零成本:
 - 知识库索引改为本地 persist,**加载进 backend 进程自己的堆** —— 省下的 192M 有一部分
-  变成 backend 的 RSS(按你 3.8MB 知识库估算,每个 topic 索引约 10MB 量级,
-  `INDEX_CACHE_MAX_SIZE` 决定同时常驻几个)
+  变成 backend 的 RSS(`INDEX_CACHE_MAX_SIZE` 决定同时常驻几个索引)
 - 首次检索的冷启动代价回到请求路径上(Docker 默认选 Qdrant 正是为了把大索引的进程内冷
   加载挪出去)
-- 两条后端路径的增量重建语义并不完全相同,见 `CLAUDE.md` 的部署视角差异一节
+- 两条后端路径的增量重建语义并不完全相同,见 [docs/architecture.md](docs/architecture.md) 的部署视角差异一节
 
 净收益大概是 150-200M,换来冷启动变慢。**建议先按当前配置跑,看 `/diagnostics` 的真实
 数字再决定** —— 现在有测量手段了,不必靠猜。
@@ -497,7 +487,7 @@ ss -tulnp | grep -E '9000'
 `docker-compose.yml` 已内置健康检查：
 
 - **backend**：每 30s 检查一次 `http://127.0.0.1:8000/health/ready` 是否可访问，最多重试 3 次，启动宽限期 30s
-- **frontend**：backend 健康后才启动，每 30s 检查一次 `http://localhost:80/`
+- **frontend**：backend 健康后才启动，每 30s 检查一次 `http://127.0.0.1:80/`
 - **qdrant**：基于 distroless 镜像无 shell，未配 exec 健康检查；服务只在内部网络监听并启用 API key。backend 为 qdrant-only（不降级 numpy）：Qdrant 不可用时知识库检索降级为空上下文并委派后台重建，服务本身不崩
 
 这保证基础服务启动顺序，但不是 Qdrant 业务 readiness：真实上线仍要对知识检索、写入和恢复执行 smoke test。

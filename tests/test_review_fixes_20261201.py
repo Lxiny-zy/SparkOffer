@@ -1,4 +1,4 @@
-"""Regression tests for the 2026-12-01 review (项目技术文档/30_*/07_上线版本复审_20261201.md).
+"""Regression tests for the 2026-12-01 review (internal 2026-12-01 release review).
 
 Each test drives the real storage/streaming code with synthetic data; only the
 model / embedding producer is replaced.

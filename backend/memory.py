@@ -1268,7 +1268,7 @@ def _apply_memory_ops(profile: dict, ops: dict, topic: str | None, now: str,
 
     Indices select stable-ID snapshots, not mutable profile positions.
     Weak-point graduation is intentionally excluded here so graduation strictly
-    obeys the 3-streak SM-2 rule in spaced_repetition.py (CLAUDE.md:90).
+    obeys the 3-streak SM-2 rule in spaced_repetition.py (see CLAUDE.md).
     """
     weak_points = profile.setdefault("weak_points", [])
     if not isinstance(weak_points, list):
@@ -1365,7 +1365,7 @@ def _apply_memory_ops(profile: dict, ops: dict, topic: str | None, now: str,
                 _add_or_bump(profile, (source_texts or {}).get((t, key), key), t, now)
 
     # Note: LLM `improvements` (IMPROVE) is intentionally ignored — weak-point
-    # graduation strictly requires 3 consecutive SM-2 scores >= 7 (CLAUDE.md:90).
+    # graduation strictly requires 3 consecutive SM-2 scores >= 7 (see CLAUDE.md).
 
     strong_points = profile.setdefault("strong_points", [])
     if not isinstance(strong_points, list):
