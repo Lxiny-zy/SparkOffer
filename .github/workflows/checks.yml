@@ -71,7 +71,7 @@ jobs:
           QDRANT_API_KEY: ci-only-qdrant-key
           APP_ENV: test
   frontend:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright 1.58 cannot install browsers on ubuntu-latest (26.04)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
