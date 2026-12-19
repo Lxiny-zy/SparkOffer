@@ -30,6 +30,45 @@ practice → per-question LLM evaluation → long-term profile update → memory
 
 Question generation combines three layers of context: a long-term profile (strengths, weak points, communication habits), per-domain mastery plus due review items, and retrieval (RAG) over your own knowledge base. The more you practice, the more the questions target your actual weak spots.
 
+## Highlights
+
+### 🔁 A practice loop that spans sessions
+
+- An LLM scores every answer and extracts weak points. Deterministic code then updates mastery and schedules SM-2 reviews.
+- The long-term profile is merged in two stages: new findings are extracted first, then each one is resolved as ADD / UPDATE / NOOP. A weak point only counts as mastered after **3 consecutive scores ≥ 7**.
+- The next session goes after earlier weak points and due reviews first, with difficulty following your mastery.
+
+### 🎯 Built for job hunting, not random drilling
+
+- **Resume deep-dives**: the mock interview runs through 5 phases on a resumable LangGraph state machine. The interviewer probes the claims on your resume (ownership, metrics, implementation, architecture trade-offs, business results), and **moves on after 2 rounds without new evidence** instead of grinding in circles.
+- **Job matching**: hard requirements are listed on their own and can't be offset by nice-to-haves. Gaps are split into presentation, evidence and real-skill gaps, with no unfounded "match percentage".
+- **Cards come only from source text**: knowledge points with no matching content in your knowledge base are flagged as gaps instead of being filled in by the model.
+
+### 🧑‍⚖️ You can dispute the model; raw scores stay intact
+
+- Disagree with a weak point the model assigned? Dispute it, and it immediately drops out of recommendations, reviews and future question context.
+- Original scores and history are never rewritten. Learning evidence is stored separately from model scores.
+
+### 🔍 Hybrid retrieval you can verify
+
+- Dense and BM25 retrieval run in parallel, are fused with RRF, and are reranked per query.
+- The built-in knowledge base is served as a **shared seed plus a per-user copy-on-write overlay**: users share one read-only seed index, and personal edits and additions only affect their own view.
+- A frozen retrieval benchmark is checked in ([`baseline.json`](backend/eval/reports/baseline.json), 55 queries, top-k = 8): **Hit@8 = 98.2% (54/55)**, Wilson 95% lower bound **90.4%**, **MRR = 0.8465**. A regression test fails if the metrics drop or the eval set drifts.
+
+### 🤖 A bounded coaching agent
+
+- A single agent with **19 tools** (17 read-only, 1 navigation, 1 that starts a training session) and **7 built-in coaching skills**. Skills load progressively on demand instead of being stuffed into the system prompt.
+- Each turn allows at most **3 tool rounds, 4 calls per round and 2 concurrent calls**. Skill resources have a character budget, and what each turn loaded is recorded for auditing.
+- Tools are classified as read / navigate / write. A single turn can't both navigate and start a training session, and unknown tools are treated as the highest-risk category.
+
+### 🛠️ Runs reliably on a small box
+
+- The default Docker setup targets a shared host of roughly 2 cores / 2 GB, with container memory limits of backend 576 MiB / Qdrant 192 MiB / Redis 80 MiB / frontend 32 MiB.
+- Training tasks are idempotent and replayable. Index rebuilds and memory syncs recover after crashes. Multiple model channels fail over by priority, and failing channels cool down automatically.
+- A built-in diagnostics page needs no external monitoring stack. Every request carries a `request_id`, so an error card in the UI maps straight to the backend stack trace.
+- Prompts are centralized, and static prefixes stay byte-identical across requests so gateway prefix caching can hit; the hit rate is measured.
+- Tests: 1963 backend pytest cases and 63 Playwright browser contract tests.
+
 ## Features
 
 | Module | What it does |
